@@ -33,10 +33,11 @@ impl SnapshotSource for MacSource {
         #[cfg(target_os = "macos")]
         {
             let tree = ax::capture_tree(self.scale)?;
-            Ok(SceneSnapshot::seal(
+            Ok(SceneSnapshot::seal_with(
                 Platform::MacOs,
                 display_info(),
                 tree.nodes,
+                tree.degraded || tree.truncated,
             ))
         }
         #[cfg(not(target_os = "macos"))]

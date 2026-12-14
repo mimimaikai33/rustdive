@@ -9,11 +9,16 @@ use std::collections::HashMap;
 
 use fastdive_core::{Node, Platform, SceneSnapshot, Scale};
 
-pub fn run(limit: Option<usize>, pid: Option<i32>) -> bool {
+pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool) -> bool {
     let display = fastdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_else(Scale::default);
 
     let started = std::time::Instant::now();
+    if let (true, Some(p)) = (a11y, pid) {
+        let on = fastdive_mac::ax::enable_manual_accessibility(p);
+        eprintln!("A11y     manueller Baum {}", if on { "eingeschaltet" } else { "nicht setzbar" });
+    }
+
     let captured = match pid {
         Some(p) => fastdive_mac::ax::capture_tree_for_pid(p, scale),
         None => fastdive_mac::ax::capture_tree(scale),
@@ -30,15 +35,16 @@ pub fn run(limit: Option<usize>, pid: Option<i32>) -> bool {
 
     // Der Hash wird aus denselben Knoten gebildet, die auch ausgegeben werden —
     // sonst misst man etwas anderes, als man sieht.
-    let snapshot = SceneSnapshot::seal(Platform::MacOs, display, tree.nodes.clone());
+    let snapshot = SceneSnapshot::seal_with(
+        Platform::MacOs,
+        display,
+        tree.nodes.clone(),
+        tree.degraded || tree.truncated,
+    );
 
     let actionable = snapshot.actionable().count();
-    let with_frame = snapshot.nodes.iter().filter(|n| n.bounds.area() > 0.0).count();
-    let named = snapshot
-        .nodes
-        .iter()
-        .filter(|n| !n.label.is_empty())
-        .count();
+    let targets = snapshot.targets().count();
+    let named = snapshot.nodes.iter().filter(|n| !n.label.is_empty()).count();
 
     if let Some(d) = display {
         eprintln!(
@@ -52,15 +58,22 @@ pub fn run(limit: Option<usize>, pid: Option<i32>) -> bool {
     }
     eprintln!("App      {} (pid {})", tree.app_id, tree.pid);
     eprintln!(
-        "Knoten   {} · Tiefe {} · {} mit Flaeche · {} benannt · {} mit Aktionen{}",
+        "Knoten   {} · Tiefe {} · {} Fenster · {} benannt · {} mit Aktionen · {} Ziele",
         snapshot.nodes.len(),
         tree.depth_reached,
-        with_frame,
+        tree.windows,
         named,
         actionable,
-        if tree.truncated { " · ABGESCHNITTEN" } else { "" }
+        targets
     );
-    eprintln!("Hash     {}", snapshot.hash_short());
+    if snapshot.degraded {
+        eprintln!("WARNUNG  Baum unvollstaendig — kein Makro auf dieser Grundlage");
+    }
+    eprintln!(
+        "Hash     {} · Intent {}",
+        snapshot.hash_short(),
+        snapshot.intent_short()
+    );
     eprintln!("Dauer    {:.2} ms", elapsed.as_secs_f64() * 1000.0);
     eprintln!("Rollen   {}", role_histogram(&snapshot.nodes));
 

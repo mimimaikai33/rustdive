@@ -32,7 +32,8 @@ fn main() -> ExitCode {
         Some("dump") => {
             let limit = flag_value(&args, "--limit").and_then(|v| v.parse::<usize>().ok());
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
-            if dump::run(limit, pid) {
+            let a11y = args.iter().any(|a| a == "--a11y");
+            if dump::run(limit, pid, a11y) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
