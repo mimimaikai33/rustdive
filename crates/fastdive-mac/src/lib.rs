@@ -1,12 +1,50 @@
 //! macOS-Backend.
 //!
-//! Heute: Display-Geometrie und TCC-Status. Beides braucht kein ObjC-Runtime,
-//! nur zwei C-Frameworks — deshalb bleibt dieses Crate duenn und der Kern
-//! plattformfrei.
+//! Heute: Display-Geometrie, TCC-Status und der Accessibility-Tree. Alles per
+//! C-FFI gegen CoreGraphics und ApplicationServices — kein ObjC-Runtime,
+//! deshalb bleibt der Kern plattformfrei.
 
-use fastdive_core::DisplayInfo;
+use fastdive_core::{DisplayInfo, Platform, SceneSnapshot, SnapshotSource, SourceError, Scale};
+
+#[cfg(target_os = "macos")]
+pub mod ax;
 
 pub use imp::*;
+
+/// Liest den Zustand ueber den Accessibility-Tree.
+pub struct MacSource {
+    pub scale: Scale,
+}
+
+impl MacSource {
+    pub fn new(scale: Scale) -> Self {
+        Self { scale }
+    }
+
+    /// Nimmt die Skalierung vom Hauptdisplay, wenn keine gesetzt ist.
+    pub fn detect() -> Self {
+        let scale = display_info().map(|d| d.scale).unwrap_or_default();
+        Self { scale }
+    }
+}
+
+impl SnapshotSource for MacSource {
+    fn snapshot(&self) -> Result<SceneSnapshot, SourceError> {
+        #[cfg(target_os = "macos")]
+        {
+            let tree = ax::capture_tree(self.scale)?;
+            Ok(SceneSnapshot::seal(
+                Platform::MacOs,
+                display_info(),
+                tree.nodes,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(SourceError::Unsupported("AX-Snapshot gibt es nur auf macOS"))
+        }
+    }
+}
 
 /// Was der Nutzer fastdive erlaubt hat.
 ///

@@ -1,4 +1,5 @@
 mod doctor;
+mod dump;
 mod probe;
 
 use std::process::ExitCode;
@@ -7,7 +8,8 @@ const USAGE: &str = "\
 fastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
 AUFRUF
-    fastdive doctor [--fix]   Umgebung, Berechtigungen, Inferenz, Signatur
+    fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur
+    fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL
     fastdive --version
     fastdive --help
 
@@ -22,6 +24,15 @@ fn main() -> ExitCode {
         Some("doctor") => {
             let fix = args.iter().any(|a| a == "--fix");
             if doctor::run(fix) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("dump") => {
+            let limit = flag_value(&args, "--limit").and_then(|v| v.parse::<usize>().ok());
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            if dump::run(limit, pid) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -45,4 +56,18 @@ fn main() -> ExitCode {
             ExitCode::from(64)
         }
     }
+}
+
+/// Wert eines Flags in beiden Schreibweisen: `--limit 5` und `--limit=5`.
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            return it.next().cloned();
+        }
+        if let Some(rest) = a.strip_prefix(&format!("{name}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
 }
