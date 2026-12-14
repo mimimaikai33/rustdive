@@ -130,11 +130,21 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
                 label_hits += 1;
             }
         }
+        let ident_hits = tokens.iter().any(|t| ident.contains(t.as_str()));
+
+        // Ohne inhaltliches Signal wird nichts vorgeschlagen. Struktur allein
+        // (drueckbar, Zielrolle) reicht nicht: sonst ist jeder Knopf ein
+        // Kandidat und der Agent druecke den erstbesten. Laut scheitern ist
+        // besser als raten.
+        if label_hits == 0 && !ident_hits {
+            continue;
+        }
+
         if label_hits > 0 {
             score += 40 * label_hits as i32;
             reasons.push("Label trifft");
         }
-        if tokens.iter().any(|t| ident.contains(t.as_str())) {
+        if ident_hits {
             score += 30;
             reasons.push("Identifier trifft");
         }
@@ -153,11 +163,6 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         ) {
             score += 10;
             reasons.push("Zielrolle");
-        }
-
-        // Ohne jedes Signal ist der Knoten nur Rauschen — nicht anbieten.
-        if score == 0 {
-            continue;
         }
 
         let risk = classify(&RiskInput {
