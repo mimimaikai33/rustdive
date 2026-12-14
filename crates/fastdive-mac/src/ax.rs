@@ -86,6 +86,7 @@ unsafe extern "C" {
         value: *mut CFTypeRef,
     ) -> AXError;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     fn AXUIElementCopyMultipleAttributeValues(
         element: AXUIElementRef,
         attributes: CFArrayRef,
@@ -609,7 +610,7 @@ impl AppHandle {
     pub fn capture_with_options(&self, include_menus: bool) -> Result<AxTree, SourceError> {
         let mut timings = Timings::default();
         // SAFETY: das Handle haelt die App-Verbindung fuer seine Lebensdauer.
-        unsafe { read_windows(self, include_menus, &mut timings) }
+        unsafe { read_windows(self, include_menus, &mut timings, None, &mut None) }
     }
 }
 
@@ -626,6 +627,8 @@ unsafe fn read_windows(
     handle: &AppHandle,
     include_menus: bool,
     timings: &mut Timings,
+    want: Option<NodeId>,
+    found: &mut Option<Cf>,
 ) -> Result<AxTree, SourceError> {
     let app = &handle.app;
     let app_id = handle.app_id.clone();
@@ -674,6 +677,7 @@ unsafe fn read_windows(
         let mut truncated = false;
         let mut depth_reached = 0usize;
         let mut blank = 0usize;
+        let want = want;
 
         for (scope, root) in &roots {
             let mut path: Vec<u32> = Vec::new();
@@ -689,6 +693,8 @@ unsafe fn read_windows(
                 &mut truncated,
                 &mut depth_reached,
                 &mut blank,
+                want,
+                found,
             );
             if nodes.len() >= MAX_NODES {
                 truncated = true;
@@ -734,6 +740,8 @@ unsafe fn walk(
     truncated: &mut bool,
     depth_reached: &mut usize,
     blank: &mut usize,
+    want: Option<NodeId>,
+    found: &mut Option<Cf>,
 ) {
     if depth > MAX_DEPTH || out.len() >= MAX_NODES {
         *truncated = true;
@@ -807,6 +815,17 @@ unsafe fn walk(
                 .and_then(|c| c.as_bool())
                 .unwrap_or(false),
         });
+
+            // Wenn ein Ziel gesucht ist: das Element festhalten, solange wir
+            // es in der Hand haben. Es spaeter ueber die Node-ID wieder zu
+            // finden waere ein zweiter Walk.
+            if let Some(goal) = want
+                && found.is_none()
+                && out.last().map(|n| n.id) == Some(goal)
+            {
+                CFRetain(element);
+                *found = Cf::new(element);
+            }
         }
 
         let kids = children(element);
@@ -828,6 +847,8 @@ unsafe fn walk(
                 truncated,
                 depth_reached,
                 blank,
+                want,
+                found,
             );
             path.pop();
         }
@@ -864,4 +885,115 @@ pub fn has_accessibility() -> bool {
     // SAFETY: reine Statusabfrage ueber die Fensterliste, nicht ueber
     // AXFocusedApplication (das auf diesem System nicht unterstuetzt wird).
     unsafe { frontmost_app().is_some() }
+}
+
+/// Ergebnis eines Press-Versuchs.
+pub struct PressOutcome {
+    pub node: Option<Node>,
+    pub nodes_seen: usize,
+    pub action: String,
+    pub performed: bool,
+    pub elapsed_ms: f64,
+}
+
+impl AppHandle {
+    /// Sucht den Knoten und entscheidet, welche Aktion passen wuerde — ohne
+    /// etwas auszufuehren. Grundlage fuer Vorschau und Gate.
+    pub fn press_dry(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
+        let t0 = std::time::Instant::now();
+        let mut timings = Timings::default();
+        let mut found: Option<Cf> = None;
+
+        // SAFETY: das Handle haelt die Verbindung; `found` uebernimmt Besitz
+        // per CFRetain.
+        let tree = unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }?;
+        let node = tree.nodes.iter().find(|n| n.id == target).cloned();
+
+        let action = node
+            .as_ref()
+            .map(|n| {
+                if n.actions.iter().any(|a| a == "AXPress") {
+                    "AXPress"
+                } else if n.actions.iter().any(|a| a == "AXConfirm") {
+                    "AXConfirm"
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or("")
+            .to_string();
+
+        Ok(PressOutcome {
+            node,
+            nodes_seen: tree.nodes.len(),
+            action,
+            performed: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Loest `AXPress` auf einem Knoten aus — ohne Maus, ohne Koordinaten.
+    ///
+    /// Das ist der Unterschied zwischen einem Klick und einer Absicht: eine
+    /// Koordinate kann um Faktor zwei danebenliegen (Retina) oder auf einem
+    /// inzwischen anderen Fenster landen. Eine Node-ID zeigt auf das Element.
+    /// Nebenbei funktioniert es auch im Hintergrundfenster.
+    pub fn press(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
+        let t0 = std::time::Instant::now();
+        let mut timings = Timings::default();
+        let mut found: Option<Cf> = None;
+
+        // SAFETY: wie oben.
+        let tree = unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }?;
+        let node = tree.nodes.iter().find(|n| n.id == target).cloned();
+
+        let Some(element) = found else {
+            return Ok(PressOutcome {
+                node: None,
+                nodes_seen: tree.nodes.len(),
+                action: String::new(),
+                performed: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+
+        let action = node
+            .as_ref()
+            .map(|n| {
+                if n.actions.iter().any(|a| a == "AXPress") {
+                    "AXPress"
+                } else if n.actions.iter().any(|a| a == "AXConfirm") {
+                    "AXConfirm"
+                } else {
+                    ""
+                }
+            })
+            .unwrap_or("");
+
+        if action.is_empty() {
+            return Ok(PressOutcome {
+                node,
+                nodes_seen: tree.nodes.len(),
+                action: String::new(),
+                performed: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        // SAFETY: element ist retained, action ist eine bekannte Konstante.
+        let performed = unsafe {
+            match cfstring(action) {
+                Some(a) => AXUIElementPerformAction(element.raw(), a.raw()) == 0,
+                None => false,
+            }
+        };
+
+        Ok(PressOutcome {
+            node,
+            nodes_seen: tree.nodes.len(),
+            action: action.to_string(),
+            performed,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
 }

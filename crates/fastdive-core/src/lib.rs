@@ -5,10 +5,12 @@
 //! Objective-C- und libc-Links, damit derselbe Code auf macOS und auf
 //! aarch64-Linux baut.
 
+pub mod gate;
 pub mod rect;
 pub mod scene;
 pub mod seam;
 
+pub use gate::{Decision, Risk, RiskInput, classify, decide, may_speculate};
 pub use rect::{Point, Rect, Scale};
 pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};

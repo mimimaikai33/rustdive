@@ -1,5 +1,6 @@
 mod doctor;
 mod dump;
+mod press;
 mod watch;
 mod probe;
 
@@ -12,6 +13,7 @@ AUFRUF
     fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur
     fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL
     fastdive watch [--pid P] [--for S]    Dauerlauf ueber eine Verbindung, mit Perzentilen
+    fastdive press --pid P <node-id>      Aktion vorschauen; mit --confirm ausfuehren
     fastdive --version
     fastdive --help
 
@@ -53,6 +55,26 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Some("press") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let confirm = args.iter().any(|a| a == "--confirm");
+            // Die ID ist das erste freie Argument — aber nicht der Wert von
+            // --pid. Ohne diese Unterscheidung klickt der Befehl auf Knoten 673.
+            let id = positional(&args, &["--pid"]).find(|a| a.parse::<u64>().is_ok());
+            match (pid, id) {
+                (Some(p), Some(i)) => {
+                    if press::run(p, i, confirm) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: fastdive press --pid N <node-id> [--confirm]");
+                    ExitCode::from(64)
+                }
+            }
+        }
         Some("--version") | Some("-V") => {
             println!("fastdive {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -71,6 +93,25 @@ fn main() -> ExitCode {
             ExitCode::from(64)
         }
     }
+}
+
+/// Freie Argumente, ohne Flags und ohne deren Werte.
+fn positional<'a>(
+    args: &'a [String],
+    flags_with_value: &'a [&'a str],
+) -> impl Iterator<Item = &'a String> {
+    let mut skip_next = false;
+    args.iter().skip(1).filter_map(move |a| {
+        if skip_next {
+            skip_next = false;
+            return None;
+        }
+        if a.starts_with("--") {
+            skip_next = flags_with_value.contains(&a.as_str());
+            return None;
+        }
+        Some(a)
+    })
 }
 
 /// Wert eines Flags in beiden Schreibweisen: `--limit 5` und `--limit=5`.
