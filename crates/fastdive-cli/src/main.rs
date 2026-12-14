@@ -8,7 +8,20 @@ mod probe;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "\\nfastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.\n\nAUFRUF\n    fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur\n    fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL\n    fastdive watch [--pid P] [--for S]    Dauerlauf ueber eine Verbindung, mit Perzentilen\n    fastdive press --pid P <node-id>      Aktion vorschauen; mit --confirm ausfuehren\n    fastdive plan --pid P ZIEL            Kandidaten ranken (Pfad 1, ohne Modell)\n    fastdive run --pid P ZIEL [--confirm]  Ein Ziel: sehen, ranken, pruefen, handeln, verifizieren\n    fastdive --version\n    fastdive --help\n\nNOCH NICHT GEBAUT\n    run, watch, replay, models\n";
+const USAGE: &str = "fastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
+
+AUFRUF
+    fastdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
+    fastdive dump [--pid P]      Accessibility-Tree als JSONL
+    fastdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
+    fastdive plan --pid P ZIEL   Kandidaten ranken (Pfad 1, ohne Modell)
+    fastdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
+    fastdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
+    fastdive --version | --help
+
+NOCH NICHT GEBAUT
+    replay, models, daemon, menubar, policy-Compiler
+";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
