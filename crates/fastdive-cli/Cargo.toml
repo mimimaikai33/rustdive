@@ -1,0 +1,15 @@
+[package]
+name = "fastdive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Computer-Use lokal. Kein Account, kein Netz, kein Key."
+
+[[bin]]
+name = "fastdive"
+path = "src/main.rs"
+
+[dependencies]
+fastdive-core.workspace = true
+fastdive-mac.workspace = true

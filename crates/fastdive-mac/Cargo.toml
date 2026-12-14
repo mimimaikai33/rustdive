@@ -1,0 +1,10 @@
+[package]
+name = "fastdive-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "macOS-Backend: Display, TCC-Status und (spaeter) Capture und Injection"
+
+[dependencies]
+fastdive-core.workspace = true

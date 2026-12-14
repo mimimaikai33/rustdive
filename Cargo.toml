@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fastdive-core",
+    "crates/fastdive-mac",
+    "crates/fastdive-linux",
+    "crates/fastdive-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+fastdive-core = { path = "crates/fastdive-core" }
+fastdive-mac = { path = "crates/fastdive-mac" }
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

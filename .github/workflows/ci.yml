@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    # Die Entwicklungsplattform. Hier laufen die Tests und die Lints.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+
+  linux-arm64:
+    # Die Zielplattform der DGX Spark. Cross-Check von macOS aus braucht einen
+    # aarch64-Linux-Cross-Compiler (blake3 baut C) — deshalb hier, auf echter
+    # Hardware, statt lokal mit einem halben Toolchain.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --all-targets
+      - run: cargo test --release
