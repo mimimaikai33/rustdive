@@ -1,5 +1,6 @@
 mod doctor;
 mod dump;
+mod watch;
 mod probe;
 
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ fastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 AUFRUF
     fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur
     fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL
+    fastdive watch [--pid P] [--for S]    Dauerlauf ueber eine Verbindung, mit Perzentilen
     fastdive --version
     fastdive --help
 
@@ -33,7 +35,19 @@ fn main() -> ExitCode {
             let limit = flag_value(&args, "--limit").and_then(|v| v.parse::<usize>().ok());
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
             let a11y = args.iter().any(|a| a == "--a11y");
-            if dump::run(limit, pid, a11y) {
+            let repeat = flag_value(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(1);
+            if dump::run(limit, pid, a11y, repeat) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("watch") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let seconds = flag_value(&args, "--for")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(5.0);
+            if watch::run(pid, seconds) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

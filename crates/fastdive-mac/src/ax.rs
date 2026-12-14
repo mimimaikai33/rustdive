@@ -491,6 +491,16 @@ unsafe fn dict_string(dict: &Cf, key: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- Walk
 
+/// Wo die Zeit hingeht. Ohne diese Aufteilung optimiert man den Walk,
+/// obwohl die Fixkosten das Budget fressen.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timings {
+    pub frontmost_ms: f64,
+    pub create_ms: f64,
+    pub windows_ms: f64,
+    pub walk_ms: f64,
+}
+
 /// Ergebnis eines Walks.
 pub struct AxTree {
     pub app_id: String,
@@ -506,6 +516,7 @@ pub struct AxTree {
     pub windows: usize,
     /// Knoten ohne Rolle und ohne Flaeche: reine Logikknoten, kein Defekt.
     pub blank: usize,
+    pub timings: Timings,
 }
 
 const ATTRS: [&str; 10] = [
@@ -532,10 +543,15 @@ const A_ENABLED: usize = 8;
 const A_FOCUSED: usize = 9;
 
 pub fn capture_tree(scale: Scale) -> Result<AxTree, SourceError> {
+    let t0 = std::time::Instant::now();
     // SAFETY: reine Abfrage der Fensterliste.
     let (pid, _) = unsafe { frontmost_app() }
         .ok_or_else(|| SourceError::Os("kein Fenster in der Vordergrundliste lesbar".into()))?;
-    capture_tree_for_pid(pid, scale)
+    let frontmost_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut tree = capture_tree_for_pid(pid, scale)?;
+    tree.timings.frontmost_ms = frontmost_ms;
+    Ok(tree)
 }
 
 /// Liest den Baum einer bestimmten Anwendung.
@@ -546,34 +562,99 @@ pub fn capture_tree_for_pid(pid: Pid, scale: Scale) -> Result<AxTree, SourceErro
     capture_with_options(pid, scale, false)
 }
 
+/// Eine geoeffnete Verbindung zu einer Anwendung.
+///
+/// Der Grund, warum fastdive ein Dienst sein muss und kein CLI: der erste
+/// AX-Aufruf an eine App baut eine Mach-Verbindung auf und kostet gemessen
+/// ~34 ms. Jeder weitere Aufruf im selben Prozess kostet 0,3 ms. Im CLI
+/// zahlt man den Aufbau bei jedem Start, im Daemon einmal pro App.
+pub struct AppHandle {
+    pid: Pid,
+    app: Cf,
+    app_id: String,
+    scale: Scale,
+}
+
+impl AppHandle {
+    /// Oeffnet die Verbindung. Das ist der teure Teil.
+    pub fn attach(pid: Pid, scale: Scale) -> Result<Self, SourceError> {
+        // SAFETY: reine Konstruktion plus Timeout-Setzen.
+        unsafe {
+            let app_id = app_path(pid);
+            let app = Cf::new(AXUIElementCreateApplication(pid))
+                .ok_or_else(|| SourceError::Os("App-Element nicht erzeugbar".into()))?;
+            AXUIElementSetMessagingTimeout(app.raw(), MESSAGING_TIMEOUT);
+            Ok(AppHandle {
+                pid,
+                app,
+                app_id,
+                scale,
+            })
+        }
+    }
+
+    pub fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    /// Liest den Baum ueber die bestehende Verbindung.
+    pub fn capture(&self) -> Result<AxTree, SourceError> {
+        self.capture_with_options(false)
+    }
+
+    pub fn capture_with_options(&self, include_menus: bool) -> Result<AxTree, SourceError> {
+        let mut timings = Timings::default();
+        // SAFETY: das Handle haelt die App-Verbindung fuer seine Lebensdauer.
+        unsafe { read_windows(self, include_menus, &mut timings) }
+    }
+}
+
 /// Wie `capture_tree_for_pid`, aber mit Schaltern fuer Sonderfaelle.
 pub fn capture_with_options(
     pid: Pid,
     scale: Scale,
     include_menus: bool,
 ) -> Result<AxTree, SourceError> {
+    AppHandle::attach(pid, scale)?.capture_with_options(include_menus)
+}
+
+unsafe fn read_windows(
+    handle: &AppHandle,
+    include_menus: bool,
+    timings: &mut Timings,
+) -> Result<AxTree, SourceError> {
+    let app = &handle.app;
+    let app_id = handle.app_id.clone();
+    let scale = handle.scale;
+    let pid = handle.pid;
+
     // SAFETY: alle Zeiger stammen aus ApplicationServices und werden ueber
     // `Cf` genau einmal freigegeben oder sind retained.
     unsafe {
-        let app_id = app_path(pid);
-        let app = Cf::new(AXUIElementCreateApplication(pid))
-            .ok_or_else(|| SourceError::Os("App-Element nicht erzeugbar".into()))?;
-
-        // Ohne Zeitdeckel blockiert eine nicht antwortende App jeden Aufruf
-        // mehrere Sekunden.
-        AXUIElementSetMessagingTimeout(app.raw(), MESSAGING_TIMEOUT);
+        let include_menus = include_menus;
+        let timings = timings;
 
         // Fenster sind der Scope: eine Node-ID gilt nur innerhalb eines
         // Fensters, sonst kollidieren gleiche Buttons in zwei Fenstern.
+        let t_windows = std::time::Instant::now();
         let windows = attr(app.raw(), "AXWindows")
             .and_then(|v| v.as_array_owned())
             .unwrap_or_default();
+        timings.windows_ms = t_windows.elapsed().as_secs_f64() * 1000.0;
         let windows_len = windows.len();
 
         // Keine Fenster ist kein Defekt: das Dock und Menueleisten-Apps
         // haben schlicht keine.
         let roots: Vec<(String, Cf)> = if windows.is_empty() {
-            vec![("app".to_string(), app)]
+            vec![("app".to_string(), Cf::new({
+                CFRetain(app.raw());
+                app.raw()
+            })
+            .expect("app ist retained"))]
         } else {
             windows
                 .into_iter()
@@ -587,6 +668,7 @@ pub fn capture_with_options(
                 .collect()
         };
 
+        let t_walk = std::time::Instant::now();
         let window_count = windows_len;
         let mut nodes = Vec::new();
         let mut truncated = false;
@@ -631,6 +713,10 @@ pub fn capture_with_options(
             depth_reached,
             windows: window_count,
             blank,
+            timings: Timings {
+                walk_ms: t_walk.elapsed().as_secs_f64() * 1000.0,
+                ..*timings
+            },
         })
     }
 }

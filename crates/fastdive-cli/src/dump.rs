@@ -9,9 +9,53 @@ use std::collections::HashMap;
 
 use fastdive_core::{Node, Platform, SceneSnapshot, Scale};
 
-pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool) -> bool {
+pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) -> bool {
     let display = fastdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_else(Scale::default);
+
+    // Repeat im selben Prozess trennt Verbindungsaufbau von echter Arbeit.
+    // Ein Daemon zahlt den Aufbau einmal, ein CLI bei jedem Aufruf.
+    if repeat > 1 {
+        let scale_for_loop = scale;
+        let mut win = Vec::new();
+        let mut walk = Vec::new();
+        let mut total = Vec::new();
+        for i in 0..repeat {
+            let t0 = std::time::Instant::now();
+            let captured = match pid {
+                Some(p) => fastdive_mac::ax::capture_tree_for_pid(p, scale_for_loop),
+                None => fastdive_mac::ax::capture_tree(scale_for_loop),
+            };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match captured {
+                Ok(tree) => {
+                    total.push(ms);
+                    win.push(tree.timings.windows_ms);
+                    walk.push(tree.timings.walk_ms);
+                    if i == 0 {
+                        eprintln!("Knoten   {}", tree.nodes.len());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Lauf {i}: {e}");
+                    return false;
+                }
+            }
+        }
+        fn stats(mut v: Vec<f64>) -> (f64, f64) {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            (v[0], v[v.len() / 2])
+        }
+        let (w0, wp) = stats(win);
+        let (k0, kp) = stats(walk);
+        let (t0s, tp) = stats(total);
+        eprintln!();
+        eprintln!("{repeat} Laeufe im selben Prozess");
+        eprintln!("  gesamt          erster {t0s:6.1} ms · median {tp:6.1} ms");
+        eprintln!("  davon windows   erster {w0:6.1} ms · median {wp:6.1} ms");
+        eprintln!("  davon walk      erster {k0:6.1} ms · median {kp:6.1} ms");
+        return true;
+    }
 
     let started = std::time::Instant::now();
     if let (true, Some(p)) = (a11y, pid) {
@@ -75,6 +119,13 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool) -> bool {
         snapshot.intent_short()
     );
     eprintln!("Dauer    {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+    eprintln!(
+        "  davon  frontmost {:.1} · create {:.1} · windows {:.1} · walk {:.1}",
+        tree.timings.frontmost_ms,
+        tree.timings.create_ms,
+        tree.timings.windows_ms,
+        tree.timings.walk_ms
+    );
     eprintln!("Rollen   {}", role_histogram(&snapshot.nodes));
 
     let printed: Vec<&Node> = match limit {
