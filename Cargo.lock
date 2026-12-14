@@ -87,6 +87,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastdive-policy"
+version = "0.0.1"
+dependencies = [
+ "fastdive-core",
+ "serde",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

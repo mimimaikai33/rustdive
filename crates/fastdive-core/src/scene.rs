@@ -248,9 +248,14 @@ fn write_node(h: &mut blake3::Hasher, n: &Node, coarse: bool) {
     h.update(&[n.enabled as u8, n.focused as u8]);
 
     if coarse {
+        // floor statt round: eine Zelle hat damit eine feste linke Kante,
+        // und ob ein Knoten in ihr liegt, ist aus der Position allein
+        // vorhersagbar. Mit round haengt es davon ab, auf welcher Seite der
+        // Knopf relativ zur halben Zelle sitzt — und ein Makro greift scheinbar
+        // zufaellig.
         let c = n.bounds.center();
-        let gx = (c.x / INTENT_GRID).round() as i64;
-        let gy = (c.y / INTENT_GRID).round() as i64;
+        let gx = (c.x / INTENT_GRID).floor() as i64;
+        let gy = (c.y / INTENT_GRID).floor() as i64;
         h.update(&gx.to_le_bytes());
         h.update(&gy.to_le_bytes());
     } else {
@@ -325,13 +330,27 @@ mod tests {
 
     #[test]
     fn kleiner_scroll_haelt_den_intent_stabil() {
-        // 20 px Verschiebung: der exakte Hash kippt, der Intent-Hash nicht.
-        let a = node("button", "Weiter", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
-        let b = node("button", "Weiter", &[0], Rect::new(100.0, 320.0, 80.0, 24.0));
+        // 20 px Verschiebung innerhalb derselben Rasterzelle: der exakte Hash
+        // kippt, der Intent-Hash nicht.
+        // Zelle 4 sind y 256..320. Beide Mittelpunkte (272 und 287) liegen
+        // darin, also darf der Intent-Hash nicht kippen.
+        let a = node("button", "Weiter", &[0], Rect::new(100.0, 260.0, 80.0, 24.0));
+        let b = node("button", "Weiter", &[0], Rect::new(100.0, 275.0, 80.0, 24.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.hash, s2.hash, "exakter Hash muss die Bewegung sehen");
         assert_eq!(s1.intent, s2.intent, "Intent-Hash darf sie ignorieren");
+    }
+
+    #[test]
+    fn rastergrenze_kippt_den_intent_bewusst() {
+        // Ueber eine Zellgrenze hinweg greift das Makro nicht mehr. Das ist
+        // gewollt: ein Miss kostet einen Pfad-1-Schritt, nicht die Korrektheit.
+        let a = node("button", "Weiter", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
+        let b = node("button", "Weiter", &[0], Rect::new(100.0, 420.0, 80.0, 24.0));
+        let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
+        let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
+        assert_ne!(s1.intent, s2.intent);
     }
 
     #[test]

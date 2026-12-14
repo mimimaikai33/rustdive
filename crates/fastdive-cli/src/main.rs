@@ -1,25 +1,14 @@
 mod doctor;
 mod dump;
+mod plan;
+mod run;
 mod press;
 mod watch;
 mod probe;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "\
-fastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
-
-AUFRUF
-    fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur
-    fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL
-    fastdive watch [--pid P] [--for S]    Dauerlauf ueber eine Verbindung, mit Perzentilen
-    fastdive press --pid P <node-id>      Aktion vorschauen; mit --confirm ausfuehren
-    fastdive --version
-    fastdive --help
-
-NOCH NICHT GEBAUT
-    run, watch, replay, models
-";
+const USAGE: &str = "\\nfastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.\n\nAUFRUF\n    fastdive doctor [--fix]     Umgebung, Berechtigungen, Inferenz, Signatur\n    fastdive dump [--limit N] [--pid P]   Accessibility-Tree als JSONL\n    fastdive watch [--pid P] [--for S]    Dauerlauf ueber eine Verbindung, mit Perzentilen\n    fastdive press --pid P <node-id>      Aktion vorschauen; mit --confirm ausfuehren\n    fastdive plan --pid P ZIEL            Kandidaten ranken (Pfad 1, ohne Modell)\n    fastdive run --pid P ZIEL [--confirm]  Ein Ziel: sehen, ranken, pruefen, handeln, verifizieren\n    fastdive --version\n    fastdive --help\n\nNOCH NICHT GEBAUT\n    run, watch, replay, models\n";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,6 +60,53 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!("Aufruf: fastdive press --pid N <node-id> [--confirm]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("plan") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let top = flag_value(&args, "--top")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5);
+            let goal = positional(&args, &["--pid", "--top"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    if plan::run(p, goal.trim(), top) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: fastdive plan --pid N \"was soll passieren\" [--top 5]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("run") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let settle = flag_value(&args, "--settle")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(180);
+            let confirm = args.iter().any(|a| a == "--confirm");
+            let goal = positional(&args, &["--pid", "--settle"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    if run::run(p, goal.trim(), confirm, settle) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: fastdive run --pid N ZIEL [--confirm] [--settle 180]");
                     ExitCode::from(64)
                 }
             }

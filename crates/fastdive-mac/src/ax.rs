@@ -880,6 +880,14 @@ unsafe fn set_true(element: AXUIElementRef, name: &str) -> bool {
     }
 }
 
+/// Die PID der vordersten Anwendung. Fuer Nachbedingungen, die nicht im
+/// Baum der Ziel-App sichtbar werden — ein Dock-Klick aendert den Fokus,
+/// nicht das Dock.
+pub fn frontmost_pid() -> Option<Pid> {
+    // SAFETY: reine Abfrage der Fensterliste.
+    unsafe { frontmost_app().map(|(pid, _)| pid) }
+}
+
 /// Nur fuer Diagnose: gibt es ueberhaupt eine AX-Verbindung?
 pub fn has_accessibility() -> bool {
     // SAFETY: reine Statusabfrage ueber die Fensterliste, nicht ueber
