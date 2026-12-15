@@ -126,6 +126,7 @@ mod imp {
         fn CGDisplayModeGetPixelHeight(mode: CGDisplayModeRef) -> usize;
         fn CGDisplayModeRelease(mode: CGDisplayModeRef);
         fn CGPreflightScreenCaptureAccess() -> Boolean;
+        fn CGRequestScreenCaptureAccess() -> Boolean;
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -190,6 +191,17 @@ mod imp {
         }
     }
 
+    /// Fragt das System nach der Bildschirmaufnahme und zeigt dabei den Dialog.
+    ///
+    /// Dieselbe Unterscheidung wie bei den Bedienungshilfen: `Preflight`
+    /// antwortet nur, `Request` fragt. Ohne `Request` erscheint das Programm
+    /// nie in der Liste, und der Nutzer sucht vergeblich einen Eintrag, den
+    /// es nicht gibt.
+    pub fn request_screen_capture() -> bool {
+        // SAFETY: reine Abfrage mit Dialog; kein Zeiger, kein Besitz.
+        unsafe { CGRequestScreenCaptureAccess() != 0 }
+    }
+
     /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
     /// Dialog.
     ///
@@ -249,6 +261,17 @@ mod imp {
         None
     }
 
+    /// Fragt das System nach der Bildschirmaufnahme und zeigt dabei den Dialog.
+    ///
+    /// Dieselbe Unterscheidung wie bei den Bedienungshilfen: `Preflight`
+    /// antwortet nur, `Request` fragt. Ohne `Request` erscheint das Programm
+    /// nie in der Liste, und der Nutzer sucht vergeblich einen Eintrag, den
+    /// es nicht gibt.
+    pub fn request_screen_capture() -> bool {
+        // SAFETY: reine Abfrage mit Dialog; kein Zeiger, kein Besitz.
+        unsafe { CGRequestScreenCaptureAccess() != 0 }
+    }
+
     /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
     /// Dialog.
     ///
@@ -294,6 +317,10 @@ mod imp {
 
     /// Auf Systemen ohne Bedienungshilfen gibt es nichts zu erfragen.
     pub fn request_accessibility() -> bool {
+        true
+    }
+
+    pub fn request_screen_capture() -> bool {
         true
     }
 }

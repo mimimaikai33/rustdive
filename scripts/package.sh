@@ -46,6 +46,21 @@ echo "Identitaet: $IDENTITY"
 echo "== bauen =="
 cargo build --release --bin rustdive --bin rustdive-app
 
+# Der Sprachhelfer ist Swift und nicht Rust, und das ist eine bewusste Wahl:
+# SFSpeechRecognizer liefert ueber einen Delegate und braucht einen laufenden
+# Run-Loop. Das in Rust nachzubauen hiesse, den Run-Loop eines fremden
+# Frameworks im eigenen Thread zu pumpen — mehr Risiko als Nutzen fuer rund
+# hundert Zeilen. Er wird mit demselben Zertifikat signiert wie das Bundle und
+# liegt darin, damit ihm dessen Nutzungsbeschreibungen und Freigaben gelten.
+mkdir -p target/speech
+if command -v swiftc > /dev/null; then
+  swiftc -O -o target/speech/rustdive-speech packaging/speech/rustdive-speech.swift
+  SPEECH=1
+else
+  echo "  Hinweis: kein swiftc gefunden, Sprache bleibt draussen."
+  SPEECH=0
+fi
+
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/rustdive.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 APP="$WORKDIR/RustDive.app"
@@ -67,6 +82,9 @@ install -m 755 target/release/rustdive-app "$APP/Contents/MacOS/RustDive"
 # und das Bundle startete das falsche Programm. Der Name im Bundle ist
 # deshalb eindeutig; der Befehl heisst weiter `rustdive`.
 install -m 755 target/release/rustdive "$APP/Contents/MacOS/rustdive-cli"
+if [ "${SPEECH:-0}" = "1" ]; then
+  install -m 755 target/speech/rustdive-speech "$APP/Contents/MacOS/rustdive-speech"
+fi
 
 sed "s/@@VERSION@@/$VERSION/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
@@ -93,6 +111,7 @@ sign_one() {
 
 echo "== signieren, innen nach aussen =="
 sign_one "$APP/Contents/MacOS/rustdive-cli"
+[ "${SPEECH:-0}" = "1" ] && sign_one "$APP/Contents/MacOS/rustdive-speech"
 sign_one "$APP"
 
 echo "== pruefen =="

@@ -354,15 +354,68 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             } else {
                 status.accessibility
             };
+            // Beide Dialoge, nicht nur einer. Der Nutzer soll einmal klicken
+            // und nicht dreimal hintereinander gefragt werden.
+            let screen_recording = if prompt && !status.screen_recording {
+                rustdive_mac::request_screen_capture()
+            } else {
+                status.screen_recording
+            };
             let exe = std::env::current_exe().ok();
             json!({
                 "ok": true,
                 "accessibility": accessibility,
-                "screen_recording": status.screen_recording,
+                "screen_recording": screen_recording,
                 "pid": std::process::id(),
                 "path": exe.as_ref().map(|p| p.display().to_string()),
                 "bundle": exe.as_deref().and_then(bundle_root).map(|b| b.display().to_string()),
             })
+        }
+
+        // Sprache laeuft ueber den Dienst und nicht ueber den Aufrufer.
+        //
+        // Nicht aus Ordnungsliebe: ein Programm, das aus einer Shell heraus
+        // gestartet wird, haftet unter dem Terminal. TCC fragt dann das
+        // Terminal nach einer Spracherkennungs-Freigabe, und das Terminal hat
+        // keine Nutzungsbeschreibung dafuer — also beendet macOS den Prozess,
+        // mit Signal 6 und ohne Dialog. Der Dienst dagegen wurde ueber
+        // LaunchServices gestartet, ist RustDive.app, und seine Info.plist
+        // nennt beide Gruende. Nur von hier aus funktioniert es.
+        "speech" => {
+            let file = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+            let locale = req
+                .get("locale")
+                .and_then(|v| v.as_str())
+                .unwrap_or("de-DE");
+
+            let Some(helper) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("rustdive-speech")))
+            else {
+                return json!({"ok": false, "error": "eigener Pfad nicht bestimmbar"});
+            };
+            if !helper.exists() {
+                return json!({
+                    "ok": false,
+                    "error": "rustdive-speech fehlt im Bundle",
+                    "path": helper.display().to_string()
+                });
+            }
+
+            let started = std::time::Instant::now();
+            match std::process::Command::new(&helper).arg(file).arg(locale).output() {
+                Ok(out) => {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    json!({
+                        "ok": out.status.success(),
+                        "code": out.status.code(),
+                        "raw": text,
+                        "elapsed_ms": started.elapsed().as_secs_f64() * 1000.0,
+                        "stderr": String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
         }
 
         "capture" => {
@@ -723,6 +776,36 @@ pub fn request(req: &Value) -> Option<Value> {
 /// Laeuft ein Dienst?
 pub fn status() -> Option<Value> {
     request(&json!({"op": "ping"}))
+}
+
+/// Spracherkennung ueber den Dienst.
+pub fn speech(file: &str, locale: &str) -> Option<Value> {
+    request(&json!({"op": "speech", "file": file, "locale": locale}))
+}
+
+/// `rustdive speech` — eine Audiodatei lokal in Text, mit Zeit.
+pub fn speech_cmd(file: &str, locale: &str) -> bool {
+    match speech(file, locale) {
+        Some(v) => {
+            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(raw) = v.get("raw").and_then(Value::as_str) {
+                println!("{raw}");
+            }
+            if let Some(err) = v.get("stderr").and_then(Value::as_str) {
+                if !err.is_empty() {
+                    eprintln!("{err}");
+                }
+            }
+            ok
+        }
+        None => {
+            eprintln!("Kein Dienst erreichbar.");
+            eprintln!("Sprache geht nur ueber den Dienst — er ist das Programm mit");
+            eprintln!("der Identitaet, die macOS fuer Mikrofon und Erkennung fragt.");
+            eprintln!("    open -a RustDive.app");
+            false
+        }
+    }
 }
 
 /// Der Freigabestand des Dienstes, nicht der eigene.

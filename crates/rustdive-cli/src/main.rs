@@ -13,6 +13,7 @@ AUFRUF
     rustdive status              Laeuft der Dienst, und was weiss er
     rustdive trust [--ask]       Was der Dienst darf; --ask fragt das System
     rustdive latency --pid P ID  Wie spaet das System eine Aenderung meldet
+    rustdive speech --file DATEI Sprache zu Text, lokal, ueber den Dienst
     rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
     rustdive replay              Journal pruefen: Kette, Kopf, letzte Eintraege
     rustdive models              Welche Modelle da sind, und wie schnell
@@ -173,6 +174,24 @@ fn main() -> ExitCode {
                     eprintln!(
                         "Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]"
                     );
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("speech") => {
+            let file = flag_value(&args, "--file")
+                .or_else(|| positional(&args, &["--locale"]).next().cloned());
+            let locale = flag_value(&args, "--locale").unwrap_or_else(|| "de-DE".to_string());
+            match file {
+                Some(f) => {
+                    if serve::speech_cmd(&f, &locale) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                None => {
+                    eprintln!("Aufruf: rustdive speech --file DATEI [--locale de-DE]");
                     ExitCode::from(64)
                 }
             }
