@@ -1896,40 +1896,103 @@ fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
         .map_err(|e| format!("helper cannot start: {e}"))?;
     let stdout = child.stdout.take().ok_or("helper stdout not readable")?;
 
-    // The relay can fail because the caller closed the socket, and then the
-    // helper must not keep recording until its own deadline: without the kill it
-    // holds the microphone for two minutes, and nobody is there to hear it.
-    let relayed = (|| -> Result<bool, String> {
-        let mut saw_final = false;
-        for line in BufReader::new(stdout).lines() {
-            let line = line.map_err(|e| format!("stream read failed: {e}"))?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            // The field, not a substring of the serialization: a different key
-            // order would otherwise turn a good result into "no result" — and
-            // then the next line blames the permission.
-            if serde_json::from_str::<Value>(&line)
-                .map(|v| v.get("final").and_then(Value::as_bool) == Some(true))
-                .unwrap_or(false)
-            {
-                saw_final = true;
-            }
-            let mut text = line;
-            text.push('\n');
-            writer
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("stream not writable: {e}"))?;
-            writer.flush().map_err(|e| e.to_string())?;
-        }
-        Ok(saw_final)
-    })();
+    // A deadline, because a recognizer with no input never ends by itself. The
+    // helper stops on silence *after* it heard something; a key pressed by
+    // accident opens the microphone and sits there. Measured: five minutes after
+    // a ⌃⌥Space with nobody speaking, `rustdive-speech --stream` was still
+    // running and the panel still said "Listening …".
+    //
+    // The callers ask for their own: the HUD wants seconds, a file wants long
+    // enough for the whole file.
+    let max_s = req
+        .get("max_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, 600);
+    let deadline = std::time::Instant::now() + Duration::from_secs(max_s);
 
-    if relayed.is_err() {
-        let _ = child.kill();
+    // Read on a thread, wait with a deadline here. Blocking on `lines()` means
+    // waiting for an event that may never come: a reader that cannot be
+    // interrupted is not a timeout.
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel::<Option<Result<String, String>>>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let item = line.map_err(|e| format!("stream read failed: {e}"));
+            if lines_tx.send(Some(item)).is_err() {
+                return; // the writer side gave up, nobody reads this any more
+            }
+        }
+        let _ = lines_tx.send(None);
+    });
+
+    let mut saw_final = false;
+    let mut timed_out = false;
+    let mut failure: Option<String> = None;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match lines_rx.recv_timeout(left) {
+            Ok(Some(Ok(line))) => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                // The field, not a substring of the serialization: a different
+                // key order would otherwise turn a good result into "no result" —
+                // and then the next line blames the permission.
+                if serde_json::from_str::<Value>(&line)
+                    .map(|v| v.get("final").and_then(Value::as_bool) == Some(true))
+                    .unwrap_or(false)
+                {
+                    saw_final = true;
+                }
+                let mut text = line;
+                text.push('\n');
+                if let Err(e) = writer
+                    .write_all(text.as_bytes())
+                    .and_then(|()| writer.flush())
+                {
+                    // The caller closed the socket. The helper must not keep
+                    // recording for nobody.
+                    failure = Some(format!("stream not writable: {e}"));
+                    break;
+                }
+            }
+            Ok(Some(Err(e))) => {
+                failure = Some(e);
+                break;
+            }
+            Ok(None) => break, // the helper ended on its own
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+
+    if timed_out || failure.is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let reason = failure.unwrap_or_else(|| {
+            format!("no result within {max_s} s — the microphone heard nothing")
+        });
+        // Said to the caller as an event, so a HUD can show why the panel went
+        // quiet instead of looking broken. Returned as `Ok` because the error is
+        // already on the wire: returning `Err` as well put the same sentence in
+        // the socket twice, once as an event and once as the dispatcher's reply.
+        let line = json!({"ok": false, "final": true, "error": &reason}).to_string() + "\n";
+        let _ = writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush());
+        eprintln!("listen: {reason}");
+        return Ok(());
+    }
+
     let status = child.wait().map_err(|e| e.to_string())?;
-    if !relayed? {
+    if !saw_final {
         // No final line means the caller would wait forever. Its absence is the
         // finding, not something to paper over.
         return Err(format!("helper ended without a result (status {status})"));
@@ -1942,7 +2005,13 @@ fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
 /// The difference to `speech` is not the output but the time: partial results
 /// arrive while the sentence is still being spoken, so a caller can act on what
 /// it has instead of waiting for the full stop.
-pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool) -> bool {
+pub fn listen(
+    file: Option<&str>,
+    locale: &str,
+    act: Option<i32>,
+    confirm: bool,
+    json: bool,
+) -> bool {
     let path = socket_path();
     let Ok(mut stream) = UnixStream::connect(&path) else {
         eprintln!("No service. Start: open -a RustDive.app");
@@ -1957,7 +2026,17 @@ pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool)
     // recognizer loses the first word because it is still attaching, or because
     // the streaming API drops the onset.
     let fast = std::env::var("RUSTDIVE_FAST").is_ok();
-    let req = json!({"op": "listen", "file": file.unwrap_or(""), "locale": locale, "fast": fast});
+    // The service enforces the deadline; the caller names it. A file needs room
+    // for the whole file, a microphone needs a bound: a key pressed by accident
+    // must not hold the microphone until someone notices.
+    let max_s = if file.is_some() { 180 } else { 30 };
+    let req = json!({
+        "op": "listen",
+        "file": file.unwrap_or(""),
+        "locale": locale,
+        "fast": fast,
+        "max_s": max_s
+    });
     let mut text = req.to_string();
     text.push('\n');
     if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {
@@ -1999,7 +2078,11 @@ pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool)
                 .and_then(|v| v.as_str())
                 .unwrap_or("speech failed without a reason")
                 .to_string();
-            eprintln!("{message}");
+            if json {
+                println!("{}", json!({"event": "error", "error": message}));
+            } else {
+                eprintln!("{message}");
+            }
             last_error = Some(message);
             if is_final {
                 break;
@@ -2014,7 +2097,12 @@ pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool)
         }
 
         partials += 1;
-        if heard.is_empty() {
+        if json {
+            // One event per line and nothing else: a caller that reads this
+            // stream cannot separate prose from events. `Listening` is the
+            // empty partial, which the recognizer sends before it hears a word.
+            println!("{}", json!({"event": "partial", "text": heard}));
+        } else if heard.is_empty() {
             println!("Listening …");
         } else {
             println!("  {heard}");
@@ -2023,20 +2111,32 @@ pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool)
 
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     if !got_final {
-        if let Some(message) = last_error {
-            // The helper said why. Repeating it is more useful than guessing at a
-            // permission that is probably fine.
-            eprintln!("No result: {message}");
-        } else {
+        let reason = last_error.unwrap_or_else(|| {
+            "the stream ended without a result — the recognizer gave nothing back".to_string()
+        });
+        if json {
+            println!("{}", json!({"event": "error", "error": reason}));
+        } else if reason.starts_with("the stream ended") {
             eprintln!("The stream ended without a result — the recognizer gave nothing back.");
             eprintln!("If nothing was heard: System Settings → Privacy & Security →");
             eprintln!("Microphone and Speech Recognition, then `rustdive listen` again.");
+        } else {
+            // The helper said why. Repeating it is more useful than guessing at a
+            // permission that is probably fine.
+            eprintln!("No result: {reason}");
         }
         return false;
     }
 
-    println!("Hearing  {partials} partial result(s) · {total_ms:.0} ms");
-    println!("Text     {final_text:?}");
+    if json {
+        println!(
+            "{}",
+            json!({"event": "final", "text": final_text, "partials": partials, "ms": total_ms})
+        );
+    } else {
+        println!("Hearing  {partials} partial result(s) · {total_ms:.0} ms");
+        println!("Text     {final_text:?}");
+    }
 
     let Some(pid) = act else {
         return true;

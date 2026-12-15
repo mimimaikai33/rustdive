@@ -29,7 +29,8 @@ USAGE
     rustdive speech --file FILE  Speech to text, local, via the service
     rustdive listen [--file F]   Speech as it happens, partial results; without
                                  --file the microphone; --pid acts on the final
-                                 result, and only with --confirm
+                                 result, and only with --confirm. --json prints
+                                 one event per line, for a surface that draws it
     rustdive stop [--clear]      The brake: nothing is pressed until --clear
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
@@ -434,6 +435,11 @@ fn main() -> ExitCode {
             let file = flag_value(&args, "--file");
             let locale = flag_value(&args, "--locale").unwrap_or_default();
             let confirm = args.iter().any(|a| a == "--confirm");
+            // `--json` prints one event per line instead of prose, for a caller
+            // that draws what it hears while it hears it (the menu bar HUD).
+            // Acting on the result stays with `rustdive run`: a stream that mixes
+            // events with a run report is a stream nobody can parse.
+            let json = args.iter().any(|a| a == "--json");
             // Speech only works through the service, which is the program holding
             // the microphone permission. Saying that with 69 lets a script tell
             // "start the app" from "the recognizer heard nothing".
@@ -451,7 +457,11 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
-            if serve::listen(file.as_deref(), &locale, pid, confirm) {
+            if json && pid.is_some() {
+                eprintln!("--json prints events; acting on the result is `rustdive run`.");
+                return ExitCode::from(64);
+            }
+            if serve::listen(file.as_deref(), &locale, pid, confirm, json) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

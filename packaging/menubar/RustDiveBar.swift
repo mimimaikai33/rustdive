@@ -98,6 +98,23 @@ struct Facts {
 final class Model: ObservableObject {
     @Published var facts = Facts()
 
+    /// What the recognizer has heard so far. Filled while the person speaks, so
+    /// the surface shows the words as they arrive — the behaviour the benchmark
+    /// video shows, and the reason a transcript is drawn at all.
+    @Published var transcript = ""
+    @Published var listening = false
+    /// What happened after "Run". Empty until something was run.
+    @Published var runReport = ""
+
+    private var talk: Talk?
+    private var runner: Process?
+
+    /// The frontmost app when the person started talking. Captured at that
+    /// moment, not when Run is pressed: the HUD is a nonactivating panel, but a
+    /// click in it can still change what the system calls frontmost, and a goal
+    /// that lands in the wrong app is the one mistake this tool must not make.
+    private var targetPid: Int32?
+
     func refresh() {
         let t0 = Date()
         let ping = ask(["op": "ping"])
@@ -144,6 +161,198 @@ final class Model: ObservableObject {
         let live = ask(["op": "stopped"])
         let stopped = live?["stopped"] as? Bool ?? facts.brake
         setBrake(!stopped)
+    }
+
+    // MARK: - Talking
+
+    /// Starts listening once. A second press while the recognizer runs is
+    /// ignored instead of opening a second stream: two recognizers on one
+    /// microphone produce two answers to one sentence.
+    func startTalking() {
+        if listening { return }
+        guard let cli = cliPath() else {
+            runReport = "rustdive-cli not found next to the app"
+            return
+        }
+        targetPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        transcript = ""
+        runReport = ""
+        listening = true
+
+        let talk = Talk(cli: cli)
+        talk.onPartial = { [weak self] text in
+            guard let self else { return }
+            // The empty partial is the recognizer attaching, not a word: it is
+            // shown as "Listening…" and must not wipe what was already there.
+            if !text.isEmpty { self.transcript = text }
+        }
+        talk.onFinal = { [weak self] text in
+            guard let self else { return }
+            self.listening = false
+            if !text.isEmpty { self.transcript = text }
+        }
+        talk.onError = { [weak self] message in
+            guard let self else { return }
+            self.listening = false
+            self.runReport = message
+        }
+        talk.onDone = { [weak self] in
+            guard let self else { return }
+            self.listening = false
+        }
+        self.talk = talk
+        talk.start()
+    }
+
+    /// Runs what was heard. Bound to the app that was in front when the person
+    /// started talking, and never speculative: the gate in the service decides,
+    /// here as on the command line.
+    func runTranscript() {
+        let goal = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !goal.isEmpty, let pid = targetPid, let cli = cliPath() else { return }
+        runReport = "running …"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cli)
+        process.arguments = ["run", "--pid", String(pid), goal, "--confirm"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        // Read once, after the child is done. A live handler would need a lock to
+        // hand the text between two background queues, and the report of one run
+        // fits in the pipe buffer many times over.
+        process.terminationHandler = { [weak self] done in
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let tail = (String(data: data, encoding: .utf8) ?? "")
+                .split(separator: "\n")
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                .suffix(3)
+                .joined(separator: " · ")
+            DispatchQueue.main.async {
+                self?.runReport = tail.isEmpty
+                    ? "no output (exit \(done.terminationStatus))"
+                    : tail
+            }
+        }
+        do {
+            try process.run()
+            runner = process
+        } catch {
+            runReport = "could not run: \(error.localizedDescription)"
+        }
+    }
+
+    func clearTranscript() {
+        transcript = ""
+        runReport = ""
+    }
+}
+
+/// Where the command line tool sits: inside this bundle, because that is the
+/// program macOS granted the permissions to. A copy in /usr/local/bin would be a
+/// different binary with a different grant.
+func cliPath() -> String? {
+    let inside = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/MacOS/rustdive-cli").path
+    if FileManager.default.isExecutableFile(atPath: inside) { return inside }
+    // A bar started straight from the build does not live in a bundle. Found by
+    // PATH then, so that a developer run shows the same picture as an installed
+    // one instead of "not found".
+    for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+        let candidate = String(dir) + "/rustdive-cli"
+        if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+    }
+    return nil
+}
+
+/// Reads `rustdive listen --json` and hands every event on.
+///
+/// A child process and not the socket: the service owns the microphone, and this
+/// program must not copy the recognition — one implementation, and the events are
+/// the same ones a script sees.
+final class Talk {
+    private let cli: String
+    private var process: Process?
+    private var buffer = ""
+    private let queue = DispatchQueue(label: "rustdive.talk")
+
+    var onPartial: ((String) -> Void)?
+    var onFinal: ((String) -> Void)?
+    var onError: ((String) -> Void)?
+    var onDone: (() -> Void)?
+
+    init(cli: String) { self.cli = cli }
+
+    func start() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cli)
+        process.arguments = ["listen", "--json"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        // stderr goes to the same handler: a failure that says why is more useful
+        // than a silence in the panel.
+        process.standardError = pipe
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            guard let self else { return }
+            let data = handle.availableData
+            if data.isEmpty { return }
+            self.queue.async {
+                self.consume(String(data: data, encoding: .utf8) ?? "")
+            }
+        }
+        process.terminationHandler = { [weak self] _ in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            DispatchQueue.main.async { self?.onDone?() }
+        }
+        do {
+            try process.run()
+            self.process = process
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                self?.onError?("listen did not start: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Lines, because the stream is line-delimited JSON. A chunk that ends in the
+    /// middle of a line stays in the buffer — splitting on every read would cut a
+    /// word in two and show half a sentence.
+    private func consume(_ text: String) {
+        buffer += text
+        while let newline = buffer.firstIndex(of: "\n") {
+            let line = String(buffer[buffer.startIndex..<newline])
+            buffer = String(buffer[buffer.index(after: newline)...])
+            handle(line)
+        }
+    }
+
+    private func handle(_ line: String) {
+        guard !line.isEmpty,
+              let data = line.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            // Prose on the stream is an error from an older service, and it is
+            // worth showing: silence would look like a microphone problem.
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty {
+                DispatchQueue.main.async { [weak self] in self?.onError?(trimmed) }
+            }
+            return
+        }
+        let event = json["event"] as? String ?? ""
+        let text = json["text"] as? String ?? ""
+        switch event {
+        case "partial":
+            DispatchQueue.main.async { [weak self] in self?.onPartial?(text) }
+        case "final":
+            DispatchQueue.main.async { [weak self] in self?.onFinal?(text) }
+        case "error":
+            let message = json["error"] as? String ?? "speech failed"
+            DispatchQueue.main.async { [weak self] in self?.onError?(message) }
+        default:
+            break
+        }
     }
 }
 
@@ -195,8 +404,11 @@ struct Panel: View {
                 row("Screen recording", model.facts.screen ? "granted" : "not granted", dim)
                 row("Ranking", "local · embeddinggemma", dim)
                 row("Chat", model.facts.chat ?? "not configured", model.facts.chat == nil ? dim : fg.opacity(0.85))
+                row("Push to talk", "⌃⌥Space", dim)
                 row("Captures", "\(model.facts.captures) · v\(model.facts.version)", dim)
             }
+
+            talk
 
             Divider().opacity(0.4)
 
@@ -215,6 +427,56 @@ struct Panel: View {
         }
         .padding(16)
         .frame(width: 330)
+    }
+
+    /// What was heard, while it is being heard. The words appear as the
+    /// recognizer produces them — the one part of this surface a person watches
+    /// instead of reading afterwards.
+    @ViewBuilder private var talk: some View {
+        if model.listening || !model.transcript.isEmpty || !model.runReport.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: model.listening ? "waveform" : "text.bubble")
+                        .font(.system(size: 11))
+                        .foregroundStyle(model.listening ? .blue : dim)
+                    Text(model.listening ? "Listening …"
+                         : (model.transcript.isEmpty ? "Nothing heard" : "Heard"))
+                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text("⌃⌥Space").font(.system(size: 10, design: .monospaced)).foregroundStyle(dim)
+                }
+                // The placeholder only while the microphone is open. Afterwards
+                // an empty line would sit there next to "Nothing heard" and say
+                // nothing twice.
+                if !model.transcript.isEmpty || model.listening {
+                    Text(model.transcript.isEmpty ? "speak now" : model.transcript)
+                        .font(.system(size: 12))
+                        .foregroundStyle(model.transcript.isEmpty ? dim : fg)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !model.listening && !model.transcript.isEmpty {
+                    HStack(spacing: 8) {
+                        // A button and not an automatic act: the words decide what
+                        // happens, and the person sees them before they do.
+                        Button("Run") { model.runTranscript() }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                        Button("Dismiss") { model.clearTranscript() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Spacer()
+                    }
+                }
+                if !model.runReport.isEmpty {
+                    Text(model.runReport)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(dim)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 9).fill(fg.opacity(0.06)))
+        }
     }
 
     private func row(_ label: String, _ value: String, _ color: Color) -> some View {
@@ -291,7 +553,12 @@ private func hotkeyHandler(_ callRef: EventRef?, _ event: EventRef?, _ user: Uns
                       nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
     log("hotkey fired: id=\(id.id)")
     DispatchQueue.main.async {
-        if id.id == 1 { Bar.instance?.model.toggleBrake() } else { Bar.toggleHud() }
+        switch id.id {
+        case 1: Bar.instance?.model.toggleBrake()
+        case 2: Bar.toggleHud()
+        case 3: Bar.instance?.startTalking()
+        default: break
+        }
     }
     return noErr
 }
@@ -351,9 +618,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let show = EventHotKeyID(signature: OSType(0x5254_4456), id: 2)
         let b = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | optionKey), show,
                                     GetApplicationEventTarget(), 0, &ref)
+        // Push to talk. ⌃⌥Space and not ⌃Space: the system uses ⌃Space to switch
+        // the input source, and a talk key that also switches the keyboard
+        // language would type the transcript into the wrong layout. Carbon gives
+        // no key-up, and none is needed — the recognizer ends on silence, which is
+        // also how a person expects a sentence to end.
+        let talk = EventHotKeyID(signature: OSType(0x5254_4456), id: 3)
+        let c = RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey), talk,
+                                    GetApplicationEventTarget(), 0, &ref)
         // The statuses are not decoration: a hotkey that silently failed to
         // register looks exactly like a hotkey nobody pressed.
-        log("hotkeys: handler=\(installed) stop=\(a) hud=\(b)")
+        log("hotkeys: handler=\(installed) stop=\(a) hud=\(b) talk=\(c)")
     }
 
     @objc private func toggle() {
@@ -431,6 +706,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             ringView?.box = NSRect(x: t.x, y: f.maxY - t.y - t.h, width: t.w, height: t.h)
             ringView?.needsDisplay = true
         }
+    }
+
+    /// Listening always comes with its surface: a microphone that opens while
+    /// nothing is visible is the one thing this program must never do.
+    func startTalking() {
+        Bar.showHud(model: model)
+        model.startTalking()
     }
 
     static func hideHud() {
