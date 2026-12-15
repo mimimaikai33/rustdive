@@ -14,7 +14,7 @@
 //! zuerst Pfad 1, und Pfad 2 nur, wenn Pfad 1 nichts findet oder unsicher ist.
 
 use fastdive_core::vector::{Confidence, Scored, Thresholds};
-use fastdive_core::{Node, Risk, RiskInput, classify, decide};
+use fastdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
 
 use crate::embed::{Embedder, Endpoint, Unavailable};
 
@@ -315,6 +315,9 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         .collect();
 
     let mut out: Vec<Candidate> = Vec::new();
+    // Einmal fuer den ganzen Baum: ob ein Dialog offen ist und ob es ein Undo
+    // gibt, ist eine Eigenschaft des Schirms, nicht des einzelnen Knotens.
+    let context = tree_context(nodes);
 
     for n in nodes {
         if !n.enabled || n.actions.is_empty() || n.bounds.area() <= 0.0 {
@@ -369,15 +372,7 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
             reasons.push("Zielrolle");
         }
 
-        let risk = classify(&RiskInput {
-            role: &n.role,
-            subrole: &n.subrole,
-            label: &n.label,
-            value: &n.value,
-            actions: &n.actions,
-            dialog_open: false,
-            undo_available: true,
-        });
+        let risk = classify(&risk_input(n, context));
 
         out.push(Candidate {
             node: n,

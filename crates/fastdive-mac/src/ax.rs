@@ -902,6 +902,12 @@ pub struct PressOutcome {
     pub action: String,
     pub performed: bool,
     pub elapsed_ms: f64,
+    /// Kontext des Baums, aus dem der Knoten stammt: offener Dialog, Undo.
+    ///
+    /// Wird hier mitgeliefert, weil der Baum ohnehin gelesen wurde. Ihn im
+    /// Aufrufer zu raten war der Fehler, den `risk_input` jetzt unmoeglich
+    /// macht.
+    pub context: fastdive_core::TreeContext,
 }
 
 impl AppHandle {
@@ -931,12 +937,14 @@ impl AppHandle {
             .unwrap_or("")
             .to_string();
 
+        let context = fastdive_core::tree_context(&tree.nodes);
         Ok(PressOutcome {
             node,
             nodes_seen: tree.nodes.len(),
             action,
             performed: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            context,
         })
     }
 
@@ -962,6 +970,7 @@ impl AppHandle {
                 action: String::new(),
                 performed: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                context: fastdive_core::tree_context(&tree.nodes),
             });
         };
 
@@ -978,6 +987,8 @@ impl AppHandle {
             })
             .unwrap_or("");
 
+        let context = fastdive_core::tree_context(&tree.nodes);
+
         if action.is_empty() {
             return Ok(PressOutcome {
                 node,
@@ -985,6 +996,7 @@ impl AppHandle {
                 action: String::new(),
                 performed: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                context,
             });
         }
 
@@ -1002,6 +1014,7 @@ impl AppHandle {
             action: action.to_string(),
             performed,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            context,
         })
     }
 }

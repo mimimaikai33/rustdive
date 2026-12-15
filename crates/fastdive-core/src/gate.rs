@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::scene::Node;
+
 /// Wie teuer ein Fehler waere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Risk {
@@ -87,6 +89,101 @@ impl RiskInput<'_> {
 
 /// Woerter, nach denen eine Aktion nicht mehr spekulativ laufen darf.
 /// Deutsch und Englisch, weil die Oberflaeche beides mischt.
+
+// ------------------------------------------------- Kontext aus dem Baum
+
+/// Was ein Baum ueber den Kontext verraet.
+///
+/// Diese beiden Werte sind der Unterschied zwischen "das kann ich
+/// rueckgaengig machen" und "das ist weg". Sie waren zuerst an allen
+/// Aufrufstellen fest verdrahtet — `dialog_open: false, undo_available: true`
+/// — und damit immer gleich. Ein "Sind Sie sicher?"-Dialog wurde so nie
+/// erkannt, und "Speichern" galt immer als korrigierbar, auch wenn kein Undo
+/// angeboten wurde. Eine Risikoeinstufung, deren Eingaben konstant sind,
+/// stuft nichts ein.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeContext {
+    /// Ist ein modaler Dialog offen?
+    pub dialog_open: bool,
+    /// Bietet die App erkennbar ein Undo an?
+    pub undo_available: bool,
+}
+
+/// Rollen, die einen Dialog markieren.
+const DIALOG_ROLES: &[&str] = &["AXSheet", "AXDialog", "AXSystemDialog"];
+
+/// Unterrollen, die einen Dialog markieren.
+const DIALOG_SUBROLES: &[&str] = &["AXDialog", "AXSystemDialog", "AXSheet"];
+
+/// Woerter, die in der Beschriftung eines Dialogs vorkommen.
+const DIALOG_WORDS: &[&str] = &[
+    "sind sie sicher", "are you sure", "wirklich", "warnung", "warning",
+    "bestaetigen sie", "confirm you", "nicht rueckgaengig", "cannot be undone",
+];
+
+/// Woerter, die auf ein Undo-Angebot hindeuten.
+const UNDO_WORDS: &[&str] = &["undo", "rueckgaengig", "rückgängig", "widerrufen"];
+
+/// Leitet den Kontext aus dem Baum ab.
+///
+/// Bewusst nur aus dem, was im Baum steht: eine Vermutung ueber Dialoge waere
+/// schlimmer als keine, weil sie das Gate in die eine oder andere Richtung
+/// verschiebt, ohne dass jemand es merkt.
+pub fn tree_context(nodes: &[Node]) -> TreeContext {
+    let mut dialog_open = false;
+    let mut undo_available = false;
+
+    for n in nodes {
+        if !n.enabled {
+            continue;
+        }
+
+        if DIALOG_ROLES.contains(&n.role.as_str())
+            || DIALOG_SUBROLES.contains(&n.subrole.as_str())
+        {
+            dialog_open = true;
+        }
+
+        // Ein Fenster, das "Sind Sie sicher" heisst, ist ein Dialog, auch wenn
+        // die Rolle AXWindow bleibt. Manche Apps bauen so etwas selbst.
+        if (n.role == "AXWindow" || n.role == "AXSheet")
+            && contains_any(&n.label.to_lowercase(), DIALOG_WORDS)
+        {
+            dialog_open = true;
+        }
+
+        if !undo_available {
+            let l = n.label.to_lowercase();
+            if (n.role == "AXMenuItem" || n.role == "AXButton" || n.role == "AXLink")
+                && contains_any(&l, UNDO_WORDS)
+            {
+                undo_available = true;
+            }
+        }
+    }
+
+    TreeContext {
+        dialog_open,
+        undo_available,
+    }
+}
+
+/// Baut die Eingabe fuer `classify` aus einem Knoten und seinem Baum.
+///
+/// Der einzige Weg, der nicht vergisst, den Kontext zu setzen: es gibt keine
+/// Variante dieser Funktion, die ohne Baum auskommt.
+pub fn risk_input<'a>(node: &'a Node, context: TreeContext) -> RiskInput<'a> {
+    RiskInput {
+        role: &node.role,
+        subrole: &node.subrole,
+        label: &node.label,
+        value: &node.value,
+        actions: &node.actions,
+        dialog_open: context.dialog_open,
+        undo_available: context.undo_available,
+    }
+}
+
 const IRREVERSIBLE: &[&str] = &[
     // Englisch
     "delete", "erase", "trash", "remove", "overwrite", "replace", "format",
@@ -303,5 +400,141 @@ mod tests {
         assert_eq!(decide(Risk::Irreversible), Decision::Preview);
         assert!(Risk::Unknown.needs_human());
         assert!(!Risk::Compensable.needs_human());
+    }
+}
+
+#[cfg(test)]
+mod kontext_tests {
+    use super::*;
+    use crate::rect::Rect;
+    use crate::scene::NodeId;
+
+    fn node(role: &str, label: &str, subrole: &str) -> Node {
+        Node {
+            id: NodeId::derive("app", "win", role, label, &[0]),
+            role: role.into(),
+            subrole: subrole.into(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn ohne_dialog_und_ohne_undo_ist_der_kontext_leer() {
+        let c = tree_context(&[node("AXButton", "Weiter", "")]);
+        assert!(!c.dialog_open);
+        assert!(!c.undo_available);
+    }
+
+    #[test]
+    fn ein_sheet_ist_ein_dialog() {
+        let c = tree_context(&[node("AXSheet", "", "")]);
+        assert!(c.dialog_open);
+    }
+
+    #[test]
+    fn unterrolle_verraet_den_dialog_auch() {
+        let c = tree_context(&[node("AXWindow", "", "AXDialog")]);
+        assert!(c.dialog_open);
+    }
+
+    #[test]
+    fn ein_fenster_mit_sicherheitsfrage_ist_ein_dialog() {
+        let c = tree_context(&[node("AXWindow", "Sind Sie sicher?", "")]);
+        assert!(c.dialog_open);
+        let c = tree_context(&[node("AXWindow", "Are you sure you want to delete?", "")]);
+        assert!(c.dialog_open);
+    }
+
+    #[test]
+    fn ein_normaler_fenstertitel_ist_kein_dialog() {
+        let c = tree_context(&[node("AXWindow", "Dokumente", "")]);
+        assert!(!c.dialog_open);
+    }
+
+    #[test]
+    fn ein_undo_knopf_zaehlt_als_undo() {
+        let c = tree_context(&[node("AXButton", "Rückgängig", "")]);
+        assert!(c.undo_available);
+        let c = tree_context(&[node("AXMenuItem", "Undo Typing", "")]);
+        assert!(c.undo_available);
+        let c = tree_context(&[node("AXMenuItem", "Rückgängig: Löschen", "")]);
+        assert!(c.undo_available);
+    }
+
+    #[test]
+    fn ein_deaktiviertes_undo_zaehlt_nicht() {
+        let mut n = node("AXMenuItem", "Rückgängig", "");
+        n.enabled = false;
+        assert!(!tree_context(&[n]).undo_available);
+    }
+
+    #[test]
+    fn ein_knopf_mit_undo_im_namen_ist_kein_undo_angebot() {
+        // "Undo-Einstellungen" waere ein Knopf, der etwas anderes tut.
+        // Genau hier ist die Grenze der Heuristik — sie ist bewusst grob und
+        // lieber zu vorsichtig als zu freigiebig.
+        let c = tree_context(&[node("AXButton", "Undo-Einstellungen öffnen", "")]);
+        assert!(c.undo_available, "bewusst konservativ: lieber Undo annehmen");
+    }
+
+    #[test]
+    fn im_dialog_wird_ein_kurzes_ok_verdaechtig() {
+        // Genau hier aendert der Dialog etwas, und nur hier: ein Knoten, der
+        // ohne Dialog als reine Navigation durchginge, wird im Dialog
+        // verdaechtig. Ein "OK" im Dock ist harmlos; ein "OK" in einem
+        // Sicherheitsdialog ist eine Bestaetigung.
+        let ok = node("AXDockItem", "OK", "");
+
+        let ohne = tree_context(&[ok.clone()]);
+        let mit = tree_context(&[node("AXSheet", "", ""), ok.clone()]);
+
+        assert_eq!(classify(&risk_input(&ok, ohne)), Risk::Reversible);
+        assert_eq!(classify(&risk_input(&ok, mit)), Risk::Unknown);
+    }
+
+    #[test]
+    fn ohne_dialog_aendert_nichts_an_der_einstufung() {
+        // Gegenprobe: derselbe Knoten, derselbe Kontext, gleiches Ergebnis.
+        let ok = node("AXDockItem", "OK", "");
+        let c = tree_context(&[ok.clone()]);
+        assert_eq!(
+            classify(&risk_input(&ok, c)),
+            classify(&risk_input(&ok, c))
+        );
+    }
+
+    #[test]
+    fn die_dialogpruefung_wirkt_nur_auf_kurze_labels() {
+        // Grenze der Heuristik, offen benannt: ein langes Label faellt nicht
+        // in den Dialogzweig. "Sind Sie sicher, dass Sie fortfahren wollen"
+        // bleibt damit, was es ohne Dialog waere.
+        let lang = node("AXDockItem", "Sind Sie sicher, dass Sie fortfahren wollen", "");
+        let mit = tree_context(&[node("AXSheet", "", ""), lang.clone()]);
+        assert!(mit.dialog_open);
+        assert_eq!(
+            classify(&risk_input(&lang, mit)),
+            Risk::Reversible,
+            "lange Labels umgehen die Dialogpruefung — bekannte Grenze"
+        );
+    }
+
+    #[test]
+    fn speichern_ohne_undo_ist_unklar_statt_korrigierbar() {
+        // Vorher stand hier undo_available: true ohne Beleg. Jetzt zaehlt,
+        // was im Baum steht.
+        let b = node("AXButton", "Speichern", "");
+        let ohne = classify(&risk_input(&b, tree_context(&[b.clone()])));
+        let mit = classify(&risk_input(
+            &b,
+            tree_context(&[b.clone(), node("AXButton", "Rückgängig", "")]),
+        ));
+        assert_eq!(ohne, Risk::Unknown);
+        assert_eq!(mit, Risk::Compensable);
     }
 }

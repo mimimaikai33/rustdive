@@ -14,7 +14,9 @@
 //! verschluckt. Das gilt fuer beide Entscheider gleich: auch ein Modell mit
 //! gutem Abstand kann danebenliegen, und dann muss es sichtbar sein.
 
-use fastdive_core::{Decision, Node, Platform, Risk, SceneSnapshot, decide};
+use fastdive_core::{
+    Decision, Node, Platform, Risk, SceneSnapshot, TreeContext, decide, risk_input, tree_context,
+};
 
 use crate::plan;
 
@@ -55,18 +57,12 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn risk(&self) -> Risk {
+    fn risk(&self, context: TreeContext) -> Risk {
         match self {
             Source::Heuristic(c) => c.risk,
-            Source::Semantic { node, .. } => fastdive_core::classify(&fastdive_core::RiskInput {
-                role: &node.role,
-                subrole: &node.subrole,
-                label: &node.label,
-                value: &node.value,
-                actions: &node.actions,
-                dialog_open: false,
-                undo_available: true,
-            }),
+            Source::Semantic { node, .. } => {
+                fastdive_core::classify(&risk_input(node, context))
+            }
         }
     }
 }
@@ -165,7 +161,11 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     };
 
     let node = source.node();
-    let risk = source.risk();
+    // Der Kontext kommt aus dem Baum, nicht aus einer Vorgabe: ob ein Dialog
+    // offen ist, entscheidet mit darueber, ob ein harmlos klingendes "OK"
+    // gedrueckt werden darf.
+    let context = tree_context(&before.nodes);
+    let risk = source.risk(context);
 
     println!("Ziel     {} {:?}", node.role_short(), node.label);
     println!("Quelle   {}", source.describe());

@@ -341,15 +341,8 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             };
 
-            let risk = fastdive_core::classify(&fastdive_core::RiskInput {
-                role: &node.role,
-                subrole: &node.subrole,
-                label: &node.label,
-                value: &node.value,
-                actions: &node.actions,
-                dialog_open: false,
-                undo_available: true,
-            });
+            let context = fastdive_core::tree_context(&before.nodes);
+            let risk = fastdive_core::classify(&fastdive_core::risk_input(node, context));
             let decision = fastdive_core::decide(risk);
             if decision == fastdive_core::Decision::Preview {
                 return json!({

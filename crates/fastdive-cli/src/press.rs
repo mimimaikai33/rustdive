@@ -8,7 +8,7 @@
 //! Ohne `--confirm` wird nichts ausgefuehrt. Das ist Absicht: ein Befehl, der
 //! versehentlich klickt, ist schlimmer als einer, der zu viel fragt.
 
-use fastdive_core::{Risk, RiskInput, classify, decide};
+use fastdive_core::{Risk, classify, decide, risk_input};
 use fastdive_core::NodeId;
 
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
@@ -42,15 +42,8 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         return false;
     };
 
-    let risk = classify(&RiskInput {
-        role: &node.role,
-        subrole: &node.subrole,
-        label: &node.label,
-        value: &node.value,
-        actions: &node.actions,
-        dialog_open: false,
-        undo_available: true,
-    });
+    // Der Kontext kommt aus demselben Baum, aus dem der Knoten stammt.
+    let risk = classify(&risk_input(&node, outcome.context));
     let decision = decide(risk);
 
     println!("Ziel     {} {} \"{}\"", node.role, node.subrole, truncate(&node.label, 48));
