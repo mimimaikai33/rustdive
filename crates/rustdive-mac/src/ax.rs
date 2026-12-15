@@ -1,6 +1,6 @@
 //! Accessibility-Tree lesen.
 //!
-//! Der AX-Baum ist der Primaerkanal von fastdive. Ein Knoten kostet das Modell
+//! Der AX-Baum ist der Primaerkanal von rustdive. Ein Knoten kostet das Modell
 //! rund 20 Tokens, ein Bildschirmframe rund 1200 — deshalb wird hier gelesen
 //! und nicht gestreamt.
 //!
@@ -17,7 +17,7 @@
 //!   Anwendung.
 
 
-use fastdive_core::{Node, NodeId, Rect, Scale, SourceError};
+use rustdive_core::{Node, NodeId, Rect, Scale, SourceError};
 
 type CFTypeRef = *const std::ffi::c_void;
 type CFStringRef = *const std::ffi::c_void;
@@ -576,7 +576,7 @@ pub fn capture_tree_for_pid(pid: Pid, scale: Scale) -> Result<AxTree, SourceErro
 
 /// Eine geoeffnete Verbindung zu einer Anwendung.
 ///
-/// Der Grund, warum fastdive ein Dienst sein muss und kein CLI: der erste
+/// Der Grund, warum rustdive ein Dienst sein muss und kein CLI: der erste
 /// AX-Aufruf an eine App baut eine Mach-Verbindung auf und kostet gemessen
 /// ~34 ms. Jeder weitere Aufruf im selben Prozess kostet 0,3 ms. Im CLI
 /// zahlt man den Aufbau bei jedem Start, im Daemon einmal pro App.
@@ -918,7 +918,7 @@ pub struct PressOutcome {
     /// Wird hier mitgeliefert, weil der Baum ohnehin gelesen wurde. Ihn im
     /// Aufrufer zu raten war der Fehler, den `risk_input` jetzt unmoeglich
     /// macht.
-    pub context: fastdive_core::TreeContext,
+    pub context: rustdive_core::TreeContext,
 }
 
 impl AppHandle {
@@ -948,7 +948,7 @@ impl AppHandle {
             .unwrap_or("")
             .to_string();
 
-        let context = fastdive_core::tree_context(&tree.nodes);
+        let context = rustdive_core::tree_context(&tree.nodes);
         Ok(PressOutcome {
             node,
             nodes_seen: tree.nodes.len(),
@@ -981,7 +981,7 @@ impl AppHandle {
                 action: String::new(),
                 performed: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                context: fastdive_core::tree_context(&tree.nodes),
+                context: rustdive_core::tree_context(&tree.nodes),
             });
         };
 
@@ -998,7 +998,7 @@ impl AppHandle {
             })
             .unwrap_or("");
 
-        let context = fastdive_core::tree_context(&tree.nodes);
+        let context = rustdive_core::tree_context(&tree.nodes);
 
         if action.is_empty() {
             return Ok(PressOutcome {

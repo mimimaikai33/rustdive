@@ -1,4 +1,4 @@
-//! `fastdive doctor` — der einzige Befehl, den ein neuer Nutzer zuerst sieht.
+//! `rustdive doctor` — der einzige Befehl, den ein neuer Nutzer zuerst sieht.
 //!
 //! Er beantwortet drei Fragen, in dieser Reihenfolge: Darf ich? Kann ich?
 //! Bin ich stabil signiert? Die Reihenfolge ist Absicht — ein fehlender
@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use fastdive_core::Platform;
+use rustdive_core::Platform;
 
 use crate::probe;
 
@@ -65,7 +65,7 @@ fn gb(bytes: u64) -> String {
 /// Gibt zurueck, ob alles Kritische in Ordnung ist.
 pub fn run(fix: bool) -> bool {
     println!(
-        "fastdive {} · lokal · kein Account · kein Netz\n",
+        "rustdive {} · lokal · kein Account · kein Netz\n",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -83,7 +83,7 @@ pub fn run(fix: bool) -> bool {
         env.push(line(State::Ok, "Chip", cpu));
     }
 
-    match fastdive_mac::display_info() {
+    match rustdive_mac::display_info() {
         Some(d) => {
             // Der 2x-Fall: hier steht 3024x1964 gegen 1512x982. Wer das
             // verwechselt, klickt um Faktor zwei daneben.
@@ -111,7 +111,7 @@ pub fn run(fix: bool) -> bool {
     section("Umgebung", &env);
 
     // ---------------------------------------------------------- Berechtigungen
-    let tcc = fastdive_mac::tcc_status();
+    let tcc = rustdive_mac::tcc_status();
     let mut perms = Vec::new();
 
     perms.push(line(
@@ -141,7 +141,7 @@ pub fn run(fix: bool) -> bool {
         perms.push(line(
             State::Info,
             "Hinweis",
-            "aus einem Terminal gestartet: die Grants gelten fuer das Terminal, nicht fuer fastdive",
+            "aus einem Terminal gestartet: die Grants gelten fuer das Terminal, nicht fuer rustdive",
         ));
     }
 
@@ -171,7 +171,7 @@ pub fn run(fix: bool) -> bool {
                 infer.push(line(
                     State::Warn,
                     "Modelle",
-                    "keine · fastdive pull tiny",
+                    "keine · rustdive pull tiny",
                 ));
             } else {
                 for m in &o.models {
@@ -190,7 +190,7 @@ pub fn run(fix: bool) -> bool {
     section("Lokale Inferenz", &infer);
 
     // ---------------------------------------------------------- Signatur
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fastdive"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustdive"));
     let sig = probe::signature(&exe);
     let mut sign = Vec::new();
 
@@ -229,10 +229,10 @@ pub fn run(fix: bool) -> bool {
     // ---------------------------------------------------------- Ergebnis
     let critical_ok = tcc.complete();
     if critical_ok {
-        println!("Alles bereit. Naechster Schritt: fastdive run \"...\"");
+        println!("Alles bereit. Naechster Schritt: rustdive run \"...\"");
     } else {
         println!(
-            "Blocker: {}. Beheben mit `fastdive doctor --fix`.",
+            "Blocker: {}. Beheben mit `rustdive doctor --fix`.",
             tcc.missing().join(" und ")
         );
     }

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use fastdive_core::{NodeId, Risk, SceneSnapshot};
+use rustdive_core::{NodeId, Risk, SceneSnapshot};
 
 /// Eine Bedingung, die zur Laufzeit geprueft werden kann.
 ///
@@ -295,7 +295,7 @@ impl PolicyTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastdive_core::{DisplayInfo, Node, Platform, Rect};
+    use rustdive_core::{DisplayInfo, Node, Platform, Rect};
 
     fn node(role: &str, label: &str, path: &[u32], x: f64, focused: bool) -> Node {
         Node {
@@ -318,7 +318,7 @@ mod tests {
             Some(DisplayInfo {
                 physical_w: 3024,
                 physical_h: 1964,
-                scale: fastdive_core::Scale::new(2.0),
+                scale: rustdive_core::Scale::new(2.0),
             }),
             nodes,
         )

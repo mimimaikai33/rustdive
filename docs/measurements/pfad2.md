@@ -65,7 +65,7 @@ richtig und einer falsch.
 Beispiel aus einem echten Lauf:
 
 ```
-$ fastdive run --pid 679 "where is my desktop"
+$ rustdive run --pid 679 "where is my desktop"
 Ziel nicht gefunden: "where is my desktop"
 Pfad 2 fand "Macintosh HD, 494,4 GB, 81 GB frei" mit 0.512, aber Abstand nur
 0.040 — zu knapp, ich handle nicht. Kandidaten: Macintosh HD=0.512,
@@ -81,7 +81,7 @@ Ein Aufruf mit Ziel und 23 Kandidaten kostet rund 290 ms. Das ist zu viel fuer
 jeden Schritt, und es ist unnoetig: die Beschriftungen eines Fensters aendern
 sich zwischen zwei Schritten nicht, das Ziel schon. `cache::EmbedCache` legt
 Vektoren nach Text ab, eine Datei je Modell unter
-`~/Library/Caches/fastdive/`.
+`~/Library/Caches/rustdive/`.
 
 | Fall | Dauer |
 |---|---|
@@ -107,10 +107,10 @@ Konfidenzschaetzung. Der Cosinus-Abstand ist keine — das steht jetzt in
 ## Reproduzieren
 
 ```sh
-fastdive models                                  # Latenz und Dimension
-fastdive plan --pid <pid> "ziel" --semantic      # beide Pfade nebeneinander
-FASTDIVE_NO_CACHE=1 fastdive models              # ohne Vorwaermung messen
-FASTDIVE_EMBED_URL=100.x.y.z:11434 fastdive models   # anderer Dienst im Tailnet
+rustdive models                                  # Latenz und Dimension
+rustdive plan --pid <pid> "ziel" --semantic      # beide Pfade nebeneinander
+RUSTDIVE_NO_CACHE=1 rustdive models              # ohne Vorwaermung messen
+RUSTDIVE_EMBED_URL=100.x.y.z:11434 rustdive models   # anderer Dienst im Tailnet
 ```
 
 `bench/` enthaelt die Rohskripte der Messungen aus Abschnitt 1 bis 3.

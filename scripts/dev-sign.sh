@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signiert fastdive-Binaries mit einer STABILEN Identitaet.
+# Signiert rustdive-Binaries mit einer STABILEN Identitaet.
 #
 # Warum das wichtig ist:
 # macOS bindet TCC-Grants (Bedienungshilfen, Bildschirmaufnahme) an das
@@ -10,14 +10,14 @@
 #
 # Reihenfolge der Praeferenz:
 #   1. Developer ID Application (falls im Keychain vorhanden)
-#   2. selbstsigniertes Zertifikat "fastdive-dev" (0 EUR, wird hier erzeugt)
+#   2. selbstsigniertes Zertifikat "rustdive-dev" (0 EUR, wird hier erzeugt)
 #   3. Ad-hoc (TCC-Grant bricht bei jedem Rebuild)
 #
 # Notarisierung ist hier NICHT enthalten — die braucht ein Apple-Developer-
 # Konto und Netzwerk. Fuer lokale Entwicklung ist sie irrelevant: lokal
 # gebaute Binaries tragen kein Quarantine-Attribut.
 #
-# Aufruf:  ./scripts/dev-sign.sh target/release/fastdive
+# Aufruf:  ./scripts/dev-sign.sh target/release/rustdive
 
 set -euo pipefail
 
@@ -27,7 +27,7 @@ if [ -z "$BIN" ] || [ ! -e "$BIN" ]; then
   exit 64
 fi
 
-ENTITLEMENTS="$(dirname "$0")/../fixtures/fastdive.entitlements"
+ENTITLEMENTS="$(dirname "$0")/../fixtures/rustdive.entitlements"
 SIGN_ARGS=(--force --options runtime --timestamp=none)
 if [ -f "$ENTITLEMENTS" ]; then
   SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")
@@ -42,22 +42,22 @@ pick_identity() {
     echo "$dev_id"
     return
   fi
-  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"fastdive-dev"'; then
-    echo "fastdive-dev"
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"rustdive-dev"'; then
+    echo "rustdive-dev"
     return
   fi
   echo "-"
 }
 
 create_self_signed() {
-  echo "==> Kein Developer ID gefunden. Erzeuge selbstsigniertes Zertifikat 'fastdive-dev' (0 EUR)."
+  echo "==> Kein Developer ID gefunden. Erzeuge selbstsigniertes Zertifikat 'rustdive-dev' (0 EUR)."
   local tmp
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
   openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
     -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
-    -subj "/CN=fastdive-dev" \
+    -subj "/CN=rustdive-dev" \
     -addext "keyUsage=critical,digitalSignature" \
     -addext "extendedKeyUsage=critical,codeSigning" \
     -addext "basicConstraints=critical,CA:false" >/dev/null 2>&1
@@ -76,7 +76,7 @@ create_self_signed() {
 IDENTITY="$(pick_identity)"
 if [ "$IDENTITY" = "-" ]; then
   create_self_signed
-  IDENTITY="fastdive-dev"
+  IDENTITY="rustdive-dev"
 fi
 
 echo "==> Signiere $BIN"

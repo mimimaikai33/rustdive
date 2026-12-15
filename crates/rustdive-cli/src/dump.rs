@@ -1,4 +1,4 @@
-//! `fastdive dump` — zeigt den Baum, den das Werkzeug sieht.
+//! `rustdive dump` — zeigt den Baum, den das Werkzeug sieht.
 //!
 //! Zwei Ausgaben mit unterschiedlichem Zweck: auf stdout eine Zeile pro Knoten
 //! (JSONL, damit `jq` und spaetere Replays es lesen koennen), auf stderr eine
@@ -7,10 +7,10 @@
 
 use std::collections::HashMap;
 
-use fastdive_core::{Node, Platform, SceneSnapshot, Scale};
+use rustdive_core::{Node, Platform, SceneSnapshot, Scale};
 
 pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) -> bool {
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_else(Scale::default);
 
     // Repeat im selben Prozess trennt Verbindungsaufbau von echter Arbeit.
@@ -23,8 +23,8 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         for i in 0..repeat {
             let t0 = std::time::Instant::now();
             let captured = match pid {
-                Some(p) => fastdive_mac::ax::capture_tree_for_pid(p, scale_for_loop),
-                None => fastdive_mac::ax::capture_tree(scale_for_loop),
+                Some(p) => rustdive_mac::ax::capture_tree_for_pid(p, scale_for_loop),
+                None => rustdive_mac::ax::capture_tree(scale_for_loop),
             };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             match captured {
@@ -59,19 +59,19 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
 
     let started = std::time::Instant::now();
     if let (true, Some(p)) = (a11y, pid) {
-        let on = fastdive_mac::ax::enable_manual_accessibility(p);
+        let on = rustdive_mac::ax::enable_manual_accessibility(p);
         eprintln!("A11y     manueller Baum {}", if on { "eingeschaltet" } else { "nicht setzbar" });
     }
 
     let captured = match pid {
-        Some(p) => fastdive_mac::ax::capture_tree_for_pid(p, scale),
-        None => fastdive_mac::ax::capture_tree(scale),
+        Some(p) => rustdive_mac::ax::capture_tree_for_pid(p, scale),
+        None => rustdive_mac::ax::capture_tree(scale),
     };
     let tree = match captured {
         Ok(t) => t,
         Err(e) => {
             eprintln!("AX-Baum nicht lesbar: {e}");
-            eprintln!("Hilfe: `fastdive doctor` zeigt, welche Berechtigung fehlt.");
+            eprintln!("Hilfe: `rustdive doctor` zeigt, welche Berechtigung fehlt.");
             return false;
         }
     };

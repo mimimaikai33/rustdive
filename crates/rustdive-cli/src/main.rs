@@ -13,20 +13,20 @@ mod watch;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "fastdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
+const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
 AUFRUF
-    fastdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
-    fastdive dump [--pid P]      Accessibility-Tree als JSONL
-    fastdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
-    fastdive serve               Dienst: haelt Verbindungen und Cache warm
-    fastdive status              Laeuft der Dienst, und was weiss er
-    fastdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
-    fastdive models              Welche Modelle da sind, und wie schnell
-    fastdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
-    fastdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
-    fastdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
-    fastdive --version | --help
+    rustdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
+    rustdive dump [--pid P]      Accessibility-Tree als JSONL
+    rustdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
+    rustdive serve               Dienst: haelt Verbindungen und Cache warm
+    rustdive status              Laeuft der Dienst, und was weiss er
+    rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
+    rustdive models              Welche Modelle da sind, und wie schnell
+    rustdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
+    rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
+    rustdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
+    rustdive --version | --help
 
 NOCH NICHT GEBAUT
     replay, menubar, policy-Compiler
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: fastdive press --pid N <node-id> [--confirm]");
+                    eprintln!("Aufruf: rustdive press --pid N <node-id> [--confirm]");
                     ExitCode::from(64)
                 }
             }
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Aufruf: fastdive plan --pid N \"was soll passieren\" [--top 5] [--semantic]"
+                        "Aufruf: rustdive plan --pid N \"was soll passieren\" [--top 5] [--semantic]"
                     );
                     ExitCode::from(64)
                 }
@@ -131,7 +131,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: fastdive run --pid N ZIEL [--confirm] [--settle 180]");
+                    eprintln!("Aufruf: rustdive run --pid N ZIEL [--confirm] [--settle 180]");
                     ExitCode::from(64)
                 }
             }
@@ -169,7 +169,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: fastdive ask --pid N ZIEL [--semantic] [--top 3]");
+                    eprintln!("Aufruf: rustdive ask --pid N ZIEL [--semantic] [--top 3]");
                     ExitCode::from(64)
                 }
             }
@@ -183,7 +183,7 @@ fn main() -> ExitCode {
             }
         }
         Some("--version") | Some("-V") => {
-            println!("fastdive {}", env!("CARGO_PKG_VERSION"));
+            println!("rustdive {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("--help") | Some("-h") => {

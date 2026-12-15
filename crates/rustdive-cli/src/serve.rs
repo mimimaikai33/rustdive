@@ -1,4 +1,4 @@
-//! `fastdive serve` — der Dienst hinter dem Werkzeug.
+//! `rustdive serve` — der Dienst hinter dem Werkzeug.
 //!
 //! Der Grund ist gemessen und war der Ausloeser fuer dieses Modul: eine
 //! Momentaufnahme im selben Prozess kostet 5,3 ms (p50), aus einem frisch
@@ -24,8 +24,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use fastdive_core::{Platform, SceneSnapshot};
-use fastdive_mac::ax::AppHandle;
+use rustdive_core::{Platform, SceneSnapshot};
+use rustdive_mac::ax::AppHandle;
 use serde_json::{Value, json};
 
 use crate::embed::{Embedder, Endpoint};
@@ -45,26 +45,26 @@ pub fn socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("TMPDIR") {
         let dir = PathBuf::from(dir);
         if !dir.as_os_str().is_empty() {
-            return dir.join("fastdive.sock");
+            return dir.join("rustdive.sock");
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let dir = PathBuf::from(home).join("Library/Caches/fastdive");
+        let dir = PathBuf::from(home).join("Library/Caches/rustdive");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::set_permissions(
             &dir,
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         );
-        return dir.join("fastdive.sock");
+        return dir.join("rustdive.sock");
     }
-    PathBuf::from("/tmp/fastdive.sock")
+    PathBuf::from("/tmp/rustdive.sock")
 }
 
 /// Der Zustand des Dienstes.
 struct State {
     handles: HashMap<i32, AppHandle>,
     embedder: Option<Embedder>,
-    scale: fastdive_core::Scale,
+    scale: rustdive_core::Scale,
     captures: u64,
 }
 
@@ -121,10 +121,10 @@ pub fn serve() -> bool {
         return false;
     }
 
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    println!("fastdive {} laeuft", env!("CARGO_PKG_VERSION"));
+    println!("rustdive {} laeuft", env!("CARGO_PKG_VERSION"));
     println!("Socket   {}", path.display());
     println!("Beenden  Strg-C oder: rm {}", path.display());
     println!();
@@ -141,7 +141,7 @@ pub fn serve() -> bool {
     // Vorher nahm der Dienst Verbindungen nacheinander an und las bis zum
     // Zeilenende mit 120 s Zeitlimit. Ein Client, der sich verbindet und
     // nichts schickt, legte damit den ganzen Dienst zwei Minuten still —
-    // `fastdive status` haette "keine Antwort" gemeldet, obwohl nichts kaputt
+    // `rustdive status` haette "keine Antwort" gemeldet, obwohl nichts kaputt
     // war. Die Arbeit selbst bleibt serialisiert: zwei gleichzeitige Klicks,
     // deren Nachbedingungen sich vermischen, waeren schlimmer als Warten.
     for conn in listener.incoming() {
@@ -247,7 +247,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     state.captures += 1;
                     let snap = SceneSnapshot::seal_with(
                         Platform::MacOs,
-                        fastdive_mac::display_info(),
+                        rustdive_mac::display_info(),
                         t.nodes.clone(),
                         t.degraded || t.truncated,
                     );
@@ -368,7 +368,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // Das Gate gehoert in den Dienst, nicht nur in den Client.
             //
             // Diese Pruefung fehlte zuerst, und das war ein echtes Loch:
-            // `fastdive press` verweigert ohne --confirm und fragt das Gate,
+            // `rustdive press` verweigert ohne --confirm und fragt das Gate,
             // der Socket kannte aber beides nicht. Wer den Socket erreichte,
             // konnte jeden Knoten druecken — auch "Alle loeschen". Eine
             // Sicherheitsentscheidung, die nur im Aufrufer steht, ist keine.
@@ -399,9 +399,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             };
 
-            let context = fastdive_core::tree_context(&before.nodes);
-            let risk = fastdive_core::classify(&fastdive_core::risk_input(node, context));
-            let decision = fastdive_core::decide(risk);
+            let context = rustdive_core::tree_context(&before.nodes);
+            let risk = rustdive_core::classify(&rustdive_core::risk_input(node, context));
+            let decision = rustdive_core::decide(risk);
             if !node.enabled {
                 return json!({
                     "ok": false,
@@ -426,7 +426,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             }
 
-            if decision == fastdive_core::Decision::Preview {
+            if decision == rustdive_core::Decision::Preview {
                 return json!({
                     "ok": false,
                     "risk": risk.tag(),
@@ -438,14 +438,14 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             }
             let snap_before = SceneSnapshot::seal_with(
                 Platform::MacOs,
-                fastdive_mac::display_info(),
+                rustdive_mac::display_info(),
                 before.nodes.clone(),
                 before.degraded || before.truncated,
             );
 
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
-                h.press(fastdive_core::NodeId(id)).map_err(|e| e.to_string())
+                h.press(rustdive_core::NodeId(id)).map_err(|e| e.to_string())
             }) {
                 Ok(o) => o,
                 Err(e) => return json!({"ok": false, "error": e}),
@@ -462,7 +462,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             };
             let snap_after = SceneSnapshot::seal_with(
                 Platform::MacOs,
-                fastdive_mac::display_info(),
+                rustdive_mac::display_info(),
                 after.nodes.clone(),
                 after.degraded || after.truncated,
             );
@@ -518,7 +518,7 @@ pub fn status() -> Option<Value> {
     request(&json!({"op": "ping"}))
 }
 
-/// `fastdive ask` — eine Anfrage an den Dienst, mit gemessener Rundreise.
+/// `rustdive ask` — eine Anfrage an den Dienst, mit gemessener Rundreise.
 ///
 /// Dieser Befehl ist der Beleg, dass der Dienst etwas bringt: er macht
 /// genau das, was `plan` auch kann, aber ohne Prozessstart und ohne neuen
@@ -526,8 +526,8 @@ pub fn status() -> Option<Value> {
 /// zaehlt.
 pub fn ask(pid: i32, goal: &str, semantic: bool, top: usize) -> bool {
     if status().is_none() {
-        eprintln!("Kein Dienst. Starte: fastdive serve");
-        eprintln!("(Ohne Dienst geht auch: fastdive plan --pid {pid} {goal:?})");
+        eprintln!("Kein Dienst. Starte: rustdive serve");
+        eprintln!("(Ohne Dienst geht auch: rustdive plan --pid {pid} {goal:?})");
         return false;
     }
 
@@ -612,7 +612,7 @@ pub fn ask(pid: i32, goal: &str, semantic: bool, top: usize) -> bool {
     true
 }
 
-/// `fastdive status` — laeuft der Dienst, und was weiss er.
+/// `rustdive status` — laeuft der Dienst, und was weiss er.
 pub fn status_cmd() -> bool {
     match status() {
         Some(v) => {
@@ -636,7 +636,7 @@ pub fn status_cmd() -> bool {
         None => {
             println!("Dienst   laeuft nicht ({})", socket_path().display());
             println!();
-            println!("Starten: fastdive serve");
+            println!("Starten: rustdive serve");
             println!("Ohne Dienst funktionieren dump, plan, press und run weiter,");
             println!("nur mit einem Verbindungsaufbau pro Aufruf statt einmal.");
             false
@@ -652,7 +652,7 @@ mod tests {
     fn socket_liegt_im_benutzerverzeichnis_nicht_in_tmp() {
         let p = socket_path();
         let s = p.to_string_lossy();
-        assert!(s.ends_with("fastdive.sock"), "{s}");
+        assert!(s.ends_with("rustdive.sock"), "{s}");
         // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar. Der
         // alte Test liess genau das durch, weil er "oder /tmp" akzeptierte —
         // er behauptete das Gegenteil dessen, was er prueft.
@@ -664,7 +664,7 @@ mod tests {
         let mut state = State {
             handles: HashMap::new(),
             embedder: None,
-            scale: fastdive_core::Scale::new(2.0),
+            scale: rustdive_core::Scale::new(2.0),
             captures: 0,
         };
         let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
@@ -677,7 +677,7 @@ mod tests {
         let mut state = State {
             handles: HashMap::new(),
             embedder: None,
-            scale: fastdive_core::Scale::new(2.0),
+            scale: rustdive_core::Scale::new(2.0),
             captures: 0,
         };
         let r = dispatch(&json!({"op": "capture"}), &mut state);

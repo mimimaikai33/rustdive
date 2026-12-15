@@ -1,4 +1,4 @@
-//! `fastdive plan` — was der Agent sieht, was er tun wuerde, und warum.
+//! `rustdive plan` — was der Agent sieht, was er tun wuerde, und warum.
 //!
 //! Zwei Pfade, gleiche Frage, verschiedene Kosten:
 //!
@@ -13,8 +13,8 @@
 //! Treffern genauer, weil er keine Aehnlichkeit schaetzen muss. Deshalb
 //! zuerst Pfad 1, und Pfad 2 nur, wenn Pfad 1 nichts findet oder unsicher ist.
 
-use fastdive_core::vector::{Confidence, Scored, Thresholds};
-use fastdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
+use rustdive_core::vector::{Confidence, Scored, Thresholds};
+use rustdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
 
 use crate::embed::{Embedder, Endpoint, Unavailable};
 
@@ -27,10 +27,10 @@ pub struct Candidate<'a> {
 }
 
 pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    let Ok(handle) = fastdive_mac::ax::AppHandle::attach(pid, scale) else {
+    let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Verbindung zur App {pid} fehlgeschlagen");
         return false;
     };
@@ -121,7 +121,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     match ranked.first().map(|c| c.risk) {
         Some(r) if !r.needs_human() => {
             println!(
-                "Vorschlag: fastdive press --pid {pid} {} --confirm",
+                "Vorschlag: rustdive press --pid {pid} {} --confirm",
                 ranked[0].node.id.0
             );
         }
@@ -129,7 +129,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
             println!("Vorschlag: erst ansehen — das Gate will hier einen Menschen.");
         }
         None if !semantic => {
-            println!("Vorschlag: fastdive plan --pid {pid} {goal:?} --semantic");
+            println!("Vorschlag: rustdive plan --pid {pid} {goal:?} --semantic");
         }
         None => {}
     }
@@ -431,7 +431,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastdive_core::{NodeId, Rect};
+    use rustdive_core::{NodeId, Rect};
 
     fn node(role: &str, label: &str, actions: &[&str], enabled: bool) -> Node {
         Node {

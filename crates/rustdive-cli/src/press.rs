@@ -1,4 +1,4 @@
-//! `fastdive press` — eine Absicht ausfuehren, statt eine Koordinate zu klicken.
+//! `rustdive press` — eine Absicht ausfuehren, statt eine Koordinate zu klicken.
 //!
 //! Der Unterschied ist nicht kosmetisch. Ein Mausklick auf (x, y) kann am
 //! Retina-Faktor scheitern, auf einem inzwischen anderen Fenster landen oder
@@ -8,20 +8,20 @@
 //! Ohne `--confirm` wird nichts ausgefuehrt. Das ist Absicht: ein Befehl, der
 //! versehentlich klickt, ist schlimmer als einer, der zu viel fragt.
 
-use fastdive_core::{Risk, classify, decide, risk_input};
-use fastdive_core::NodeId;
+use rustdive_core::{Risk, classify, decide, risk_input};
+use rustdive_core::NodeId;
 
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let Ok(id) = raw_id.parse::<u64>() else {
-        eprintln!("Node-ID muss eine Zahl sein. Beispiel: fastdive press --pid 679 1285095612713491432");
+        eprintln!("Node-ID muss eine Zahl sein. Beispiel: rustdive press --pid 679 1285095612713491432");
         return false;
     };
     let target = NodeId(id);
 
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    let Ok(handle) = fastdive_mac::ax::AppHandle::attach(pid, scale) else {
+    let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Verbindung zur App {pid} fehlgeschlagen");
         return false;
     };

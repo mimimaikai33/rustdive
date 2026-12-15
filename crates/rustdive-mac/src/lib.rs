@@ -4,7 +4,7 @@
 //! C-FFI gegen CoreGraphics und ApplicationServices — kein ObjC-Runtime,
 //! deshalb bleibt der Kern plattformfrei.
 
-use fastdive_core::{DisplayInfo, Platform, SceneSnapshot, SnapshotSource, SourceError, Scale};
+use rustdive_core::{DisplayInfo, Platform, SceneSnapshot, SnapshotSource, SourceError, Scale};
 
 #[cfg(target_os = "macos")]
 pub mod ax;
@@ -47,7 +47,7 @@ impl SnapshotSource for MacSource {
     }
 }
 
-/// Was der Nutzer fastdive erlaubt hat.
+/// Was der Nutzer rustdive erlaubt hat.
 ///
 /// Beide Rechte sind Pflicht. Bildschirmaufnahme brauchen wir fuer die
 /// Verifikation (hat der Klick gelandet?), Bedienungshilfen fuer den
@@ -87,7 +87,7 @@ impl Default for TccStatus {
 #[cfg(target_os = "macos")]
 mod imp {
     use super::{DisplayInfo, TccStatus};
-    use fastdive_core::Scale;
+    use rustdive_core::Scale;
 
     type CGDirectDisplayID = u32;
     type CGDisplayModeRef = *mut std::ffi::c_void;
@@ -185,7 +185,7 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::TccStatus;
-    use fastdive_core::DisplayInfo;
+    use rustdive_core::DisplayInfo;
 
     pub fn display_info() -> Option<DisplayInfo> {
         None

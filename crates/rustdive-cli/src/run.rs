@@ -1,4 +1,4 @@
-//! `fastdive run` — ein Ziel in einem Durchlauf, mit Nachbedingung.
+//! `rustdive run` — ein Ziel in einem Durchlauf, mit Nachbedingung.
 //!
 //! Das ist der kleinste vollstaendige Agentenschritt: sehen, ranken, Risiko
 //! pruefen, handeln, pruefen ob es gewirkt hat.
@@ -14,7 +14,7 @@
 //! verschluckt. Das gilt fuer beide Entscheider gleich: auch ein Modell mit
 //! gutem Abstand kann danebenliegen, und dann muss es sichtbar sein.
 
-use fastdive_core::{
+use rustdive_core::{
     Decision, Node, Platform, Risk, SceneSnapshot, TreeContext, decide, risk_input, tree_context,
 };
 
@@ -61,17 +61,17 @@ impl<'a> Source<'a> {
         match self {
             Source::Heuristic(c) => c.risk,
             Source::Semantic { node, .. } => {
-                fastdive_core::classify(&risk_input(node, context))
+                rustdive_core::classify(&risk_input(node, context))
             }
         }
     }
 }
 
 pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    let Ok(handle) = fastdive_mac::ax::AppHandle::attach(pid, scale) else {
+    let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Verbindung zur App {pid} fehlgeschlagen");
         return false;
     };
@@ -189,7 +189,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         return true;
     }
 
-    let front_before = fastdive_mac::ax::frontmost_pid();
+    let front_before = rustdive_mac::ax::frontmost_pid();
 
     // ---- 4. Handeln
     let t_act = std::time::Instant::now();
@@ -231,7 +231,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     let intent_changed = snap_before.intent != snap_after.intent;
     let exact_changed = snap_before.hash != snap_after.hash;
     let node_gone = !after.nodes.iter().any(|n| n.id == node.id);
-    let front_after = fastdive_mac::ax::frontmost_pid();
+    let front_after = rustdive_mac::ax::frontmost_pid();
     let focus_changed = front_before.is_some() && front_before != front_after;
 
     println!("Pruefung {verify_ms:.1} ms nach {settle_ms} ms Warten");

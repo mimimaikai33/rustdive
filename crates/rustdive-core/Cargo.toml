@@ -1,11 +1,11 @@
 [package]
-name = "fastdive-policy"
+name = "rustdive-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Anticipatory Policy Tree: Zweige mit Guards, Router ohne Modellaufruf"
+description = "Plattformunabhaengiger Kern: Datentypen, Seams und das Hash-Schema von rustdive"
 
 [dependencies]
-fastdive-core.workspace = true
+blake3.workspace = true
 serde.workspace = true

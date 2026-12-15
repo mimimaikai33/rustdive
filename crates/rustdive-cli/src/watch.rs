@@ -1,12 +1,12 @@
-//! `fastdive watch` — der Kern des Dienstes.
+//! `rustdive watch` — der Kern des Dienstes.
 //!
 //! Der Unterschied zu `dump` ist nicht die Ausgabe, sondern die Verbindung:
 //! `AppHandle::attach` einmal, dann viele Captures. Genau das ist der Grund,
-//! warum fastdive ein Dienst sein muss und kein Kommandozeilenaufruf — der
+//! warum rustdive ein Dienst sein muss und kein Kommandozeilenaufruf — der
 //! Mach-Kanal zur App kostet beim ersten Aufruf ~34 ms und danach 0,3 ms.
 
-use fastdive_core::{Platform, SceneSnapshot, SnapshotSource};
-use fastdive_mac::MacSource;
+use rustdive_core::{Platform, SceneSnapshot, SnapshotSource};
+use rustdive_mac::MacSource;
 
 pub struct Stats {
     values: Vec<f64>,
@@ -35,12 +35,12 @@ impl Stats {
 }
 
 pub fn run(pid: Option<i32>, seconds: f64) -> bool {
-    let display = fastdive_mac::display_info();
+    let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
     // Der Daemon-Pfad: eine Verbindung, viele Messungen.
     let handle = match pid {
-        Some(p) => match fastdive_mac::ax::AppHandle::attach(p, scale) {
+        Some(p) => match rustdive_mac::ax::AppHandle::attach(p, scale) {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("Verbindung fehlgeschlagen: {e}");

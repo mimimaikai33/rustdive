@@ -1,4 +1,4 @@
-//! Plattformunabhaengiger Kern von fastdive.
+//! Plattformunabhaengiger Kern von rustdive.
 //!
 //! Hier liegt alles, was den Hash beeinflusst: Koordinatenraum, Knoten-IDs,
 //! das Snapshot-Schema und die beiden Seams zur Plattform. Bewusst frei von

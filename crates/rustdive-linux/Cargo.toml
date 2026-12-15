@@ -1,5 +1,5 @@
 [package]
-name = "fastdive-linux"
+name = "rustdive-linux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,4 +7,4 @@ rust-version.workspace = true
 description = "Linux-Backend: kompiliert, implementiert noch nichts"
 
 [dependencies]
-fastdive-core.workspace = true
+rustdive-core.workspace = true

@@ -5,7 +5,7 @@
 //! Implementiert bewusst noch nichts: ein leeres Crate, das kompiliert, ist
 //! ehrlicher als eine halbe AT-SPI-Anbindung.
 
-use fastdive_core::{
+use rustdive_core::{
     Action, ActionReceipt, InputSink, Platform, SceneSnapshot, SnapshotSource, SourceError,
 };
 

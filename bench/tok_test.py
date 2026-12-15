@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nullpunkt-Messung fuer fastdive: Prefill- und Decode-Kosten eines lokalen
+"""Nullpunkt-Messung fuer rustdive: Prefill- und Decode-Kosten eines lokalen
 Modells auf dieser Maschine, gegen einen Prompt der einem AX-Tree aehneln soll.
 
 Warum das die wichtigste Zahl des Projekts ist:
@@ -23,7 +23,7 @@ RUNS = 3
 
 
 def ax_prompt(lines: int) -> str:
-    """Synthetischer AX-Tree im Format, das fastdive spaeter erzeugt."""
+    """Synthetischer AX-Tree im Format, das rustdive spaeter erzeugt."""
     roles = ["button", "textfield", "checkbox", "menuitem", "link", "statictext"]
     out = [
         "Du bist ein GUI-Agent. Waehle aus dem folgenden Accessibility-Tree",

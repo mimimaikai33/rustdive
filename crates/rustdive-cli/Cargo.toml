@@ -1,5 +1,5 @@
 [package]
-name = "fastdive"
+name = "rustdive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,11 +7,11 @@ rust-version.workspace = true
 description = "Computer-Use lokal. Kein Account, kein Netz, kein Key."
 
 [[bin]]
-name = "fastdive"
+name = "rustdive"
 path = "src/main.rs"
 
 [dependencies]
-fastdive-core.workspace = true
-fastdive-mac.workspace = true
+rustdive-core.workspace = true
+rustdive-mac.workspace = true
 serde_json.workspace = true
 blake3.workspace = true

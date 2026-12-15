@@ -168,7 +168,7 @@ impl EmbedCache {
 fn cache_path(namespace: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let mut p = PathBuf::from(home);
-    p.push("Library/Caches/fastdive");
+    p.push("Library/Caches/rustdive");
     let tag = blake3::hash(namespace.as_bytes()).to_hex().to_string();
     p.push(format!("embed-{}.bin", &tag[..16]));
     Some(p)
@@ -319,7 +319,7 @@ mod tests {
         // duerfen nicht denselben Zwischennamen ergeben, sonst ueberschreiben
         // sich zwei Prozesse gegenseitig mitten im Schreiben.
         let mut c = EmbedCache::disabled();
-        c.path = std::env::temp_dir().join("fastdive-test-cache.bin");
+        c.path = std::env::temp_dir().join("rustdive-test-cache.bin");
         c.put("a", vec![1.0]);
 
         let name = |n: u64| {
@@ -347,6 +347,6 @@ mod tests {
     fn fehlende_home_variable_ergibt_keinen_pfad_und_keinen_absturz() {
         // cache_path liest HOME; ohne HOME darf nichts panisch werden.
         let p = cache_path("modell");
-        assert!(p.is_none() || p.unwrap().to_string_lossy().contains("fastdive"));
+        assert!(p.is_none() || p.unwrap().to_string_lossy().contains("rustdive"));
     }
 }

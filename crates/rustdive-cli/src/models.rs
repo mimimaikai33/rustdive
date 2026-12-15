@@ -1,4 +1,4 @@
-//! `fastdive models` — was fuer Pfad 2 und 3 zur Verfuegung steht.
+//! `rustdive models` — was fuer Pfad 2 und 3 zur Verfuegung steht.
 //!
 //! Der Befehl zeigt, woran man sonst raten muesste: welcher Dienst hoert,
 //! welches Einbettungsmodell gewaehlt wurde, welche Dimension es liefert und
@@ -16,7 +16,7 @@ pub fn run(cold: bool) -> bool {
             eprintln!("Nicht erreichbar: {e}");
             eprintln!();
             eprintln!("Pfad 1 (Heuristik) braucht kein Modell und funktioniert trotzdem.");
-            eprintln!("Fuer Pfad 2: einen Ollama-Dienst starten, oder FASTDIVE_EMBED_URL setzen.");
+            eprintln!("Fuer Pfad 2: einen Ollama-Dienst starten, oder RUSTDIVE_EMBED_URL setzen.");
             return false;
         }
     };

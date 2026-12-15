@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use fastdive_core::vector::{Confidence, Scored, Thresholds, assess, rank};
+use rustdive_core::vector::{Confidence, Scored, Thresholds, assess, rank};
 
 use crate::cache::EmbedCache;
 use crate::net::Conn;
@@ -45,7 +45,7 @@ impl Endpoint {
         }
     }
 
-    /// Liest `FASTDIVE_EMBED_URL` (`host:port`) und `FASTDIVE_EMBED_MODEL`.
+    /// Liest `RUSTDIVE_EMBED_URL` (`host:port`) und `RUSTDIVE_EMBED_MODEL`.
     ///
     /// Damit laesst sich die Spark ueber das Tailnet einhaengen, ohne dass
     /// irgendwo eine Adresse fest verdrahtet ist — und ohne dass im Quelltext
@@ -53,7 +53,7 @@ impl Endpoint {
     pub fn from_env() -> Self {
         let mut ep = Endpoint::local();
 
-        if let Ok(url) = std::env::var("FASTDIVE_EMBED_URL") {
+        if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL") {
             let url = url.trim();
             if let Some((host, port)) = url.rsplit_once(':') {
                 ep.host = host.trim_matches('/').trim_start_matches("http://").to_string();
@@ -65,7 +65,7 @@ impl Endpoint {
             }
         }
 
-        if let Ok(model) = std::env::var("FASTDIVE_EMBED_MODEL") {
+        if let Ok(model) = std::env::var("RUSTDIVE_EMBED_MODEL") {
             if !model.trim().is_empty() {
                 ep.model = model.trim().to_string();
             }
@@ -122,7 +122,7 @@ impl Embedder {
     pub fn connect(endpoint: Endpoint) -> Result<Embedder, Unavailable> {
         let conn = Conn::connect(&endpoint.host, endpoint.port, Duration::from_secs(20))
             .map_err(Unavailable::NoConnection)?;
-        let cache = if std::env::var("FASTDIVE_NO_CACHE").is_ok() {
+        let cache = if std::env::var("RUSTDIVE_NO_CACHE").is_ok() {
             EmbedCache::disabled()
         } else {
             // Der Name enthaelt den Dienst, nicht nur das Modell: derselbe
