@@ -19,7 +19,7 @@ jobs:
     # runner looks like a red test and is not one.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -35,7 +35,7 @@ jobs:
     # scaffold with no backend, so a check is all there is to run.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check -p rustdive-core -p rustdive-linux --all-targets
       - run: cargo test -p rustdive-core --release
