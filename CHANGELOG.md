@@ -5,6 +5,36 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.10] – 2026-12-15
+
+Seeing where it will land, on every path that presses.
+
+### Added
+
+- **The ring marks the target before every press**, not only for a goal found by
+  the ranker. `press <id>` and every step of a chain wrote no mark at all before,
+  so the overlay stayed dark for exactly the commands a person types by hand. The
+  overlay reads the file ten times a second now instead of three, because at
+  0.3 s a fast action finished before its own ring appeared — measured: the mark
+  is on screen 180 ms after the command, and the ring sits within 1.5 pt of the
+  node's rectangle (1512×982 pt screen, factor 2).
+- **A menu item is published with an empty rectangle, deliberately.** A menu
+  command has no frame until its menu is open — found by measurement, not
+  assumption. A ring drawn anywhere else would name the wrong thing, so the
+  overlay stays dark and the label carries the intent.
+
+### Fixed
+
+- **A harmless button was rated irreversible** because of prose in its action
+  list. `AXUIElementCopyActionNames` returns `NSMenuItem` descriptions for custom
+  actions on Finder's "Tags hinzufügen" button, one reading "Aus Symbolleiste
+  entfernen" — the word "entfernen" alone blocked a button that only opens a
+  popover. Only names shaped like `AX…` count as actions now, at the boundary
+  where they enter and again where the risk is decided. Measured: `irreversible →
+  preview` became `compensable → allow+undo` on the same node.
+- **The dump reads like a list of actions again**, without embedded newlines and
+  `Target:0x0` fragments.
+
 ## [0.0.9] – 2026-12-15
 
 What a script can tell apart, and what the journal now remembers.

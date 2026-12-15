@@ -67,6 +67,13 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         return false;
     }
 
+    // Marked before anything else happens, preview included: the point of the
+    // ring is to be there *before* the press, and this command never reaches the
+    // service — it holds the node and its rectangle itself. Without this line the
+    // overlay stayed dark for every by-ID press, which is the one path a person
+    // types by hand.
+    crate::serve::publish_target(&node, scale.factor);
+
     if !confirm {
         println!();
         println!("Nothing executed. With --confirm, AXPress is sent.");

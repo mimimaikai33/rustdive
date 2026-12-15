@@ -190,6 +190,25 @@ pub fn clear_brake_marker(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+/// Where the next action will land, written for the overlay to draw.
+///
+/// A file and not a message: the overlay is a separate program and must be able
+/// to draw the ring without having been asked. The timestamp makes a stale file
+/// harmless — anything older than a few seconds is ignored there.
+pub fn publish_target(node: &rustdive_core::Node, scale: f64) {
+    let path = brake_path().with_file_name("target.json");
+    let body = json!({
+        "label": node.label,
+        "role": node.role_short(),
+        "x": node.bounds.x / scale,
+        "y": node.bounds.y / scale,
+        "w": node.bounds.w / scale,
+        "h": node.bounds.h / scale,
+        "at": now_s(),
+    });
+    let _ = std::fs::write(path, body.to_string());
+}
+
 /// Is the brake set, whoever is asking and whether or not a service runs?
 pub fn brake_is_set() -> bool {
     brake_marker_set_at(&brake_path())
@@ -1165,12 +1184,25 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let total_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
             let rank_us = (total_us - deep.expand_ms.unwrap_or(0.0) * 1000.0).max(0.0);
 
+            if let Ok(c) = &resolved {
+                publish_target(c.node, state.scale.factor);
+            }
+
             match resolved {
                 Ok(c) => json!({
                     "ok": true,
                     "capture_ms": capture_ms,
                     "rank_us": rank_us,
                     "menus_read": menus_read,
+                    // The rectangle in points, so the overlay can draw a ring
+                    // around the thing that is about to be pressed. The tree
+                    // carries pixels; a screen that draws in points needs this.
+                    "rect": {
+                        "x": c.node.bounds.x / state.scale.factor,
+                        "y": c.node.bounds.y / state.scale.factor,
+                        "w": c.node.bounds.w / state.scale.factor,
+                        "h": c.node.bounds.h / state.scale.factor,
+                    },
                     // What the chat model named, so the caller can say it out
                     // loud. An answer that came from a 35B model and a lucky hit
                     // look identical otherwise.
@@ -1298,6 +1330,18 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     ),
                 });
             }
+
+            // The mark before anything happens, for every path that leads to a
+            // press — the ranked goal and the node ID alike. It stood only in the
+            // resolver before, so `press` and every step of a chain pressed
+            // without ever marking the target: the overlay showed nothing for
+            // exactly the commands a person types by hand.
+            //
+            // A menu item carries no frame until its menu is open, so it is
+            // published with an empty rectangle and the overlay stays dark. That
+            // is the honest drawing: a ring somewhere else would name the wrong
+            // thing.
+            publish_target(node, state.scale.factor);
 
             // `Preview` and `Ask` both stop. `Ask` is the question to the human
             // when the heuristic does not understand the node; answering it via

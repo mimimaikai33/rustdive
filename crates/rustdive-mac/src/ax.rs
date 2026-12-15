@@ -383,7 +383,15 @@ unsafe fn actions_of(element: AXUIElementRef) -> Vec<String> {
         let Some(items) = arr.as_array_owned() else {
             return Vec::new();
         };
-        items.into_iter().filter_map(|c| c.as_string()).collect()
+        // Not everything in this array is an action name: custom actions arrive
+        // as the `description` of their `NSMenuItem`. Kept out here, at the one
+        // boundary where they enter, so that no consumer has to know — the dump
+        // reads like a list of actions again, and the gate never sees prose.
+        items
+            .into_iter()
+            .filter_map(|c| c.as_string())
+            .filter(|a| rustdive_core::gate::is_ax_action(a))
+            .collect()
     }
 }
 

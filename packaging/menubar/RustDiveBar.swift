@@ -230,6 +230,56 @@ struct Panel: View {
     }
 }
 
+
+// MARK: - The ring
+
+/// What the service says is about to be pressed.
+struct Target {
+    var x = 0.0
+    var y = 0.0
+    var w = 0.0
+    var h = 0.0
+    var at = 0.0
+    var label = ""
+}
+
+func readTarget() -> Target? {
+    let home = ProcessInfo.processInfo.environment["HOME"] ?? ""
+    let path = home + "/Library/Application Support/rustdive/target.json"
+    guard let data = FileManager.default.contents(atPath: path),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    var t = Target()
+    t.x = json["x"] as? Double ?? 0
+    t.y = json["y"] as? Double ?? 0
+    t.w = json["w"] as? Double ?? 0
+    t.h = json["h"] as? Double ?? 0
+    t.at = json["at"] as? Double ?? 0
+    t.label = json["label"] as? String ?? ""
+    return t
+}
+
+/// A transparent window that draws one ring and lets every click through.
+///
+/// Click-through is the whole point: the user may want to grab the window under
+/// it while the ring says what is about to happen. A marker that blocks the thing
+/// it marks would be the wrong tool.
+final class RingView: NSView {
+    var box: NSRect?
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let box else { return }
+        let path = NSBezierPath(roundedRect: box.insetBy(dx: -7, dy: -7), xRadius: 9, yRadius: 9)
+        NSColor.systemBlue.withAlphaComponent(0.10).setFill()
+        path.fill()
+        NSColor.systemBlue.withAlphaComponent(0.95).setStroke()
+        path.lineWidth = 2.5
+        path.stroke()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 // MARK: - Global hotkeys
 
 /// `⌥⌘D` stops or releases; `⌥⌘R` shows the HUD. Carbon, because it needs no
@@ -251,6 +301,12 @@ private func hotkeyHandler(_ callRef: EventRef?, _ event: EventRef?, _ user: Uns
 final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     static var instance: Bar?
     private static var hud: NSPanel?
+    private static var ringWindow: NSWindow?
+    private static var ringView: RingView?
+    private static var ringTimer: Timer?
+    /// The `at` of the mark currently drawn. Stops the repaint of a screen-sized
+    /// window when nothing changed, and clears the ring exactly once.
+    private static var lastMark = 0.0
 
     private var item: NSStatusItem!
     private var popover: NSPopover!
@@ -281,6 +337,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         registerHotkeys()
+        Bar.startRing()
         Bar.showHud(model: model)
     }
 
@@ -324,6 +381,56 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             hud = panel
         }
         hud?.orderFrontRegardless()
+    }
+
+    /// Polls the target the service published and shows a ring around it.
+    ///
+    /// A file, not a message: the service has no idea this program exists, and it
+    /// must not need one. A stale file is harmless — the timestamp decides, and
+    /// the ring is gone three seconds after the last resolution.
+    static func startRing() {
+        guard let screen = NSScreen.main else { return }
+        let panel = NSWindow(contentRect: screen.frame, styleMask: .borderless,
+                             backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .statusBar
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        let view = RingView(frame: screen.frame)
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        ringWindow = panel
+        ringView = view
+
+        // Ten times a second, because the mark has to be there *before* the
+        // press: at the earlier 0.3 s a fast action finished before its ring
+        // appeared, and the overlay showed the target of the previous command.
+        // The cost stays nil — a small file is read, and nothing is drawn unless
+        // the mark really changed. The window is screen-sized, so a redraw per
+        // tick would have been a full-screen repaint ten times a second.
+        ringTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
+            guard let t = readTarget() else { return }
+            let age = Date().timeIntervalSince1970 - t.at
+            guard age >= 0, age < 3, t.w > 0, t.h > 0 else {
+                // Once, not on every tick: the same repaint rule as below.
+                if Bar.lastMark != 0 {
+                    Bar.lastMark = 0
+                    ringView?.box = nil
+                    ringView?.needsDisplay = true
+                }
+                return
+            }
+            if t.at == Bar.lastMark, ringView?.box != nil { return }
+            Bar.lastMark = t.at
+            // AX counts y from the top of the main screen, AppKit from the bottom.
+            // Documented limitation: a second display with a different height is
+            // not mapped yet, and a wrong ring would be worse than none.
+            let f = screen.frame
+            ringView?.box = NSRect(x: t.x, y: f.maxY - t.y - t.h, width: t.w, height: t.h)
+            ringView?.needsDisplay = true
+        }
     }
 
     static func hideHud() {

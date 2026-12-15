@@ -86,15 +86,38 @@ pub struct RiskInput<'a> {
 
 impl RiskInput<'_> {
     fn haystack(&self) -> String {
+        // Only real action names: see `is_ax_action`. The junk the platform
+        // mixes in is prose from another object, and prose must not rate a risk.
+        let actions: Vec<&str> = self
+            .actions
+            .iter()
+            .map(String::as_str)
+            .filter(|a| is_ax_action(a))
+            .collect();
         format!(
             "{} {} {} {}",
             self.label,
             self.value,
             self.subrole,
-            self.actions.join(" ")
+            actions.join(" ")
         )
         .to_lowercase()
     }
+}
+
+/// Is this an accessibility action name, or platform noise?
+///
+/// `AXUIElementCopyActionNames` does not always return action names. When an
+/// element advertises custom actions, macOS returns the `description` of the
+/// underlying `NSMenuItem` instead — `"Name:Vorheriges bewegen\nTarget:0x0\n
+/// Selector:(null)"` and three more of that kind on Finder's "Tags hinzufügen"
+/// button. One of those descriptions reads "Aus Symbolleiste entfernen", and
+/// that word alone rated a harmless button `irreversible`: the gate refused to
+/// press a tagging button because of a menu entry the button never runs.
+///
+/// A name we can never invoke must not be able to change a decision.
+pub fn is_ax_action(name: &str) -> bool {
+    name.len() > 2 && name.starts_with("AX") && name[2..].chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 // Words after which an action may no longer run speculatively.
@@ -909,5 +932,31 @@ mod context_tests {
         ));
         assert_eq!(ohne, Risk::Unknown);
         assert_eq!(mit, Risk::Compensable);
+    }
+
+    #[test]
+    fn custom_action_prose_does_not_rate_a_risk() {
+        // Measured on Finder's "Tags hinzufügen" button: the platform returned
+        // four `NSMenuItem` descriptions next to AXPress, one of them reading
+        // "Aus Symbolleiste entfernen". The button was rated irreversible and the
+        // gate refused it, while the button only opens the tag popover.
+        let mut b = node("AXButton", "Tags hinzufügen", "");
+        b.actions = vec![
+            "AXPress".to_string(),
+            "Name:Vorheriges bewegen\nTarget:0x0\nSelector:(null)".to_string(),
+            "Name:Aus Symbolleiste entfernen\nTarget:0x0\nSelector:(null)".to_string(),
+        ];
+        let c = tree_context(std::slice::from_ref(&b));
+        assert_eq!(classify(&risk_input(&b, c)), Risk::Compensable);
+    }
+
+    #[test]
+    fn only_ax_shaped_names_count_as_actions() {
+        assert!(is_ax_action("AXPress"));
+        assert!(is_ax_action("AXShowMenu"));
+        assert!(!is_ax_action("AX"));
+        assert!(!is_ax_action("Name:Aus Symbolleiste entfernen"));
+        assert!(!is_ax_action("AXPress\nSelector:(null)"));
+        assert!(!is_ax_action(""));
     }
 }
