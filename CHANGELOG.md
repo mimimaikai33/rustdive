@@ -5,6 +5,52 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.11] – 2026-12-16
+
+Talking to it, and a goal in the window.
+
+### Added
+
+- **Push to talk.** `⌃⌥Space` opens the microphone and the words appear while the
+  recognizer produces them; `Run` sends them, bound to the app that was in front
+  when talking started. ⌃Space was not used: it switches the input source, and a
+  talk key that also changes the keyboard layout types the sentence into the
+  wrong one. Measured with a stub and a real click: partials in the panel, final
+  text, `run --pid <frontmost> <goal> --confirm` with the goal as one argument.
+- **`rustdive listen --json`** prints one event per line, so a surface can draw
+  what it hears instead of parsing prose. Together with `--pid` it is refused
+  with 64: a stream that mixes events with a run report is a stream nobody can
+  parse.
+- **The window takes a goal.** Pick the app, type or speak, press Run. Same gate,
+  same journal, same postcondition as the command line — the window makes no
+  decision of its own. The `Run` button was a disabled placeholder before.
+- **`{"op":"apps"}`** answers which apps have a real window, front to back.
+
+### Fixed
+
+- **The microphone has a deadline.** Measured before: a `⌃⌥Space` with nobody
+  speaking left `rustdive-speech --stream` holding the microphone and the panel
+  saying "Listening …" until the caller gave up — the helper only ends on silence
+  after it heard something. The reader is a thread and the wait is a deadline
+  now. Measured after: `listening` at 0.3 s, one error event at 3.0 s for
+  `max_s: 3`, and the helper gone.
+- **Stage Manager made every app look like the window manager.** Its "App Icon
+  Window" (66×82) and "Gesture Blocking Overlay" (110×148) sit at layer 0, and
+  the window list is sorted — so `frontmost_pid` answered `WindowManager` and the
+  picker offered it as a target. The guard on `type` would have refused a
+  correctly named app for the same reason. Windows below 200×150 points are no
+  target now.
+- **A goal on a web row could never be reached.** Three copies of one WebKit row
+  in the semantic pool made the margin 0.002, and the gate refused an obvious
+  goal; identical texts are one pool entry now. And `AXPress` on an `AXLink`
+  reports success while nothing moves — the silent no-op the postcondition
+  reports truthfully. A click at the element's centre is tried once, only while
+  the target app is in front, and the same postcondition decides. Measured:
+  `Neue Sitzung` in Vibe went red → "Intent changed · exact changed" in 455 ms.
+- **`{"op":"apps"}` took the service down on its first call**: a borrowed bounds
+  dictionary was wrapped in the owning `Cf` type and released, and bounds are
+  doubles that were read as SInt32.
+
 ## [0.0.10] – 2026-12-15
 
 Seeing where it will land, on every path that presses.
