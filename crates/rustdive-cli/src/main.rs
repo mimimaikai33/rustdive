@@ -41,7 +41,6 @@ USAGE
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
-    rustdive autostart [--off]   Start the menu bar at login, or stop doing that
     rustdive ui                  The window: state, brake, models, journal
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that

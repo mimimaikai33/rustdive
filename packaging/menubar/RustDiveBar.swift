@@ -614,6 +614,63 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         registerHotkeys()
         Bar.startRing()
         Bar.showHud(model: model)
+        ensureService()
+    }
+
+    /// Starts the service if it is not there.
+    ///
+    /// This program is a client: without the service it can show state and nothing
+    /// else. At login the LaunchAgent starts this bar and no service, so a person
+    /// who logs in sees a menu bar icon that reports "no service" until they open
+    /// the app themselves — the one moment where the tool looks broken while
+    /// working perfectly.
+    ///
+    /// Same bundle, so the service is one level up from this executable, and
+    /// opening it is what a double click does. Not a silent spawn of
+    /// `Contents/MacOS/RustDive`: a process started like that has no bundle for
+    /// TCC, and permissions would attach to this bar instead of to RustDive.
+    private func ensureService() {
+        if ask(["op": "ping"]) != nil {
+            log("service: already up")
+            return
+        }
+        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        // Contents/MacOS/rustdive-bar -> RustDive.app
+        let bundle = exe.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+        guard bundle.pathExtension == "app", FileManager.default.fileExists(atPath: bundle.path) else {
+            log("service: down, and no bundle above \(exe.path)")
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        // `createsNewApplicationInstance` is `open -n`. Without it LaunchServices
+        // is free to hand back an instance it considers registered, and that
+        // instance can be one that is already on its way out: measured here as a
+        // completion handler with a pid and no process four seconds later, while
+        // `open -g -n` on the same bundle started a service that answered.
+        config.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: bundle, configuration: config) { _, error in
+            if let error {
+                log("service: could not start \(bundle.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+
+        // A pid is not a service, and a completion handler is not a launch: while
+        // measuring this, the app came up and the handler never arrived, so a log
+        // line that waits for it reports nothing at all. The check therefore runs
+        // on its own and says whether the socket answers — the one fact the bar
+        // needs and the only one it can verify itself.
+        DispatchQueue.global().async {
+            for _ in 0..<15 {
+                if ask(["op": "ping"]) != nil {
+                    log("service: answers after start")
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            log("service: started \(bundle.lastPathComponent) but does not answer after 3 s")
+        }
     }
 
     private func registerHotkeys() {
