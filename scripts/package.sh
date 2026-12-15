@@ -174,6 +174,16 @@ platzieren "$APP/Contents/MacOS/rustdive-ui" target/release/rustdive-ui \
   target/x86_64-apple-darwin/release/rustdive-ui
 install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html"
 
+# The menu bar. Swift, because the interaction is three seconds long and SwiftUI
+# is already in this bundle for the speech helper. It speaks to the service over
+# the socket, so it holds no safety decision of its own.
+if command -v swiftc > /dev/null; then
+  swiftc -O -parse-as-library -o target/rustdive-bar packaging/menubar/RustDiveBar.swift
+  install -m 755 target/rustdive-bar "$APP/Contents/MacOS/rustdive-bar"
+else
+  echo "  Note: no swiftc, the menu bar stays out."
+fi
+
 sed "s/@@VERSION@@/$VERSION/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -208,6 +218,7 @@ sign_one() {
 
 echo "== sign, inside out =="
 sign_one "$APP/Contents/MacOS/rustdive-ui"
+[ -f "$APP/Contents/MacOS/rustdive-bar" ] && sign_one "$APP/Contents/MacOS/rustdive-bar"
 sign_one "$APP/Contents/MacOS/rustdive-cli"
 [ "${SPEECH:-0}" = "1" ] && sign_one "$APP/Contents/MacOS/rustdive-speech"
 sign_one "$APP"

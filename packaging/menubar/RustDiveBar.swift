@@ -1,24 +1,37 @@
-// RustDive menu bar — the surface both competitors ship.
+// RustDive menu bar and HUD — the surface both competitors ship.
 //
-// Why Swift and not a Rust UI framework: the whole interaction is three seconds
-// long. A status item, a popover, four numbers and one switch. GPUI (Apache-2.0
-// since December 2026) or Floem (MIT) could draw this, but each brings a window
-// system, a text stack and a dependency tree to a bundle that is 2 MB because it
-// has no foreign crate. SwiftUI is already in this bundle for speech, and the
-// thing talks to the service over the same socket the CLI uses — so this file
-// contains no decision about safety, only about presentation.
+// Skydive is an icon in another app's window plus a menu bar item and a global
+// shortcut; Freefall is a Swift menu bar app with push-to-talk. Neither has a
+// main window. This file is that surface for RustDive: a status item, a popover,
+// a floating HUD that does not take focus, and two global hotkeys.
 //
-// What it must never do: act on its own. Every button is a request to the
-// service, and the service is where the brake and the gate live.
+// Why the HUD must not activate: it hangs over the app RustDive is driving. An
+// overlay that takes key focus would steal the very focus the next keystroke is
+// meant for — the tool would break the thing it is doing. `.nonactivatingPanel`
+// is therefore a correctness decision, not a style one.
+//
+// Why the stop key is global and needs no permission: `RegisterEventHotKey` is
+// Carbon, and it works without Accessibility. A panic button that asks the user
+// for a permission grant first is not a panic button.
+//
+// What this file must never do: decide anything about safety. Every action is a
+// request over the same socket the CLI uses; the brake and the gate live in the
+// service.
 
 import AppKit
+import Carbon.HIToolbox
 import Darwin
 import SwiftUI
 
+/// Writes a line to stderr. A GUI app has no terminal; without this a
+/// registration that failed is invisible.
+func log(_ message: String) {
+    FileHandle.standardError.write(Data(("rustdive-bar: " + message + "\n").utf8))
+}
+
 // MARK: - The service
 
-/// The socket the service listens on. Same rule as `serve::socket_path`:
-/// TMPDIR, else the user's cache directory, never a shared /tmp.
+/// Same rule as `serve::socket_path`: TMPDIR, else the user's cache directory.
 func socketPath() -> String {
     if let dir = ProcessInfo.processInfo.environment["TMPDIR"], !dir.isEmpty {
         return dir + "/rustdive.sock"
@@ -29,7 +42,6 @@ func socketPath() -> String {
 
 /// One request, one answer. `nil` means: no service, or no answer in time.
 func ask(_ request: [String: Any]) -> [String: Any]? {
-    let path = socketPath()
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     if fd < 0 { return nil }
     defer { close(fd) }
@@ -39,7 +51,7 @@ func ask(_ request: [String: Any]) -> [String: Any]? {
 
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(path.utf8)
+    let bytes = Array(socketPath().utf8)
     if bytes.count >= MemoryLayout.size(ofValue: addr.sun_path) { return nil }
     withUnsafeMutableBytes(of: &addr.sun_path) { raw in
         for (i, b) in bytes.enumerated() { raw[i] = b }
@@ -81,7 +93,6 @@ struct Facts {
     var screen = false
     var version = "—"
     var chat: String?
-    var chatSource = ""
 }
 
 final class Model: ObservableObject {
@@ -103,16 +114,13 @@ final class Model: ObservableObject {
         f.brakeReason = stopped?["reason"] as? String ?? ""
         f.accessibility = trust?["accessibility"] as? Bool ?? false
         f.screen = trust?["screen_recording"] as? Bool ?? false
-        let chat = chatModel()
-        f.chat = chat?.0
-        f.chatSource = chat?.1 ?? ""
+        f.chat = chatModel()
         facts = f
     }
 
-    /// The chat role from the config file. Not from the service: the service does
-    /// not report models, and inventing a number here would be the one thing this
-    /// window must not do.
-    func chatModel() -> (String, String)? {
+    /// The chat role from the config file. The service does not report models, and
+    /// a number invented here would be the one thing this surface must not do.
+    func chatModel() -> String? {
         let home = ProcessInfo.processInfo.environment["HOME"] ?? ""
         let path = home + "/Library/Application Support/rustdive/config.json"
         guard let data = FileManager.default.contents(atPath: path),
@@ -120,13 +128,22 @@ final class Model: ObservableObject {
               let llm = json["llm"] as? [String: Any],
               let model = llm["model"] as? String
         else { return nil }
-        let url = llm["url"] as? String ?? ""
-        return ("\(url) · \(model)", "from config")
+        return model
     }
 
     func setBrake(_ on: Bool) {
-        _ = ask(["op": "stop", "clear": !on])
+        let reply = ask(["op": "stop", "clear": !on])
+        log("brake -> \(on), reply: \(reply.map { "\($0)" } ?? "none")")
         refresh()
+    }
+
+    /// Toggles from the state the service reports *now*, not from the one the
+    /// last refresh saw. A cached flag that is a second old turns the second
+    /// press of a panic key into a second stop.
+    func toggleBrake() {
+        let live = ask(["op": "stopped"])
+        let stopped = live?["stopped"] as? Bool ?? facts.brake
+        setBrake(!stopped)
     }
 }
 
@@ -138,105 +155,110 @@ struct Panel: View {
 
     private var fg: Color { scheme == .dark ? .white : .black }
     private var dim: Color { fg.opacity(0.55) }
-    private var line: Color { fg.opacity(0.12) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            brakeRow
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(model.facts.reachable ? Color.green : Color.red)
+                    .frame(width: 8, height: 8)
+                Text("RustDive").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(model.facts.reachable ? String(format: "%.1f ms", model.facts.roundMs) : "offline")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(dim)
+            }
+
+            Button(action: { model.toggleBrake() }) {
+                HStack(spacing: 10) {
+                    Image(systemName: model.facts.brake ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(model.facts.brake ? .red : .green)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(model.facts.brake ? "Stopped" : "Running")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(model.facts.brake ? "Release — let it act again" : "Stop every keystroke and press")
+                            .font(.system(size: 11))
+                            .foregroundStyle(dim)
+                    }
+                    Spacer()
+                    Text("⌥⌘D").font(.system(size: 10, design: .monospaced)).foregroundStyle(dim)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 9).fill(fg.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 6) {
+                row("Accessibility", model.facts.accessibility ? "granted" : "missing",
+                    model.facts.accessibility ? .green : .red)
+                row("Screen recording", model.facts.screen ? "granted" : "not granted", dim)
+                row("Ranking", "local · embeddinggemma", dim)
+                row("Chat", model.facts.chat ?? "not configured", model.facts.chat == nil ? dim : fg.opacity(0.85))
+                row("Captures", "\(model.facts.captures) · v\(model.facts.version)", dim)
+            }
+
             Divider().opacity(0.4)
-            facts
-            Divider().opacity(0.4)
-            footer
+
+            HStack(spacing: 8) {
+                Button("Open window") {
+                    let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rustdive-ui")
+                    NSWorkspace.shared.open(url)
+                }
+                .buttonStyle(.bordered).controlSize(.small)
+                Spacer()
+                Button("Hide HUD") { Bar.hideHud() }
+                    .buttonStyle(.bordered).controlSize(.small)
+                Button("Quit") { NSApp.terminate(nil) }
+                    .buttonStyle(.bordered).controlSize(.small)
+            }
         }
         .padding(16)
-        .frame(width: 320)
-        .background(.ultraThinMaterial)
-    }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(model.facts.reachable ? Color.green : Color.red)
-                .frame(width: 8, height: 8)
-            Text("RustDive").font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Text(model.facts.reachable ? String(format: "%.1f ms", model.facts.roundMs) : "offline")
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(dim)
-            Text(model.facts.version).font(.system(size: 11, design: .monospaced)).foregroundStyle(dim)
-        }
-    }
-
-    private var brakeRow: some View {
-        Button(action: { model.setBrake(!model.facts.brake) }) {
-            HStack(spacing: 10) {
-                Image(systemName: model.facts.brake ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 22))
-                    .foregroundStyle(model.facts.brake ? .red : .green)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(model.facts.brake ? "Stopped" : "Running")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text(model.facts.brake ? "Release and let it act again" : "Stop every keystroke and press")
-                        .font(.system(size: 11))
-                        .foregroundStyle(dim)
-                }
-                Spacer()
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 9).fill(fg.opacity(0.06)))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var facts: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            row("Accessibility", model.facts.accessibility ? "granted" : "missing",
-                model.facts.accessibility ? .green : .red)
-            row("Screen recording", model.facts.screen ? "granted" : "not granted", dim)
-            row("Captures", "\(model.facts.captures)", dim)
-            row("Ranking", "local · embeddinggemma", dim)
-            row("Chat", model.facts.chat ?? "not configured", model.facts.chat == nil ? dim : fg.opacity(0.85))
-        }
+        .frame(width: 330)
     }
 
     private func row(_ label: String, _ value: String, _ color: Color) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            Text(label).font(.system(size: 11)).foregroundStyle(dim).frame(width: 108, alignment: .leading)
+            Text(label).font(.system(size: 11)).foregroundStyle(dim).frame(width: 106, alignment: .leading)
             Text(value)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(color)
-                .lineLimit(2)
+                .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 0)
         }
     }
+}
 
-    private var footer: some View {
-        HStack(spacing: 8) {
-            Button("Open window") {
-                let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rustdive-ui")
-                NSWorkspace.shared.open(url)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            Spacer()
-            Button("Quit") { NSApp.terminate(nil) }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-        }
+// MARK: - Global hotkeys
+
+/// `⌥⌘D` stops or releases; `⌥⌘R` shows the HUD. Carbon, because it needs no
+/// Accessibility grant — a panic key that asks for permissions first is not one.
+private func hotkeyHandler(_ callRef: EventRef?, _ event: EventRef?, _ user: UnsafeMutableRawPointer?) -> OSStatus {
+    guard let event else { return noErr }
+    var id = EventHotKeyID()
+    GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                      nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+    log("hotkey fired: id=\(id.id)")
+    DispatchQueue.main.async {
+        if id.id == 1 { Bar.instance?.model.toggleBrake() } else { Bar.toggleHud() }
     }
+    return noErr
 }
 
 // MARK: - The status item
 
 final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    static var instance: Bar?
+    private static var hud: NSPanel?
+
     private var item: NSStatusItem!
     private var popover: NSPopover!
-    private let model = Model()
+    let model = Model()
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Bar.instance = self
         NSApp.setActivationPolicy(.accessory)
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -258,27 +280,66 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.model.refresh()
         }
 
-        // Shown once at start: a menu bar icon nobody notices is a feature nobody
-        // finds. After the first look it behaves like every other one.
-        show()
+        registerHotkeys()
+        Bar.showHud(model: model)
+    }
+
+    private func registerHotkeys() {
+        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let installed = InstallEventHandler(GetApplicationEventTarget(), hotkeyHandler, 1, &type, nil, nil)
+        var ref: EventHotKeyRef?
+        let stop = EventHotKeyID(signature: OSType(0x5254_4456), id: 1) // 'RTDV'
+        let a = RegisterEventHotKey(UInt32(kVK_ANSI_D), UInt32(cmdKey | optionKey), stop,
+                                    GetApplicationEventTarget(), 0, &ref)
+        let show = EventHotKeyID(signature: OSType(0x5254_4456), id: 2)
+        let b = RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(cmdKey | optionKey), show,
+                                    GetApplicationEventTarget(), 0, &ref)
+        // The statuses are not decoration: a hotkey that silently failed to
+        // register looks exactly like a hotkey nobody pressed.
+        log("hotkeys: handler=\(installed) stop=\(a) hud=\(b)")
     }
 
     @objc private func toggle() {
-        if popover.isShown { popover.performClose(nil) } else { show() }
+        if popover.isShown { popover.performClose(nil) } else {
+            guard let button = item.button else { return }
+            model.refresh()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
     }
 
-    private func show() {
-        guard let button = item.button else { return }
-        model.refresh()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        NSApp.activate(ignoringOtherApps: true)
+    /// A panel that floats over the active app without taking its focus.
+    static func showHud(model: Model) {
+        if hud == nil {
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 330, height: 420),
+                                styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView, .closable],
+                                backing: .buffered, defer: false)
+            panel.level = .floating
+            panel.titleVisibility = .hidden
+            panel.titlebarAppearsTransparent = true
+            panel.isMovableByWindowBackground = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.contentView = NSHostingView(rootView: Panel(model: model))
+            panel.center()
+            hud = panel
+        }
+        hud?.orderFrontRegardless()
+    }
+
+    static func hideHud() {
+        hud?.orderOut(nil)
+    }
+
+    static func toggleHud() {
+        guard let hud else { return }
+        if hud.isVisible { hud.orderOut(nil) } else { hud.orderFrontRegardless() }
     }
 }
 
 @main
 struct Entry {
-    /// Held for the life of the process: a delegate that is only referenced by a
-    /// local variable is released and the menu bar item disappears.
+    /// Held for the life of the process: a delegate referenced only by a local
+    /// variable is released, and the menu bar item disappears with it.
     static var bar: Bar?
 
     static func main() {

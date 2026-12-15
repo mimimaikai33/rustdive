@@ -5,18 +5,32 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
-## Unreleased
+## [0.0.8] – 2026-12-15
 
-- **A Swift menu bar app** (`packaging/menubar/RustDiveBar.swift`): status item, a
-  popover with the brake as the one big control, the permissions, both model
-  roles, and the four numbers. It talks to the service over the same socket the
-  CLI uses — 0.85 ms for `ping` — so no decision about safety lives in it.
-  Compiled and measured, not in the installer yet.
-- **Why Swift and not a Rust UI framework.** GPUI (Zed) is Apache-2.0 since
-  December 2026 and Floem (Lapce) is MIT, so both are open to us. But this
-  interaction is three seconds long, and each of them brings a window system and a
-  dependency tree to a 2 MB bundle. SwiftUI is already in the bundle for speech.
-  GPUI stays the option for a native dashboard, not for a popover.
+The surface both competitors ship, and the key that stops it.
+
+### Added
+
+- **`rustdive bar`** — a status item, a popover, and a floating HUD over the
+  active app. The HUD is a `.nonactivatingPanel`: it hangs above the app RustDive
+  drives without taking the focus the next keystroke is meant for. It shows
+  service state, round trip, both permissions, both model roles, and the brake as
+  its one big control.
+- **Two global hotkeys** through Carbon, so neither needs an Accessibility grant:
+  `⌥⌘D` stops or releases, `⌥⌘R` shows the HUD. Measured: `⌥⌘D` answers
+  `{"stopped": 1, "ok": 1, "durable": 1}` and leaves the marker on disk, so a
+  restarted service stays stopped.
+- The registration and the handler log their status to stderr. A hotkey that
+  silently failed to register looks exactly like a hotkey nobody pressed.
+
+### Note
+
+- The app is Swift, and that is a decision: this interaction is three seconds
+  long. GPUI (Zed, Apache-2.0 since December 2026) and Floem (Lapce, MIT) are open
+  to us and stay open, but either brings a window system and a dependency tree
+  into a bundle that is 2 MB because it has no foreign crate. SwiftUI is already
+  here for the speech helper, and this program decides nothing about safety — it
+  asks the service over the same socket the CLI uses.
 
 ## [0.0.7] – 2026-12-15
 

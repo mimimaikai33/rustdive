@@ -168,10 +168,7 @@ rustdive serve | status       the service
 rustdive replay               verify the journal: chain, head, entries
 ```
 
-Not built yet: the Swift status-bar app is compiled and its socket client measured
-(`packaging/menubar/RustDiveBar.swift`, 199 KB, `ping` in 0.85 ms) but it is not in
-the installer yet — the popover still needs a click to prove it, and a component
-that was only compiled is not shipped. Also not built: a policy compiler.
+Not built yet: a policy compiler, and the target highlight before a press.
 
 ## Use another model
 
@@ -211,6 +208,34 @@ Limits: plain HTTP/1.1 only — no TLS, so a local or tailnet address (put a pro
 in front if you need HTTPS). The chat role needs two fields the server may
 ignore: `chat_template_kwargs.enable_thinking=false` is sent, which took a 35B
 answer from 5.2 s to 1.2 s where it is honoured.
+
+## The menu bar and the HUD
+
+```
+rustdive bar
+```
+
+A status item, a popover and a floating panel that hangs over the active app
+**without taking its focus** (`.nonactivatingPanel` — a HUD that took focus would
+steal the focus the next keystroke is meant for). Two global hotkeys, registered
+through Carbon so they need no Accessibility grant:
+
+| Key | What it does |
+|---|---|
+| `⌥⌘D` | stops every keystroke and press, or releases the brake |
+| `⌥⌘R` | shows and hides the HUD |
+
+Measured: `⌥⌘D` → `{"stopped": 1, "ok": 1, "durable": 1}`, and the marker file is
+on disk, so a restarted service stays stopped. The panel shows service state,
+round trip, both permissions, both model roles and the brake as its one big
+control.
+
+Why Swift here and not a Rust UI framework: the interaction is three seconds long.
+GPUI (Zed, Apache-2.0 since December 2026) and Floem (Lapce, MIT) are both open to
+us, but either would bring a window system and a dependency tree into a bundle
+that is 2 MB because it has no foreign crate. SwiftUI is already in this bundle
+for the speech helper, and this app decides nothing about safety: it asks the
+service over the same socket the CLI uses.
 
 ## The window
 

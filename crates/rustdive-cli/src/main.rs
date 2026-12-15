@@ -23,6 +23,7 @@ USAGE
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
     rustdive ui                  The window: state, brake, models, journal
+    rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive config              Which model endpoint is set, and where it comes from
     rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]
     rustdive config unset --role embed|llm
@@ -466,6 +467,34 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("bar") => {
+            // The menu bar is a program of its own, like the window: one agent
+            // per surface, and no event loop inside the command line.
+            let Ok(own) = std::env::current_exe() else {
+                eprintln!("Own path unknown — start RustDive.app instead.");
+                return ExitCode::from(1);
+            };
+            let bar = own.with_file_name("rustdive-bar");
+            if !bar.exists() {
+                eprintln!(
+                    "The menu bar is not next to this command ({}).",
+                    bar.display()
+                );
+                eprintln!("In the bundle it is Contents/MacOS/rustdive-bar. From source:");
+                eprintln!(
+                    "    swiftc -O -parse-as-library -o /tmp/rustdive-bar packaging/menubar/RustDiveBar.swift"
+                );
+                return ExitCode::from(1);
+            }
+            match std::process::Command::new(&bar).status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(1),
+                Err(e) => {
+                    eprintln!("The menu bar could not start: {e}");
+                    ExitCode::from(1)
+                }
             }
         }
         Some("ui") => {
