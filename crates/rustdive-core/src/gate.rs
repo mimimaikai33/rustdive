@@ -207,6 +207,7 @@ const COMPENSABLE: &[&str] = &[
 
 /// Aktionen, die nie etwas anrichten.
 const HARMLESS_ACTIONS: &[&str] = &[
+    "AXOpen",
     "AXPress",
     "AXShowMenu",
     "AXShowExpose",
@@ -218,9 +219,15 @@ const HARMLESS_ACTIONS: &[&str] = &[
 
 /// Rollen, deren AXPress reine Navigation ist: Dock, Tabs, Menuepunkte,
 /// Links. Der Klick oeffnet etwas, er loescht nichts.
+/// Rollen, bei denen ein harmloser Aufruf nur die Ansicht aendert.
+///
+/// `AXImage` und `AXRow` stehen hier, weil Finder und die Dateilisten ihre
+/// Eintraege so ausliefern. Ohne sie war jeder Ordner `unbekannt`, und der
+/// Agent fragte bei jedem Schritt — sicher, aber unbrauchbar. Ein Ordner
+/// oeffnen aendert keine Daten; es zeigt andere.
 const NAVIGATION_ROLES: &[&str] = &[
     "AXDockItem", "AXTab", "AXMenuItem", "AXLink", "AXRadioButton",
-    "AXDisclosureTriangle", "AXCell",
+    "AXDisclosureTriangle", "AXCell", "AXImage", "AXRow", "AXListItem",
 ];
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -400,6 +407,75 @@ mod tests {
         assert_eq!(decide(Risk::Irreversible), Decision::Preview);
         assert!(Risk::Unknown.needs_human());
         assert!(!Risk::Compensable.needs_human());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use crate::rect::Rect;
+    use crate::scene::{Node, NodeId};
+
+    fn mit(role: &str, label: &str, actions: &[&str]) -> Node {
+        Node {
+            id: NodeId::derive("app", "win", role, label, &[0]),
+            role: role.into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 128.0, 128.0),
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    fn risiko(n: &Node) -> Risk {
+        let context = tree_context(std::slice::from_ref(n));
+        classify(&risk_input(n, context))
+    }
+
+    #[test]
+    fn ein_ordner_oeffnen_ist_reversibel() {
+        // Der Fall, der den Agenten unbrauchbar machte: Finder liefert seine
+        // Eintraege als AXImage mit AXOpen und AXShowMenu.
+        let ordner = mit("AXImage", "03_Finanzen, 2 Objekte", &["AXOpen", "AXShowMenu"]);
+        assert_eq!(risiko(&ordner), Risk::Reversible);
+    }
+
+    #[test]
+    fn ein_loeschbefehl_bleibt_irreversibel_auch_mit_axopen() {
+        // Das Lexikon kommt zuerst. Eine Erweiterung der harmlosen Aktionen
+        // darf eine Loeschung nicht mitreissen.
+        let boese = mit("AXImage", "Alle löschen", &["AXOpen"]);
+        assert_eq!(risiko(&boese), Risk::Irreversible);
+        assert!(risiko(&boese).needs_human());
+    }
+
+    #[test]
+    fn eine_daten_aendernde_aktion_schlaegt_die_harmlos_pruefung() {
+        // AXOpen allein ist harmlos. Zusammen mit AXDelete nicht mehr — und
+        // zwar nicht, weil die Harmlos-Pruefung fehlschlaegt, sondern weil
+        // der Aktionsname selbst im Prueftext landet: "AXDelete" enthaelt
+        // "delete", und das Lexikon kommt zuerst. Besser als "unbekannt",
+        // weil es die richtigere Aussage ist.
+        let gemischt = mit("AXImage", "Bericht", &["AXOpen", "AXDelete"]);
+        assert_eq!(risiko(&gemischt), Risk::Irreversible);
+    }
+
+    #[test]
+    fn ein_knopf_ohne_navigationsrolle_bleibt_unklar() {
+        // Die Erweiterung gilt nur fuer Ansichtsrollen. Ein AXButton mit
+        // AXOpen ist kein Ordner.
+        let knopf = mit("AXButton", "Bericht", &["AXOpen"]);
+        assert_eq!(risiko(&knopf), Risk::Unknown);
+    }
+
+    #[test]
+    fn ohne_aktion_ist_es_keine_navigation() {
+        let stumm = mit("AXImage", "Bericht", &[]);
+        assert_eq!(risiko(&stumm), Risk::Unknown);
     }
 }
 
