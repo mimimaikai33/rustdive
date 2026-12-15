@@ -21,7 +21,8 @@ const USAGE: &str = "rustdive - computer use, local. No account, no network, no 
 
 USAGE
     rustdive doctor [--fix]      Environment, permissions, inference, signature
-    rustdive dump [--pid P]      Accessibility tree as JSONL
+    rustdive dump [--pid P]      Accessibility tree as JSONL; --all reads every
+                                 window, the default is the focused one
     rustdive watch [--pid P]     Long run over one connection, with percentiles
     rustdive live --pid P        The stream, not the step: one connection, the
                                  tree read continuously, one JSON line per change
@@ -91,7 +92,8 @@ fn main() -> ExitCode {
             let repeat = flag_value(&args, "--repeat")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1);
-            if dump::run(limit, pid, a11y, repeat) {
+            let all = args.iter().any(|a| a == "--all");
+            if dump::run(limit, pid, a11y, repeat, all) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

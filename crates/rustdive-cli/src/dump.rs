@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use rustdive_core::{Node, Platform, SceneSnapshot};
 
-pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) -> bool {
+pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize, all: bool) -> bool {
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
@@ -22,9 +22,10 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         let mut total = Vec::new();
         for i in 0..repeat {
             let t0 = std::time::Instant::now();
-            let captured = match pid {
-                Some(p) => rustdive_mac::ax::capture_tree_for_pid(p, scale_for_loop),
-                None => rustdive_mac::ax::capture_tree(scale_for_loop),
+            let captured = match (pid, all) {
+                (Some(p), true) => rustdive_mac::ax::capture_all_for_pid(p, scale_for_loop),
+                (Some(p), false) => rustdive_mac::ax::capture_tree_for_pid(p, scale_for_loop),
+                (None, _) => rustdive_mac::ax::capture_tree(scale_for_loop),
             };
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             match captured {
@@ -66,9 +67,10 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         );
     }
 
-    let captured = match pid {
-        Some(p) => rustdive_mac::ax::capture_tree_for_pid(p, scale),
-        None => rustdive_mac::ax::capture_tree(scale),
+    let captured = match (pid, all) {
+        (Some(p), true) => rustdive_mac::ax::capture_all_for_pid(p, scale),
+        (Some(p), false) => rustdive_mac::ax::capture_tree_for_pid(p, scale),
+        (None, _) => rustdive_mac::ax::capture_tree(scale),
     };
     let tree = match captured {
         Ok(t) => t,
@@ -108,10 +110,14 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         );
     }
     eprintln!("App      {} (pid {})", tree.app_id, tree.pid);
+    // "1 of 7" and not just "7": the count of windows an app HAS says nothing
+    // about how many were read, and a reader who takes the first for the second
+    // thinks a 900-node window was 7 windows of work.
     eprintln!(
-        "Nodes    {} · depth {} · {} windows · {} named · {} with actions · {} targets",
+        "Nodes    {} · depth {} · {} of {} windows · {} named · {} with actions · {} targets",
         snapshot.nodes.len(),
         tree.depth_reached,
+        tree.windows_read,
         tree.windows,
         named,
         actionable,

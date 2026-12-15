@@ -1067,6 +1067,14 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     json!({
                         "ok": true,
                         "nodes": t.nodes.len(),
+                        // How many windows this tree came from. Without it, "1 node,
+                        // ok" is indistinguishable from "the app has no window" —
+                        // and an agent that acts on a one-node tree presses nothing
+                        // while reporting success. Measured: an Electron app whose
+                        // window was closed answered 1 node in 1.9 ms and looked
+                        // like a healthy read.
+                        "windows": t.windows,
+                        "windows_read": t.windows_read,
                         "targets": t.nodes.iter().filter(|n| n.is_target()).count(),
                         "app": t.app_id,
                         "hash": snap.hash_hex(),

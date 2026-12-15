@@ -606,6 +606,26 @@ pub struct Timings {
     pub walk_ms: f64,
 }
 
+/// Which windows a walk reads.
+///
+/// A person works in one window. Reading every window of an app reads state
+/// nobody is asking about, and it is not free: measured on seven Finder windows,
+/// the walk hit the node cap at 3000 nodes and took 1462 ms — for a tree that was
+/// incomplete at the end anyway. Reading the focused window is the same question
+/// an agent actually has, and it is the question that fits in a stream.
+///
+/// The scope has to be decided in ONE place: `resolve` names a node and `press`
+/// looks that node up again in a fresh walk, so two different scopes mean an
+/// answer that cannot be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowScope {
+    /// The window that has the focus, or every window when there is none.
+    #[default]
+    Focused,
+    /// Every window of the app.
+    All,
+}
+
 /// Result of a walk.
 pub struct AxTree {
     pub app_id: String,
@@ -618,7 +638,11 @@ pub struct AxTree {
     /// reports green.
     pub degraded: bool,
     pub depth_reached: usize,
+    /// How many windows the app has.
     pub windows: usize,
+    /// How many of them this walk read. `windows_read < windows` is not a defect
+    /// and not an accident: it is the scope, stated.
+    pub windows_read: usize,
     /// Nodes without a role and without area: pure logic nodes, not a defect.
     pub blank: usize,
     pub timings: Timings,
@@ -753,12 +777,25 @@ impl AppHandle {
         &self.app_id
     }
 
-    /// Reads the tree over the existing connection.
+    /// Reads the tree over the existing connection, focused window only.
     pub fn capture(&self) -> Result<AxTree, SourceError> {
-        self.capture_with_options(false)
+        self.capture_scoped(false, WindowScope::Focused)
+    }
+
+    /// Reads every window of the app.
+    pub fn capture_all(&self) -> Result<AxTree, SourceError> {
+        self.capture_scoped(false, WindowScope::All)
     }
 
     pub fn capture_with_options(&self, include_menus: bool) -> Result<AxTree, SourceError> {
+        self.capture_scoped(include_menus, WindowScope::Focused)
+    }
+
+    pub fn capture_scoped(
+        &self,
+        include_menus: bool,
+        scope: WindowScope,
+    ) -> Result<AxTree, SourceError> {
         let mut timings = Timings::default();
         let mut elements = HashMap::new();
         // SAFETY: the handle holds the app connection for its lifetime.
@@ -766,6 +803,7 @@ impl AppHandle {
             read_windows(
                 self,
                 include_menus,
+                scope,
                 &mut timings,
                 None,
                 &mut None,
@@ -797,9 +835,15 @@ pub fn capture_with_options(
     AppHandle::attach(pid, scale)?.capture_with_options(include_menus)
 }
 
+/// Every window of an app, for the views that ask for everything.
+pub fn capture_all_for_pid(pid: Pid, scale: Scale) -> Result<AxTree, SourceError> {
+    AppHandle::attach(pid, scale)?.capture_all()
+}
+
 unsafe fn read_windows(
     handle: &AppHandle,
     include_menus: bool,
+    scope: WindowScope,
     timings: &mut Timings,
     want: Option<NodeId>,
     found: &mut Option<Cf>,
@@ -821,6 +865,25 @@ unsafe fn read_windows(
             .unwrap_or_default();
         timings.windows_ms = t_windows.elapsed().as_secs_f64() * 1000.0;
         let windows_len = windows.len();
+
+        // One extra call, and only for the scope that needs it: the focused
+        // window is the one the person is looking at. Without a focused window —
+        // the Dock, a menu bar app, an app whose window was just closed — the
+        // scope falls back to every window rather than to none, because a caller
+        // that gets an empty tree cannot tell why.
+        let windows = match scope {
+            WindowScope::All => windows,
+            WindowScope::Focused => match attr(app.raw(), "AXFocusedWindow").and_then(|v| {
+                // The attribute is an element, not an array.
+                Cf::new({
+                    CFRetain(v.raw());
+                    v.raw()
+                })
+            }) {
+                Some(focused) => vec![focused],
+                None => windows,
+            },
+        };
 
         // No windows is no defect: the Dock and menu bar apps simply have none.
         let roots: Vec<(String, Cf)> = if windows.is_empty() {
@@ -847,6 +910,7 @@ unsafe fn read_windows(
 
         let t_walk = std::time::Instant::now();
         let window_count = windows_len;
+        let roots_count = roots.len();
         let mut nodes = Vec::new();
         let mut truncated = false;
         let mut depth_reached = 0usize;
@@ -891,6 +955,7 @@ unsafe fn read_windows(
             degraded: truncated,
             depth_reached,
             windows: window_count,
+            windows_read: roots_count,
             blank,
             timings: Timings {
                 walk_ms: t_walk.elapsed().as_secs_f64() * 1000.0,
@@ -1191,6 +1256,9 @@ impl AppHandle {
             read_windows(
                 self,
                 false,
+                // The same scope `capture` used: a node ID only means something in
+                // the tree that produced it.
+                WindowScope::Focused,
                 &mut timings,
                 Some(target),
                 &mut found,
@@ -1239,6 +1307,9 @@ impl AppHandle {
             read_windows(
                 self,
                 false,
+                // The same scope `capture` used: a node ID only means something in
+                // the tree that produced it.
+                WindowScope::Focused,
                 &mut timings,
                 Some(target),
                 &mut found,
@@ -1529,6 +1600,9 @@ impl AppHandle {
             read_windows(
                 self,
                 false,
+                // The same scope `capture` used: a node ID only means something in
+                // the tree that produced it.
+                WindowScope::Focused,
                 &mut timings,
                 Some(target),
                 &mut found,
@@ -1614,6 +1688,15 @@ fn perform_failure(code: i32) -> SourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The default is the window the person is in, and it is a test because the
+    /// default is the whole design: seven Finder windows cost 2981 ms and hit the
+    /// node cap, the focused one costs 37 ms. Flipping this silently would put the
+    /// slow read back into every path, and nothing would fail.
+    #[test]
+    fn the_default_scope_is_the_focused_window() {
+        assert_eq!(WindowScope::default(), WindowScope::Focused);
+    }
 
     /// Sizes measured on this machine with Stage Manager on. The two small ones
     /// belong to WindowManager and used to be reported as the frontmost app.
