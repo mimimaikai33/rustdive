@@ -72,6 +72,27 @@
   .log .e .n b{color:var(--text);font-weight:500}
   .empty{padding:14px;color:var(--dim)}
 
+  /* ---- changes: the live stream of the app in the picker ---- */
+  .chg{padding:0;overflow:hidden}
+  .chg .head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #151a21}
+  .chg .head .sub{color:var(--dim);font-size:11px}
+  .chg .list{max-height:246px;overflow:auto}
+  .chg .e{display:grid;grid-template-columns:64px 1fr 52px;gap:10px;padding:5px 12px;
+    border-top:1px solid #151a21;align-items:baseline}
+  .chg .e:first-child{border-top:none}
+  .chg .e .t{color:var(--dim);font-size:11px}
+  .chg .e .m{color:var(--dim);font-size:11px;text-align:right}
+  .chg .e .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+  .chg .e .n .a{color:var(--ok)}
+  .chg .e .n .r{color:var(--bad)}
+  .chg .stop{display:flex;gap:7px;align-items:flex-start;padding:9px 12px;background:var(--panel2);
+    border-bottom:1px solid #151a21;color:var(--warn);font-size:11.5px}
+  .chg .stop i{width:6px;height:6px;border-radius:50%;background:var(--warn);margin-top:5px;flex:none}
+  .chg .stop.off{color:var(--dim)} .chg .stop.off i{background:var(--dim)}
+  /* A stopped stream keeps its history — the times in it are still true — but it
+     must not read as live: the banner above says why and the list steps back. */
+  .chg.stale .list{opacity:.5}
+
   /* ---- facts ---- */
   .side{border-left:1px solid var(--line);background:var(--panel2);padding:14px;display:flex;flex-direction:column;gap:14px;overflow:auto}
   .fact{display:flex;flex-direction:column;gap:3px;padding-bottom:12px;border-bottom:1px solid #151a21}
@@ -128,6 +149,20 @@
         </div>
       </section>
 
+      <section>
+        <h2>Changes</h2>
+        <div class="card chg" id="chg">
+          <div class="head">
+            <span class="pill" id="p-live"><i></i><b id="live-state">–</b></span>
+            <span class="sub mono" id="live-sub"></span>
+            <span class="spacer"></span>
+            <span class="sub mono" id="live-count"></span>
+          </div>
+          <div class="stop off" id="live-stop" style="display:none"><i></i><span id="live-why"></span></div>
+          <div class="list" id="changes"><div class="empty">Waiting for the app in the picker…</div></div>
+        </div>
+      </section>
+
       <section class="stat card" style="border:none">
         <div><div class="v mono" id="captures">0</div><div class="l">Captures</div></div>
         <div><div class="v mono" id="jcount">0</div><div class="l">Entries shown</div></div>
@@ -179,6 +214,118 @@ function row(kind, note, seq) {
   return e;
 }
 
+// One change: the time it arrived, what appeared, what left, what it cost.
+function changeRow(c) {
+  const e = document.createElement("div");
+  e.className = "e";
+  const t = document.createElement("div");
+  t.className = "t mono";
+  t.textContent = c.at;
+  const ms = document.createElement("div");
+  ms.className = "m mono";
+  ms.textContent = c.ms ? Math.round(c.ms) + " ms" : "";
+  const n = document.createElement("div");
+  n.className = "n mono";
+  // The whole line, because the panel cuts a long label at one row.
+  n.title = c.text || "";
+  const part = (sign, label, cls) => {
+    if (n.childNodes.length) n.appendChild(document.createTextNode(" "));
+    const s = document.createElement("span");
+    s.className = cls;
+    s.textContent = sign + label;
+    n.appendChild(s);
+  };
+  for (const a of c.add || []) part("+", a, "a");
+  for (const r of c.rm || []) part("-", r, "r");
+  e.appendChild(t);
+  e.appendChild(n);
+  e.appendChild(ms);
+  return e;
+}
+
+// The stream panel. Live means a producer is reading that app right now; anything
+// else says why not, because a list that simply stops growing looks like an app
+// that stopped changing.
+function drawStream(s) {
+  const st = s.stream;
+  if (!st) return;
+  // The name from the window list, or — when that list is momentarily empty, as
+  // it is while this window is in front — the text the picker already shows, so
+  // the panel does not fall back to a bare pid for no reason a person can see.
+  const picked = $("app").selectedOptions && $("app").selectedOptions[0];
+  const label = picked ? picked.textContent.replace(/\s*\(front\)$/, "") : "";
+  const where = st.app || label || (st.pid ? "pid " + st.pid : "no app");
+  const list = $("changes");
+  const card = $("chg");
+  const stop = $("live-stop");
+  const plural = (n) => n + (n === 1 ? " change" : " changes");
+
+  if (st.state === "running") {
+    setPill("p-live", "ok", "streaming " + where);
+    const age = Math.round(st.age_s || 0);
+    // A producer that has not seen a change yet is watching, not idle: the
+    // difference matters when a person wonders whether anything is listening.
+    const quiet = !st.changes ? "watching for " + age + " s" : age >= 1 ? "last change " + age + " s ago" : "just now";
+    $("live-sub").textContent = "pid " + st.pid + " · " + quiet;
+    $("live-count").textContent = plural(st.changes);
+    stop.style.display = "none";
+    card.className = "card chg";
+  } else if (st.state === "starting") {
+    setPill("p-live", "warn", "starting " + where);
+    $("live-sub").textContent = "pid " + st.pid;
+    $("live-count").textContent = "";
+    stop.style.display = "flex";
+    stop.className = "stop off";
+    $("live-why").textContent = "Connecting to " + where + "…";
+    card.className = "card chg stale";
+  } else if (st.state === "stopped") {
+    setPill("p-live", "bad", "stopped");
+    $("live-sub").textContent = st.pid ? "pid " + st.pid : "";
+    $("live-count").textContent = st.count ? plural(st.count) + ", no longer updated" : "";
+    stop.style.display = "flex";
+    stop.className = "stop";
+    // The reason in the producer's own words where it had any, otherwise what
+    // the window saw happen — never a list that just stops growing.
+    $("live-why").textContent = st.note || "the producer stopped — nothing is being read";
+    card.className = "card chg stale";
+  } else {
+    setPill("p-live", "", "no stream");
+    $("live-sub").textContent = "";
+    $("live-count").textContent = "";
+    stop.style.display = "none";
+    card.className = "card chg";
+  }
+
+  // Rebuilt only when the stream moved: a rebuild every 500 ms would fight the
+  // list's own scroll position for nothing.
+  const sig = st.state + "|" + st.changes + "|" + st.count + "|" + (st.pid || "");
+  if (list.dataset.sig === sig) return;
+  list.dataset.sig = sig;
+  list.textContent = "";
+  const entries = st.entries || [];
+  if (!entries.length) {
+    const e = document.createElement("div");
+    e.className = "empty";
+    e.textContent = st.state === "running"
+      ? "Nothing changed yet — this app is quiet."
+      : st.state === "stopped" ? "Nothing was captured before the stream stopped." : "No app chosen yet.";
+    list.appendChild(e);
+    return;
+  }
+  for (const c of entries) list.appendChild(changeRow(c));
+}
+
+// What the picker's pid was last sent to Rust. Not `location.hash`, which the host
+// clears as soon as it has read it: comparing against that would re-announce every
+// 500 ms and would overwrite a goal submitted a moment earlier.
+let announced = null;
+
+function announce(pid) {
+  if (!pid) return;
+  announced = "rd-live:" + pid;
+  location.hash = announced;
+}
+
 window.rd = {
   loading() {
     setPill("p-service", "", "reading");
@@ -223,6 +370,12 @@ window.rd = {
       });
       picker.value = apps.some(a => String(a.pid) === wanted) ? wanted : String(apps[0].pid);
     }
+    // The stream follows the picker, through the same fragment the goal uses. Sent
+    // when the value differs from what was last sent, so the poll cannot overwrite
+    // a goal submitted in the last half second.
+    const chosen = picker.value ? "rd-live:" + picker.value : null;
+    if (chosen && chosen !== announced) announce(picker.value);
+    drawStream(s);
     $("brakenote").textContent = s.brake ? "stopped — nothing is pressed" : "";
     $("report").textContent = s.report || "";
     $("run").disabled = !s.reachable || s.brake || !picker.value;
@@ -252,12 +405,20 @@ function submit() {
   const pid = $("app").value;
   if (!goal || !pid) return;
   $("report").textContent = "sent …";
-  location.hash = "rd-run:" + encodeURIComponent(JSON.stringify({ pid: Number(pid), goal: goal }));
+  announced = "rd-run:" + encodeURIComponent(JSON.stringify({ pid: Number(pid), goal: goal }));
+  location.hash = announced;
 }
 
 $("run").addEventListener("click", submit);
 $("goal").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
 
+// A switch reaches Rust on the next state push anyway (inside `update` above); this
+// only makes it instant. `announced` is cleared first so the new pid is sent even
+// if the same string were written twice.
+$("app").addEventListener("change", () => {
+  announced = null;
+  announce($("app").value);
+});
 </script>
 </body>
 </html>

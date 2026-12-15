@@ -184,6 +184,14 @@ pub fn s_text(obj: Id, name: &str) -> Option<String> {
     if s.is_null() {
         return None;
     }
+    s_string(s)
+}
+
+/// The bytes of an NSString object that is already in hand.
+pub fn s_string(s: Id) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
     let raw = send!(
         unsafe extern "C" fn(Id, Sel) -> *const c_char,
         s,
@@ -199,6 +207,46 @@ pub fn s_text(obj: Id, name: &str) -> Option<String> {
             .to_string_lossy()
             .to_string(),
     )
+}
+
+thread_local! {
+    /// One formatter per thread, made on first use and never freed: the thread
+    /// lives as long as the process, and building a formatter per line would cost
+    /// more than the line it formats.
+    static UHR: std::cell::Cell<Id> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The local time of day, `12:04:31`, from the system's own formatter.
+///
+/// Not `SystemTime` arithmetic: without a crate, turning seconds since 1970 into
+/// a local hour means hard-coding the platform's timezone rules and its idea of
+/// when the clock changes. Foundation has both, and a fixed `HH:mm:ss` is one
+/// string and no parsing.
+pub fn clock() -> String {
+    // Autoreleased objects need a pool; the caller of this is a reader thread
+    // that has none.
+    let pool = unsafe { objc_autoreleasePoolPush() };
+    let text = uhr();
+    unsafe { objc_autoreleasePoolPop(pool) };
+    text.unwrap_or_else(|| String::from("--:--:--"))
+}
+
+fn uhr() -> Option<String> {
+    let now = s_id(klasse("NSDate"), "date");
+    let formatter = UHR.with(|slot| {
+        if !slot.get().is_null() {
+            return slot.get();
+        }
+        let f = s_id(klasse("NSDateFormatter"), "new");
+        if f.is_null() {
+            return std::ptr::null();
+        }
+        let fmt = text("HH:mm:ss");
+        s_void_id(f, "setDateFormat:", fmt.id());
+        slot.set(f);
+        f
+    });
+    s_string(s_id_id(formatter, "stringFromDate:", now))
 }
 
 /// `evaluateJavaScript:completionHandler:` — the completion is nil, which the

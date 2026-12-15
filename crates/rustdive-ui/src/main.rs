@@ -21,6 +21,8 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+mod live;
+#[cfg(target_os = "macos")]
 mod objc;
 
 #[cfg(target_os = "macos")]
@@ -42,13 +44,19 @@ fn main() -> std::process::ExitCode {
     // trusts twice.
     let bericht = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
 
+    // The change stream of the app the picker points at. Its producer is a child
+    // process on a thread of its own, so the window never waits on a tree read.
+    let stream = live::Stream::new();
+    live::supervise(stream.clone());
+
     // The poll runs off the main thread: a service that does not answer must not
     // freeze the window, and it must not delay the first paint either.
     let (tx, rx) = mpsc::channel::<String>();
     let bericht_fuer_poll = std::sync::Arc::clone(&bericht);
+    let stream_fuer_poll = stream.clone();
     std::thread::spawn(move || {
         loop {
-            let snapshot = zustand(&bericht_fuer_poll);
+            let snapshot = zustand(&bericht_fuer_poll, &stream_fuer_poll);
             if tx.send(snapshot).is_err() {
                 return;
             }
@@ -63,6 +71,10 @@ fn main() -> std::process::ExitCode {
     let mut ticks = 0u32;
     loop {
         if !fenster.offen() {
+            // Before anything else: a producer must not outlive the window that
+            // shows it. The one exit that cannot do this is the process being
+            // killed outright, which no cleanup in here could survive either.
+            stream.shutdown();
             return std::process::ExitCode::SUCCESS;
         }
         while let Ok(state) = rx.try_recv() {
@@ -73,6 +85,9 @@ fn main() -> std::process::ExitCode {
                 // Cleared before the run starts, so the same goal cannot be read
                 // twice from a URL that is still there on the next tick.
                 fenster.js("history.replaceState(null, '', location.pathname)");
+                // A goal is aimed at the app in the picker, so the stream follows
+                // it: the panel then shows the changes that led to the run.
+                stream.choose(pid);
                 let bericht = std::sync::Arc::clone(&bericht);
                 std::thread::spawn(move || {
                     let ok = rustdive::run::run(pid, &goal, true, 180);
@@ -83,6 +98,11 @@ fn main() -> std::process::ExitCode {
                         format!("not done · {goal} — see the journal")
                     };
                 });
+            } else if let Some(pid) = live::asked(&url) {
+                // The picker moved. The old producer dies here, on this thread,
+                // because the supervisor may be blocked reading its pipe.
+                fenster.js("history.replaceState(null, '', location.pathname)");
+                stream.choose(pid);
             }
         }
         // 50 ms: fast enough that a click feels immediate, slow enough that an
@@ -90,6 +110,7 @@ fn main() -> std::process::ExitCode {
         fenster.takt(0.05);
         ticks = ticks.wrapping_add(1);
         if ticks % 20 == 0 && !fenster.offen() {
+            stream.shutdown();
             return std::process::ExitCode::SUCCESS;
         }
     }
@@ -171,7 +192,7 @@ fn entkodiere(s: &str) -> String {
 
 /// Everything the page shows, as one JSON object.
 #[cfg(target_os = "macos")]
-fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
+fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::Stream) -> String {
     use std::time::Instant;
 
     let t0 = Instant::now();
@@ -245,6 +266,15 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
         .map(|s| s.clone())
         .unwrap_or_else(|e| e.into_inner().clone());
 
+    // The stream names the app the picker chose, from that same list, so the
+    // panel cannot show a name the picker would not offer.
+    let stream = stream.json(
+        apps.iter()
+            .find(|a| a.get("pid").and_then(|p| p.as_i64()) == stream.pid().map(i64::from))
+            .and_then(|a| a.get("name"))
+            .and_then(|n| n.as_str()),
+    );
+
     serde_json::json!({
         "reachable": erreichbar,
         "version": version,
@@ -263,6 +293,7 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
         },
         "journal": journal,
         "apps": apps,
+        "stream": stream,
         "report": report,
     })
     .to_string()
