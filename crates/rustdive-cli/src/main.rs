@@ -1,7 +1,7 @@
 
 use std::process::ExitCode;
 
-use rustdive::{doctor, dump, latency, models, plan, press, replay, run, serve, task, watch};
+use rustdive::{bench, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch};
 
 const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
@@ -21,6 +21,7 @@ AUFRUF
     rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
     rustdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
     rustdive task --pid P Z1 Z2  Mehrere Akte, jeder mit eigener Nachbedingung
+    rustdive bench --pid P ZIEL  Messen: Stufen, Perzentile, Kontrolle mit --no-act
     rustdive type --text TEXT    In das fokussierte Element tippen
     rustdive type --key NAME     Eine Taste: return, tab, escape, backspace, up/down/left/right
     rustdive --version | --help
@@ -150,6 +151,37 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!("Aufruf: rustdive task --pid N ZIEL [ZIEL ...] [--confirm]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("bench") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let runs = flag_value(&args, "--runs")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1);
+            let settle = flag_value(&args, "--settle")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(180);
+            let repeat = args.iter().any(|a| a == "--repeat");
+            let no_act = args.iter().any(|a| a == "--no-act");
+            let confirm = args.iter().any(|a| a == "--confirm");
+            let goal = positional(&args, &["--pid", "--runs", "--settle"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    if bench::run(p, goal.trim(), runs, repeat, no_act, confirm, settle) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Aufruf: rustdive bench --pid N ZIEL [--runs N] [--repeat] [--no-act] [--confirm]"
+                    );
                     ExitCode::from(64)
                 }
             }

@@ -77,7 +77,27 @@ impl Endpoint {
     pub fn label(&self) -> String {
         format!("{}:{} · {}", self.host, self.port, self.model)
     }
+
+    /// Liegt der Endpunkt auf diesem Rechner?
+    ///
+    /// Nur dann darf vorgewaermt werden. Ein Warmlauf gegen die Spark waere
+    /// Netzverkehr, den niemand angefordert hat: er belegt dort Speicher und
+    /// Rechenzeit fuer ein Ziel, das noch gar nicht in Sicht ist. Die Vorgabe
+    /// ist lokal; `RUSTDIVE_EMBED_URL` kann sie auf einen anderen Rechner
+    /// zeigen, und dann ist Aufwaermen nicht unsere Entscheidung.
+    pub fn is_local(&self) -> bool {
+        matches!(
+            self.host.as_str(),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        )
+    }
 }
+
+/// Der Text, mit dem der Warmlauf das Modell anstoesst.
+///
+/// Bewusst kein echter Kandidat: der Warmlauf soll nichts ueber die Welt
+/// lernen, sondern nur Gewichte in den Speicher bringen.
+const WARM_TEXT: &str = "rustdive";
 
 /// Warum Pfad 2 nicht zur Verfuegung steht.
 ///
@@ -136,6 +156,30 @@ impl Embedder {
     /// Wie oft der Cache getroffen hat, seit der Prozess laeuft.
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.hits(), self.cache.misses())
+    }
+
+    /// Laedt das Modell, ohne etwas in den Cache zu schreiben.
+    ///
+    /// Der Grund ist gemessen: derselbe Aufruf mit 25 Kandidaten kostet kalt
+    /// 798,5 ms und warm 179,9 ms. Die 618,6 ms dazwischen sind Laden, nicht
+    /// Rechnen — und beim Abnehmen lagen sie mitten im kritischen Pfad, weil
+    /// der Dienst das Modell erst beim ersten Ziel angefasst hat.
+    ///
+    /// Bewusst nicht ueber `embed`: waerme man ueber den normalen Weg, legte
+    /// der Warmlauf einen Satz in den Cache, nach dem niemand gesucht hat.
+    /// Er waere bei jedem Start ein Fehlgriff weniger in der Statistik und
+    /// eine Zeile mehr in einer Datei, die nur echte Kandidaten enthalten soll.
+    pub fn warm(&mut self) -> Result<usize, Unavailable> {
+        let probe = [WARM_TEXT.to_string()];
+        let vectors = self.embed_uncached(&probe)?;
+
+        let dim = vectors.first().map(|v| v.len()).unwrap_or(0);
+        if dim == 0 {
+            return Err(Unavailable::BadReply(
+                "Warmlauf lieferte einen Vektor der Laenge 0".into(),
+            ));
+        }
+        Ok(dim)
     }
 
     /// Bettet mehrere Texte ein, unter Nutzung des Caches.
@@ -420,6 +464,22 @@ mod tests {
         let ep = Endpoint::local();
         assert_eq!(ep.host, "127.0.0.1");
         assert_eq!(ep.port, 11434);
+        assert!(ep.is_local());
+    }
+
+    /// Ein Warmlauf gegen einen anderen Rechner waere Netzverkehr ohne
+    /// Auftrag. Die Vorgabe darf ihn nicht zulassen, und ein eingehängter
+    /// Endpunkt darf ihn nicht stillschweigend erlauben.
+    #[test]
+    fn nur_dieser_rechner_wird_gewaermt() {
+        assert!(Endpoint::local().is_local());
+
+        let mut fremd = Endpoint::local();
+        fremd.host = "spark.local".into();
+        assert!(!fremd.is_local());
+
+        fremd.host = "::1".into();
+        assert!(fremd.is_local());
     }
 
     #[test]

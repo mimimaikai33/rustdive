@@ -71,6 +71,13 @@ struct State {
     journal_path: PathBuf,
     /// "ok" oder "rotated", wenn beim Start eine kaputte Kette beiseitegelegt wurde.
     journal_state: String,
+    /// Ergebnis des Warmlaufs von Pfad 2. Leer heisst: er laeuft noch.
+    ///
+    /// Ein eigener Zustand und kein `Option<Embedder>`, weil die drei Faelle
+    /// auseinandergehalten werden muessen: warm, uebersprungen (entferntes
+    /// Ziel) und fehlgeschlagen (kein Modell, keine Verbindung). Wer sie
+    /// zusammenwirft, sucht beim naechsten kalten Rang an der falschen Stelle.
+    warm_state: String,
 }
 
 /// Wo das Journal liegt.
@@ -223,7 +230,19 @@ pub fn serve() -> bool {
         journal,
         journal_path,
         journal_state,
+        warm_state: String::new(),
     }));
+
+    // Pfad 2 vorwaermen, aber nicht im Startpfad.
+    //
+    // Der Dienst laeuft ohnehin, also ist er der richtige Ort dafuer. Er darf
+    // nur nicht darauf warten: der kalte Aufruf kostet gemessen 618,6 ms mehr
+    // als der warme Nachfolger, und ein Dienst, der eine halbe Sekunde keine
+    // Verbindung annimmt, ist fuer den Aufrufer dasselbe wie kein Dienst.
+    {
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || warm_embedder(shared));
+    }
 
     // Eine Verbindung je Thread, der Zustand hinter einem Mutex.
     //
@@ -249,6 +268,50 @@ pub fn serve() -> bool {
 
     let _ = std::fs::remove_file(&path);
     true
+}
+
+/// Waermt Pfad 2 im Hintergrund und macht das Ergebnis sichtbar.
+///
+/// Drei Regeln, alle drei aus dem Abnahmelauf:
+///
+/// - nicht blockieren: eigener Thread, der Dienst nimmt weiter an.
+/// - kein Netz: nur ein Endpunkt auf diesem Rechner wird gewaermt.
+/// - kein stiller Fehlschlag: das Ergebnis steht in `status`, ein Fehler
+///   zusaetzlich auf stderr. Der Dienst laeuft weiter, ohne vorgewaermten
+///   Pfad 2 — aber niemand muss raten, warum das erste Ziel 800 ms kostet.
+///
+/// Was der Warmlauf nicht kann: Ollama entlaedt das Modell nach seiner
+/// eigenen Frist wieder. Das hier deckt den Start des Dienstes ab, nicht
+/// eine Stunde Leerlauf. Wer das schliessen will, muss eine Frist setzen und
+/// damit Speicher halten — eine Entscheidung, die nicht hier faellt.
+fn warm_embedder(state: Arc<Mutex<State>>) {
+    let endpoint = Endpoint::from_env();
+
+    let outcome = if !endpoint.is_local() {
+        format!(
+            "uebersprungen: {} liegt nicht auf diesem Rechner",
+            endpoint.label()
+        )
+    } else {
+        let started = std::time::Instant::now();
+        let ms = |t: &std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        match Embedder::connect(endpoint) {
+            Ok(mut embedder) => match embedder.warm() {
+                Ok(dim) => format!("warm · {dim} Dimensionen · {:.0} ms", ms(&started)),
+                Err(e) => format!("fehlgeschlagen: {e}"),
+            },
+            Err(e) => format!("fehlgeschlagen: {e}"),
+        }
+    };
+
+    if outcome.starts_with("fehlgeschlagen") {
+        eprintln!("WARNUNG  Pfad 2 nicht vorgewaermt: {outcome}");
+        eprintln!("         Das erste Ziel wird kalt gerankt. Der Dienst laeuft.");
+    }
+
+    if let Ok(mut s) = state.lock() {
+        s.warm_state = outcome;
+    }
 }
 
 fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(), String> {
@@ -336,6 +399,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "apps": state.handles.len(),
                 "cache": {"hits": hits, "misses": misses},
                 "model": state.embedder.as_ref().map(|e| e.endpoint.label()),
+                "warm": &state.warm_state,
             })
         }
 
@@ -1181,6 +1245,14 @@ pub fn status_cmd() -> bool {
                 Some(m) => println!("Modell   {m}"),
                 None => println!("Modell   noch keins geladen"),
             }
+            // Der Warmlauf ist ein Zustand, keine Erfolgsmeldung. "waermt
+            // noch" ist etwas anderes als "warm" und beides ist etwas
+            // anderes als "uebersprungen".
+            let warm = v.get("warm").and_then(|w| w.as_str()).unwrap_or("");
+            println!(
+                "Pfad 2   {}",
+                if warm.is_empty() { "waermt noch" } else { warm }
+            );
             if let Some(c) = v.get("cache") {
                 println!(
                     "Cache    {} Treffer · {} Fehlgriffe",
@@ -1226,6 +1298,7 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm_state: String::new(),
         };
         let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -1244,6 +1317,7 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm_state: String::new(),
         };
         let r = dispatch(&json!({"op": "resolve"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -1260,6 +1334,7 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm_state: String::new(),
         };
         let r = dispatch(&json!({"op": "capture"}), &mut state);
         assert_eq!(r["ok"], json!(false));

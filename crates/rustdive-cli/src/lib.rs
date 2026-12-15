@@ -9,6 +9,7 @@
 //! Die Module liegen deshalb hier und nicht mehr im Programm: `crate::` zeigt
 //! jetzt auf diese Bibliothek, und beide Programme benutzen dieselben.
 
+pub mod bench;
 pub mod cache;
 pub mod doctor;
 pub mod dump;
