@@ -98,9 +98,12 @@ else
   echo "  Kein Profil '$NOTARY_PROFILE' im Schluesselbund — es wird NICHT notarisiert."
   echo
   echo "  Was das bedeutet: die App ist signiert und laeuft, aber der erste Start"
-  echo "  nach einem Download wird von Gatekeeper blockiert. Der Nutzer muss"
-  echo "  einmal Rechtsklick > Oeffnen, oder:"
-  echo "      xattr -dr com.apple.quarantine /Applications/RustDive.app"
+  echo "  nach einem Browser-Download wird von Gatekeeper blockiert. Seit macOS 15"
+  echo "  hilft kein Rechtsklick mehr; der Weg ist Systemeinstellungen >"
+  echo "  Datenschutz & Sicherheit > \"Dennoch oeffnen\"."
+  echo
+  echo "  Wer per scripts/install.sh holt, hat das Problem nicht: curl setzt kein"
+  echo "  Quarantaene-Attribut. Das ist der Grund, aus dem der Installer existiert."
   echo
   echo "  Einloesen kann das nur, wer eine Mitgliedschaft hat:"
   echo "      xcrun notarytool store-credentials $NOTARY_PROFILE \\"
@@ -121,6 +124,22 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 echo "  $ZIP"
 
 echo
+echo "== Installer"
+# Der Installer traegt die Fassung, die er installiert. Sie wird hier
+# eingesetzt statt im Skript gepflegt, damit Veroeffentlichung und Installer
+# nicht auseinanderlaufen. Passt das Muster nicht mehr, bricht der Lauf ab —
+# ein Installer mit der falschen Fassung im Namen holt ein 404 und niemand
+# weiss warum.
+sed "s/^VERSION=\"\${RUSTDIVE_VERSION:-[^}]*}\"$/VERSION=\"\${RUSTDIVE_VERSION:-$VERSION}\"/" \
+  scripts/install.sh > "dist/install.sh"
+chmod +x "dist/install.sh"
+if ! grep -q "RUSTDIVE_VERSION:-$VERSION}" "dist/install.sh"; then
+  echo "Fehler: die Fassung wurde nicht in den Installer eingesetzt." >&2
+  exit 1
+fi
+echo "  dist/install.sh ($VERSION)"
+
+echo
 echo "== Pruefsummen"
 ( cd dist && shasum -a 256 "$(basename "$DMG")" "$(basename "$ZIP")" > SHA256SUMS )
 cat dist/SHA256SUMS | sed 's/^/  /'
@@ -132,9 +151,10 @@ if [ "$NOTARIZED" = "0" ]; then
 fi
 
 echo
-echo "Fertig. Drei Dateien gehoeren an das Release:"
-echo "  dist/RustDive-$VERSION.dmg"
-echo "  dist/RustDive-$VERSION.zip"
+echo "Fertig. Vier Dateien gehoeren an das Release:"
+echo "  $DMG"
+echo "  $ZIP"
+echo "  dist/install.sh"
 echo "  dist/SHA256SUMS"
 echo
 echo "Vor dem Veroeffentlichen: das .dmg auf einem fremden Konto herunterladen"

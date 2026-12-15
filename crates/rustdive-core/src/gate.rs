@@ -208,8 +208,8 @@ const IRREVERSIBLE: &[&str] = &[
 
 /// Woerter, die auf eine korrigierbare Aenderung hindeuten.
 const COMPENSABLE: &[&str] = &[
-    "save", "speichern", "apply", "anwenden", "rename", "umbenennen", "edit",
-    "bearbeiten", "type", "eingeben", "insert", "einfügen", "einfuegen",
+    "save", "speichern", "sichern", "apply", "anwenden", "rename", "umbenennen",
+    "edit", "bearbeiten", "type", "eingeben", "insert", "einfügen", "einfuegen",
     "paste", "copy", "kopieren", "check", "checkbox", "toggle", "slider",
 ];
 
@@ -443,6 +443,29 @@ mod tests {
         assert_eq!(r, Risk::Compensable);
         assert!(may_speculate(r));
         assert_eq!(decide(r), Decision::AllowWithUndo);
+    }
+
+    #[test]
+    fn sichern_ist_dasselbe_wie_speichern() {
+        // "Sichern" ist die zweite Uebersetzung von "save" und stand nicht im
+        // Lexikon. Folge: der Menuepunkt wurde exakt gefunden, galt aber als
+        // unbekannt, und die Kette hielt an — nicht weil Sichern gefaehrlich
+        // ist, sondern weil das Wort fehlte.
+        let a = press();
+        let mut i = input("AXMenuItem", "Sichern", &a);
+        i.undo_available = true;
+        assert_eq!(classify(&i), Risk::Compensable);
+        i.undo_available = false;
+        assert_eq!(classify(&i), Risk::Unknown);
+    }
+
+    #[test]
+    fn ohne_speichern_bleibt_irreversibel() {
+        // Die Gegenprobe zum Eintrag oben: das Gefahrwort steht vorn und
+        // gewinnt, auch wenn "speichern" darin vorkommt.
+        let a = press();
+        let r = classify(&input("AXButton", "Schliessen ohne Speichern", &a));
+        assert_eq!(r, Risk::Irreversible);
     }
 
     #[test]

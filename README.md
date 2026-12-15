@@ -16,53 +16,87 @@ Einzelne Handlungen mit Nachbedingung. Ketten von bis zu zwölf Schritten, die b
 ersten Fehlschlag anhalten. Texteingabe und einzelne Tasten. Spracherkennung lokal
 über Apple Speech. Ein Journal, das jede Handlung als Kette belegt.
 
-**Was nicht läuft.** Es gibt noch keinen Download: notarisiert ist nichts, dafür
-fehlen Zugangsdaten und ein Lauf auf einem fremden Rechner. Eine Menüleiste gibt es
-nicht, also auch keinen Weg für Ungeduldige. Eine Kette fährt eine App; ein
-App-Wechsel ist ein zweiter Aufruf. Und es gibt keinen Planer: RustDive denkt nicht
-über Aufgaben nach, es führt aus, was ihm gesagt wird.
+**Was nicht läuft.** Es gibt noch keine Veröffentlichung: das Projekt hat kein
+Remote, also auch keine Release-Artefakte und keine `SHA256SUMS`. `scripts/install.sh`
+steht und ist gegen ein lokales Zip geprüft — sechs Proben, darunter falsches Team,
+Quarantäne, kaputtes Zip und laufende App, alle mit Abbruch und ohne Rest im
+Zielordner. Der Netzweg ist bis zur ersten Veröffentlichung ungetestet. Eine
+Menüleiste gibt es nicht, also auch keinen Weg für Ungeduldige. Eine Kette fährt
+eine App; ein App-Wechsel ist ein zweiter Aufruf. Und es gibt keinen Planer:
+RustDive denkt nicht über Aufgaben nach, es führt aus, was ihm gesagt wird.
 
 ## Installieren
 
-Es gibt **keinen Doppelklick-Install**. Das ist keine Nachlaessigkeit, sondern
-eine Entscheidung, die ich nicht treffen kann: eine notarisierte App braucht eine
-aktive Apple-Developer-Mitgliedschaft. Wer sie hat, kann
-`xcrun notarytool store-credentials rustdive-notary` einrichten; dann notarisiert
-`scripts/release.sh` und die Artefakte heissen normal. Ohne sie heissen sie
-`-unnotarized`, und das ist Absicht — niemand soll ein ungeprueftes Image
-versehentlich als fertig ausliefern.
+**A. Ein Befehl, kein Dialog.** Das Skript holt, prüft und legt ab. Zwei Zeilen,
+weil die zweite erst nach dem Lesen kommt:
 
-Zwei Wege, beide ehrlich:
+```
+curl -fsSLO https://github.com/bemlerlabs/rustdive/releases/download/v0.0.1/install.sh
+sh install.sh
+```
 
-**A. Aus dem Quelltext bauen.** Kein Gatekeeper, keine Warnung, weil lokal
-gebaute Programme kein Quarantäne-Attribut tragen. Das ist der Weg fuer
-Entwickler und heute der einzige ohne Reibung.
+Warum das ohne Gatekeeper-Dialog geht: macOS prüft nur Dateien, die ein
+Quarantäne-Attribut tragen, und das setzt ein Browser, nicht `curl`. Das Skript
+prüft dafür selbst, was prüfbar ist — `sha256` gegen die `SHA256SUMS` derselben
+Veröffentlichung, `codesign --verify --deep --strict`, und den `TeamIdentifier`
+`63X96LFZ6Z`. Findet es ein Quarantäne-Attribut auf seiner eigenen Datei, bricht
+es ab und entfernt es nicht: das wäre kein Prüfen, sondern das Abschalten der
+Prüfung.
+
+**B. Aus dem Quelltext.** Kein Gatekeeper, weil lokal gebaute Programme kein
+Quarantäne-Attribut tragen. Braucht Rust und die Xcode Command Line Tools.
 
 ```
 git clone <repo> && cd rustdive
 cargo build --release
-./scripts/dev-sign.sh target/release/rustdive
 ./scripts/package.sh
 open -a ~/Applications/RustDive.app
 ```
 
-**B. Fertiges Zip.** Signiert, aber nicht notarisiert. Nach dem Download
-blockiert Gatekeeper den ersten Start. Einmal Rechtsklick → **Öffnen**, oder:
+`package.sh` signiert mit Developer ID, wenn es eine gibt, sonst mit einem
+selbstsignierten Zertifikat, das `dev-sign.sh` beim ersten Mal anlegt. Es bricht
+nicht mehr ab, wenn kein Entwicklerkonto da ist — Ad-hoc-Signatur wird es
+allerdings auch nicht, weil deren `cdhash` sich bei jedem Build ändert und die
+Freigaben dann jedes Mal weg sind.
+
+**C. Browser-Download.** Der Weg, den Firmen-Browser, Mail-Anhänge und
+weitergeleitete Links trotzdem nehmen, deshalb hier statt im Fehlerfall. Seit
+macOS 15 gibt es **kein** „Rechtsklick → Öffnen" mehr. Der Weg ist:
+
+1. Doppelklick auf die App, Dialog schließen.
+2. **Systemeinstellungen → Datenschutz & Sicherheit**, nach unten scrollen.
+3. Dort steht, die App sei blockiert — **„Dennoch öffnen"**, Passwort, bestätigen.
+4. Nochmal Doppelklick.
+
+**Was das kostet — und was nicht.** Signiert mit `Developer ID Application:
+Michael Bemler (63X96LFZ6Z)`, gehärtete Laufzeit, mit sicherem Zeitstempel.
+Nicht notarisiert, weil dafür eine bezahlte Apple-Developer-Mitgliedschaft nötig
+ist. `spctl -a -vv` sagt deshalb genau das:
 
 ```
-xattr -dr com.apple.quarantine /Applications/RustDive.app
+rejected
+source=Unnotarized Developer ID
 ```
 
-Das ist derselbe Handgriff, den jedes unnotarisierte Open-Source-Programm
-verlangt. Er ist unangenehm, und ich schreibe ihn hierhin statt ihn zu verstecken.
+Das ist kein Mangel der Signatur, sondern ihr fehlendes Siegel. Die Signatur
+trägt etwas anderes, das mehr wert ist: Bedienungshilfen und
+Bildschirmaufnahme hängen an ihr, also überleben die Freigaben Updates. An
+einem Etikett hängt nichts.
 
-**Warum die Signatur trotzdem zaehlt.** Bedienungshilfen und
-Bildschirmaufnahme haengen an der Signatur, nicht am Gatekeeper-Urteil. Eine
-stabile Zertifikatsidentitaet bedeutet: die Freigabe ueberlebt Rebuilds. Eine
-Ad-hoc-Signatur nicht — dort muss man die Haekchen nach jedem Build neu setzen.
-Das Zertifikat in diesem Projekt laeuft am **1. Februar 2027** ab. Danach haelt
-`dev-sign.sh` mit einem selbstsignierten Zertifikat die Identitaet stabil (kostet
-nichts), und Notarisierung bleibt der einzige fehlende Teil.
+**Selbst nachrechnen** — die drei Befehle, die jeder nachfahren kann:
+
+```
+codesign --verify --deep --strict ~/Applications/RustDive.app
+codesign -dvvv ~/Applications/RustDive.app | grep TeamIdentifier
+shasum -a 256 -c SHA256SUMS
+```
+
+**Was am 1. Februar 2027 passiert.** An dem Tag läuft das Zertifikat ab. Die
+Signatur trägt einen Zeitstempel, und die Freigabe-Regel, die macOS für RustDive
+festhält, enthält kein Datum — die Freigaben sollten also halten. Gemessen ist
+das nicht; es lässt sich erst an dem Tag messen. Wer danach selbst baut,
+signiert mit `rustdive-dev`, und das ist eine **andere Identität**: Bedienungshilfen
+und Bildschirmaufnahme müssen dann einmal neu erteilt werden.
 
 ## Bauen
 
