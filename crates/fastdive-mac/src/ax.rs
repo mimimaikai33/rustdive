@@ -150,6 +150,17 @@ unsafe extern "C" {
 /// Ein CFTypeRef, der beim Drop freigegeben wird.
 struct Cf(CFTypeRef);
 
+// SAFETY: Ein CFTypeRef ist ein referenzgezaehlter, unveraenderlicher Handle.
+// Die Accessibility-Funktionen, die wir darauf aufrufen, sind laut Apples
+// Dokumentation von jedem Thread aus erlaubt; sie verlangen keinen
+// Hauptthread wie AppKit-Oberflaechenklassen. Der Dienst, der diese Handles
+// teilt, haelt sie hinter einem Mutex und laesst damit hoechstens einen
+// Thread gleichzeitig zugreifen. Ohne diese Zusicherung waere der Daemon
+// entweder einzeln blockierend (ein stiller Client legt ihn zwei Minuten
+// still) oder muesste bei jeder Anfrage neu verbinden — also genau den
+// Aufwand zahlen, den er vermeiden soll.
+unsafe impl Send for Cf {}
+
 impl Cf {
     fn new(p: CFTypeRef) -> Option<Self> {
         if p.is_null() { None } else { Some(Cf(p)) }

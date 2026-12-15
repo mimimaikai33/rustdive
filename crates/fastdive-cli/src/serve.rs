@@ -18,6 +18,7 @@
 //! aus zwei gleichzeitigen Klicks, deren Nachbedingungen sich vermischen.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -36,7 +37,27 @@ use crate::plan;
 /// Ein fester Pfad in `/tmp` waere von anderen Konten erreichbar, und ein
 /// Socket, ueber den sich Klicks ausloesen lassen, gehoert niemandem sonst.
 pub fn socket_path() -> PathBuf {
-    std::env::temp_dir().join("fastdive.sock")
+    // TMPDIR ist auf macOS ein Verzeichnis je Benutzer unter /var/folders.
+    // Fehlt sie, ist `std::env::temp_dir()` einfach "/tmp" — und dort kann
+    // jedes Konto den Socket lesen und, im Fenster zwischen bind und chmod,
+    // auch beschreiben. Deshalb in diesem Fall lieber ins eigene
+    // Cache-Verzeichnis, das wir selbst mit 0700 anlegen.
+    if let Some(dir) = std::env::var_os("TMPDIR") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty() {
+            return dir.join("fastdive.sock");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = PathBuf::from(home).join("Library/Caches/fastdive");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::set_permissions(
+            &dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        );
+        return dir.join("fastdive.sock");
+    }
+    PathBuf::from("/tmp/fastdive.sock")
 }
 
 /// Der Zustand des Dienstes.
@@ -86,11 +107,19 @@ pub fn serve() -> bool {
         }
     };
 
-    // Nur der eigene Benutzer darf klicken lassen.
-    let _ = std::fs::set_permissions(
+    // Nur der eigene Benutzer darf klicken lassen. Schlaegt das fehl, wird
+    // der Dienst nicht gestartet: ein Socket, der Anfragen zum Druecken
+    // annimmt und dessen Rechte niemandem aufgefallen sind, ist schlimmer
+    // als ein Dienst, der nicht laeuft.
+    if let Err(e) = std::fs::set_permissions(
         &path,
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    );
+    ) {
+        eprintln!("Rechte auf {} nicht setzbar: {e}", path.display());
+        eprintln!("Der Dienst startet nicht, weil sonst jeder den Socket nutzen koennte.");
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
 
     let display = fastdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
@@ -100,19 +129,30 @@ pub fn serve() -> bool {
     println!("Beenden  Strg-C oder: rm {}", path.display());
     println!();
 
-    let mut state = State {
+    let state = Arc::new(Mutex::new(State {
         handles: HashMap::new(),
         embedder: None,
         scale,
         captures: 0,
-    };
+    }));
 
+    // Eine Verbindung je Thread, der Zustand hinter einem Mutex.
+    //
+    // Vorher nahm der Dienst Verbindungen nacheinander an und las bis zum
+    // Zeilenende mit 120 s Zeitlimit. Ein Client, der sich verbindet und
+    // nichts schickt, legte damit den ganzen Dienst zwei Minuten still —
+    // `fastdive status` haette "keine Antwort" gemeldet, obwohl nichts kaputt
+    // war. Die Arbeit selbst bleibt serialisiert: zwei gleichzeitige Klicks,
+    // deren Nachbedingungen sich vermischen, waeren schlimmer als Warten.
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
-                if let Err(e) = handle_connection(stream, &mut state) {
-                    eprintln!("Anfrage fehlgeschlagen: {e}");
-                }
+                let shared = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    if let Err(e) = handle_connection(stream, shared) {
+                        eprintln!("Anfrage fehlgeschlagen: {e}");
+                    }
+                });
             }
             Err(e) => eprintln!("Verbindung nicht angenommen: {e}"),
         }
@@ -122,7 +162,7 @@ pub fn serve() -> bool {
     true
 }
 
-fn handle_connection(stream: UnixStream, state: &mut State) -> Result<(), String> {
+fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(), String> {
     stream
         .set_read_timeout(Some(Duration::from_secs(120)))
         .map_err(|e| e.to_string())?;
@@ -137,7 +177,25 @@ fn handle_connection(stream: UnixStream, state: &mut State) -> Result<(), String
         }
 
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => dispatch(&req, state),
+            Ok(req) => {
+                // Eine Panik in einer Anfrage darf den Dienst nicht mitnehmen:
+                // sonst sind Cache, AppHandles und Socket weg, und der Socket
+                // bleibt als Leiche liegen, weil das Aufraeumen am Ende von
+                // `serve()` beim Unwind nicht mehr laeuft.
+                let mut guard = match state.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dispatch(&req, &mut guard)
+                })) {
+                    Ok(v) => v,
+                    Err(_) => json!({
+                        "ok": false,
+                        "error": "interner Fehler in dieser Anfrage — der Dienst laeuft weiter",
+                    }),
+                }
+            }
             Err(e) => json!({"ok": false, "error": format!("kein JSON: {e}")}),
         };
 
@@ -344,6 +402,30 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let context = fastdive_core::tree_context(&before.nodes);
             let risk = fastdive_core::classify(&fastdive_core::risk_input(node, context));
             let decision = fastdive_core::decide(risk);
+            if !node.enabled {
+                return json!({
+                    "ok": false,
+                    "performed": false,
+                    "error": "Knoten ist deaktiviert — AXPress waere ein stiller No-Op",
+                });
+            }
+
+            // Zwei Fenster derselben App mit gleichem Titel ergeben gleiche
+            // Node-IDs. `find` naehme dann das erste Vorkommen, nicht
+            // unbedingt das, was der Ranker gesehen hat.
+            let matches = before.nodes.iter().filter(|n| n.id.0 == id).count();
+            if matches > 1 {
+                return json!({
+                    "ok": false,
+                    "performed": false,
+                    "matches": matches,
+                    "error": format!(
+                        "{matches} Knoten tragen diese ID (gleichnamige Fenster) — \
+                         ich druecke keinen davon"
+                    ),
+                });
+            }
+
             if decision == fastdive_core::Decision::Preview {
                 return json!({
                     "ok": false,
@@ -389,15 +471,20 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let exact_changed = snap_before.hash != snap_after.hash;
             let node_gone = !after.nodes.iter().any(|n| n.id.0 == id);
 
+            // `ok` sagt, ob etwas passiert ist — nicht, ob die Anfrage
+            // syntaktisch in Ordnung war. Vorher war `ok` hart true, auch wenn
+            // AXUIElementPerformAction 0 zurueckgab: ein Aufrufer, der `ok`
+            // liest, haette einen Klick protokolliert, den es nie gab.
+            let changed = intent_changed || exact_changed || node_gone;
             json!({
-                "ok": true,
+                "ok": outcome.performed && changed,
                 "performed": outcome.performed,
                 "action": outcome.action,
                 "act_ms": act_ms,
                 "intent_changed": intent_changed,
                 "exact_changed": exact_changed,
                 "node_gone": node_gone,
-                "green": intent_changed || exact_changed || node_gone,
+                "green": outcome.performed && changed,
             })
         }
 
@@ -566,9 +653,10 @@ mod tests {
         let p = socket_path();
         let s = p.to_string_lossy();
         assert!(s.ends_with("fastdive.sock"), "{s}");
-        // TMPDIR auf macOS ist ein Verzeichnis je Benutzer unter /var/folders.
-        // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar.
-        assert!(s.contains("/var/folders") || s.contains("/tmp/"), "{s}");
+        // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar. Der
+        // alte Test liess genau das durch, weil er "oder /tmp" akzeptierte —
+        // er behauptete das Gegenteil dessen, was er prueft.
+        assert!(!s.starts_with("/tmp/"), "nicht in /tmp: {s}");
     }
 
     #[test]

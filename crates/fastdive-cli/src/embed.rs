@@ -125,7 +125,10 @@ impl Embedder {
         let cache = if std::env::var("FASTDIVE_NO_CACHE").is_ok() {
             EmbedCache::disabled()
         } else {
-            EmbedCache::open(&endpoint.model)
+            // Der Name enthaelt den Dienst, nicht nur das Modell: derselbe
+            // Modellname auf einem anderen Rechner liefert Vektoren gleicher
+            // Dimension, die sich nicht vergleichen lassen.
+            EmbedCache::open(&format!("{}:{}|{}", endpoint.host, endpoint.port, endpoint.model))
         };
         Ok(Embedder { conn, endpoint, cache })
     }
@@ -294,6 +297,20 @@ impl Embedder {
                 "{} Vektoren fuer {} Texte",
                 vectors.len(),
                 texts.len()
+            )));
+        }
+
+        // Alle Vektoren muessen dieselbe Dimension haben. Sonst liefert
+        // `cosine` fuer den abweichenden Kandidaten still 0.0, er kann nie
+        // gewinnen, und der falsche Vektor wandert in den Cache.
+        let dim = vectors[0].len();
+        if dim == 0 {
+            return Err(Unavailable::BadReply("Vektor der Laenge 0".into()));
+        }
+        if let Some(i) = vectors.iter().position(|v| v.len() != dim) {
+            return Err(Unavailable::BadReply(format!(
+                "Vektor {i} hat {} Dimensionen statt {dim}",
+                vectors[i].len()
             )));
         }
 

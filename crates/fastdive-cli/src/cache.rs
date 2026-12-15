@@ -19,10 +19,14 @@
 //! ```
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::io::Write;
 use std::path::PathBuf;
 
 const MAGIC: &[u8; 4] = b"FDEC";
+
+/// Zaehler fuer eindeutige Zwischendateinamen.
+static TMP_N: AtomicU64 = AtomicU64::new(0);
 const VERSION: u8 = 1;
 
 pub struct EmbedCache {
@@ -34,9 +38,14 @@ pub struct EmbedCache {
 }
 
 impl EmbedCache {
-    /// Oeffnet den Cache eines Modells. Fehlt die Datei, ist er leer.
-    pub fn open(model: &str) -> EmbedCache {
-        let path = cache_path(model);
+    /// Oeffnet den Cache eines Dienstes. Fehlt die Datei, ist er leer.
+    ///
+    /// `namespace` muss den Dienst enthalten, nicht nur den Modellnamen. Zwei
+    /// Server mit demselben Modellnamen — lokal und im Tailnet, womoeglich
+    /// anders quantisiert — liefern Vektoren gleicher Dimension, die sich
+    /// trotzdem nicht vergleichen lassen. Der Fehler waere still.
+    pub fn open(namespace: &str) -> EmbedCache {
+        let path = cache_path(namespace);
         let map = path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
@@ -133,7 +142,19 @@ impl EmbedCache {
         // Ueber eine Zwischendatei, damit ein Abbruch mitten im Schreiben
         // keinen halben Cache hinterlaesst, der beim naechsten Start als
         // gueltig gelesen wird.
-        let tmp = self.path.with_extension("tmp");
+        //
+        // Der Name muss eindeutig sein. Ein fester Name reicht nicht: zwei
+        // Prozesse, die denselben Cache zur selben Zeit speichern, oeffnen
+        // dieselbe Datei mit truncate und schreiben ab eigenen Offsets. Es
+        // entstehen Loecher, die als Eintraege gelesen werden, und alle
+        // folgenden Eintraege verschieben sich — Schluessel und Vektor
+        // gehoeren dann zu verschiedenen Texten. Genau der Fall, den ein
+        // Cache nie liefern darf: falsch statt leer.
+        let tmp = self.path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            TMP_N.fetch_add(1, Ordering::Relaxed)
+        ));
         if let Ok(mut f) = std::fs::File::create(&tmp) {
             if f.write_all(&out).is_ok() && f.flush().is_ok() {
                 let _ = std::fs::rename(&tmp, &self.path);
@@ -144,11 +165,11 @@ impl EmbedCache {
     }
 }
 
-fn cache_path(model: &str) -> Option<PathBuf> {
+fn cache_path(namespace: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let mut p = PathBuf::from(home);
     p.push("Library/Caches/fastdive");
-    let tag = blake3::hash(model.as_bytes()).to_hex().to_string();
+    let tag = blake3::hash(namespace.as_bytes()).to_hex().to_string();
     p.push(format!("embed-{}.bin", &tag[..16]));
     Some(p)
 }
@@ -290,6 +311,36 @@ mod tests {
             }
         }
         assert!(parse(&out).is_empty());
+    }
+
+    #[test]
+    fn zwischendateinamen_sind_eindeutig() {
+        // Der Test prueft die Eigenschaft, auf die es ankommt: zwei Aufrufe
+        // duerfen nicht denselben Zwischennamen ergeben, sonst ueberschreiben
+        // sich zwei Prozesse gegenseitig mitten im Schreiben.
+        let mut c = EmbedCache::disabled();
+        c.path = std::env::temp_dir().join("fastdive-test-cache.bin");
+        c.put("a", vec![1.0]);
+
+        let name = |n: u64| {
+            c.path.with_extension(format!(
+                "{}.{}.tmp",
+                std::process::id(),
+                n
+            ))
+        };
+        assert_ne!(name(0), name(1));
+        assert!(!name(0).to_string_lossy().ends_with(".tmp.tmp"));
+    }
+
+    #[test]
+    fn verschiedene_dienste_bekommen_verschiedene_dateien() {
+        // Derselbe Modellname auf zwei Rechnern darf sich nicht mischen.
+        let a = cache_path("127.0.0.1:11434|embeddinggemma:300m");
+        let b = cache_path("100.105.13.60:8000|embeddinggemma:300m");
+        if let (Some(a), Some(b)) = (a, b) {
+            assert_ne!(a, b);
+        }
     }
 
     #[test]

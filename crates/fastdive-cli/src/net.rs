@@ -23,7 +23,23 @@ pub struct Conn {
     /// Lesepuffer, der ueber Aufrufe hinweg erhalten bleibt: nach einer
     /// Antwort koennen bereits Bytes der naechsten im Puffer liegen.
     buf: Vec<u8>,
+    /// Ist die Verbindung unbrauchbar geworden?
+    ///
+    /// Nach einem Fehler steht der Rest einer alten Antwort noch im Socket.
+    /// Puffern allein hilft nicht: diese Bytes sind schon unterwegs und
+    /// wuerden beim naechsten Aufruf als Kopfzeile gelesen. `status_code`
+    /// liefert dann 0, das ist nicht >= 400, und ein echtes 500 kaeme als
+    /// Erfolg zurueck. Deshalb wird eine einmal gestoerte Verbindung nicht
+    /// weiter benutzt.
+    dead: bool,
 }
+
+/// Obergrenze fuer eine Antwort.
+///
+/// Der einzige Ort im Projekt, der Bytes von einem fremden Rechner liest, ist
+/// ein Embedding-Dienst im Tailnet. Ohne Deckel kann er den Speicher des
+/// Dienstes fuellen, bis das System eingreift.
+const MAX_RESPONSE: usize = 32 * 1024 * 1024;
 
 impl Conn {
     /// Baut eine Verbindung auf. `timeout` gilt fuer Aufbau und fuer jede
@@ -51,6 +67,7 @@ impl Conn {
             host: host.to_string(),
             port,
             buf: Vec::with_capacity(8192),
+            dead: false,
         })
     }
 
@@ -61,6 +78,10 @@ impl Conn {
     /// nicht reparieren, und ein zweiter Versuch auf demselben Socket wuerde
     /// die Antwort des ersten Aufrufs als die des zweiten lesen.
     pub fn post_json(&mut self, path: &str, body: &str) -> Result<String, String> {
+        if self.dead {
+            return Err("Verbindung wurde verworfen; neu aufbauen".into());
+        }
+
         let req = format!(
             "POST {path} HTTP/1.1\r\n\
              Host: {host}:{port}\r\n\
@@ -87,8 +108,31 @@ impl Conn {
         self.read_response()
     }
 
+    /// Ist die Verbindung nach einem Fehler unbrauchbar?
+    pub fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     /// Liest eine vollstaendige Antwort aus dem Puffer.
+    ///
+    /// Jeder Fehler macht die Verbindung unbrauchbar: nach einem Zeitlimit
+    /// mitten im Rumpf stehen Restbytes im Socket, die beim naechsten Aufruf
+    /// als Kopfzeile gelesen wuerden.
     fn read_response(&mut self) -> Result<String, String> {
+        if self.dead {
+            return Err("Verbindung wurde verworfen; neu aufbauen".into());
+        }
+        match self.read_response_inner() {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                self.dead = true;
+                self.buf.clear();
+                Err(e)
+            }
+        }
+    }
+
+    fn read_response_inner(&mut self) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut chunk = [0u8; 16 * 1024];
 
@@ -122,15 +166,25 @@ impl Conn {
                     }
                 } else {
                     // Kein Laengenfeld: der Dienst schliesst nach dem Rumpf.
+                    // Nur ein echtes EOF heisst "vollstaendig". Ein Zeitlimit
+                    // heisst "abgebrochen" und darf nicht als Erfolg gelten —
+                    // sonst kommt ein halbes JSON als Antwort zurueck.
                     match self.stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => {
+                        Ok(0) => {
                             let body = self.buf[body_start..].to_vec();
                             Some((body, self.buf.len()))
                         }
                         Ok(n) => {
+                            if self.buf.len() + n > MAX_RESPONSE {
+                                return Err(format!(
+                                    "Antwort groesser als {MAX_RESPONSE} Bytes"
+                                ));
+                            }
                             self.buf.extend_from_slice(&chunk[..n]);
                             None
                         }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => None,
+                        Err(e) => return Err(format!("Lesen: {e}")),
                     }
                 };
 
@@ -163,7 +217,12 @@ impl Conn {
                     let raw = std::mem::take(&mut self.buf);
                     return Ok(split_body(String::from_utf8_lossy(&raw).to_string()));
                 }
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if self.buf.len() + n > MAX_RESPONSE {
+                        return Err(format!("Antwort groesser als {MAX_RESPONSE} Bytes"));
+                    }
+                    self.buf.extend_from_slice(&chunk[..n]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     self.buf.clear();
                     return Err("Zeitlimit beim Lesen".into());
@@ -256,11 +315,17 @@ pub fn decode_chunked(body: &[u8]) -> Option<(Vec<u8>, usize)> {
             }
         }
 
-        if body.len() < pos + size + 2 {
+        // `size` kommt aus dem Netz. Ohne checked_add wickelt 16 Hex-Ziffern
+        // in release die Summe um, die Pruefung wird falsch und der
+        // Slice-Zugriff panisch.
+        let Some(end) = pos.checked_add(size).and_then(|v| v.checked_add(2)) else {
+            return None;
+        };
+        if end > body.len() {
             return None;
         }
         out.extend_from_slice(&body[pos..pos + size]);
-        pos += size + 2; // Chunk-Daten plus CRLF
+        pos = end; // Chunk-Daten plus CRLF
     }
 }
 
@@ -330,6 +395,79 @@ mod tests {
         let raw = b"5;ext=1\r\nHallo\r\n0\r\n\r\n";
         let (body, _) = decode_chunked(raw).expect("vollstaendig");
         assert_eq!(body, b"Hallo");
+    }
+
+    #[test]
+    fn chunk_mit_ueberlauf_ergibt_none_statt_panik() {
+        // 16 Hex-Ziffern sind usize::MAX auf 64 Bit. Ohne checked_add wickelt
+        // pos + size + 2 in release um, die Laengenpruefung wird falsch und
+        // der Slice-Zugriff panisch.
+        assert!(decode_chunked(b"ffffffffffffffff\r\nAAAAAAAAAAAA").is_none());
+        assert!(decode_chunked(b"fffffffffffffff0\r\nAAAAAAAAAAAA").is_none());
+    }
+
+    // ---------------------------------------------------- gegen einen echten Socket
+
+    fn schluckauf_server(antwort: &'static [u8], offen_halten: bool) -> u16 {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("Port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all(antwort);
+                let _ = s.flush();
+                if offen_halten {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn zeitlimit_im_rumpf_ist_ein_fehler_und_kein_halbfertiger_erfolg() {
+        // Kopfzeilen versprechen 100 Bytes, geliefert werden 10, dann Stille.
+        // Vorher galt das als vollstaendige Antwort.
+        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":", true);
+        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
+        let r = c.post_json("/x", "{}");
+        assert!(r.is_err(), "halbfertiger Rumpf darf kein Erfolg sein: {r:?}");
+    }
+
+    #[test]
+    fn nach_einem_fehler_wird_die_verbindung_nicht_weiterbenutzt() {
+        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":", true);
+        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
+        assert!(c.post_json("/x", "{}").is_err());
+        assert!(c.is_dead());
+
+        let second = c.post_json("/x", "{}");
+        assert!(second.is_err());
+        assert!(
+            second.unwrap_err().contains("verworfen"),
+            "die zweite Anfrage muss an der toten Verbindung scheitern,              nicht den Antwortrest als Kopfzeile lesen"
+        );
+    }
+
+    #[test]
+    fn eine_ganze_antwort_wird_gelesen() {
+        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true);
+        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
+        assert_eq!(c.post_json("/x", "{}").unwrap(), "{}");
+    }
+
+    #[test]
+    fn ein_fehlerstatus_ist_ein_fehler_und_kein_erfolg() {
+        let port = schluckauf_server(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nkaputt",
+            true,
+        );
+        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
+        let r = c.post_json("/x", "{}");
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("500"), "der Status muss durchkommen");
     }
 
     #[test]
