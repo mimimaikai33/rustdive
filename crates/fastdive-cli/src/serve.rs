@@ -307,6 +307,20 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 return json!({"ok": false, "error": "id fehlt"});
             };
 
+            // Das Gate gehoert in den Dienst, nicht nur in den Client.
+            //
+            // Diese Pruefung fehlte zuerst, und das war ein echtes Loch:
+            // `fastdive press` verweigert ohne --confirm und fragt das Gate,
+            // der Socket kannte aber beides nicht. Wer den Socket erreichte,
+            // konnte jeden Knoten druecken — auch "Alle loeschen". Eine
+            // Sicherheitsentscheidung, die nur im Aufrufer steht, ist keine.
+            if req.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return json!({
+                    "ok": false,
+                    "error": "press braucht \"confirm\": true — ohne Bestaetigung wird nichts gedrueckt",
+                });
+            }
+
             // Nachbedingung: der Dienst nimmt den Hash vorher und nachher
             // selbst ab. Das ist der einzige Weg, "hat gewirkt" zu belegen,
             // ohne dass der Aufrufer dem Aufrufer glaubt.
@@ -316,6 +330,37 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 Ok(t) => t,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
+
+            // Ohne den Knoten im Baum gibt es nichts zu klassifizieren. Dann
+            // wird auch nicht gedrueckt: eine ID, die niemand mehr sieht,
+            // koennte inzwischen auf etwas anderes zeigen.
+            let Some(node) = before.nodes.iter().find(|n| n.id.0 == id) else {
+                return json!({
+                    "ok": false,
+                    "error": "Knoten nicht im aktuellen Baum — nichts gedrueckt",
+                });
+            };
+
+            let risk = fastdive_core::classify(&fastdive_core::RiskInput {
+                role: &node.role,
+                subrole: &node.subrole,
+                label: &node.label,
+                value: &node.value,
+                actions: &node.actions,
+                dialog_open: false,
+                undo_available: true,
+            });
+            let decision = fastdive_core::decide(risk);
+            if decision == fastdive_core::Decision::Preview {
+                return json!({
+                    "ok": false,
+                    "risk": risk.tag(),
+                    "error": format!(
+                        "Gate: {} ist nicht spekulationsfaehig — nichts gedrueckt",
+                        risk.tag()
+                    ),
+                });
+            }
             let snap_before = SceneSnapshot::seal_with(
                 Platform::MacOs,
                 fastdive_mac::display_info(),
@@ -558,4 +603,14 @@ mod tests {
         assert_eq!(r["ok"], json!(false));
         assert!(r["error"].as_str().unwrap_or("").contains("pid"));
     }
+}
+
+/// Druecken ueber den Dienst, mit Gate.
+///
+/// Getrennt von `ask`, weil das eine fragt und das andere handelt. Wer
+/// versehentlich `ask` statt `press` aufruft, hat nichts kaputt gemacht.
+pub fn press(pid: i32, id: u64, confirm: bool) -> Option<Value> {
+    request(&json!({
+        "op": "press", "pid": pid, "id": id, "confirm": confirm
+    }))
 }
