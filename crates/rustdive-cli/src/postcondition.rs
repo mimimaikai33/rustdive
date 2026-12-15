@@ -34,7 +34,7 @@
 
 use std::time::{Duration, Instant};
 
-use rustdive_core::{Expect, NodeId, Platform, SceneSnapshot};
+use rustdive_core::{Expect, Node, NodeId, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 
 /// How long to wait between two accesses.
@@ -111,6 +111,17 @@ impl Verdict {
 /// longer ends the loop — that is exactly the difference between "something
 /// happened" and "what was expected is there". Without `expect` it stays
 /// with the previous behavior.
+/// Was the node there before, and is it gone now?
+///
+/// "Gone" is evidence only when it existed. A menu item stands in no window and
+/// therefore in no tree, so its absence afterwards says nothing about whether
+/// the press worked — and for exactly that reason `bench --no-act "Neues
+/// Fenster"` reported green 9 times out of 9 without pressing anything. An
+/// unverifiable action has to read as unverified, not as green.
+pub fn left(before: &[Node], after: &[Node], node: NodeId) -> bool {
+    before.iter().any(|n| n.id == node) && !after.iter().any(|n| n.id == node)
+}
+
 pub fn check(
     handle: &AppHandle,
     before: &SceneSnapshot,
@@ -142,7 +153,7 @@ pub fn check(
         let verdict = Verdict {
             intent_changed: before.intent != snap.intent,
             exact_changed: before.hash != snap.hash,
-            node_gone: !after.nodes.iter().any(|n| n.id == node),
+            node_gone: left(&before.nodes, &after.nodes, node),
             focus_changed: front_before.is_some() && front_before != front_after,
             expect_met: expect.map(|e| e.holds_snapshot(&snap)),
             attempts,
@@ -161,7 +172,41 @@ pub fn check(
 
 #[cfg(test)]
 mod tests {
-    use super::Verdict;
+    use super::{Verdict, left};
+    use rustdive_core::{Node, NodeId, Rect};
+
+    fn node(id: u64) -> Node {
+        Node {
+            id: NodeId(id),
+            role: "AXMenuItem".into(),
+            subrole: String::new(),
+            label: "Neues Fenster".into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    #[test]
+    fn a_node_that_was_never_there_is_not_gone() {
+        // The regression the bench control caught: `bench --no-act "Neues
+        // Fenster"` reported green nine times out of nine without a press,
+        // because a menu item is absent from the tree before and after.
+        assert!(!left(&[node(2)], &[node(2)], NodeId(1)));
+    }
+
+    #[test]
+    fn a_node_that_was_there_and_left_is_gone() {
+        assert!(left(&[node(1), node(2)], &[node(2)], NodeId(1)));
+    }
+
+    #[test]
+    fn a_node_that_stayed_is_not_gone() {
+        assert!(!left(&[node(1)], &[node(1)], NodeId(1)));
+    }
 
     fn only(exact: bool) -> Verdict {
         Verdict {

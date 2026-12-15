@@ -344,8 +344,24 @@ pub fn run(
         drop(kandidaten);
 
         // ---- 3. Decide
+        //
+        // The decision sees what `run` sees: the tree and, on a miss, the menu
+        // bar. The snapshot above stays the tree's — its hash is the basis of
+        // the postcondition and a menu item has no place in it.
+        //
+        // Without this, `bench "Neues Fenster"` reported "no goal" seven times
+        // out of seven while `run` executed it: a benchmark that measures a
+        // different search than the command it benchmarks measures nothing.
+        let mut decision_nodes = tree.nodes.clone();
+        if plan::rank(&decision_nodes, goal).is_empty() {
+            let menus = handle.menu_nodes().unwrap_or_default();
+            if !menus.is_empty() {
+                decision_nodes.extend(menus);
+            }
+        }
+
         let t_decide = Instant::now();
-        let resolved = task::resolve(&snap.nodes, goal, true);
+        let resolved = task::resolve(&decision_nodes, goal, true);
         decide.push(t_decide.elapsed().as_secs_f64() * 1000.0);
 
         let choice = match resolved {
