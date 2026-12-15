@@ -20,6 +20,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# A version bump changes Cargo.toml and thereby Cargo.lock. Locally that is
+# invisible — cargo updates the lock while building — but every careful build
+# uses `--locked`, and on a runner it fails there instead of here. This
+# precondition has been missing twice; the second time it cost a release.
+if ! cargo metadata --format-version 1 --locked > /dev/null 2>&1; then
+  echo "Error: Cargo.lock does not match Cargo.toml." >&2
+  echo "       Run: cargo metadata --format-version 1 > /dev/null, then commit Cargo.lock." >&2
+  exit 1
+fi
+
 fehler() {
   printf 'Error: %s\n' "$*" >&2
   exit 1
