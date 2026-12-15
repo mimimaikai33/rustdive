@@ -5,6 +5,26 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.9] – 2026-12-15
+
+What a script can tell apart, and what the journal now remembers.
+
+### Added
+
+- **Exit codes that mean something.** `75` when the brake is set (EX_TEMPFAIL —
+  retrying later is the right answer), `69` when no service runs
+  (EX_UNAVAILABLE), `64` when the call is wrong, `1` for tried and failed. A
+  script that cannot tell them apart retries a stop and gives up on a crash.
+- **`rustdive autostart [--off]`** — a LaunchAgent in `~/Library/LaunchAgents`,
+  not a login item: a login item needs a bundle LaunchServices knows, and this
+  bundle is signed but not notarized. The plist is a file the user can read,
+  edit and delete.
+- **The journal records what had no trace.** `type` and a single key write an
+  `act` entry (`chars=`, `posted=` — never the text: a journal is a file on disk
+  and passwords go through this path). The brake writes `decide brake=on
+  reason=…` and `decide brake=off was=…`, so `rustdive replay` can show that a
+  human stopped it, and when in the chain.
+
 ## [0.0.8] – 2026-12-15
 
 The surface both competitors ship, and the key that stops it.

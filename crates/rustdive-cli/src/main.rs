@@ -4,6 +4,18 @@ use rustdive::{
     bench, config, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
 };
 
+/// Exit codes, so a caller can tell three states apart that all used to be 1.
+///
+///   0   done
+///   1   tried and failed
+///   64  the call itself was wrong (a missing --pid, an unknown key)
+///   69  no service is running (EX_UNAVAILABLE)
+///   75  the brake is set (EX_TEMPFAIL) — retrying later is the right answer
+///
+/// A script that cannot tell them apart retries a stop and gives up on a crash.
+const EX_UNAVAILABLE: u8 = 69;
+const EX_STOPPED: u8 = 75;
+
 const USAGE: &str = "rustdive - computer use, local. No account, no network, no key.
 
 USAGE
@@ -22,8 +34,10 @@ USAGE
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
+    rustdive autostart [--off]   Start the menu bar at login, or stop doing that
     rustdive ui                  The window: state, brake, models, journal
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
+    rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
     rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]
     rustdive config unset --role embed|llm
@@ -271,7 +285,7 @@ fn main() -> ExitCode {
             };
             if serve::brake_is_set() {
                 eprintln!("Stopped — nothing typed. Clear it with `rustdive stop --clear`.");
-                return ExitCode::from(1);
+                return ExitCode::from(EX_STOPPED);
             }
             let text = flag_value(&args, "--text");
             let key = flag_value(&args, "--key");
@@ -315,6 +329,8 @@ fn main() -> ExitCode {
                         }
                         if ok {
                             ExitCode::SUCCESS
+                        } else if v.get("stopped").and_then(|x| x.as_bool()) == Some(true) {
+                            ExitCode::from(EX_STOPPED)
                         } else {
                             ExitCode::from(1)
                         }
@@ -417,8 +433,24 @@ fn main() -> ExitCode {
         Some("listen") => {
             let file = flag_value(&args, "--file");
             let locale = flag_value(&args, "--locale").unwrap_or_default();
-            let pid = flag_value(&args, "--pid").and_then(|p| p.parse::<i32>().ok());
             let confirm = args.iter().any(|a| a == "--confirm");
+            // Speech only works through the service, which is the program holding
+            // the microphone permission. Saying that with 69 lets a script tell
+            // "start the app" from "the recognizer heard nothing".
+            if serve::status().is_none() {
+                eprintln!("No service. Start: open -a RustDive.app");
+                return ExitCode::from(EX_UNAVAILABLE);
+            }
+            let pid = match flag_value(&args, "--pid") {
+                Some(p) => match p.parse::<i32>() {
+                    Ok(pid) => Some(pid),
+                    Err(_) => {
+                        eprintln!("--pid needs a number, got {p:?}");
+                        return ExitCode::from(64);
+                    }
+                },
+                None => None,
+            };
             if serve::listen(file.as_deref(), &locale, pid, confirm) {
                 ExitCode::SUCCESS
             } else {
@@ -464,6 +496,13 @@ fn main() -> ExitCode {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(12);
             if replay::run(path, expect, show) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("autostart") => {
+            if autostart(!args.iter().any(|a| a == "--off")) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -589,4 +628,87 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Writes or removes a LaunchAgent, so the menu bar is there after a login.
+///
+/// A LaunchAgent and not a login item: a login item needs a bundle that
+/// LaunchServices knows, and this bundle is signed but not notarized. A plist in
+/// `~/Library/LaunchAgents` is a file the user can read, edit and delete — which
+/// is the property that matters for something that starts on its own.
+fn autostart(on: bool) -> bool {
+    let Some(home) = std::env::var_os("HOME") else {
+        eprintln!("HOME is not set, so there is no LaunchAgents directory to write.");
+        return false;
+    };
+    let dir = std::path::PathBuf::from(home).join("Library/LaunchAgents");
+    let plist = dir.join("dev.rustdive.bar.plist");
+
+    if !on {
+        return match std::fs::remove_file(&plist) {
+            Ok(()) => {
+                println!("Autostart off. {}", plist.display());
+                println!("Already running: quit the menu bar from its panel.");
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                println!("Autostart was not set.");
+                true
+            }
+            Err(e) => {
+                eprintln!("Could not remove {}: {e}", plist.display());
+                false
+            }
+        };
+    }
+
+    let Ok(own) = std::env::current_exe() else {
+        eprintln!("Own path unknown — start the app once, then try again.");
+        return false;
+    };
+    let bar = own.with_file_name("rustdive-bar");
+    if !bar.exists() {
+        eprintln!(
+            "The menu bar is not next to this command ({}).",
+            bar.display()
+        );
+        return false;
+    }
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("{}: {e}", dir.display());
+        return false;
+    }
+
+    let body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.rustdive.bar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#,
+        bar.display()
+    );
+
+    match std::fs::write(&plist, body) {
+        Ok(()) => {
+            println!("Autostart on, from the next login. {}", plist.display());
+            println!("Turn it off with: rustdive autostart --off");
+            true
+        }
+        Err(e) => {
+            eprintln!("Could not write {}: {e}", plist.display());
+            false
+        }
+    }
 }

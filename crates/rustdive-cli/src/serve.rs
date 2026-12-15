@@ -834,6 +834,18 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
                 let t0 = std::time::Instant::now();
                 let ok = rustdive_mac::input::type_text(text);
+                // The one action without an undo left no trace. A typed text is in
+                // no tree afterwards, so the journal is the only place it can be
+                // found at all. The text itself is not written: a journal is a
+                // file on disk, and passwords go through this path too.
+                let _ = record(
+                    state,
+                    Kind::Act,
+                    format!(
+                        "pid={pid} action=type chars={} posted={ok}",
+                        text.chars().count()
+                    ),
+                );
                 return json!({
                     "ok": ok,
                     "chars": text.chars().count(),
@@ -846,6 +858,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 };
                 let t0 = std::time::Instant::now();
                 let ok = rustdive_mac::input::press_key(key);
+                let _ = record(
+                    state,
+                    Kind::Act,
+                    format!("pid={pid} action=key name={name} posted={ok}"),
+                );
                 return json!({
                     "ok": ok,
                     "key": name,
@@ -867,6 +884,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 return match clear_brake_marker(&brake_path()) {
                     Ok(_) => {
                         state.kill.reset_by_human();
+                        // A stop that nobody can find afterwards is a rumour. The
+                        // journal is where "a human stopped it at step n" belongs.
+                        let _ = record(state, Kind::Decide, format!("brake=off was={was}"));
                         json!({"ok": true, "cleared": was, "stopped": false})
                     }
                     Err(e) => json!({
@@ -892,6 +912,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "stopped": true,
                 "reason": reason.tag(),
             });
+            let _ = record(
+                state,
+                Kind::Decide,
+                format!("brake=on reason={}", reason.tag()),
+            );
             match set_brake_marker(&brake_path()) {
                 Ok(()) => reply["durable"] = json!(true),
                 Err(e) => {
