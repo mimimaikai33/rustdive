@@ -33,9 +33,9 @@ impl State {
     fn tag(self) -> &'static str {
         match self {
             State::Ok => "ok",
-            State::Missing => "!!",
-            State::Warn => "??",
-            State::Info => "--",
+            State::Missing => "missing",
+            State::Warn => "warn",
+            State::Info => "info",
         }
     }
 }
@@ -63,7 +63,7 @@ fn section(title: &str, lines: &[Line]) {
     println!("{title}");
     for l in lines {
         println!(
-            "  {:<3} {:<width$}  {}",
+            "  {:<7} {:<width$}  {}",
             l.state.tag(),
             l.label,
             l.detail,
@@ -123,7 +123,11 @@ pub fn run(fix: bool) -> bool {
     }
 
     if let Some(free) = probe::disk_free_gb("/") {
-        let state = if free < 15.0 { State::Warn } else { State::Ok };
+        // 5 GB, not 15: the bundle is two megabytes and the smallest useful
+        // model is 1.4 GB, so anything above five is not a problem a user
+        // should be warned about. An arbitrary high threshold fires on healthy
+        // machines and teaches people to ignore the warn state.
+        let state = if free < 5.0 { State::Warn } else { State::Ok };
         env.push(line(state, "Disk", format!("{free:.0} GB free")));
     }
 
@@ -218,11 +222,11 @@ pub fn run(fix: bool) -> bool {
         let mut opened = Vec::new();
         if !tcc.screen_recording {
             probe::open_privacy_pane("Privacy_ScreenCapture");
-            opened.push("Bildschirmaufnahme");
+            opened.push("Screen Recording");
         }
         if !tcc.accessibility {
             probe::open_privacy_pane("Privacy_Accessibility");
-            opened.push("Bedienungshilfen");
+            opened.push("Accessibility");
         }
         println!("  System settings opened: {}\n", opened.join(", "));
     }

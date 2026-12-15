@@ -1,13 +1,12 @@
-//! RustDive als Bibliothek.
+//! RustDive as a library.
 //!
-//! Der Grund fuer diese Trennung ist nicht Ordnungsliebe: es gibt jetzt zwei
-//! Programme, die denselben Code brauchen. `rustdive` ist das Werkzeug auf der
-//! Kommandozeile, `RustDive` ist das Programm im App-Bundle. Nur letzteres hat
-//! eine eigene Identitaet und damit eigene Berechtigungen — und nur ein
-//! Programm kann der Hauptprogramm eines Bundles sein.
+//! The reason for this split is not tidiness: two programs now need the same
+//! code. `rustdive` is the command line tool, `RustDive` is the program inside
+//! the app bundle. Only the latter has its own identity and therefore its own
+//! permissions — and only one program can be the main program of a bundle.
 //!
-//! Die Module liegen deshalb hier und nicht mehr im Programm: `crate::` zeigt
-//! jetzt auf diese Bibliothek, und beide Programme benutzen dieselben.
+//! The modules therefore live here instead of in the program: `crate::` now
+//! points at this library, and both programs use the same one.
 
 pub mod bench;
 pub mod cache;

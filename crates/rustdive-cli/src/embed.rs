@@ -123,7 +123,7 @@ impl std::fmt::Display for Unavailable {
     }
 }
 
-/// Ein Ergebnis von Pfad 2.
+/// A result from path 2.
 pub struct Semantic {
     pub ranked: Vec<Scored>,
     pub confidence: Confidence,

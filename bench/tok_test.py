@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Nullpunkt-Messung fuer rustdive: Prefill- und Decode-Kosten eines lokalen
-Modells auf dieser Maschine, gegen einen Prompt der einem AX-Tree aehneln soll.
+"""Baseline measurement for rustdive: prefill and decode cost of a local model
+on this machine, against a prompt meant to resemble an AX tree.
 
-Warum das die wichtigste Zahl des Projekts ist:
-Der Plan haengt an zwei Budgets — 800 Token Prefill pro Schritt und 6 Token
-Decode pro Aktion. Wenn der Prefill einer kalten 800-Token-Eingabe 1,5 s kostet,
-existiert Pfad 2 (100-300 ms) nur mit KV-Prefix-Cache, und die Cache-Hit-Rate
-wird zur eigentlichen Metrik.
+Why this is the most important number in the project:
+The plan rests on two budgets: 800 prefill tokens per step and 6 decode tokens
+per action. If the prefill of a cold 800-token input costs 1.5 s, path 2
+(100-300 ms) only exists with a KV prefix cache, and the cache hit rate becomes
+the actual metric.
 
-Aufruf: python3 bench/tok_test.py [modell]
+Note on language: the prompt and the tree literals below are German on purpose.
+They are the measured input, so their byte length is part of every number this
+script prints. Translating them would invalidate the measurement.
+
+Usage: python3 bench/tok_test.py [model]
 """
 
 import json
@@ -23,7 +27,11 @@ RUNS = 3
 
 
 def ax_prompt(lines: int) -> str:
-    """Synthetischer AX-Tree im Format, das rustdive spaeter erzeugt."""
+    """Synthetic AX tree in the format rustdive will produce later.
+
+    The German instruction lines and the label pattern are the measured input;
+    keep them verbatim.
+    """
     roles = ["button", "textfield", "checkbox", "menuitem", "link", "statictext"]
     out = [
         "Du bist ein GUI-Agent. Waehle aus dem folgenden Accessibility-Tree",
@@ -90,49 +98,50 @@ def report(label: str, r: dict) -> dict:
 
 
 def main() -> None:
-    print(f"Modell: {MODEL}   Host: {HOST}\n")
+    print(f"Model: {MODEL}   host: {HOST}\n")
 
-    print("== Warmlauf (laedt Gewichte, zaehlt nicht) ==")
+    print("== Warm-up (loads weights, not counted) ==")
     warm = call(ax_prompt(4), 1)
     print(f"   load_duration {ms(warm.get('load_duration', 0)):.0f} ms\n")
 
-    print("== A: KALTES PREFILL bei wachsendem AX-Tree ==")
+    print("== A: COLD PREFILL with a growing AX tree ==")
     cold = {}
     for lines in (4, 16, 32):
         p = ax_prompt(lines)
         r = call(p, 6)
-        cold[lines] = report(f"  {lines:>2} Zeilen", r)
-        # kleiner Abstand, damit kein Cache-Effekt durch identischen Prefix
+        cold[lines] = report(f"  {lines:>2} rows", r)
+        # Small gap so that an identical prefix cannot produce a cache effect.
         call("x", 1)
 
-    print("\n== B: DECODE-BUDGET, 6 Token (was ein Klick kosten darf) ==")
+    print("\n== B: DECODE BUDGET, 6 tokens (what one click may cost) ==")
     dec = []
     for i in range(RUNS):
+        # "Variante" is part of the prompt sent to the model, so it stays.
         r = call(ax_prompt(32) + f"\nVariante {i}", 6)
-        d = report(f"  Lauf {i + 1}", r)
+        d = report(f"  run {i + 1}", r)
         dec.append(d["decode_ms"])
 
-    print("\n== C: PREFIX-CACHE (identischer Prefix, 3x hintereinander) ==")
+    print("\n== C: PREFIX CACHE (identical prefix, 3 times in a row) ==")
     p = ax_prompt(32)
     cache = []
     for i in range(3):
         r = call(p, 6)
-        d = report(f"  Lauf {i + 1}", r)
+        d = report(f"  run {i + 1}", r)
         cache.append(d["prefill_ms"])
 
     print("\n" + "=" * 78)
-    print("AUSWERTUNG gegen die Planziele")
+    print("EVALUATION against the plan targets")
     print("=" * 78)
     hot = cold[32]
-    print(f"Prefill 1024-Token-Baum : {hot['prefill_ms']:8.1f} ms   (Ziel: < 300)")
-    print(f"Decode 6 Token          : {statistics.median(dec):8.1f} ms   (Ziel: 53-75 ms)")
-    print(f"  -> pro Token          : {statistics.median(dec) / 6:8.2f} ms")
+    print(f"Prefill 1024-token tree : {hot['prefill_ms']:8.1f} ms   (target: < 300)")
+    print(f"Decode 6 tokens         : {statistics.median(dec):8.1f} ms   (target: 53-75 ms)")
+    print(f"  -> per token          : {statistics.median(dec) / 6:8.2f} ms")
     if cache[0] > 0:
         speedup = cache[0] / max(cache[-1], 0.001)
-        print(f"Prefix-Cache Gewinn     : {speedup:8.2f}x  ({cache[0]:.0f} -> {cache[-1]:.0f} ms)")
-        print(f"Cache-Hit-Rate noetig   : damit 800-Token-Prefill unter 300 ms bleibt")
+        print(f"Prefix-cache gain       : {speedup:8.2f}x  ({cache[0]:.0f} -> {cache[-1]:.0f} ms)")
+        print(f"Cache hit rate needed   : to keep an 800-token prefill under 300 ms")
     print()
-    print("Pfad 2 (Tiny-LM) ist haltbar, wenn Decode-6 + Prefill(gecached) < 300 ms.")
+    print("Path 2 (tiny LM) is viable if decode-6 + prefill(cached) < 300 ms.")
 
 
 if __name__ == "__main__":

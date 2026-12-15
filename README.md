@@ -130,6 +130,10 @@ pgrep -x Finder
 ~/Applications/RustDive.app/Contents/MacOS/rustdive-cli run --pid P "New Window"
 ```
 
+Write the goal in the language the app itself speaks. The ranker searches the
+labels the app shows, not a dictionary, so on a German system the line above is
+`run --pid P "Neues Fenster"` — the same command for the same menu item.
+
 Without `--confirm` nothing is pressed. That is intentional: a command that
 clicks by accident is worse than one that asks too often.
 

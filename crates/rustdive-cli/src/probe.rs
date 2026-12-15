@@ -1,8 +1,8 @@
-//! Systemabfragen fuer `doctor`.
+//! System queries for `doctor`.
 //!
-//! Bewusst ohne Fremd-Crates: `df`, `sysctl`, `codesign` sind auf jedem Mac da,
-//! und der HTTP-Client ist ein Dutzend Zeilen. Ein Diagnosebefehl soll nicht
-//! zwei Minuten kompilieren, nur um zu sagen, ob Ollama laeuft.
+//! Deliberately without foreign crates: `df`, `sysctl`, `codesign` are on every
+//! Mac, and the HTTP client is a dozen lines. A diagnostic command should not
+//! compile for two minutes just to say whether Ollama runs.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -47,8 +47,8 @@ pub struct Ollama {
     pub models: Vec<Model>,
 }
 
-/// Fragt einen lokalen Ollama-Dienst. Reines HTTP/1.0 ueber Loopback, damit
-/// weder Chunked-Encoding noch eine TLS-Schicht ins Spiel kommt.
+/// Asks a local Ollama service. Plain HTTP/1.0 over loopback, so that neither
+/// chunked encoding nor a TLS layer comes into play.
 pub fn http_get(port: u16, path: &str) -> Result<String, String> {
     let addr = ("127.0.0.1", port)
         .to_socket_addrs()
@@ -134,11 +134,11 @@ pub struct Signature {
     pub adhoc: bool,
 }
 
-/// Liest Signatur und Designated Requirement des laufenden Binaries.
+/// Reads the signature and Designated Requirement of the running binary.
 ///
-/// Das DR ist die eigentlich interessante Zeile: verweist es auf ein
-/// Zertifikat, ueberlebt der TCC-Grant einen Rebuild. Steht dort `cdhash`,
-/// muss der Nutzer die Berechtigung nach jedem Build neu erteilen.
+/// The DR is the actually interesting line: if it points at a certificate,
+/// the TCC grant survives a rebuild. If `cdhash` stands there, the user has
+/// to grant the permission again after every build.
 pub fn signature(exe: &Path) -> Signature {
     let mut sig = Signature::default();
 

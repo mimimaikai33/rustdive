@@ -32,12 +32,12 @@ const TAKT: f64 = 0.5;
 /// Two requests, not one: `ping` and `trust` are separate branches, and the
 /// round trip is the one of `ping` — that is the number a user connects with
 /// "does it respond".
-fn hole(ort: &str) -> status::Blick {
+fn hole(ort: &str) -> status::Snapshot {
     let start = Instant::now();
     let ping = rustdive::serve::request(&serde_json::json!({"op": "ping"}));
     let rundreise_ms = start.elapsed().as_secs_f64() * 1000.0;
     let freigabe = rustdive::serve::request(&serde_json::json!({"op": "trust"}));
-    status::Blick {
+    status::Snapshot {
         erreichbar: ping.is_some(),
         rundreise_ms,
         ping,
@@ -55,7 +55,7 @@ fn zaehler(v: &Option<Value>) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn zeichne(bar: &mut objc::Menubar, b: &status::Blick) {
+fn zeichne(bar: &mut objc::Menubar, b: &status::Snapshot) {
     // SAFETY: main thread only, and `bar` is the only object pointing at
     // these pointers.
     unsafe {
@@ -68,7 +68,7 @@ fn zeichne(bar: &mut objc::Menubar, b: &status::Blick) {
 fn main() -> ExitCode {
     let ort = rustdive::serve::socket_path().display().to_string();
 
-    let mut blick = status::Blick {
+    let mut blick = status::Snapshot {
         erreichbar: false,
         rundreise_ms: 0.0,
         ping: None,
@@ -80,7 +80,7 @@ fn main() -> ExitCode {
         gebeten: false,
     };
 
-    let (tx, rx) = mpsc::channel::<status::Blick>();
+    let (tx, rx) = mpsc::channel::<status::Snapshot>();
     let unterwegs = Arc::new(AtomicBool::new(false));
     let mut letzte_antwort = Instant::now();
     let mut gemeldet = false;

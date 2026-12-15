@@ -1,5 +1,8 @@
 import json, subprocess, time, re
 
+# Goals and candidate labels are German because they are the spoken commands
+# and the real German UI labels that were measured. They are input, not prose:
+# translating them changes the token counts and therefore the latency column.
 CASES = [
   ("open notes",      ["Safari","Notizen","Mail"], 1),
   ("notizen oeffnen", ["Safari","Notizen","Mail"], 1),

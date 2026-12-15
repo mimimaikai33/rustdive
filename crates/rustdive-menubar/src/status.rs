@@ -141,7 +141,7 @@ pub const FREIGABEN: [(&str, &str, &str); 2] = [
 
 /// The state of the service as the menu bar needs it.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Blick {
+pub struct Snapshot {
     pub erreichbar: bool,
     pub rundreise_ms: f64,
     pub ping: Option<Value>,
@@ -159,7 +159,7 @@ pub struct Blick {
     pub gebeten: bool,
 }
 
-impl Blick {
+impl Snapshot {
     /// The missing permissions, in the order of the list above.
     pub fn fehlend(&self) -> Vec<(&'static str, &'static str)> {
         let Some(f) = &self.freigabe else {
@@ -183,7 +183,7 @@ impl Blick {
 }
 
 /// Which state applies.
-pub fn form(b: &Blick) -> Form {
+pub fn form(b: &Snapshot) -> Form {
     if b.angehalten {
         return Form::Angehalten;
     }
@@ -225,7 +225,7 @@ fn zahl(v: &Value, key: &str) -> u64 {
 ///
 /// The front edge is the state, not quitting. A menu whose most important item
 /// is "Quit" tells the user what they can do with the tool: leave.
-pub fn menue(b: &Blick) -> Vec<Zeile> {
+pub fn menue(b: &Snapshot) -> Vec<Zeile> {
     let f = form(b);
     let mut zeilen = vec![Zeile::Text(f.wort().to_string())];
 
@@ -308,7 +308,7 @@ pub fn menue(b: &Blick) -> Vec<Zeile> {
 
 /// The pause item reads differently once it is paused. An item that says
 /// "Pause" and keeps running is a mistake you only notice when you need it.
-fn stop_zeile(b: &Blick) -> Zeile {
+fn stop_zeile(b: &Snapshot) -> Zeile {
     Zeile::Stop(if b.angehalten { "Resume" } else { "Pause" }.to_string())
 }
 
@@ -336,8 +336,8 @@ mod tests {
         f.iter().any(|z| z.as_deref() == Some(zeile))
     }
 
-    fn laeuft() -> Blick {
-        Blick {
+    fn laeuft() -> Snapshot {
+        Snapshot {
             erreichbar: true,
             rundreise_ms: 3.74,
             ping: Some(json!({
@@ -514,8 +514,8 @@ mod tests {
         if let Some(p) = b.ping.as_mut() {
             p["journal"] = json!({"head": "8f3a1c", "entries": 41});
         }
-        let mit = flach(&menue(&b));
-        assert!(hat(&mit, "Journal 8f3a1c · 41 entries"));
+        let flat = flach(&menue(&b));
+        assert!(hat(&flat, "Journal 8f3a1c · 41 entries"));
     }
 
     #[test]
