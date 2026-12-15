@@ -19,10 +19,15 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::ax::{cfstring, cfstring_to_rust};
+use crate::ax::{cfstring, cfstring_to_rust, AXUIElementCreateApplication};
 
 type AXObserverRef = *mut std::ffi::c_void;
-type AXUIElementRef = *mut std::ffi::c_void;
+// `*const`, nicht `*mut`: AXUIElementRef ist ein CFTypeRef, und der ist
+// const. Hier stand `*mut`, waehrend ax.rs dieselbe Funktion mit `*const`
+// deklariert — zwei Signaturen fuer ein Symbol. Auf der ABI-Ebene gleich,
+// aber der Compiler warnt zu Recht, und wer eine davon aendert, aendert
+// spaeter nur eine. Die Deklaration kommt jetzt aus ax.rs.
+type AXUIElementRef = *const std::ffi::c_void;
 type CFStringRef = *const std::ffi::c_void;
 type CFRunLoopRef = *mut std::ffi::c_void;
 type CFRunLoopSourceRef = *mut std::ffi::c_void;
@@ -32,7 +37,6 @@ type ObserverCallback = extern "C" fn(AXObserverRef, AXUIElementRef, CFStringRef
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXObserverCreate(pid: i32, callback: ObserverCallback, out: *mut AXObserverRef) -> i32;
     fn AXObserverAddNotification(
         observer: AXObserverRef,

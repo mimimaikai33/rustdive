@@ -22,10 +22,19 @@
 //! Benachrichtigung gewartet. Sie kommt nicht verlaesslich, und wenn sie
 //! kommt, ist das Element oft schon fort. Der Vergleich zweier Baeume braucht
 //! weder Benachrichtigung noch eine Node-ID, die die Handlung ueberlebt.
+//!
+//! Und ein zweiter Punkt, der beim Verketten dazukommt: die vier Signale
+//! beantworten "hat sich etwas bewegt", nicht "ist eingetreten, was erwartet
+//! war". Fuer einen Schritt genuegt das. Fuer eine Kette nicht — ein Klick,
+//! der das falsche Menue oeffnet, bewegt ebenfalls, und der naechste Schritt
+//! baut dann auf einem Zustand auf, den niemand wollte. Deshalb kann der
+//! Aufrufer eine `Expect` mitgeben. Ist eine gesetzt, entscheidet sie allein;
+//! die vier Signale bleiben trotzdem im `Verdict`, damit die Anzeige weiter
+//! zeigt, was tatsaechlich zu sehen war.
 
 use std::time::{Duration, Instant};
 
-use rustdive_core::{NodeId, Platform, SceneSnapshot};
+use rustdive_core::{Expect, NodeId, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 
 /// Wie lange zwischen zwei Zugriffen gewartet wird.
@@ -42,6 +51,9 @@ pub struct Verdict {
     pub exact_changed: bool,
     pub node_gone: bool,
     pub focus_changed: bool,
+    /// Ob die vorher gesetzte Erwartung eingetreten ist. `None` heisst: es
+    /// gab keine, und es entscheiden die Signale darueber.
+    pub expect_met: Option<bool>,
     /// Wie oft der Baum gelesen wurde, bis etwas zu sehen war.
     pub attempts: usize,
     /// Zeit, die das Lesen selbst gekostet hat.
@@ -73,6 +85,20 @@ impl Verdict {
     pub fn moved(&self) -> bool {
         self.intent_changed || self.exact_changed || self.node_gone || self.focus_changed
     }
+
+    /// Das Urteil: gilt der Schritt als gewirkt?
+    ///
+    /// Gibt es eine Erwartung, entscheidet sie — sie wurde vorher gesetzt und
+    /// weiss, was dastehen soll. Ohne sie entscheidet das belastbarste
+    /// Signal, also das bisherige Verhalten.
+    ///
+    /// Bewusst eine eigene Methode und nicht `changed()` mit anderem Inhalt:
+    /// `changed` ist die Beobachtung, `ok` das Urteil. Wer beides in eine
+    /// Funktion legt, hat wieder zwei Definitionen von "gewirkt" — genau der
+    /// Zustand, aus dem `postcondition` entstanden ist.
+    pub fn ok(&self) -> bool {
+        self.expect_met.unwrap_or_else(|| self.changed())
+    }
 }
 
 /// Sieht nach, bis sich etwas gezeigt hat — hoechstens `budget_ms` lang.
@@ -82,12 +108,19 @@ impl Verdict {
 /// Wartezeit, die er ersetzt. Im schlechtesten Fall kostet das hier genau so
 /// viel wie das fruehere `sleep(settle_ms)`; im gewoehnlichen Fall kostet es
 /// ein Baumlesen und eine Pause.
+///
+/// Ist `expect` gesetzt, entscheidet sie allein: nachgesehen wird, bis die
+/// Erwartung haelt oder das Budget abgelaufen ist. Ein Baum, der sich bewegt
+/// hat, beendet die Schleife dann nicht mehr — genau das ist der Unterschied
+/// zwischen "es hat sich etwas getan" und "das erwartete steht da". Ohne
+/// `expect` bleibt es beim bisherigen Verhalten.
 pub fn check(
     handle: &AppHandle,
     before: &SceneSnapshot,
     node: NodeId,
     front_before: Option<i32>,
     budget_ms: u64,
+    expect: Option<&Expect>,
 ) -> Result<Verdict, String> {
     let deadline = Instant::now() + Duration::from_millis(budget_ms);
     let mut attempts = 0usize;
@@ -114,12 +147,13 @@ pub fn check(
             exact_changed: before.hash != snap.hash,
             node_gone: !after.nodes.iter().any(|n| n.id == node),
             focus_changed: front_before.is_some() && front_before != front_after,
+            expect_met: expect.map(|e| e.holds_snapshot(&snap)),
             attempts,
             read_ms,
             waited_ms,
         };
 
-        if verdict.changed() || Instant::now() >= deadline {
+        if verdict.ok() || Instant::now() >= deadline {
             return Ok(verdict);
         }
 
@@ -138,9 +172,25 @@ mod tests {
             exact_changed: exact,
             node_gone: false,
             focus_changed: false,
+            expect_met: None,
             attempts: 1,
             read_ms: 0.0,
             waited_ms: 0.0,
+        }
+    }
+
+    /// Ein Urteil mit allen vier Signalen gesetzt — der Fall "der Baum hat
+    /// sich bewegt". Was daraus folgt, entscheidet die Erwartung.
+    fn bewegt(expect: Option<bool>) -> Verdict {
+        Verdict {
+            intent_changed: true,
+            exact_changed: true,
+            node_gone: true,
+            focus_changed: true,
+            expect_met: expect,
+            attempts: 2,
+            read_ms: 7.0,
+            waited_ms: 8.0,
         }
     }
 
@@ -168,5 +218,43 @@ mod tests {
         let mut v = only(false);
         v.focus_changed = true;
         assert!(v.changed());
+    }
+
+    /// Der Grund fuer den Umbau: ein bewegter Baum ist kein Erfolg, wenn die
+    /// Erwartung nicht eingetreten ist. Die Signale sehen alle vier "ja",
+    /// das Urteil ist trotzdem rot.
+    #[test]
+    fn erfuellte_erwartung_ist_das_urteil() {
+        let v = bewegt(Some(false));
+        assert!(v.changed(), "die Signale stehen auf bewegt");
+        assert!(!v.ok(), "die Erwartung ist nicht eingetreten, also rot");
+
+        let v = bewegt(Some(true));
+        assert!(v.ok());
+    }
+
+    /// Eine erfuellte Erwartung ist auch dann gruen, wenn sich nichts bewegt
+    /// hat — etwa wenn der erwartete Zustand schon vorher stand. Das ist der
+    /// Unterschied zwischen Beobachtung und Urteil.
+    #[test]
+    fn erfuellte_erwartung_ohne_bewegung_ist_gruen() {
+        let mut v = only(false);
+        v.expect_met = Some(true);
+        assert!(!v.changed());
+        assert!(v.ok());
+    }
+
+    /// Ohne Erwartung bleibt alles wie vorher — das ist die Zusicherung an
+    /// die Aufrufer, die (noch) keine setzen.
+    #[test]
+    fn ohne_erwartung_entscheiden_die_signale() {
+        assert!(bewegt(None).ok());
+
+        let mut v = bewegt(None);
+        v.intent_changed = false;
+        v.node_gone = false;
+        v.focus_changed = false;
+        assert!(!v.ok());
+        assert!(!v.changed());
     }
 }

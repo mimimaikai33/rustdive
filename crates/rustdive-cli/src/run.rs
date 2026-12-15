@@ -235,14 +235,23 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // schauen. Die Definition dessen, was "gewirkt" heisst, steht in
     // `postcondition` — an einer Stelle, damit der direkte Weg und der Dienst
     // nicht auseinanderlaufen.
-    let verdict =
-        match crate::postcondition::check(&handle, &snap_before, node.id, front_before, settle_ms) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("Nachbedingung nicht messbar: {e}");
-                return false;
-            }
-        };
+    // Ohne Erwartung: hier gibt es keine. Das Ziel kommt aus dem Ranker, und
+    // der kennt keinen Zielzustand — er weiss nur, welcher Knoten gemeint ist.
+    // Was "gewirkt" heisst, entscheiden deshalb wie bisher die Signale.
+    let verdict = match crate::postcondition::check(
+        &handle,
+        &snap_before,
+        node.id,
+        front_before,
+        settle_ms,
+        None,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Nachbedingung nicht messbar: {e}");
+            return false;
+        }
+    };
 
     println!(
         "Pruefung {:.1} ms Lesen in {} Zugriff(en) · gewartet {:.0} ms (Obergrenze {settle_ms})",
@@ -256,7 +265,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         if verdict.focus_changed { "gewechselt" } else { "gleich" }
     );
 
-    if verdict.changed() {
+    if verdict.ok() {
         println!("Ergebnis gruen — die Aktion hat gewirkt.");
         true
     } else {

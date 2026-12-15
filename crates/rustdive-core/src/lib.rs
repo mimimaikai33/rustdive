@@ -5,6 +5,7 @@
 //! Objective-C- und libc-Links, damit derselbe Code auf macOS und auf
 //! aarch64-Linux baut.
 
+pub mod expect;
 pub mod gate;
 pub mod journal;
 pub mod rect;
@@ -12,6 +13,7 @@ pub mod scene;
 pub mod seam;
 pub mod vector;
 
+pub use expect::{Expect, ExpectContext};
 pub use gate::{
     Decision, Risk, RiskInput, TreeContext, classify, decide, may_speculate, risk_input,
     tree_context,

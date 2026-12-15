@@ -695,12 +695,16 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                         });
                     }
                 };
+                // Ohne Erwartung: der Dienst bekommt eine freie Ziel-ID und
+                // keinen Zielzustand. Welcher Zustand haette eintreten
+                // muessen, weiss nur ein Plan — und den gibt es hier nicht.
                 match crate::postcondition::check(
                     handle,
                     &snap_before,
                     rustdive_core::NodeId(id),
                     front_before,
                     settle,
+                    None,
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -715,7 +719,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let exact_changed = verdict.exact_changed;
             let node_gone = verdict.node_gone;
             let focus_changed = verdict.focus_changed;
-            let changed = verdict.changed();
+            let changed = verdict.ok();
 
             // Der Nachweis: was gesehen, was gedrueckt, was danach gemessen.
             // Drei Eintraege, weil drei verschiedene Aussagen — eine

@@ -73,7 +73,7 @@ struct CGSize {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXUIElementCreateApplication(pid: Pid) -> AXUIElementRef;
+    pub(crate) fn AXUIElementCreateApplication(pid: Pid) -> AXUIElementRef;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
