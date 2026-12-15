@@ -94,12 +94,18 @@ pub trait Host {
 /// Der echte Host: eine geoeffnete Verbindung zur App.
 pub struct MacHost {
     handle: AppHandle,
+    /// Der Baum des letzten Zugriffs.
+    ///
+    /// `press` nimmt daraus den Knoten und den Griff zum Element. Ohne ihn
+    /// muesste der Druck den Baum ein zweites Mal lesen, nur um denselben
+    /// Knoten wiederzufinden — und das ist der teuerste Teil der Handlung.
+    tree: Option<rustdive_mac::ax::AxTree>,
 }
 
 impl MacHost {
     pub fn attach(pid: i32, scale: rustdive_core::Scale) -> Result<MacHost, String> {
         AppHandle::attach(pid, scale)
-            .map(|handle| MacHost { handle })
+            .map(|handle| MacHost { handle, tree: None })
             .map_err(|e| e.to_string())
     }
 }
@@ -107,12 +113,18 @@ impl MacHost {
 impl Host for MacHost {
     fn capture(&mut self) -> Result<SceneSnapshot, String> {
         let tree = self.handle.capture().map_err(|e| e.to_string())?;
-        Ok(SceneSnapshot::seal_with(
+        // Die Knoten werden geklont, weil der Baum darueber hinaus gebraucht
+        // wird: er haelt die Griffe, mit denen der Druck ohne zweiten Walk
+        // auskommt. Ein Klon ueber 124 Knoten kostet Mikrosekunden, der
+        // zweite Walk 85 ms.
+        let snapshot = SceneSnapshot::seal_with(
             Platform::MacOs,
             rustdive_mac::display_info(),
-            tree.nodes,
+            tree.nodes.clone(),
             tree.degraded || tree.truncated,
-        ))
+        );
+        self.tree = Some(tree);
+        Ok(snapshot)
     }
 
     fn front(&mut self) -> Option<i32> {
@@ -120,7 +132,24 @@ impl Host for MacHost {
     }
 
     fn press(&mut self, id: NodeId) -> Result<Press, String> {
-        let outcome = self.handle.press(id).map_err(|e| e.to_string())?;
+        // Der Knoten steht im Baum des letzten Zugriffs, und der Griff dazu
+        // im Handle. Fehlt eines von beiden, ist das ein Fehlschlag und kein
+        // Grund, den Baum neu zu lesen: die Kette hat gerade erst gelesen.
+        let Some(tree) = self.tree.as_ref() else {
+            return Err("kein Baum gelesen — nichts gedrueckt".into());
+        };
+        let Some(node) = tree.nodes.iter().find(|n| n.id == id) else {
+            return Err("Knoten nicht im Baum dieses Schritts — nichts gedrueckt".into());
+        };
+        let Some(element) = self.handle.element(id) else {
+            return Err("Element nicht mehr im Baum — nichts gedrueckt".into());
+        };
+
+        let outcome = self
+            .handle
+            .press_resolved(&tree.nodes, node, &element)
+            .map_err(|e| e.to_string())?;
+
         Ok(Press {
             action: outcome.action,
             performed: outcome.performed,
@@ -269,6 +298,15 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
         let report = match one_step(host, &mut journal, settings, n, total, goal) {
             Ok(r) => r,
             Err(e) => {
+                // Auch ein Abbruch ohne Urteil gehoert ins Journal: sonst
+                // liest sich die Kette spaeter wie eine, die hier einfach
+                // aufgehoert hat, ohne dass jemand sagen kann, warum.
+                let _ = record(
+                    &mut journal,
+                    settings.journal,
+                    Kind::Decide,
+                    format!("schritt={n}/{total} abbruch={e}"),
+                );
                 println!("  Abbruch: {e}");
                 stop = Stop::Rot;
                 stopped_at = Some(n);
@@ -924,6 +962,62 @@ mod tests {
 
     /// Ein Ziel ohne Treffer ist keine Ausnahme, sondern ein `Miss` — die
     /// Aufrufer formulieren daraus ihren Satz.
+    /// Ein Griff, der zwischen Aufloesung und Druck verschwindet, ist ein
+    /// Fehlschlag und kein stilles Nichtstun: die Kette haelt bei Schritt 1,
+    /// und `settle` wird gar nicht erst gefragt. Wer nicht gedrueckt hat, hat
+    /// auch nichts nachzusehen — ein Blick auf einen unveraenderten Baum
+    /// wuerde nur bestaetigen, dass nichts passiert ist.
+    struct Verschwunden;
+
+    impl Host for Verschwunden {
+        fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            Ok(snapshot(vec![knopf("weiter")]))
+        }
+
+        fn front(&mut self) -> Option<i32> {
+            Some(4711)
+        }
+
+        fn press(&mut self, _id: NodeId) -> Result<Press, String> {
+            Err("Element ist zwischen Aufloesung und Druck verschwunden".into())
+        }
+
+        fn settle(
+            &mut self,
+            _before: &SceneSnapshot,
+            _node: NodeId,
+            _front_before: Option<i32>,
+            _budget_ms: u64,
+            _expect: Option<&Expect>,
+        ) -> Result<Verdict, String> {
+            unreachable!("ohne Druck gibt es nichts nachzusehen")
+        }
+    }
+
+    #[test]
+    fn verschwundenes_element_bricht_die_kette_ab_ohne_nachzusehen() {
+        let path = journal("weg");
+        let mut host = Verschwunden;
+        let goals = vec!["weiter".to_string(), "weiter".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::Rot);
+        assert_eq!(summary.stopped_at, Some(1), "Abbruch beim ersten Schritt");
+        assert!(summary.reports.is_empty(), "kein Bericht ohne Druck");
+
+        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
+        assert!(text.contains("abbruch="), "der Abbruch steht im Journal: {text}");
+        assert!(
+            text.contains("verschwunden"),
+            "und zwar mit dem Grund: {text}"
+        );
+        assert!(
+            !text.contains("gesendet="),
+            "es wurde nichts gesendet: {text}"
+        );
+    }
+
     #[test]
     fn aufloesung_ohne_treffer_ist_ein_miss() {
         let nodes = vec![knopf("Weiter")];

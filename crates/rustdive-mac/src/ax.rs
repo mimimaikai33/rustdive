@@ -17,6 +17,9 @@
 //!   Anwendung.
 
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use rustdive_core::{Node, NodeId, Rect, Scale, SourceError};
 
 type CFTypeRef = *const std::ffi::c_void;
@@ -164,6 +167,16 @@ unsafe impl Send for Cf {}
 impl Cf {
     fn new(p: CFTypeRef) -> Option<Self> {
         if p.is_null() { None } else { Some(Cf(p)) }
+    }
+
+    /// Eine zweite Referenz auf dasselbe Objekt.
+    ///
+    /// Fuer Griffe, die der Aufrufer halten darf, waehrend der Baum, aus dem
+    /// sie stammen, schon wieder weg ist.
+    pub(crate) fn retained(&self) -> Cf {
+        // SAFETY: self haelt eine Referenz; CFRetain erhoeht den Zaehler.
+        unsafe { CFRetain(self.0) };
+        Cf(self.0)
     }
 
     unsafe fn create(s: CFStringRef) -> Option<Self> {
@@ -580,11 +593,53 @@ pub fn capture_tree_for_pid(pid: Pid, scale: Scale) -> Result<AxTree, SourceErro
 /// AX-Aufruf an eine App baut eine Mach-Verbindung auf und kostet gemessen
 /// ~34 ms. Jeder weitere Aufruf im selben Prozess kostet 0,3 ms. Im CLI
 /// zahlt man den Aufbau bei jedem Start, im Daemon einmal pro App.
+/// Ein festgehaltener AX-Griff samt der Beschreibung, wen er meinte.
+///
+/// Der Griff allein genuegt nicht: macOS vergibt die Kennung eines
+/// verschwundenen Elements neu, und derselbe Zeiger nennt danach ein anderes
+/// Element. Gemessen an einem Finder-Fenster mit 2157 Knoten: direkt nach dem
+/// Capture stimmten 697 von 697 Griffen mit ihrem Knoten ueberein, wenige
+/// hundert Millisekunden spaeter nannte der Griff zur Radio-Schaltflaeche ein
+/// `AXOutline`. Rolle und Beschriftung sind der billigste Beleg, dass der
+/// Griff noch denselben Knoten meint.
+struct Held {
+    el: Cf,
+    role: String,
+    label: String,
+}
+
+/// Meint dieser Griff noch den Knoten mit dieser Rolle und Beschriftung?
+fn meint_noch(el: &Cf, role: &str, label: &str) -> bool {
+    let jetzt_role = unsafe { attr_string(el.raw(), "AXRole") }.unwrap_or_default();
+    if jetzt_role != role {
+        return false;
+    }
+    let jetzt_label = unsafe {
+        attr_string(el.raw(), "AXTitle")
+            .filter(|t| !t.is_empty())
+            .or_else(|| attr_string(el.raw(), "AXDescription"))
+    }
+    .unwrap_or_default();
+    jetzt_label == label
+}
+
 pub struct AppHandle {
     pid: Pid,
     app: Cf,
     app_id: String,
     scale: Scale,
+    /// Die Elemente des letzten Walks, nach Node-ID.
+    ///
+    /// Sie hier zu halten ist der ganze Punkt: ein Druck, der den Knoten schon
+    /// kennt, findet ihn im Baum sonst ein zweites Mal — gemessen 85 ms bei
+    /// 124 Knoten, fuer einen Griff, den der erste Walk schon in der Hand
+    /// hatte.
+    ///
+    /// Die Karte wird bei jedem Walk ersetzt, nicht ergaenzt: ein Element aus
+    /// einem alten Zustand zeigt auf etwas, das der Aufrufer nicht mehr meint.
+    /// Ein `RefCell`, weil `capture` mit `&self` arbeitet und die Aufrufer
+    /// einen geteilten Handle halten.
+    last_elements: RefCell<HashMap<u64, Held>>,
 }
 
 impl AppHandle {
@@ -601,6 +656,7 @@ impl AppHandle {
                 app,
                 app_id,
                 scale,
+                last_elements: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -620,8 +676,31 @@ impl AppHandle {
 
     pub fn capture_with_options(&self, include_menus: bool) -> Result<AxTree, SourceError> {
         let mut timings = Timings::default();
+        let mut elements = HashMap::new();
         // SAFETY: das Handle haelt die App-Verbindung fuer seine Lebensdauer.
-        unsafe { read_windows(self, include_menus, &mut timings, None, &mut None) }
+        let tree = unsafe {
+            read_windows(
+                self,
+                include_menus,
+                &mut timings,
+                None,
+                &mut None,
+                &mut elements,
+            )
+        };
+
+        // Der letzte Walk ist der einzige, dessen Griffe gelten. Nach einem
+        // Fehlschlag bleibt nichts stehen: halbe Baeume sind keine Grundlage.
+        match tree {
+            Ok(t) => {
+                *self.last_elements.borrow_mut() = elements;
+                Ok(t)
+            }
+            Err(e) => {
+                self.last_elements.borrow_mut().clear();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -640,6 +719,7 @@ unsafe fn read_windows(
     timings: &mut Timings,
     want: Option<NodeId>,
     found: &mut Option<Cf>,
+    elements: &mut HashMap<u64, Held>,
 ) -> Result<AxTree, SourceError> {
     let app = &handle.app;
     let app_id = handle.app_id.clone();
@@ -706,6 +786,7 @@ unsafe fn read_windows(
                 &mut blank,
                 want,
                 found,
+                elements,
             );
             if nodes.len() >= MAX_NODES {
                 truncated = true;
@@ -753,6 +834,7 @@ unsafe fn walk(
     blank: &mut usize,
     want: Option<NodeId>,
     found: &mut Option<Cf>,
+    elements: &mut HashMap<u64, Held>,
 ) {
     if depth > MAX_DEPTH || out.len() >= MAX_NODES {
         *truncated = true;
@@ -799,8 +881,10 @@ unsafe fn walk(
             // verliert man den Teilbaum darunter.
             *blank += 1;
         } else {
+        let id = NodeId::derive(app_id, scope, &role, &label, path);
+        let actionable = !actions.is_empty();
         out.push(Node {
-            id: NodeId::derive(app_id, scope, &role, &label, path),
+            id,
             subrole: vals[A_SUBROLE]
                 .as_ref()
                 .and_then(|c| c.as_string())
@@ -827,12 +911,26 @@ unsafe fn walk(
                 .unwrap_or(false),
         });
 
-            // Wenn ein Ziel gesucht ist: das Element festhalten, solange wir
-            // es in der Hand haben. Es spaeter ueber die Node-ID wieder zu
-            // finden waere ein zweiter Walk.
+            // Jedes Element, das eine Aktion traegt, wird mitgenommen — der
+            // Griff ist hier in der Hand, und ihn spaeter ueber die Node-ID
+            // wiederzufinden waere ein zweiter Walk (gemessen 85 ms bei 124
+            // Knoten). Ein CFRetain je Knoten kostet dagegen nichts.
+            if actionable {
+                CFRetain(element);
+                if let Some(held) = Cf::new(element) {
+                    let (role, label) = out
+                        .last()
+                        .map(|n| (n.role.clone(), n.label.clone()))
+                        .unwrap_or_default();
+                    elements.insert(id.0, Held { el: held, role, label });
+                }
+            }
+
+            // Wenn ein Ziel gesucht ist: das Element zusaetzlich hier
+            // festhalten. `press_dry` und `element_for` brauchen nur eines.
             if let Some(goal) = want
                 && found.is_none()
-                && out.last().map(|n| n.id) == Some(goal)
+                && id == goal
             {
                 CFRetain(element);
                 *found = Cf::new(element);
@@ -860,6 +958,7 @@ unsafe fn walk(
                 blank,
                 want,
                 found,
+                elements,
             );
             path.pop();
         }
@@ -931,22 +1030,20 @@ impl AppHandle {
 
         // SAFETY: das Handle haelt die Verbindung; `found` uebernimmt Besitz
         // per CFRetain.
-        let tree = unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }?;
+        let tree = unsafe {
+            read_windows(
+                self,
+                false,
+                &mut timings,
+                Some(target),
+                &mut found,
+                &mut HashMap::new(),
+            )
+        }?;
         let node = tree.nodes.iter().find(|n| n.id == target).cloned();
 
-        let action = node
-            .as_ref()
-            .map(|n| {
-                if n.actions.iter().any(|a| a == "AXPress") {
-                    "AXPress"
-                } else if n.actions.iter().any(|a| a == "AXConfirm") {
-                    "AXConfirm"
-                } else {
-                    ""
-                }
-            })
-            .unwrap_or("")
-            .to_string();
+        let action = node.as_ref().map(|n| pick_action(&n.actions)).unwrap_or("");
+        let action = action.to_string();
 
         let context = rustdive_core::tree_context(&tree.nodes);
         Ok(PressOutcome {
@@ -970,7 +1067,17 @@ impl AppHandle {
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
         // SAFETY: wie in `press`; der Baum wird nur gelesen.
-        unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }.ok()?;
+        unsafe {
+            read_windows(
+                self,
+                false,
+                &mut timings,
+                Some(target),
+                &mut found,
+                &mut HashMap::new(),
+            )
+        }
+        .ok()?;
         found
     }
 
@@ -1008,6 +1115,103 @@ impl AppHandle {
         }
     }
 
+    /// Der Griff zu einem Knoten aus dem letzten Walk.
+    ///
+    /// Gibt einen eigenen Griff zurueck (retained), damit der Aufrufer ihn
+    /// halten kann, ohne den Baum zu halten.
+    ///
+    /// Geprueft wird vor der Rueckgabe. Ein Griff, der nicht mehr denselben
+    /// Knoten meint, ist kein Griff, sondern eine Falle: der Aufrufer bekommt
+    /// `None` und liest den Baum neu, statt auf gut Glueck daneben zu druecken.
+    /// Der Eintrag fliegt dabei raus, damit die Pruefung nicht bei jedem
+    /// weiteren Zugriff dieselben zwei Attribute liest.
+    pub fn element(&self, target: NodeId) -> Option<Cf> {
+        let mut map = self.last_elements.borrow_mut();
+        let passt = {
+            let h = map.get(&target.0)?;
+            meint_noch(&h.el, &h.role, &h.label)
+        };
+        if !passt {
+            map.remove(&target.0);
+            return None;
+        }
+        map.get(&target.0).map(|h| h.el.retained())
+    }
+
+    /// Fuehrt eine Aktion aus und meldet, warum sie nicht ging.
+    ///
+    /// `perform` beantwortet nur "ja oder nein". Hier ist der Code wichtig:
+    /// ein Element, das zwischen Aufloesung und Druck verschwunden ist,
+    /// antwortet mit `kAXErrorInvalidUIElement` — und das ist ein anderer
+    /// Befund als eine App, die die Aktion ablehnt.
+    fn perform_checked(&self, element: &Cf, action: &str) -> Result<(), SourceError> {
+        // SAFETY: element ist retained, action ist eine bekannte Konstante,
+        // und der CFString lebt bis zum Ende des Aufrufs.
+        let code = unsafe {
+            match cfstring(action) {
+                Some(a) => AXUIElementPerformAction(element.raw(), a.raw()),
+                None => return Err(SourceError::Os("Aktion nicht darstellbar".into())),
+            }
+        };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(perform_failure(code))
+        }
+    }
+
+    /// Drueckt einen Knoten, dessen Element schon vorliegt.
+    ///
+    /// Der Unterschied zu `press` ist die Suche: es gibt keine. Wer den Knoten
+    /// gerade aufgeloest hat, hat das Element aus demselben Walk — ein zweiter
+    /// waere 85 ms fuer nichts.
+    ///
+    /// Das Element kann zwischen Aufloesung und Druck verschwinden (Fenster
+    /// zu, App beendet, Dialog bestaetigt). Dann kommt hier ein `Err` zurueck
+    /// und kein `performed: false`: der Unterschied zwischen "hat nicht
+    /// gewirkt" und "war nicht mehr da" ist der Unterschied zwischen einem
+    /// stillen No-Op und einem Befund.
+    pub fn press_resolved(
+        &self,
+        nodes: &[Node],
+        node: &Node,
+        element: &Cf,
+    ) -> Result<PressOutcome, SourceError> {
+        let t0 = std::time::Instant::now();
+
+        // Der Griff kommt von aussen, aus einem Baum, der schon ein paar
+        // Millisekunden alt ist. Meint er den Knoten noch nicht einmal der
+        // Rolle nach, wird nicht gedrueckt: ein Fehlschlag ist eine Auskunft,
+        // ein Druck auf ein fremdes Element ist ein Schaden.
+        if !meint_noch(element, &node.role, &node.label) {
+            return Err(perform_failure(-25202));
+        }
+
+        let action = pick_action(&node.actions);
+
+        if action.is_empty() {
+            return Ok(PressOutcome {
+                node: Some(node.clone()),
+                nodes_seen: nodes.len(),
+                action: String::new(),
+                performed: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                context: rustdive_core::tree_context(nodes),
+            });
+        }
+
+        self.perform_checked(element, action)?;
+
+        Ok(PressOutcome {
+            node: Some(node.clone()),
+            nodes_seen: nodes.len(),
+            action: action.to_string(),
+            performed: true,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            context: rustdive_core::tree_context(nodes),
+        })
+    }
+
     /// Loest `AXPress` auf einem Knoten aus — ohne Maus, ohne Koordinaten.
     ///
     /// Das ist der Unterschied zwischen einem Klick und einer Absicht: eine
@@ -1015,12 +1219,47 @@ impl AppHandle {
     /// inzwischen anderen Fenster landen. Eine Node-ID zeigt auf das Element.
     /// Nebenbei funktioniert es auch im Hintergrundfenster.
     pub fn press(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
+        // Der letzte Walk hat die Elemente behalten. Sie zu nehmen ist
+        // derselbe Druck ohne zweiten Baumlauf — bei 124 Knoten sind das die
+        // gemessenen 85 ms, fuer einen Griff, den der erste Walk schon hatte.
+        //
+        // Bei einem Fehlschlag wird NICHT gewalkt und nachgedrueckt: ein
+        // zweiter Versuch auf einem toten Element waere ein Druck auf gut
+        // Glueck. Nur wenn der Griff fehlt oder das Element keine passende
+        // Aktion nennt, wird gelesen wie vorher.
+        if let Some(element) = self.element(target)
+            && let Some(action) = self.usable_action(&element, &["AXPress", "AXConfirm"])
+        {
+            let t0 = std::time::Instant::now();
+            self.perform_checked(&element, &action)?;
+            return Ok(PressOutcome {
+                node: None,
+                nodes_seen: 0,
+                action,
+                performed: true,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                context: rustdive_core::TreeContext {
+                    dialog_open: false,
+                    undo_available: false,
+                },
+            });
+        }
+
         let t0 = std::time::Instant::now();
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
 
         // SAFETY: wie oben.
-        let tree = unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }?;
+        let tree = unsafe {
+            read_windows(
+                self,
+                false,
+                &mut timings,
+                Some(target),
+                &mut found,
+                &mut HashMap::new(),
+            )
+        }?;
         let node = tree.nodes.iter().find(|n| n.id == target).cloned();
 
         let Some(element) = found else {
@@ -1034,18 +1273,7 @@ impl AppHandle {
             });
         };
 
-        let action = node
-            .as_ref()
-            .map(|n| {
-                if n.actions.iter().any(|a| a == "AXPress") {
-                    "AXPress"
-                } else if n.actions.iter().any(|a| a == "AXConfirm") {
-                    "AXConfirm"
-                } else {
-                    ""
-                }
-            })
-            .unwrap_or("");
+        let action = node.as_ref().map(|n| pick_action(&n.actions)).unwrap_or("");
 
         let context = rustdive_core::tree_context(&tree.nodes);
 
@@ -1076,5 +1304,77 @@ impl AppHandle {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             context,
         })
+    }
+}
+
+/// Welche Aktion ein Knoten anbietet, in der Reihenfolge, in der wir sie
+/// versuchen.
+///
+/// `AXConfirm` ist der zweite Griff: Textfelder und manche Dialoge bieten
+/// kein `AXPress` an, und wer nur danach fragt, bekommt eine Aktion, die es
+/// nicht gibt.
+fn pick_action(actions: &[String]) -> &'static str {
+    if actions.iter().any(|a| a == "AXPress") {
+        "AXPress"
+    } else if actions.iter().any(|a| a == "AXConfirm") {
+        "AXConfirm"
+    } else {
+        ""
+    }
+}
+
+/// Was ein fehlgeschlagenes `AXUIElementPerformAction` bedeutet.
+///
+/// Die Codes stehen in `AXError.h`; die drei, die im Betrieb vorkommen,
+/// bekommen einen Satz, der ohne Header lesbar ist. Alles andere behaelt
+/// seine Nummer — eine erfundene Erklaerung waere schlimmer als eine Zahl.
+fn perform_failure(code: i32) -> SourceError {
+    let text = match code {
+        // -25202: das Element existiert nicht mehr. Der haeufigste Grund ist,
+        // dass es zwischen Aufloesung und Druck verschwunden ist.
+        -25202 => "Element ist zwischen Aufloesung und Druck verschwunden".to_string(),
+        -25206 => "das Element bietet diese Aktion nicht an".to_string(),
+        -25204 => "die App hat nicht rechtzeitig geantwortet".to_string(),
+        other => format!("AXUIElementPerformAction scheiterte mit {other}"),
+    };
+    SourceError::Os(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Der haeufigste Grund fuer einen Fehlschlag ist ein Element, das
+    /// zwischen Aufloesung und Druck verschwunden ist. Der Text muss das
+    /// sagen — der Nutzer liest ihn, und "scheiterte mit -25202" sagt ihm
+    /// nichts.
+    #[test]
+    fn verschwundenes_element_hat_einen_satz_und_keine_nummer() {
+        let e = perform_failure(-25202);
+        let text = e.to_string();
+        assert!(text.contains("verschwunden"), "{text}");
+        assert!(!text.contains("-25202"), "keine Nummer im Satz: {text}");
+    }
+
+    /// Unbekannte Codes behalten ihre Nummer: die ist die einzige Auskunft,
+    /// die man einem Fehlerbericht noch entnehmen kann.
+    #[test]
+    fn unbekannter_code_behaelt_die_nummer() {
+        let e = perform_failure(-25299);
+        assert!(e.to_string().contains("-25299"), "{e}");
+    }
+
+    /// Die Reihenfolge ist eine Entscheidung, kein Zufall: `AXPress` ist der
+    /// Knopf, `AXConfirm` nur der Notnagel.
+    #[test]
+    fn press_geht_vor_confirm() {
+        let beide = vec!["AXConfirm".to_string(), "AXPress".to_string()];
+        assert_eq!(pick_action(&beide), "AXPress");
+
+        let nur_confirm = vec!["AXConfirm".to_string()];
+        assert_eq!(pick_action(&nur_confirm), "AXConfirm");
+
+        let nichts = vec!["AXShowMenu".to_string()];
+        assert_eq!(pick_action(&nichts), "", "sonst wird blind gedrueckt");
     }
 }

@@ -814,9 +814,21 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
             let front_before = rustdive_mac::ax::frontmost_pid();
 
+            // Derselbe Griff wie in `run`: der Baum wurde fuer diese Anfrage
+            // gelesen, das Element liegt darin. Ihn hier noch einmal zu
+            // suchen waere der zweite Walk.
+            let Some(element) = state
+                .handle(pid)
+                .ok()
+                .and_then(|h| h.element(rustdive_core::NodeId(id)))
+            else {
+                return json!({"ok": false, "error": "Element nicht mehr im Baum — nichts gedrueckt"});
+            };
+
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
-                h.press(rustdive_core::NodeId(id)).map_err(|e| e.to_string())
+                h.press_resolved(&before.nodes, node, &element)
+                    .map_err(|e| e.to_string())
             }) {
                 Ok(o) => o,
                 Err(e) => return json!({"ok": false, "error": e}),

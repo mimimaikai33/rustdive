@@ -119,8 +119,16 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     let front_before = rustdive_mac::ax::frontmost_pid();
 
     // ---- 4. Handeln
+    //
+    // Der Griff kommt aus dem Walk, in dem der Knoten gefunden wurde. Ein
+    // zweiter waere die Suche ein zweites Mal — gemessen 85 ms bei 124
+    // Knoten, fuer dasselbe Element.
+    let Some(element) = handle.element(node.id) else {
+        eprintln!("Element nicht mehr im Baum — nichts gedrueckt.");
+        return false;
+    };
     let t_act = std::time::Instant::now();
-    let outcome = match handle.press(node.id) {
+    let outcome = match handle.press_resolved(&before.nodes, node, &element) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("Aktion fehlgeschlagen: {e}");
