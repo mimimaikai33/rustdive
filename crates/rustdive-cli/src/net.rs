@@ -34,7 +34,7 @@ pub struct Conn {
     /// A bearer token, when the endpoint asks for one.
     ///
     /// Not every model service is a local one: an endpoint in another network,
-    /// or an OpenAI-compatible service, wants a header. The value never appears
+    /// or any chat-completions service, wants a header. The value never appears
     /// in an error message — a key in a log is a published key.
     auth: Option<String>,
 }

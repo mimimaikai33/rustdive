@@ -173,7 +173,7 @@ struct State {
     ///
     /// Keyed by app as well as goal: the phrases are matched against that app's
     /// vocabulary, so "open settings" learning Finder's "New Folder" must not
-    /// follow it into Vibe. Only real answers are kept — a failed call is not an
+    /// follow it into another app. Only real answers are kept — a failed call is not an
     /// answer, and caching it would turn one bad second into ten bad minutes.
     expand: HashMap<(i32, String), Bought>,
     /// Result of the path 2 warm-up. Empty means: it is still running.

@@ -41,7 +41,7 @@ impl Llm {
     /// One answer, as text.
     ///
     /// Two protocols, because two services exist: `/v1/chat/completions` is the
-    /// OpenAI shape that nearly everything speaks, `/completion` is llama.cpp's
+    /// chat-completions shape that nearly every server speaks, `/completion` is llama.cpp's
     /// own. Whichever answers is the one used.
     pub fn chat(&mut self, system: &str, user: &str) -> Result<String, String> {
         let body = json!({
@@ -66,7 +66,7 @@ impl Llm {
             Ok(raw) => raw,
             Err(e) if e.contains("404") || e.contains("not found") => {
                 // The same request as a plain prompt, for a server without the
-                // OpenAI surface.
+                // chat-completions surface.
                 let prompt = json!({
                     "prompt": format!("{system}\n\n{user}"),
                     "temperature": 0.2,

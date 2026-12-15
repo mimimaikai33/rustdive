@@ -15,8 +15,8 @@ having to justify themselves first.
 - **Being new is not being stupid.** A question asked for the third time is a
   signal about the documentation, not about the person.
 - **No personal attacks, no insinuation, no mockery.** Not about other projects
-  either — competitors are named here to explain a trade-off, not so that
-  anyone can point at them.
+  either. We compare approaches, never people, and no other project's name
+  belongs in a criticism.
 - **Any language, as long as it is English in the repository.** In issues and
   discussions, write in whatever language you are comfortable with; someone will
   translate. In code, comments and documentation, English — so the next reader

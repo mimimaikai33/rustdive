@@ -4,18 +4,19 @@
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-black.svg)](#install)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 
-**RustDive presses the button you name. Locally, in about a millisecond, with no
-planner and no screen stream.**
+**RustDive presses the button you name. Locally, in about a millisecond, and it
+never takes a screenshot.**
 
-It reads the accessibility tree that macOS already keeps, decides which element
-you meant, acts with `AXPress` or keystrokes, and then checks whether the action
-actually landed. It sends no screenshots anywhere and asks no service for
-permission.
+It reads the accessibility tree macOS already keeps, decides which element you
+meant, acts with `AXPress` or a keystroke, and then checks whether the action
+actually landed. No account, no key, no upload: nothing leaves the machine unless
+you point a model role at another host on purpose.
 
-Computer-use, built the opposite way from the screen-streaming agents: not
-"look at the pixels and click coordinates", but "read the tree the system
-already has and press an element". A window is about 25 nodes and 3.9 ms; a
-screen frame is about 1200 tokens and a video pipeline.
+The design follows from two measurements. Reading a window's element tree — roles,
+labels, rectangles, available actions — costs tens of milliseconds and is exact;
+acting on one of those elements costs 0.1 to 0.2 ms. Perception is the expensive
+part, doing is nearly free, and both fit on the machine in front of you: a window
+with 989 elements reads in 75.7 ms, the window you are in with 188 in 37.2 ms.
 
 ## Install
 
@@ -118,13 +119,14 @@ That second row is deliberate. RustDive reads no pixels, so it does not use the
 permission. It is listed because you will see the prompt and deserve to know why
 it is there.
 
-`rustdive trust` tells you what is missing. `rustdive trust --ask` raises the
-system dialogs. It reports Accessibility and Screen Recording; the microphone
-and speech permissions are not in that answer yet, so grant them in System
-Settings → Privacy & Security → Microphone and Speech Recognition, and check
-them by running `rustdive listen`. The grants belong to the **bundle**, not to
-your terminal: a `rustdive-cli` started from a shell inherits the shell's grants,
-which is why typing and speech go through the service.
+`rustdive trust` tells you what is missing, and it reports all four: Accessibility
+and Screen Recording as granted or missing, Microphone and Speech Recognition as
+granted, denied or *not asked* — the last one being different, because it sends you
+to a different place than a refusal does. `rustdive trust --ask` raises the system
+dialogs; the microphone is asked for the first time you run `rustdive listen`. The
+grants belong to the **bundle**, not to your terminal: a `rustdive-cli` started
+from a shell inherits the shell's grants, which is why typing and speech go
+through the service.
 
 **What a first task looks like.** `P` is a process id — get it from `pgrep`:
 
@@ -147,6 +149,8 @@ rustdive doctor [--fix]       environment, permissions, model, signature
 rustdive trust [--ask]        what the service may do, and what is missing
 rustdive dump [--pid P]       accessibility tree as JSONL
 rustdive watch [--pid P]      continuous run over one connection, with percentiles
+rustdive live --pid P          the tree as a stream: one JSON line per change, with
+                              capture percentiles (--seconds S, --hz N)
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
 rustdive ask --pid P TARGET   like plan, but through the service
 rustdive press --pid P ID     preview an action; --confirm executes it
@@ -163,12 +167,18 @@ rustdive stop [--clear]       the brake: no keystroke and no press until you cle
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
 rustdive latency --pid P ID   how late the system reports a change
 rustdive models               which models are present, and how fast
-rustdive ui                   the window: state, brake, models, journal
+rustdive ui                   the window: state, the change stream, models, journal
+rustdive bar                  the menu bar and the HUD; ⌥⌘D stops, ⌥⌘R shows it
+rustdive autostart [--off]    start the menu bar at login, and the service with it
 rustdive serve | status       the service
 rustdive replay               verify the journal: chain, head, entries
 ```
 
-Not built yet: a policy compiler, and the target highlight before a press.
+`dump` and the window read the window that has the focus, because a person works
+in one. `dump --all` reads every window an app has, and both report "N of M
+windows" so the difference is visible.
+
+Not built yet: a policy compiler, and a pixel fallback for what has no tree.
 
 ## Use another model
 
@@ -217,13 +227,19 @@ rustdive bar
 
 A status item, a popover and a floating panel that hangs over the active app
 **without taking its focus** (`.nonactivatingPanel` — a HUD that took focus would
-steal the focus the next keystroke is meant for). Two global hotkeys, registered
+steal the focus the next keystroke is meant for). Three global hotkeys, registered
 through Carbon so they need no Accessibility grant:
 
 | Key | What it does |
 |---|---|
 | `⌥⌘D` | stops every keystroke and press, or releases the brake |
 | `⌥⌘R` | shows and hides the HUD |
+| `⌃⌥Space` | push to talk: hold, speak, release; the transcript runs as a goal |
+
+`⌃⌥Space` and not `⌃Space`, because the system uses that one to switch the input
+source — a talk key that also changes the keyboard layout would type the
+transcript into the wrong language. The recognizer ends on silence, so releasing
+is not a second decision.
 
 Measured: `⌥⌘D` → `{"stopped": 1, "ok": 1, "durable": 1}`, and the marker file is
 on disk, so a restarted service stays stopped. The panel shows service state,
@@ -244,9 +260,15 @@ rustdive ui
 ```
 
 A real window: status pills (service, round trip, accessibility, brake), the
-ranking and chat models with the source they came from, and the journal as it is
-written. It reads; it does not press. The goal input is disabled on purpose — a
-button that clicks without showing the consequence is the wrong order.
+ranking and chat models with the source they came from, the journal as it is
+written, and the change stream — what appeared and disappeared in the app you are
+driving, one row per change, with what that frame's read cost. Same gate as the
+CLI: a goal from the field goes through `run --confirm`, and an irreversible one
+is refused there too.
+
+The change stream is a real child process (`rustdive-cli live`), and the panel
+says why it stopped when it stops: killed, exit code, or alive but silent. A list
+that simply freezes is the one thing it does not do.
 
 It is also the only part of the bundle that takes a Dock slot, under the name
 RustDive and with the app's own icon; the menu bar item stays an accessory. The
@@ -270,22 +292,32 @@ one symbol from it is read.
 
 ## Measured
 
-Numbers from one MacBook, not from a brochure. Where a number is missing, it was
-not measured.
+Numbers from one MacBook. Where a number is missing, it was not measured, and
+nothing here is rounded in the flattering direction.
 
 | | |
 |---|---|
 | Heuristic router (path 1) | 17–73 µs |
 | Embeddings (path 2), warm | 16–21 ms |
-| Read a Finder window, 24 nodes, cold | 39.9 ms |
-| Read a window, 25 nodes, warm | 3.9 ms |
-| Action (`AXPress`) | 0.2 ms |
-| Round trip over the socket | 3.7–7.9 ms |
+| A goal the tree cannot answer, first time | 417–638 ms (one model round trip) |
+| The same goal again | 11.6 ms — the answer is kept per app and goal |
+| Read a window, 989 elements | 75.7 ms (p50 of nine reads, same window) |
+| Read the focused window, 188 elements | 37.2 ms |
+| Read a whole app, 7 windows | not done: the focused window is the default |
+| Action (`AXPress`) | 0.1–0.2 ms |
+| Round trip over the socket | 0.2–7.9 ms |
 | Type 14 characters | 33 ms |
-| Speech, 4.05 s audio | 330 ms (12× realtime) |
+| Speech, 1.7 s German audio | 81.5 ms (21× realtime, on device) |
+| Speech, 1.4 s English audio | 353 ms (first call for that language) |
+| Stream of changes, one window | 2.5–11.4 Hz held, app-dependent |
 | Service memory | 3.6 MB (`vmmap`, physical footprint) |
 | `rustdive-app` | 723,904 bytes |
 | `rustdive` | 972,672 bytes |
+
+Read cost is not one number, because the app answers at its own speed: the same
+walk that takes 76 ms against a WebKit window takes 0.6 ms per element against
+Finder's. The percentiles above are therefore always next to the window they were
+measured on.
 
 The 8.9 MB that `ps` reports as RSS is not the requirement: it includes shared
 dyld and `__TEXT` pages that exist once physically. The honest number is the
@@ -318,9 +350,9 @@ is no telemetry, no update check, and no account.
 - **No planner.** RustDive does not decompose a task. The steps come from you or
   from your caller.
 - **One app per chain.** An app switch is a second invocation.
-- **Status-bar item not shipped.** The crate exists with seven states; 0.0.3 does
-  not ship it. Reading an app's menu bar — the thing the first example presses —
-  has worked since 0.0.2.
+- **One window per read.** The focused window is what is read, so a target in a
+  second window of the same app is not found until that window has the focus.
+  `dump --all` shows everything; no goal runs against all of it.
 - **No Linux, no Windows.** `rustdive-linux` is a scaffold that builds.
 - **Not notarized.** See above.
 - **No sandbox.** Not an omission: `AXUIElement*` and `CGEventPost` are not
@@ -330,31 +362,3 @@ is no telemetry, no update check, and no account.
   green result requires a defensible signal: a changed intent, a vanished target
   node, or a moved focus. A tree that merely moved is not enough — trees move
   when nothing happened.
-
-## Related
-
-OpenAI's Skydive is what prompted this. [Freefall](https://github.com/walidboulanouar/freefall)
-is an open reimplementation with the same idea: stream the screen to a model and
-click where it points. RustDive takes the other branch of that fork — it never
-looks at a pixel. That is why the sentence above about nothing leaving the
-machine is a property of the design rather than a setting.
-
-## Development
-
-```
-bash scripts/check.sh
-```
-
-That runs `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`
-and `cargo test --workspace` — the same three checks the GitHub workflow runs.
-The workflow itself is currently disabled: this account does not receive
-runners, and a red X on every commit would say the code is broken when it is
-not. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## License
-
-Apache-2.0. The full text is in [LICENSE](LICENSE).
-
-The source code is under that license. The Apple frameworks RustDive calls —
-Speech, AVFoundation, ApplicationServices — are not. What that means for
-redistribution is in [NOTICE](NOTICE).

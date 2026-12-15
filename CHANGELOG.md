@@ -150,8 +150,8 @@ Talking to it, and a goal in the window.
   goal; identical texts are one pool entry now. And `AXPress` on an `AXLink`
   reports success while nothing moves — the silent no-op the postcondition
   reports truthfully. A click at the element's centre is tried once, only while
-  the target app is in front, and the same postcondition decides. Measured:
-  `Neue Sitzung` in Vibe went red → "Intent changed · exact changed" in 455 ms.
+  the target app is in front, and the same postcondition decides. Measured on a
+  link in a WebKit app: red → "Intent changed · exact changed" in 455 ms.
 - **`{"op":"apps"}` took the service down on its first call**: a borrowed bounds
   dictionary was wrapped in the owning `Cf` type and released, and bounds are
   doubles that were read as SInt32.

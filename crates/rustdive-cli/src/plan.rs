@@ -296,8 +296,8 @@ pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
     let mut out = Vec::new();
     // One entry per text, the first in tree order.
     //
-    // WebKit exposes the same button more than once — measured on Vibe's
-    // "Neue Sitzung": three nodes, one label, the same rectangle. Every copy went
+    // WebKit exposes the same button more than once — measured on one application's
+    // "New chat": three nodes, one label, the same rectangle. Every copy went
     // into the pool, the three scores came back 0.676 / 0.673 / 0.673, and the
     // margin between the best and the second was 0.002: the gate read that as
     // "unsure" and refused a goal that was unambiguous to anyone looking at the
@@ -605,8 +605,8 @@ mod tests {
         assert_eq!(clean_label("03_Finanzen, 2 Objekte"), "03_Finanzen");
         assert_eq!(clean_label("04_Dev_Projekte, Fehler"), "04_Dev_Projekte");
         assert_eq!(
-            clean_label("Notiz von ChatGPT.txt, Fehler"),
-            "Notiz von ChatGPT.txt"
+            clean_label("Protokoll 2026.txt, Fehler"),
+            "Protokoll 2026.txt"
         );
         assert_eq!(
             clean_label("Macintosh HD, 494,4 GB, 81 GB frei"),

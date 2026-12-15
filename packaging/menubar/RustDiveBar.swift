@@ -1,9 +1,9 @@
-// RustDive menu bar and HUD — the surface both competitors ship.
+// RustDive menu bar and HUD — the surface that stays out of the way.
 //
-// Skydive is an icon in another app's window plus a menu bar item and a global
-// shortcut; Freefall is a Swift menu bar app with push-to-talk. Neither has a
-// main window. This file is that surface for RustDive: a status item, a popover,
-// a floating HUD that does not take focus, and two global hotkeys.
+// A status item, a popover, a floating HUD that never takes focus, and three
+// global hotkeys: stop, show, and push to talk. No Dock slot of its own and no
+// main window; the window is `rustdive-ui`, this is what a person reaches for
+// while another app is in front.
 //
 // Why the HUD must not activate: it hangs over the app RustDive is driving. An
 // overlay that takes key focus would steal the very focus the next keystroke is

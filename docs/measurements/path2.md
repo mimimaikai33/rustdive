@@ -19,9 +19,9 @@ phrase, only to compare. A model that emits one token after another pays a
 decoding step for every answer; an embedding model compares all candidates in a
 single forward pass.
 
-The Spark is no substitute here: 328 ms is slower than Skydive's measured
-176 ms average reaction. As an escalation for hard tasks it remains valuable,
-as a router it does not.
+The Spark is no substitute here: 328 ms against 20 ms is a different order of
+magnitude. As an escalation for hard tasks it remains valuable, as a router it
+does not.
 
 Side finding that cost time: `Qwen4-35B-A3B` is a thinking model. Without
 `chat_template_kwargs.enable_thinking = false` the answer lands in
@@ -89,7 +89,8 @@ model under `~/Library/Caches/rustdive/`.
 | new goal, known screen | 16-21 ms |
 
 The middle case is the one that counts in operation: 20 ms per step, no network,
-no account. Skydive states 176 ms.
+no account, and the second call for the same goal against the same screen is free
+— 0.1 ms, because the answer is a pure function of what is on screen.
 
 ## 5. What this means for the architecture
 

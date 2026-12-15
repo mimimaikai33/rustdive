@@ -1,41 +1,35 @@
 //! Six clocks per action, as durations — and the verdict that turns them into a lock.
 //!
-//! Freefall measures six phases per action (`src/freefall/clock.py`) and prints
-//! them as a table (`freefall replay`, `brain/loop.py::timing_table`). That is
-//! half the chain: it shows how long something took and decides nothing. A run
-//! only counts as finished here once it (a) reproduces the recorded effect and
-//! (b) is not slower. This module delivers (b): durations, shares, one JSONL line
-//! per action and a named verdict against a budget declared beforehand.
+//! An action is over before it is measurable: the tree is read, the model answers,
+//! a press is posted, the foreign app redraws. Splitting that into six clocks is
+//! what makes a slow run explainable instead of merely slow. A run also only
+//! counts as finished once it (a) reproduces the recorded effect and (b) is not
+//! slower; this module delivers (b): durations, shares, one JSONL line per action
+//! and a named verdict against a budget declared beforehand.
 //!
 //! Four decisions that explain the rest:
 //!
-//! 1. **Durations, no timestamps.** Freefall stores marks (seconds since session
-//!    start) and computes from them. We store the difference in microseconds: it
-//!    can be added without the generator's clock and survives the end of its
-//!    process. A number that can only be read with its generator's zero point is
-//!    not a measurement but a reference.
+//! 1. **Durations, no timestamps.** A mark ("seconds since session start") can
+//!    only be read together with its zero point: it dies with the process that
+//!    wrote it, and adding two marks from different sources is a silently wrong
+//!    number. We store the difference in microseconds — it can be added, compared
+//!    and shipped without the generator's clock.
 //! 2. **A budget is not guessed, it is declared.** [`Budget`] deliberately has no
 //!    `Default`. The budget comes from the path the run registered *beforehand*,
 //!    not from the path the measurement shows afterwards — otherwise every
-//!    overrun would be explained away in hindsight ("that was the VLM path").
-//! 3. **`sum_us` is not the TTFA.** Freefall defines its total time as
-//!    `frame_t -> dispatched_t`; `app_response` and `feedback` lie behind that
-//!    and do not count there. [`Clocks::to_dispatch_us`] maps exactly this
-//!    prefix, so that two tables are comparable at all. One place deviates and
-//!    has to be known when comparing: Freefall's `inference` ends at the first
-//!    token, their `line` row runs to the end of the command and sits in none of
-//!    their six values. Our `inference_us` covers the whole model stage (first
-//!    answer to command line finished), so `inference + line` there. Whoever lays
-//!    the columns side by side has to add these two — otherwise our value looks
-//!    larger than it is.
+//!    overrun would be explained away in hindsight ("that was the model path").
+//! 3. **`sum_us` is not the response time.** [`Clocks::to_dispatch_us`] stops when
+//!    the event is with the system. `app_response` and `feedback` lie behind that
+//!    and measure whether the effect occurred, not how fast the reaction was.
+//!    Whoever adds them measures a different quantity and gives it the same name.
 //! 4. **One phase is not ours.** `app_response_us` is the time a foreign app
-//!    needs to draw. Its budget is deliberately wide and is reported, not
-//!    optimized. A tight budget on a quantity one cannot influence produces false
+//!    needs to draw. Its budget is deliberately wide and it is reported, not
+//!    optimized: a tight budget on a quantity one cannot influence produces false
 //!    alarms, and a gate that fires wrongly often gets switched off — and then it
 //!    is gone.
 //!
 //! Two gates, two jobs, do not confuse them: the three `Budget` constants catch a
-//! **path change** (the tiny path has secretly become the VLM path).
+//! **path change** (the small path has secretly become the model path).
 //! [`Budget::from_records`] catches a **regression** against the recorded run. A
 //! budget that sits exactly on the upper bound of its own path cannot fire by
 //! nature — that is not a bug but the difference between a plausibility gate and
@@ -45,9 +39,7 @@
 //! produced on the hot path (one per action), and a derivation would be the only
 //! place where a field name could wander unnoticed. The field order is fixed so
 //! that `diff` of two runs stays readable line by line; `diff` is the step
-//! between `record` and `gate`. `serde_json` checks in the test that the line is
-//! valid JSON — the same role that the JSON Schema in `protocol/` plays in
-//! Freefall for every implementation.
+//! between `record` and `gate`. A test checks that the line parses as JSON.
 
 use std::fmt::Write as _;
 
@@ -108,9 +100,10 @@ impl Phase {
         }
     }
 
-    /// Short form for the table. The same abbreviations as in Freefall's `replay`
-    /// (obs, net, inf, disp, app, fb), so that two tables are readable side by
-    /// side without anybody having to rethink a column.
+    /// Short form for the table: obs, net, inf, disp, app, fb.
+    ///
+    /// Three letters and no more, because a table with six of these columns has
+    /// to fit in a terminal next to its numbers.
     pub const fn short(self) -> &'static str {
         match self {
             Phase::Observation => "obs",
@@ -175,7 +168,7 @@ impl Clocks {
     }
 
     /// The prefix that counts as response time: until the event is with the
-    /// system. Corresponds to Freefall's `total` (`frame_t -> dispatched_t`).
+    /// system.
     ///
     /// `app_response` and `feedback` are missing here on purpose: they measure
     /// whether the effect occurred, not how fast the reaction was. Whoever counts

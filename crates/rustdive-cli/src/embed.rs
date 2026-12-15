@@ -255,8 +255,8 @@ impl Embedder {
                 self.embed_legacy(texts)
             }
             Err(e) if e.contains("HTTP 4") => {
-                // Maybe a llama.cpp server: try the OpenAI shape.
-                self.embed_openai(texts)
+                // Maybe a llama.cpp server: try the chat-completions shape.
+                self.embed_chat_completions(texts)
                     .map_err(|_| Unavailable::NoModel(e))
             }
             Err(e) => Err(Unavailable::NoConnection(e)),
@@ -283,8 +283,8 @@ impl Embedder {
         Ok(out)
     }
 
-    /// The OpenAI shape as a llama.cpp server with `--embeddings` returns it.
-    fn embed_openai(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
+    /// The chat-completions shape as a llama.cpp server with `--embeddings` returns it.
+    fn embed_chat_completions(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         let body = serde_json::json!({ "model": self.endpoint.model, "input": texts }).to_string();
         let raw = self
             .conn

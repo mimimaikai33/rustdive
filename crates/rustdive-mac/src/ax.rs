@@ -1133,9 +1133,9 @@ unsafe fn walk(
 
 /// Turns on the full Accessibility tree of a Chromium/Electron app.
 ///
-/// Without this attribute Electron apps deliver only a shell — measured on
-/// Vibe: a single node although the app shows a window with content. The
-/// attribute can be set from outside; the app has to do nothing for it.
+/// Without this attribute Electron apps deliver only a shell — measured on one:
+/// a single node although the app showed a window full of content. The attribute
+/// can be set from outside; the app has to do nothing for it.
 pub fn enable_manual_accessibility(pid: Pid) -> bool {
     // SAFETY: app is retained, the attribute is a known switch.
     unsafe {
@@ -1714,15 +1714,15 @@ mod tests {
     #[test]
     fn an_app_appears_once_and_stays_in_order() {
         let entries = vec![
-            (700, "Vibe".to_string()),
+            (700, "Editor".to_string()),
             (679, "Finder".to_string()),
-            (700, "Vibe".to_string()),
+            (700, "Editor".to_string()),
             (681, "Notes".to_string()),
         ];
         assert_eq!(
             unique_apps(entries),
             vec![
-                (700, "Vibe".to_string()),
+                (700, "Editor".to_string()),
                 (679, "Finder".to_string()),
                 (681, "Notes".to_string())
             ]
