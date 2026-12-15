@@ -7,7 +7,12 @@ on:
 jobs:
   macos:
     # Die Entwicklungsplattform. Hier laufen die Tests und die Lints.
-    runs-on: macos-15
+    #
+    # `-latest` und nicht `macos-15`: feste Nummern verschwinden, und dann
+    # startet der Job gar nicht mehr — er meldet "failure" nach fuenf Sekunden,
+    # ohne dass ein Schritt gelaufen ist. Genau das war der erste Lauf dieses
+    # Projekts. Ein Job ohne Runner sieht wie ein roter Test aus und ist keiner.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,13 +22,13 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
 
-  linux-arm64:
-    # Die Zielplattform der DGX Spark. Cross-Check von macOS aus braucht einen
-    # aarch64-Linux-Cross-Compiler (blake3 baut C) — deshalb hier, auf echter
-    # Hardware, statt lokal mit einem halben Toolchain.
-    runs-on: ubuntu-24.04-arm
+  linux:
+    # Der Kern ist plattformfrei und soll es bleiben. Geprueft wird, dass er
+    # ohne Objective-C baut — auf x86_64, nicht auf aarch64. Die DGX Spark ist
+    # aarch64; ein eigener Arm-Laeufer ist offen (siehe README, Grenzen).
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --workspace --all-targets
-      - run: cargo test --release
+      - run: cargo check -p rustdive-core -p rustdive-linux --all-targets
+      - run: cargo test -p rustdive-core --release

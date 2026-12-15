@@ -184,13 +184,12 @@ Zahl ist der Footprint aus `vmmap`. Ein generatives Modell als Router wurde
 gemessen und verworfen: zu langsam für den Gewinn. Die Entscheidung fällt
 heuristisch, semantisch nur bei Zweifel — und bei Zweifel wird nicht gehandelt.
 
-## Neben Freefall
+## Verwandt
 
-OpenAIs Skydive hat einen offenen Nachbau, [Freefall](https://github.com/walidboulanouar/freefall)
-(MIT): Python-Gehirn, Swift-Oberfläche, Bildschirmstrom an ein Modell. Wir haben
-seinen Quelltext gelesen und aufgeschrieben, was es besser macht und was wir
-übernommen haben — und einen Fehler darin gefunden: eine Notbremse, die nie
-auslöst. Die Einzelheiten stehen in [docs/vergleich-freefall.md](docs/vergleich-freefall.md).
+OpenAIs Skydive ist der Anlass, [Freefall](https://github.com/walidboulanouar/freefall)
+der offene Nachbau (MIT). Beide schicken einen Bildschirmstrom an ein Modell.
+RustDive tut das nicht — deshalb ist der Satz „nichts verlässt diesen Rechner"
+hier keine Einstellung, sondern eine Eigenschaft des Entwurfs.
 
 ## Grenzen
 

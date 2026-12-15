@@ -4,3 +4,10 @@
 *.journal
 demo-*.mp4
 /dist
+
+# Lokale Dokumente: Planung, Architekturentscheidungen und Vergleichsnotizen
+# bleiben auf dem Rechner. Im oeffentlichen Repo steht, was man zum Benutzen
+# braucht, nicht wie wir gearbeitet haben.
+.DS_Store
+docs/adr/
+docs/vergleich-freefall.md
