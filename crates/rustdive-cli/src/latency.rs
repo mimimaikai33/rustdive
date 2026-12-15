@@ -22,6 +22,13 @@ use std::time::{Duration, Instant};
 use rustdive_core::NodeId;
 use rustdive_mac::notify::{Observer, ALL};
 
+/// Was ein Element ausloesen kann, in der Reihenfolge, in der es zaehlt.
+///
+/// `AXPress` zuerst, weil das der Knopf ist. `AXOpen` fuer Symbole, die sich
+/// oeffnen statt druecken. `AXConfirm` fuer Felder. Wer hier nur `AXPress`
+/// kennt, misst bei der Haelfte der Elemente nichts und nennt es Stille.
+const ACTIONS: &[&str] = &["AXPress", "AXOpen", "AXConfirm"];
+
 /// Wie lange auf eine Meldung gewartet wird, bevor sie als ausgeblieben gilt.
 const BUDGET_MS: u64 = 400;
 
@@ -55,6 +62,31 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
 
     // Erst an den Elementen, dann am Programm — beides, nicht eins von beidem.
     let elements: Vec<_> = targets.iter().filter_map(|t| handle.element_for(*t)).collect();
+
+    // Welche Aktion jedes Element anbietet, einmal ermittelt und nicht pro
+    // Durchlauf: die Abfrage ist selbst ein Rundlauf.
+    let actions: Vec<Option<String>> = elements
+        .iter()
+        .map(|e| handle.usable_action(e, ACTIONS))
+        .collect();
+
+    let mut unsupported = 0;
+    for (i, a) in actions.iter().enumerate() {
+        if a.is_none() {
+            unsupported += 1;
+            eprintln!(
+                "  Knoten {} bietet keine der Aktionen {:?} an — wird uebersprungen.",
+                targets.get(i).map(|t| t.0).unwrap_or(0),
+                ACTIONS
+            );
+        }
+    }
+    if unsupported == targets.len() {
+        eprintln!("Kein Element bietet eine passende Aktion an.");
+        eprintln!("Dann laesst sich hier nichts messen — das ist ein Befund ueber");
+        eprintln!("die Knoten, nicht ueber die Latenz.");
+        return false;
+    }
     let refs: Vec<&_> = elements.iter().collect();
     let Some(observer) = Observer::attach_at_many(pid, &refs, ALL)
         .or_else(|| Observer::attach(pid, ALL))
@@ -86,26 +118,42 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
     let mut deltas: Vec<f64> = Vec::new();
     let mut press_ms: Vec<f64> = Vec::new();
     let mut missed = 0usize;
+    let mut gone = 0usize;
 
     for i in 1..=runs {
         // Vor der Handlung leeren, nicht danach — siehe `Observer::clear`.
         // Ein anderer Knoten je Durchlauf: derselbe Knoten ein zweites Mal zu
         // druecken aendert nichts, und dann meldet das System auch nichts.
+        // Nur Elemente mit einer echten Aktion, und im Wechsel — sonst
+        // drueckt man dasselbe Element zweimal und wundert sich ueber Stille.
         let slot = (i - 1) % targets.len();
         let target = targets[slot];
+        let Some(action) = actions[slot].as_deref() else {
+            continue;
+        };
         observer.clear();
         let t0 = Instant::now();
-        let performed = elements.get(slot).map(|e| handle.perform(e, "AXPress"));
+        let performed = elements.get(slot).map(|e| handle.perform(e, action));
         let t1 = Instant::now();
 
         press_ms.push(t1.saturating_duration_since(t0).as_secs_f64() * 1000.0);
 
         if performed != Some(true) {
-            eprintln!(
-                "  {i:>2}. Kein Druck auf Knoten {} moeglich — Messung abgebrochen.",
+            // Kein Abbruch. Dass ein Element nach einer Aktion nicht mehr
+            // existiert, ist das haeufigste Ergebnis ueberhaupt: die ID zeigt
+            // auf etwas, das es nicht mehr gibt. Wer hier abbricht, hoert
+            // nach dem ersten Erfolg auf zu messen.
+            gone += 1;
+            // Zwei Ursachen, ein Ergebnis: das Element ist weg (die ID zeigt
+            // ins Leere) oder das Programm lehnt die Aktion ab. Beides heisst
+            // dasselbe fuer den Ablauf — neu lesen —, aber nicht dasselbe
+            // fuer den Fehler. Deshalb steht beides da.
+            println!(
+                "  {i:>2}. {action} auf Knoten {} nicht ausfuehrbar — Element weg \
+                 oder Aktion abgelehnt.",
                 target.0
             );
-            return false;
+            continue;
         }
 
         match observer.wait(Duration::from_millis(BUDGET_MS)) {
@@ -113,7 +161,7 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
                 let total = event.at.saturating_duration_since(t0).as_secs_f64() * 1000.0;
                 let after = event.at.saturating_duration_since(t1).as_secs_f64() * 1000.0;
                 deltas.push(total);
-                println!("  {i:>2}. {total:>7.1} ms  {}", event.name);
+                println!("  {i:>2}. {total:>7.1} ms  {action} → {}", event.name);
                 println!(
                     "      Baum + Druck: {:.1} ms, danach Warten: {after:.1} ms",
                     t1.saturating_duration_since(t0).as_secs_f64() * 1000.0
@@ -150,6 +198,12 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
     println!("  max  {max:>7.1} ms");
     if missed > 0 {
         println!("  {missed} von {runs} ohne Meldung — die Obergrenze bleibt noetig.");
+    }
+    if gone > 0 {
+        println!(
+            "  {gone} von {runs} Aktionen nicht ausfuehrbar — die Node-ID \
+             ueberlebt die Handlung nicht."
+        );
     }
     println!();
 

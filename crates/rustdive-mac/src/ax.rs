@@ -974,6 +974,23 @@ impl AppHandle {
         found
     }
 
+    /// Die erste Aktion, die das Element wirklich anbietet.
+    ///
+    /// `AXPress` ist nicht ueberall vorhanden. Schreibtisch-Symbole bieten
+    /// `AXOpen` und `AXShowMenu`, Textfelder `AXConfirm`. Wer blind `AXPress`
+    /// sendet, bekommt einen Fehlercode — oder, schlimmer, ein Programm, das
+    /// den Aufruf mit Erfolg quittiert und nichts tut. Danach wartet man auf
+    /// eine Aenderung, die nie kommen kann, und haelt das fuer Latenz.
+    pub fn usable_action(&self, element: &Cf, preference: &[&str]) -> Option<String> {
+        let actions = unsafe { actions_of(element.raw()) };
+        for wanted in preference {
+            if actions.iter().any(|a| a == wanted) {
+                return Some((*wanted).to_string());
+            }
+        }
+        None
+    }
+
     /// Fuehrt eine Aktion auf einem bereits aufgeloesten Element aus.
     ///
     /// Der Unterschied zu `press` ist die Messung: `press` sucht das Element
