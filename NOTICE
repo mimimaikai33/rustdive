@@ -1,0 +1,43 @@
+RustDive
+Copyright 2026 the RustDive contributors
+
+Dieses Werk steht unter der Apache License 2.0. Die Datei LICENSE fehlt in
+diesem Stand noch und muss vor der ersten Veroeffentlichung angelegt werden;
+Cargo.toml nennt die Lizenz bereits. Bis dahin gilt: was hier ueber Rechte
+steht, ist eine Beschreibung, keine Urkunde.
+
+## Was unter dieser Lizenz steht
+
+Der Quelltext in diesem Repository. Die Crates, das Bundle, die Skripte und
+der Swift-Helfer fuer die Spracherkennung.
+
+## Was nicht darunter steht
+
+**Apple-Frameworks.** RustDive ruft Speech.framework, AVFoundation und die
+Accessibility-Schnittstellen von macOS auf. Diese Frameworks sind nicht Teil
+dieses Werks, ihr Quelltext ist nicht oeffentlich, und ihre Nutzung richtet
+sich nach der Vereinbarung mit Apple. Wer RustDive weitergibt, gibt den Aufruf
+weiter, nicht das Framework.
+
+**Systemstimmen.** Die Stimmen, die `say` und AVSpeechSynthesizer sprechen,
+gehoeren Apple und liegen auf dem jeweiligen Geraet. Sie werden nicht
+mitgeliefert und existieren auf einem anderen Betriebssystem nicht. RustDive
+ist unter Apache-2.0, die Stimme ist es nicht.
+
+**Modellgewichte.** RustDive liefert keine Gewichte aus. Was zur Laufzeit
+geladen wird, laedt der Nutzer selbst, und es gilt die Lizenz des Modells. Das
+betrifft auch das Standardmodell fuer Einbettungen (`embeddinggemma:300m`): es
+steht unter den Gemma Terms of Use, nicht unter Apache-2.0.
+
+**macOS.** Das Betriebssystem ist Voraussetzung, nicht Bestandteil.
+
+## Fremde Crates
+
+`blake3` (CC0-1.0 / Apache-2.0), `serde` und `serde_json` (MIT / Apache-2.0).
+Massgeblich ist, was `cargo tree` fuer den jeweiligen Stand ausgibt; diese
+Liste ist eine Abkuerzung, keine Quelle.
+
+## Regel fuer Beitraege
+
+Wer eine Abhaengigkeit, ein Modell oder eine Stimme hinzufuegt, traegt sie hier
+mit Quelle und Lizenz ein. Was hier nicht steht, ist nicht geprueft.

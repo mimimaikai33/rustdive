@@ -181,14 +181,25 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     println!("Sehen   {see_ms:.1} ms · Ranken {rank_us:.0} µs");
 
     // ---- 3. Gate
+    //
+    // `Preview` und `Ask` halten beide an, und `--confirm` beantwortet keins
+    // von beiden. Der Unterschied ist die Auskunft: `Preview` heisst, ich weiss
+    // was das ist und es ist zu gefaehrlich. `Ask` heisst, ich weiss es nicht.
+    // Ein Schalter auf der Kommandozeile ist keine Antwort auf eine Frage, die
+    // an den Menschen geht — sonst waere `--confirm` ein Freibrief fuer alles,
+    // was die Heuristik nicht versteht.
     let decision = decide(risk);
-    if decision == Decision::Preview {
-        eprintln!("Gate: Vorschau. Ohne --confirm passiert nichts.");
-        if !confirm {
-            eprintln!("Grund: {} ist nicht spekulationsfaehig.", risk.tag());
-            return false;
+    if decision == Decision::Preview || decision == Decision::Ask {
+        match decision {
+            Decision::Ask => {
+                eprintln!("Gate: das habe ich nicht verstanden — ich frage statt zu raten.");
+                eprintln!("Grund: {} ist unbekannt.", risk.tag());
+            }
+            _ => {
+                eprintln!("Gate: Vorschau. Ohne --confirm passiert nichts.");
+                eprintln!("Grund: {} ist nicht spekulationsfaehig.", risk.tag());
+            }
         }
-        eprintln!("--confirm gesetzt: irreversible Aktion wird trotzdem verweigert.");
         return false;
     }
     if !confirm {

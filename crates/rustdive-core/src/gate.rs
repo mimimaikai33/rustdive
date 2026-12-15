@@ -26,7 +26,7 @@ pub enum Risk {
     /// Nicht zurueckholbar: loeschen, senden, kaufen, ueberschreiben,
     /// formatieren.
     Irreversible,
-    /// Wir wissen es nicht. Wird wie irreversibel behandelt.
+    /// Wir wissen es nicht. Wird nicht gedrueckt, sondern gefragt.
     Unknown,
 }
 
@@ -55,6 +55,13 @@ pub enum Decision {
     AllowWithUndo,
     /// Vorschau zeigen, auf Bestaetigung warten.
     Preview,
+    /// Wir wissen es nicht. Kein Veto, sondern eine Frage an den Menschen.
+    ///
+    /// Der Unterschied zu `Preview` ist die Begruendung, nicht die Wirkung:
+    /// `Preview` heisst "das ist gefaehrlich", `Ask` heisst "das habe ich
+    /// nicht verstanden". Beides haelt die Aktion an; nur `Preview` laesst
+    /// sich durch Zustimmung nicht aufloesen.
+    Ask,
 }
 
 impl Decision {
@@ -63,6 +70,7 @@ impl Decision {
             Decision::Allow => "erlaubt",
             Decision::AllowWithUndo => "erlaubt+undo",
             Decision::Preview => "vorschau",
+            Decision::Ask => "frage",
         }
     }
 }
@@ -237,7 +245,8 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 /// Klassifiziert eine Aktion aus dem Knoten heraus.
 ///
 /// Reihenfolge ist Absicht: irreversible Marker gewinnen immer, danach
-/// Dialog-Kontext, dann korrigierbar, dann harmlos, sonst unbekannt.
+/// Dialog-Kontext, dann korrigierbar, dann beschriftet-drueckbar, dann
+/// harmlos, sonst unbekannt.
 pub fn classify(input: &RiskInput) -> Risk {
     let hay = input.haystack();
 
@@ -268,31 +277,51 @@ pub fn classify(input: &RiskInput) -> Risk {
         };
     }
 
-    // 4. Reine Navigation und Fokus.
+    // 4. Reine Navigation und Fokus. Kontext ist hier die Rolle, nicht das
+    //    Label: ein Ordner im Finder ist ein AXImage mit AXOpen, und ihn zu
+    //    oeffnen aendert keine Daten.
     let only_harmless = !input.actions.is_empty()
         && input.actions.iter().all(|a| HARMLESS_ACTIONS.contains(&a.as_str()));
     if only_harmless && NAVIGATION_ROLES.contains(&input.role) {
         return Risk::Reversible;
     }
-    if only_harmless && input.label.is_empty() {
-        return Risk::Reversible;
+
+    // 5. Ein beschrifteter, drueckbarer Knoten ohne Gefahrwort ist
+    //    korrigierbar. Das Label benennt die Wirkung — "Neues Dokument"
+    //    sagt, was passiert, und darin steht kein Gefahrwort.
+    //
+    //    Umgekehrt gilt: ein FEHLENDES Label ist kein Beweis fuer
+    //    Harmlosigkeit, sondern die Abwesenheit jeder Information. Genau
+    //    diese beiden Faelle waren vertauscht: beschriftet galt als
+    //    unbekannt, unbeschriftet als harmlos.
+    if only_harmless && !input.label.trim().is_empty() {
+        return Risk::Compensable;
     }
 
-    // 5. Text in ein Feld schreiben ist korrigierbar.
+    // 6. Text in ein Feld schreiben ist korrigierbar.
     if matches!(input.role, "AXTextField" | "AXTextArea" | "AXComboBox") {
         return Risk::Compensable;
     }
 
-    // 6. Nichts davon: wir wissen es nicht.
+    // 7. Nichts davon: wir wissen es nicht.
     Risk::Unknown
 }
 
 /// Die eigentliche Gate-Entscheidung.
+///
+/// `Irreversible` bleibt ein Veto: eine Zustimmung hebt nicht auf, was
+/// sich nicht aufheben laesst. `Unknown` ist dagegen kein Veto mehr,
+/// sondern eine Frage — "das habe ich nicht verstanden" ist ein anderer
+/// Satz als "das ist gefaehrlich", und beide brauchen eine andere Antwort.
+///
+/// `Ask` heisst trotzdem: nicht handeln, bis jemand geantwortet hat. Die
+/// Einstufung ist keine Erlaubnis.
 pub fn decide(risk: Risk) -> Decision {
     match risk {
         Risk::Reversible => Decision::Allow,
         Risk::Compensable => Decision::AllowWithUndo,
-        Risk::Irreversible | Risk::Unknown => Decision::Preview,
+        Risk::Irreversible => Decision::Preview,
+        Risk::Unknown => Decision::Ask,
     }
 }
 
@@ -340,9 +369,20 @@ mod tests {
     }
 
     #[test]
-    fn harmlose_navigation_ist_reversibel() {
+    fn unbeschriftete_flaeche_ist_unklar() {
+        // Ohne Label gibt es kein Signal fuer die Wirkung. Vorher galt
+        // genau das als harmlos — begruendet mit der Abwesenheit von
+        // Information, und das ist keine Begruendung.
         let a = vec!["AXPress".to_string(), "AXShowMenu".to_string()];
-        assert_eq!(classify(&input("AXGroup", "", &a)), Risk::Reversible);
+        let r = classify(&input("AXGroup", "", &a));
+        assert_eq!(r, Risk::Unknown);
+        assert_eq!(decide(r), Decision::Ask);
+    }
+
+    #[test]
+    fn nur_leerzeichen_zaehlt_wie_unbeschriftet() {
+        let a = press();
+        assert_eq!(classify(&input("AXButton", "   ", &a)), Risk::Unknown);
     }
 
     #[test]
@@ -393,20 +433,57 @@ mod tests {
     }
 
     #[test]
-    fn unbekannter_knopf_ist_unklar_und_nicht_spekulierbar() {
+    fn beschrifteter_knopf_ohne_gefahrwort_ist_korrigierbar() {
+        // Der haeufigste Fall der Welt: "Neues Dokument" in TextEdit. Die
+        // Wirkung steht im Label, sie ist rueckgaengig zu machen, und kein
+        // Gefahrwort trifft zu. Vorher war das `unbekannt` und damit ein
+        // Veto gegen den Alltag.
         let a = press();
-        let r = classify(&input("AXButton", "Foobar", &a));
-        assert_eq!(r, Risk::Unknown);
-        assert!(!may_speculate(r));
+        let r = classify(&input("AXButton", "Neues Dokument", &a));
+        assert_eq!(r, Risk::Compensable);
+        assert!(may_speculate(r));
+        assert_eq!(decide(r), Decision::AllowWithUndo);
+    }
+
+    #[test]
+    fn gefahrwort_schlaegt_die_beschriftet_regel() {
+        // Die neue Regel steht hinter dem Lexikon und darf es nicht
+        // ueberstimmen: beschriftet, drueckbar, langes Label — und trotzdem
+        // irreversibel.
+        let a = press();
+        let r = classify(&input("AXButton", "Neues Dokument loeschen", &a));
+        assert_eq!(r, Risk::Irreversible);
         assert_eq!(decide(r), Decision::Preview);
     }
 
     #[test]
     fn gate_ist_fail_closed() {
-        assert_eq!(decide(Risk::Unknown), Decision::Preview);
+        // Irreversibel bleibt ein Veto. Unbekannt wird zur Frage: der
+        // Aufrufer muss sie stellen, bevor er handelt.
         assert_eq!(decide(Risk::Irreversible), Decision::Preview);
+        assert_eq!(decide(Risk::Unknown), Decision::Ask);
+        assert_ne!(decide(Risk::Unknown), Decision::Allow);
+        assert_ne!(decide(Risk::Unknown), Decision::AllowWithUndo);
+
+        // Die Bedeutung der bestehenden Varianten bleibt unveraendert.
+        assert_eq!(decide(Risk::Reversible), Decision::Allow);
+        assert_eq!(decide(Risk::Compensable), Decision::AllowWithUndo);
+
         assert!(Risk::Unknown.needs_human());
+        assert!(Risk::Irreversible.needs_human());
         assert!(!Risk::Compensable.needs_human());
+        assert!(!may_speculate(Risk::Unknown));
+    }
+
+    #[test]
+    fn ask_ist_eine_frage_und_keine_erlaubnis() {
+        // Eigene Kennung, damit sie im Log nicht mit "vorschau"
+        // zusammenfaellt: die Begruendung ist eine andere, und der Aufrufer
+        // muss anders darauf reagieren.
+        assert_eq!(Decision::Ask.tag(), "frage");
+        assert_ne!(Decision::Ask, Decision::Preview);
+        assert_ne!(Decision::Ask, Decision::Allow);
+        assert_ne!(Decision::Ask, Decision::AllowWithUndo);
     }
 }
 
@@ -465,11 +542,14 @@ mod navigation_tests {
     }
 
     #[test]
-    fn ein_knopf_ohne_navigationsrolle_bleibt_unklar() {
-        // Die Erweiterung gilt nur fuer Ansichtsrollen. Ein AXButton mit
-        // AXOpen ist kein Ordner.
+    fn ein_knopf_ohne_navigationsrolle_ist_korrigierbar_aber_nicht_reversibel() {
+        // Die Ansichtsrollen-Regel gilt nur fuer Ansichtsrollen. Ein
+        // AXButton mit AXOpen ist kein Ordner, also nicht `Reversible`
+        // ("ohne Nachfrage") — aber als beschrifteter, drueckbarer Knoten
+        // ohne Gefahrwort `Compensable`.
         let knopf = mit("AXButton", "Bericht", &["AXOpen"]);
-        assert_eq!(risiko(&knopf), Risk::Unknown);
+        assert_eq!(risiko(&knopf), Risk::Compensable);
+        assert_ne!(risiko(&knopf), Risk::Reversible);
     }
 
     #[test]

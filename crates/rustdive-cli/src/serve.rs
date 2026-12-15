@@ -632,14 +632,29 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             }
 
-            if decision == rustdive_core::Decision::Preview {
+            // `Preview` und `Ask` halten beide an. `Ask` ist die Frage an den
+            // Menschen, wenn die Heuristik den Knoten nicht versteht; sie ueber
+            // `"confirm": true` zu beantworten waere derselbe Freibrief wie
+            // `--confirm` auf der Kommandozeile.
+            if decision == rustdive_core::Decision::Preview
+                || decision == rustdive_core::Decision::Ask
+            {
+                let frage = decision == rustdive_core::Decision::Ask;
                 return json!({
                     "ok": false,
                     "risk": risk.tag(),
-                    "error": format!(
-                        "Gate: {} ist nicht spekulationsfaehig — nichts gedrueckt",
-                        risk.tag()
-                    ),
+                    "asked": frage,
+                    "error": if frage {
+                        format!(
+                            "Gate: {} ist unbekannt — ich frage statt zu raten",
+                            risk.tag()
+                        )
+                    } else {
+                        format!(
+                            "Gate: {} ist nicht spekulationsfaehig — nichts gedrueckt",
+                            risk.tag()
+                        )
+                    },
                 });
             }
             let snap_before = SceneSnapshot::seal_with(
@@ -706,9 +721,19 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // Drei Eintraege, weil drei verschiedene Aussagen — eine
             // zusammengefasste Zeile liesse sich nicht mehr auseinandernehmen.
             let mut journal_problem: Option<String> = None;
+            // Ein Fehler wird gemerkt, ein Erfolg nicht.
+            //
+            // Vorher stand hier `Some(r.err().unwrap_or_default())`: bei einem
+            // Erfolg ist `err()` None, `unwrap_or_default()` daraus wird der
+            // leere String, und der erste gelungene Eintrag meldete damit
+            // "Journal: fehlt:" mit leerem Grund. Der Nachweis war da und
+            // wurde als fehlend angezeigt — der schlimmste Fall fuer ein
+            // Journal, weil man ihm danach nicht mehr glaubt.
             let mut merke = |r: Result<(), String>| {
                 if journal_problem.is_none() {
-                    journal_problem = Some(r.err().unwrap_or_default());
+                    if let Err(e) = r {
+                        journal_problem = Some(e);
+                    }
                 }
             };
             merke(record(

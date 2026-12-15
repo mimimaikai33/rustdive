@@ -53,5 +53,21 @@
 	     sobald das Programm zum ersten Mal einen Accessibility-Aufruf macht.
 	     Ein erfundener Schluessel wie NSAccessibilityUsageDescription haette
 	     keine Wirkung — und hier stand er zwischenzeitlich. -->
+
+	<!-- Bildschirmaufnahme hat ebenfalls keinen Nutzungsschluessel. Anders
+	     als Kamera, Mikrofon und Spracherkennung kennt macOS fuer die
+	     Bildschirmaufnahme keinen eigenen NS*UsageDescription. Den Dialog
+	     stellt das System, er nennt nur den Programmnamen, und der Text laesst
+	     sich nicht beeinflussen. Gegenprobe auf diesem Rechner: Apples
+	     Screenshot.app und Chrome nehmen beide auf und kommen ohne einen
+	     einzigen Nutzungsschluessel aus. Ein selbst erfundener Schluessel
+	     haette keine Wirkung, saehe in einer Pruefung aber wie eine Zusage
+	     aus. -->
+
+	<!-- Automatisierung braucht NSAppleEventsUsageDescription. Der Schluessel
+	     steht hier bewusst nicht: RustDive steuert ueber den Baum der
+	     Bedienungshilfen und sendet keine Apple Events. Sobald ein Adapter
+	     osascript oder NSAppleScript benutzt, muss er hier stehen, sonst
+	     beendet macOS den Prozess beim ersten Zugriff, ohne Fehlermeldung. -->
 </dict>
 </plist>
