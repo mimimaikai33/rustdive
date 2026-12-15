@@ -10,10 +10,12 @@
 
 pub mod bench;
 pub mod cache;
+pub mod config;
 pub mod doctor;
 pub mod dump;
 pub mod embed;
 pub mod latency;
+pub mod llm;
 pub mod models;
 pub mod net;
 pub mod plan;

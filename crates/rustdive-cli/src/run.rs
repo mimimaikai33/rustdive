@@ -74,7 +74,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
     // than on every run.
     let (nodes, menus_read) = task::candidates(&handle, &before.nodes, goal);
-    let resolved = task::resolve(&nodes, goal, true);
+    let resolved = task::resolve_expanded(&nodes, goal, true);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
     let choice = match resolved {

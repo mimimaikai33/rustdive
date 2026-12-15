@@ -364,7 +364,7 @@ pub fn run(
         let (decision_nodes, _) = task::candidates(&handle, &tree.nodes, goal);
 
         let t_decide = Instant::now();
-        let resolved = task::resolve(&decision_nodes, goal, true);
+        let resolved = task::resolve_expanded(&decision_nodes, goal, true);
         decide.push(t_decide.elapsed().as_secs_f64() * 1000.0);
 
         let choice = match resolved {

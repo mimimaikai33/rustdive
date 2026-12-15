@@ -32,6 +32,9 @@ pub struct Endpoint {
     pub host: String,
     pub port: u16,
     pub model: String,
+    /// A bearer token, when the service asks for one. `None` on a local Ollama,
+    /// which is the default.
+    pub api_key: Option<String>,
 }
 
 impl Endpoint {
@@ -41,39 +44,17 @@ impl Endpoint {
             host: "127.0.0.1".into(),
             port: 11434,
             model: "embeddinggemma:300m".into(),
+            api_key: None,
         }
     }
 
-    /// Reads `RUSTDIVE_EMBED_URL` (`host:port`) and `RUSTDIVE_EMBED_MODEL`.
+    /// The endpoint, in the order the user expects: environment, then the
+    /// configuration file, then the local default.
     ///
-    /// That lets the Spark be attached over the tailnet without an address
-    /// being hardwired anywhere — and without the source saying who owns which
-    /// machine.
+    /// The resolution itself lives in `config`, and this name stays because it
+    /// is the one the call sites already speak.
     pub fn from_env() -> Self {
-        let mut ep = Endpoint::local();
-
-        if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL") {
-            let url = url.trim();
-            if let Some((host, port)) = url.rsplit_once(':') {
-                ep.host = host
-                    .trim_matches('/')
-                    .trim_start_matches("http://")
-                    .to_string();
-                if let Ok(p) = port.parse() {
-                    ep.port = p;
-                }
-            } else if !url.is_empty() {
-                ep.host = url.trim_start_matches("http://").to_string();
-            }
-        }
-
-        if let Ok(model) = std::env::var("RUSTDIVE_EMBED_MODEL") {
-            if !model.trim().is_empty() {
-                ep.model = model.trim().to_string();
-            }
-        }
-
-        ep
+        crate::config::resolve_embed().0
     }
 
     pub fn label(&self) -> String {
@@ -142,8 +123,11 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn connect(endpoint: Endpoint) -> Result<Embedder, Unavailable> {
-        let conn = Conn::connect(&endpoint.host, endpoint.port, Duration::from_secs(20))
+        let mut conn = Conn::connect(&endpoint.host, endpoint.port, Duration::from_secs(20))
             .map_err(Unavailable::NoConnection)?;
+        if let Some(key) = &endpoint.api_key {
+            conn.authorize(key);
+        }
         let cache = if std::env::var("RUSTDIVE_NO_CACHE").is_ok() {
             EmbedCache::disabled()
         } else {

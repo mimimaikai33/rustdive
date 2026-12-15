@@ -5,6 +5,44 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.4] – 2026-12-15
+
+A model of your own, and a job for a big one.
+
+### Added
+
+- **`rustdive config`** — the model endpoints as a file instead of a shell
+  variable: `config` shows what is set and where it comes from, `config set
+  --role embed|llm --url HOST:PORT --model NAME [--key K]` writes it, `config
+  unset --role` goes back to the default. The file is `0600` because it may hold
+  a key, and a key is shown shortened, never printed.
+- **A chat role with a job.** `llm` names other phrasings for a goal that matched
+  nothing literally (`task::resolve_expanded`). The words go through the same
+  ranking and the same gate — the model supplies labels, it does not decide.
+  Measured against Qwen4-35B-A3B on a DGX Spark over a tailnet: "mach das fenster
+  zu" found nothing and path 2 offered the wrong node at margin 0.011; with the
+  chat role it resolved to the menu item "Fenster schließen" in **383 ms**.
+- Bearer tokens (`--key`, `RUSTDIVE_LLM_KEY`, `RUSTDIVE_EMBED_KEY`), and
+  `rustdive models` now prints the endpoint's source and asks the chat role one
+  question: whether it answers at all.
+
+### Fixed
+
+- **Reasoning ate the answer.** With thinking on, a 35B model spent its token
+  budget before the JSON array was closed — 5.2 s and an unusable reply. The
+  request now asks for `enable_thinking=false` (honoured where the template knows
+  it, ignored elsewhere) and allows 512 tokens: 1.2 s, closed array.
+- **A correct answer in a different shape was rejected.** Models return
+  `[{"de": "Schließen", "en": "Close"}]` as readily as `["Schließen"]`, and a
+  truncated array as readily as a complete one. Both are read now; the ranking
+  decides afterwards either way.
+
+### Changed
+
+- `embed` and `llm` resolve in one place (`config`): environment, then file, then
+  the local default. `RUSTDIVE_EMBED_URL` keeps working; it is no longer the only
+  way.
+
 ## [0.0.3] – 2026-12-15
 
 Speech that arrives while the sentence is still being spoken, a brake that can

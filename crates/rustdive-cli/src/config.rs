@@ -1,0 +1,515 @@
+//! Where the models come from.
+//!
+//! Two roles, and they are not interchangeable:
+//!
+//! * `embed` ranks the tree. It is the ranking itself — path 2 in `task`.
+//! * `llm` is a large chat model. It is asked for words, not for a decision:
+//!   which other phrasings a goal could have. That answers a different question
+//!   than an embedding does, and it is the only place a 35B model helps here.
+//!
+//! Configuration is a file, so it survives a restart and needs no shell
+//! profile, plus environment variables for the cases where a file is in the way
+//! (a test, a second endpoint, a machine that is not yours). The order is:
+//! environment, then file, then the local default. A user who sets nothing gets
+//! what worked before.
+//!
+//! The file may contain a key, so it is written with 0600 and never printed in
+//! full: `config show` shortens it. A key in a terminal scrollback is a key that
+//! has been published.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use crate::embed::Endpoint;
+
+/// One model endpoint: where it is, which model, and how to get in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Model {
+    /// `host:port`, with or without `http://`. No TLS: see `Conn`.
+    pub url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    /// May this role be used at all? A configured endpoint that is unplugged
+    /// should not slow every command down.
+    pub enabled: bool,
+}
+
+impl Model {
+    /// Host and port for the HTTP client.
+    pub fn host_port(&self) -> (String, u16) {
+        split_url(&self.url)
+    }
+}
+
+/// The whole file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Config {
+    pub embed: Option<Model>,
+    pub llm: Option<Model>,
+}
+
+/// Where the file lives. Same directory as the journal and the brake, which is
+/// the one place this tool owns.
+pub fn config_path() -> PathBuf {
+    let dir = match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join("Library/Application Support/rustdive"),
+        None => std::env::temp_dir().join("rustdive"),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("config.json")
+}
+
+/// `host:port` from a URL that may carry a scheme and a trailing slash.
+///
+/// Deliberately not a URL parser: `http://` and `https://` are the only schemes
+/// that can appear here, and `https` is refused where it is used, not silently
+/// turned into something that cannot work.
+pub fn split_url(url: &str) -> (String, u16) {
+    let rest = url.trim().trim_end_matches('/');
+    let rest = rest
+        .strip_prefix("http://")
+        .or_else(|| rest.strip_prefix("https://"))
+        .unwrap_or(rest);
+    // A path in the URL is an accident of copying; the client speaks to the
+    // origin.
+    let origin = rest.split('/').next().unwrap_or(rest);
+    match origin.rsplit_once(':') {
+        Some((host, port)) => match port.parse() {
+            Ok(p) => (host.to_string(), p),
+            Err(_) => (origin.to_string(), 80),
+        },
+        None => (origin.to_string(), 80),
+    }
+}
+
+impl Config {
+    /// Reads the file. A file that cannot be parsed is reported, not ignored:
+    /// silently falling back to the default would look like the configuration
+    /// was applied.
+    pub fn load() -> (Config, Option<String>) {
+        let path = config_path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return (Config::default(), None);
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(v) => (Config::from_json(&v), None),
+            Err(e) => (
+                Config::default(),
+                Some(format!("{} is not readable: {e}", path.display())),
+            ),
+        }
+    }
+
+    pub fn from_json(v: &Value) -> Config {
+        Config {
+            embed: v.get("embed").and_then(Model::from_json),
+            llm: v.get("llm").and_then(Model::from_json),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut out = json!({ "version": 1 });
+        if let Some(m) = &self.embed {
+            out["embed"] = m.to_json();
+        }
+        if let Some(m) = &self.llm {
+            out["llm"] = m.to_json();
+        }
+        out
+    }
+
+    /// Writes the file with 0600. A key that others can read is not a key.
+    pub fn save(&self) -> Result<PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = config_path();
+        let text = serde_json::to_string_pretty(&self.to_json())
+            .map_err(|e| format!("not writable: {e}"))?;
+        std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(path)
+    }
+}
+
+impl Model {
+    pub fn from_json(v: &Value) -> Option<Model> {
+        let url = v.get("url").and_then(Value::as_str)?.trim().to_string();
+        if url.is_empty() {
+            return None;
+        }
+        Some(Model {
+            url,
+            model: v
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            api_key: v
+                .get("api_key")
+                .and_then(Value::as_str)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string),
+            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "url": self.url,
+            "model": self.model,
+            "api_key": self.api_key,
+            "enabled": self.enabled,
+        })
+    }
+
+    /// For the screen: a key is shortened to its ends, never printed.
+    pub fn shown_key(&self) -> String {
+        match &self.api_key {
+            None => "none".into(),
+            Some(k) if k.len() <= 8 => "set".into(),
+            Some(k) => format!("{}…{}", &k[..4], &k[k.len() - 4..]),
+        }
+    }
+
+    /// Refuses what cannot work instead of failing later with a timeout.
+    pub fn check(&self) -> Result<(), String> {
+        if self.url.starts_with("https://") {
+            return Err(
+                "https is not supported: this client speaks plain HTTP/1.1 and has no TLS. \
+                 Use a local or tailnet address, or put a proxy in front."
+                    .into(),
+            );
+        }
+        let (host, port) = self.host_port();
+        if host.is_empty() {
+            return Err(format!("no host in {:?}", self.url));
+        }
+        if port == 0 {
+            return Err(format!("no port in {:?}", self.url));
+        }
+        if self.model.trim().is_empty() {
+            return Err("no model name given".into());
+        }
+        Ok(())
+    }
+}
+
+/// The embedding endpoint as configured: environment, then file, then local.
+///
+/// `source` says which one won, because "which endpoint am I actually talking
+/// to" is the first question when a number looks wrong.
+pub fn resolve_embed() -> (Endpoint, &'static str, Option<String>) {
+    let mut ep = Endpoint::local();
+    let mut source = "default";
+    let (cfg, warning) = Config::load();
+    if let Some(m) = cfg.embed.filter(|m| m.enabled) {
+        let (host, port) = m.host_port();
+        ep.host = host;
+        ep.port = port;
+        ep.api_key = m.api_key.clone();
+        if !m.model.trim().is_empty() {
+            ep.model = m.model.clone();
+        }
+        source = "config";
+    }
+    if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL") {
+        if !url.trim().is_empty() {
+            let (host, port) = split_url(&url);
+            ep.host = host;
+            ep.port = port;
+            source = "environment";
+        }
+    }
+    if let Ok(model) = std::env::var("RUSTDIVE_EMBED_MODEL") {
+        if !model.trim().is_empty() {
+            ep.model = model.trim().to_string();
+            source = "environment";
+        }
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_EMBED_KEY") {
+        if !key.trim().is_empty() {
+            ep.api_key = Some(key);
+            source = "environment";
+        }
+    }
+    (ep, source, warning)
+}
+
+/// The chat model as configured. `None` means: none was set up, and nothing
+/// that needs one runs.
+pub fn resolve_llm() -> (Option<Model>, &'static str, Option<String>) {
+    let (cfg, warning) = Config::load();
+    let mut model = cfg.llm.filter(|m| m.enabled);
+    let mut source = if model.is_some() { "config" } else { "none" };
+
+    if let Ok(url) = std::env::var("RUSTDIVE_LLM_URL") {
+        if !url.trim().is_empty() {
+            let entry = model.get_or_insert_with(Model::default);
+            entry.url = url;
+            entry.enabled = true;
+            source = "environment";
+        }
+    }
+    if let Ok(name) = std::env::var("RUSTDIVE_LLM_MODEL") {
+        if !name.trim().is_empty() {
+            let entry = model.get_or_insert_with(Model::default);
+            entry.model = name;
+            source = "environment";
+        }
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_LLM_KEY") {
+        if !key.trim().is_empty() {
+            let entry = model.get_or_insert_with(Model::default);
+            entry.api_key = Some(key);
+            source = "environment";
+        }
+    }
+    (model, source, warning)
+}
+
+// ---------------------------------------------------------------- Command
+
+/// `rustdive config` — show what is set, set it, unset it.
+pub fn cmd(args: &[String]) -> bool {
+    match args.first().map(String::as_str).unwrap_or("show") {
+        "show" | "" => show(),
+        "set" => set(args),
+        "unset" => unset(args),
+        other => {
+            eprintln!("unknown: rustdive config {other}");
+            eprintln!("    rustdive config [show]");
+            eprintln!(
+                "    rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]"
+            );
+            eprintln!("    rustdive config unset --role embed|llm");
+            false
+        }
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == name)?;
+    args.get(i + 1).filter(|v| !v.starts_with("--")).cloned()
+}
+
+fn role(args: &[String]) -> Option<&'static str> {
+    match flag(args, "--role").as_deref() {
+        Some("embed") => Some("embed"),
+        Some("llm") => Some("llm"),
+        _ => None,
+    }
+}
+
+fn show() -> bool {
+    let (cfg, warning) = Config::load();
+    println!("File      {}", config_path().display());
+    if let Some(w) = warning {
+        eprintln!("Warning   {w}");
+    }
+    println!();
+
+    let (embed, embed_source, _) = resolve_embed();
+    println!("embed     {} · {}", embed.label(), embed_source);
+    println!(
+        "          key {}",
+        cfg.embed
+            .as_ref()
+            .map(Model::shown_key)
+            .unwrap_or_else(|| "none".into())
+    );
+
+    match resolve_llm() {
+        (Some(m), source, _) => {
+            println!("llm       {} · {} · {}", m.url, m.model, source);
+            println!("          key {}", m.shown_key());
+            if let Err(e) = m.check() {
+                eprintln!("Warning   llm: {e}");
+            }
+        }
+        (None, _, _) => {
+            println!("llm       not configured");
+            println!("          A chat model is optional: without one, a goal that");
+            println!("          misses literally stays a miss.");
+        }
+    }
+    println!();
+    println!("Both roles are optional. Path 1 needs no model at all.");
+    println!("Try it:   rustdive models");
+    true
+}
+
+fn set(args: &[String]) -> bool {
+    let Some(role) = role(args) else {
+        eprintln!("Which role? --role embed (ranks the tree) or --role llm (chat model).");
+        return false;
+    };
+    let (mut cfg, _) = Config::load();
+    // The values are copied out before the save: a borrow that lives past the
+    // write would keep the whole config borrowed for a print.
+    let (url, model) = {
+        let slot = if role == "embed" {
+            cfg.embed.get_or_insert_with(Model::default)
+        } else {
+            cfg.llm.get_or_insert_with(Model::default)
+        };
+
+        if let Some(url) = flag(args, "--url") {
+            slot.url = url;
+        }
+        if let Some(model) = flag(args, "--model") {
+            slot.model = model;
+        }
+        // A key is only touched when one is given: `set --url` must not wipe a
+        // token that was configured earlier.
+        if let Some(key) = flag(args, "--key") {
+            slot.api_key = if key == "-" { None } else { Some(key) };
+        }
+        slot.enabled = true;
+
+        if slot.url.trim().is_empty() || slot.model.trim().is_empty() {
+            eprintln!("Both are needed: --url HOST:PORT and --model NAME.");
+            eprintln!(
+                "Example: rustdive config set --role llm --url 100.64.0.2:8000 --model Qwen4-35B-A3B"
+            );
+            return false;
+        }
+        if let Err(e) = slot.check() {
+            eprintln!("Not accepted: {e}");
+            return false;
+        }
+        (slot.url.clone(), slot.model.clone())
+    };
+
+    match cfg.save() {
+        Ok(path) => {
+            println!("Set {role} to {url} · {model}");
+            println!("Saved in {}", path.display());
+            println!("This overrides the default. Environment variables still win.");
+            true
+        }
+        Err(e) => {
+            eprintln!("Could not save: {e}");
+            false
+        }
+    }
+}
+
+fn unset(args: &[String]) -> bool {
+    let Some(role) = role(args) else {
+        eprintln!("Which role? --role embed or --role llm.");
+        return false;
+    };
+    let (mut cfg, _) = Config::load();
+    let existed = if role == "embed" {
+        cfg.embed.take().is_some()
+    } else {
+        cfg.llm.take().is_some()
+    };
+    match cfg.save() {
+        Ok(_) => {
+            println!(
+                "{}",
+                if existed {
+                    format!("{role} is back to the default.")
+                } else {
+                    format!("{role} was not configured.")
+                }
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("Could not save: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_is_read_with_and_without_a_scheme_and_slash() {
+        assert_eq!(
+            split_url("http://100.105.13.60:8000/"),
+            ("100.105.13.60".to_string(), 8000)
+        );
+        assert_eq!(
+            split_url("100.105.13.60:8000"),
+            ("100.105.13.60".to_string(), 8000)
+        );
+        assert_eq!(split_url("localhost"), ("localhost".to_string(), 80));
+        // A path after the origin is an accident of copying, not an endpoint.
+        assert_eq!(
+            split_url("http://host:11434/api/tags"),
+            ("host".to_string(), 11434)
+        );
+    }
+
+    #[test]
+    fn a_model_survives_the_round_trip_through_json() {
+        let m = Model {
+            url: "http://127.0.0.1:11434".into(),
+            model: "embeddinggemma:300m".into(),
+            api_key: Some("secret".into()),
+            enabled: true,
+        };
+        let back = Model::from_json(&m.to_json()).expect("parsed");
+        assert_eq!(m, back);
+    }
+
+    #[test]
+    fn a_key_is_shortened_and_never_printed() {
+        let m = Model {
+            url: "http://h:1".into(),
+            model: "m".into(),
+            api_key: Some("abcdefghijklmnop".into()),
+            enabled: true,
+        };
+        let shown = m.shown_key();
+        assert!(!shown.contains("efghijk"), "{shown}");
+        assert!(shown.starts_with("abcd"), "{shown}");
+        assert_eq!(
+            Model {
+                api_key: Some("short".into()),
+                ..m.clone()
+            }
+            .shown_key(),
+            "set"
+        );
+        assert_eq!(Model { api_key: None, ..m }.shown_key(), "none");
+    }
+
+    #[test]
+    fn https_is_refused_instead_of_failing_later() {
+        let m = Model {
+            url: "https://api.example.com:443".into(),
+            model: "x".into(),
+            ..Model::default()
+        };
+        let e = m.check().expect_err("https must be refused");
+        assert!(e.contains("not supported"), "{e}");
+    }
+
+    #[test]
+    fn a_config_without_a_model_is_not_a_config() {
+        let cfg = Config::from_json(&json!({"embed": {"url": ""}}));
+        assert!(cfg.embed.is_none(), "an empty url is not an endpoint");
+    }
+
+    #[test]
+    fn the_json_carries_the_roles_it_has() {
+        let cfg = Config {
+            embed: Some(Model {
+                url: "http://127.0.0.1:11434".into(),
+                model: "embeddinggemma:300m".into(),
+                ..Model::default()
+            }),
+            llm: None,
+        };
+        let v = cfg.to_json();
+        assert_eq!(v["version"], json!(1));
+        assert!(v.get("embed").is_some());
+        assert!(v.get("llm").is_none());
+    }
+}

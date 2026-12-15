@@ -4,11 +4,15 @@
 //! listening, which embedding model was chosen, which dimension it returns and
 //! how long a call takes. The latency is measured, not claimed.
 
-use crate::embed::{Embedder, Endpoint, list_models, pick_model};
+use crate::embed::{Embedder, list_models, pick_model};
 
 pub fn run(cold: bool) -> bool {
-    let ep = Endpoint::from_env();
+    let (ep, source, warning) = crate::config::resolve_embed();
+    if let Some(w) = warning {
+        eprintln!("Warning   {w}");
+    }
     println!("Endpoint  {}", ep.label());
+    println!("Source    {source}");
 
     let installed = match list_models(&ep) {
         Ok(m) => m,
@@ -106,6 +110,29 @@ pub fn run(cold: bool) -> bool {
                 "unsure — path 2 would not act"
             }
         );
+    }
+
+    // The second role. It is not a better `embed`: a chat model cannot rank a
+    // tree, and an embedding model cannot name a word it has never seen. So the
+    // question here is only whether it answers at all.
+    println!();
+    match crate::config::resolve_llm() {
+        (Some(model), source, _) => {
+            println!("Chat      {} · {} · {source}", model.url, model.model);
+            let probe = crate::llm::Llm::connect(model.clone())
+                .and_then(|mut l| l.chat("You are a health check.", "Answer with one word: ok"));
+            match probe {
+                Ok(text) => {
+                    let line: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+                    println!("          answers: {line}");
+                }
+                Err(e) => eprintln!("          not reachable: {e}"),
+            }
+        }
+        (None, _, _) => {
+            println!("Chat      not configured");
+            println!("          rustdive config set --role llm --url HOST:PORT --model NAME");
+        }
     }
 
     true

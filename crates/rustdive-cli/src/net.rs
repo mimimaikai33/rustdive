@@ -31,6 +31,12 @@ pub struct Conn {
     /// which is not >= 400, and a real 500 would come back as a success. That is
     /// why a connection that was disturbed once is not used again.
     dead: bool,
+    /// A bearer token, when the endpoint asks for one.
+    ///
+    /// Not every model service is a local one: an endpoint in another network,
+    /// or an OpenAI-compatible service, wants a header. The value never appears
+    /// in an error message — a key in a log is a published key.
+    auth: Option<String>,
 }
 
 /// Upper bound for a reply.
@@ -67,7 +73,23 @@ impl Conn {
             port,
             buf: Vec::with_capacity(8192),
             dead: false,
+            auth: None,
         })
+    }
+
+    /// Sends a bearer token with every following request.
+    pub fn authorize(&mut self, key: &str) {
+        if !key.trim().is_empty() {
+            self.auth = Some(key.trim().to_string());
+        }
+    }
+
+    /// The header line for the token, or nothing.
+    fn auth_line(&self) -> String {
+        match &self.auth {
+            Some(k) => format!("Authorization: Bearer {k}\r\n"),
+            None => String::new(),
+        }
     }
 
     /// Sends a POST with a JSON body and reads the reply.
@@ -87,12 +109,14 @@ impl Conn {
              Content-Type: application/json\r\n\
              Content-Length: {len}\r\n\
              Accept: application/json\r\n\
+             {auth}\
              Connection: keep-alive\r\n\
              \r\n\
              {body}",
             host = self.host,
             port = self.port,
             len = body.len(),
+            auth = self.auth_line(),
         );
 
         if let Err(e) = self.stream.write_all(req.as_bytes()) {
@@ -236,8 +260,10 @@ impl Conn {
     /// A single GET for diagnostics, without a body.
     pub fn get(&mut self, path: &str) -> Result<String, String> {
         let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n",
-            self.host, self.port
+            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\n{}Connection: keep-alive\r\n\r\n",
+            self.host,
+            self.port,
+            self.auth_line()
         );
         self.stream
             .write_all(req.as_bytes())

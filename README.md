@@ -170,6 +170,45 @@ rustdive replay               verify the journal: chain, head, entries
 Not built yet: the status-bar item (reading an app's menu bar has worked since
 0.0.2), and a policy compiler.
 
+## Use another model
+
+Two roles, and they are not interchangeable. Both can point anywhere that speaks
+plain HTTP — local, in the tailnet, or a machine on your desk.
+
+| Role | What it does | Default |
+|---|---|---|
+| `embed` | ranks the tree for path 2 | local Ollama, `embeddinggemma:300m` |
+| `llm` | names other phrasings when a goal matches nothing literally | none |
+
+```
+rustdive config                                        # what is set, and where it comes from
+rustdive config set --role llm --url 100.64.0.2:8000 --model Qwen4-35B-A3B
+rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma:300m
+rustdive config set --role llm --key sk-…              # bearer token, file is 0600
+rustdive config unset --role llm                       # back to the default
+```
+
+Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with
+`LLM`), then `~/Library/Application Support/rustdive/config.json`, then the
+local default. `rustdive models` prints the endpoint, which source won, and
+whether the chat role answers.
+
+Measured on a MacBook against a DGX Spark over a tailnet (Qwen4-35B-A3B on
+llama.cpp): the goal "mach das fenster zu" matched nothing literally, and path 2
+offered **the wrong node** ("Macintosh HD") with a margin of 0.011 — too close,
+so it refused. With the chat role configured the same goal resolved to the menu
+item **"Fenster schließen"** in 383 ms, and the gate still reported that the item
+is disabled in that app.
+
+What the model does not do: decide. It supplies words; the same ranking and the
+same gate run over them. A goal that already matches literally costs no round
+trip, and with no `llm` configured nothing is slower than before.
+
+Limits: plain HTTP/1.1 only — no TLS, so a local or tailnet address (put a proxy
+in front if you need HTTPS). The chat role needs two fields the server may
+ignore: `chat_template_kwargs.enable_thinking=false` is sent, which took a 35B
+answer from 5.2 s to 1.2 s where it is honoured.
+
 ## Measured
 
 Numbers from one MacBook, not from a brochure. Where a number is missing, it was

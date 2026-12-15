@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use rustdive::{
-    bench, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
+    bench, config, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
 };
 
 const USAGE: &str = "rustdive - computer use, local. No account, no network, no key.
@@ -22,6 +22,9 @@ USAGE
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
+    rustdive config              Which model endpoint is set, and where it comes from
+    rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]
+    rustdive config unset --role embed|llm
     rustdive plan --pid P GOAL   Rank candidates; --semantic takes path 2
     rustdive press --pid P ID    Preview an action; with --confirm run it
     rustdive run --pid P GOAL    See, rank, check, act, verify
@@ -35,6 +38,13 @@ LANGUAGE
     Matching works in any language: the ranker searches the labels of the app
     itself, not a dictionary. Speech takes the system language; RUSTDIVE_LOCALE
     or --locale overrides it, and without either the fallback is en-US.
+
+MODELS
+    Two roles, both configurable: `embed` ranks the tree (default: local Ollama
+    with embeddinggemma), `llm` is a large chat model that names other phrasings
+    for a goal (default: none). Order: environment, then
+    ~/Library/Application Support/rustdive/config.json, then local.
+    RUSTDIVE_EMBED_URL / _MODEL / _KEY and RUSTDIVE_LLM_URL / _MODEL / _KEY.
 
 NOT BUILT YET
     menubar, policy compiler
@@ -452,6 +462,13 @@ fn main() -> ExitCode {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(12);
             if replay::run(path, expect, show) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("config") => {
+            if config::cmd(&args[1..]) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
