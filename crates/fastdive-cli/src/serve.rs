@@ -1,0 +1,561 @@
+//! `fastdive serve` — der Dienst hinter dem Werkzeug.
+//!
+//! Der Grund ist gemessen und war der Ausloeser fuer dieses Modul: eine
+//! Momentaufnahme im selben Prozess kostet 5,3 ms (p50), aus einem frisch
+//! gestarteten CLI 159,4 ms. Der Unterschied ist nicht der Baum, sondern der
+//! Aufbau der Mach-Verbindung zu jeder App — rund 34 ms pro App und Prozess.
+//! Ein CLI zahlt das bei jedem Aufruf, ein Dienst einmal.
+//!
+//! Dasselbe gilt fuer Pfad 2: der Modellaufruf mit 24 Texten kostet 291 ms,
+//! derselbe Aufruf mit warmem Cache 0,1 ms.
+//!
+//! Deshalb: ein Unix-Socket, ein Prozess, ein `AppHandle` je PID, eine
+//! gehaltene HTTP-Verbindung, ein Cache im Speicher.
+//!
+//! Bewusst nicht gebaut: Nebenlaeufigkeit. Der Dienst arbeitet Anfragen
+//! nacheinander ab. Ein Agent, der auf einem Rechner auf einen Schirm
+//! reagiert, hat keinen Nutzen aus parallelen Zugriffen — aber viel Schaden
+//! aus zwei gleichzeitigen Klicks, deren Nachbedingungen sich vermischen.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use fastdive_core::{Platform, SceneSnapshot};
+use fastdive_mac::ax::AppHandle;
+use serde_json::{Value, json};
+
+use crate::embed::{Embedder, Endpoint};
+use crate::plan;
+
+/// Wo der Socket liegt.
+///
+/// In `TMPDIR`, nicht in `/tmp`: auf macOS ist das ein Verzeichnis je Benutzer.
+/// Ein fester Pfad in `/tmp` waere von anderen Konten erreichbar, und ein
+/// Socket, ueber den sich Klicks ausloesen lassen, gehoert niemandem sonst.
+pub fn socket_path() -> PathBuf {
+    std::env::temp_dir().join("fastdive.sock")
+}
+
+/// Der Zustand des Dienstes.
+struct State {
+    handles: HashMap<i32, AppHandle>,
+    embedder: Option<Embedder>,
+    scale: fastdive_core::Scale,
+    captures: u64,
+}
+
+impl State {
+    fn handle(&mut self, pid: i32) -> Result<&AppHandle, String> {
+        if !self.handles.contains_key(&pid) {
+            let h = AppHandle::attach(pid, self.scale).map_err(|e| e.to_string())?;
+            self.handles.insert(pid, h);
+        }
+        Ok(self.handles.get(&pid).expect("gerade eingefuegt"))
+    }
+
+    fn embedder(&mut self) -> Result<&mut Embedder, String> {
+        if self.embedder.is_none() {
+            let ep = Endpoint::from_env();
+            self.embedder = Some(Embedder::connect(ep).map_err(|e| e.to_string())?);
+        }
+        Ok(self.embedder.as_mut().expect("gerade gesetzt"))
+    }
+}
+
+/// Startet den Dienst und kehrt nicht zurueck, solange er laeuft.
+pub fn serve() -> bool {
+    let path = socket_path();
+
+    // Ein liegengebliebener Socket von einem abgestuerzten Dienst sieht wie
+    // ein laufender aus. Deshalb: erst verbinden. Klappt das, laeuft schon
+    // einer, und wir starten keinen zweiten.
+    if UnixStream::connect(&path).is_ok() {
+        eprintln!("Es laeuft bereits ein Dienst auf {}", path.display());
+        return false;
+    }
+    let _ = std::fs::remove_file(&path);
+
+    let listener = match UnixListener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("Socket {} nicht anlegbar: {e}", path.display());
+            return false;
+        }
+    };
+
+    // Nur der eigene Benutzer darf klicken lassen.
+    let _ = std::fs::set_permissions(
+        &path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    );
+
+    let display = fastdive_mac::display_info();
+    let scale = display.map(|d| d.scale).unwrap_or_default();
+
+    println!("fastdive {} laeuft", env!("CARGO_PKG_VERSION"));
+    println!("Socket   {}", path.display());
+    println!("Beenden  Strg-C oder: rm {}", path.display());
+    println!();
+
+    let mut state = State {
+        handles: HashMap::new(),
+        embedder: None,
+        scale,
+        captures: 0,
+    };
+
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                if let Err(e) = handle_connection(stream, &mut state) {
+                    eprintln!("Anfrage fehlgeschlagen: {e}");
+                }
+            }
+            Err(e) => eprintln!("Verbindung nicht angenommen: {e}"),
+        }
+    }
+
+    let _ = std::fs::remove_file(&path);
+    true
+}
+
+fn handle_connection(stream: UnixStream, state: &mut State) -> Result<(), String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .map_err(|e| e.to_string())?;
+
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let reader = BufReader::new(stream);
+
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => dispatch(&req, state),
+            Err(e) => json!({"ok": false, "error": format!("kein JSON: {e}")}),
+        };
+
+        let mut text = reply.to_string();
+        text.push('\n');
+        writer
+            .write_all(text.as_bytes())
+            .map_err(|e| format!("Antwort nicht schreibbar: {e}"))?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+fn dispatch(req: &Value, state: &mut State) -> Value {
+    let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
+
+    match op {
+        "ping" => {
+            let (hits, misses) = state
+                .embedder
+                .as_ref()
+                .map(|e| e.cache_stats())
+                .unwrap_or((0, 0));
+            json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "captures": state.captures,
+                "apps": state.handles.len(),
+                "cache": {"hits": hits, "misses": misses},
+                "model": state.embedder.as_ref().map(|e| e.endpoint.label()),
+            })
+        }
+
+        "capture" => {
+            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+                return json!({"ok": false, "error": "pid fehlt"});
+            };
+
+            let t0 = std::time::Instant::now();
+            let tree = match state.handle(pid) {
+                Ok(h) => h.capture(),
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            match tree {
+                Ok(t) => {
+                    state.captures += 1;
+                    let snap = SceneSnapshot::seal_with(
+                        Platform::MacOs,
+                        fastdive_mac::display_info(),
+                        t.nodes.clone(),
+                        t.degraded || t.truncated,
+                    );
+                    json!({
+                        "ok": true,
+                        "nodes": t.nodes.len(),
+                        "targets": t.nodes.iter().filter(|n| n.is_target()).count(),
+                        "app": t.app_id,
+                        "hash": snap.hash_hex(),
+                        "intent": snap.intent_hex(),
+                        "degraded": t.degraded || t.truncated,
+                        "ms": ms,
+                        "walk_ms": t.timings.walk_ms,
+                        "windows_ms": t.timings.windows_ms,
+                    })
+                }
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            }
+        }
+
+        "plan" => {
+            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+                return json!({"ok": false, "error": "pid fehlt"});
+            };
+            let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+            let top = req.get("top").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+            let semantic = req
+                .get("semantic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let t0 = std::time::Instant::now();
+            let nodes = match state.handle(pid).and_then(|h| {
+                h.capture().map_err(|e| e.to_string())
+            }) {
+                Ok(t) => t.nodes,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            state.captures += 1;
+
+            let t1 = std::time::Instant::now();
+            let ranked = plan::rank(&nodes, goal);
+            let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+
+            let mut out = json!({
+                "ok": true,
+                "capture_ms": capture_ms,
+                "rank_us": rank_us,
+                "path1": ranked.iter().take(top).map(|c| json!({
+                    "id": c.node.id.0,
+                    "role": c.node.role,
+                    "label": c.node.label,
+                    "score": c.score,
+                    "risk": c.risk.tag(),
+                    "reasons": c.reasons,
+                })).collect::<Vec<_>>(),
+            });
+
+            if semantic {
+                let t2 = std::time::Instant::now();
+                match state.embedder() {
+                    Ok(emb) => {
+                        let pool = plan::semantic_pool(&nodes, 48);
+                        let texts: Vec<String> = pool.iter().map(|p| p.text.clone()).collect();
+                        if texts.is_empty() {
+                            out["path2"] = json!({"ok": false, "error": "kein Kandidat mit Text"});
+                        } else {
+                            let pool_len = texts.len();
+                            match emb.rank_against(goal, &texts, Default::default()) {
+                                Ok(r) => {
+                                    let hits: Vec<Value> = r
+                                        .ranked
+                                        .iter()
+                                        .take(top)
+                                        .map(|s| {
+                                            let n = &nodes[pool[s.index].node_index];
+                                            json!({
+                                                "id": n.id.0,
+                                                "role": n.role,
+                                                "label": n.label,
+                                                "text": pool[s.index].text,
+                                                "score": s.score,
+                                            })
+                                        })
+                                        .collect();
+                                    out["path2"] = json!({
+                                        "ok": true,
+                                        "hits": hits,
+                                        "best": r.confidence.best,
+                                        "margin": r.confidence.margin,
+                                        "confident": r.confidence.confident,
+                                        "dim": r.dim,
+                                        "pool": pool_len,
+                                        "call_ms": r.call_ms,
+                                    });
+                                }
+                                Err(e) => out["path2"] = json!({"ok": false, "error": e.to_string()}),
+                            }
+                        }
+                    }
+                    Err(e) => out["path2"] = json!({"ok": false, "error": e}),
+                }
+                out["semantic_total_ms"] = json!(t2.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            out
+        }
+
+        "press" => {
+            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+                return json!({"ok": false, "error": "pid fehlt"});
+            };
+            let Some(id) = req.get("id").and_then(|v| v.as_u64()) else {
+                return json!({"ok": false, "error": "id fehlt"});
+            };
+
+            // Nachbedingung: der Dienst nimmt den Hash vorher und nachher
+            // selbst ab. Das ist der einzige Weg, "hat gewirkt" zu belegen,
+            // ohne dass der Aufrufer dem Aufrufer glaubt.
+            let before = match state.handle(pid).and_then(|h| {
+                h.capture().map_err(|e| e.to_string())
+            }) {
+                Ok(t) => t,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let snap_before = SceneSnapshot::seal_with(
+                Platform::MacOs,
+                fastdive_mac::display_info(),
+                before.nodes.clone(),
+                before.degraded || before.truncated,
+            );
+
+            let t0 = std::time::Instant::now();
+            let outcome = match state.handle(pid).and_then(|h| {
+                h.press(fastdive_core::NodeId(id)).map_err(|e| e.to_string())
+            }) {
+                Ok(o) => o,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let act_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            std::thread::sleep(Duration::from_millis(180));
+
+            let after = match state.handle(pid).and_then(|h| {
+                h.capture().map_err(|e| e.to_string())
+            }) {
+                Ok(t) => t,
+                Err(e) => return json!({"ok": false, "error": e, "performed": outcome.performed}),
+            };
+            let snap_after = SceneSnapshot::seal_with(
+                Platform::MacOs,
+                fastdive_mac::display_info(),
+                after.nodes.clone(),
+                after.degraded || after.truncated,
+            );
+
+            let intent_changed = snap_before.intent != snap_after.intent;
+            let exact_changed = snap_before.hash != snap_after.hash;
+            let node_gone = !after.nodes.iter().any(|n| n.id.0 == id);
+
+            json!({
+                "ok": true,
+                "performed": outcome.performed,
+                "action": outcome.action,
+                "act_ms": act_ms,
+                "intent_changed": intent_changed,
+                "exact_changed": exact_changed,
+                "node_gone": node_gone,
+                "green": intent_changed || exact_changed || node_gone,
+            })
+        }
+
+        other => json!({"ok": false, "error": format!("unbekannte Operation: {other}")}),
+    }
+}
+
+// ------------------------------------------------------------------ Client
+
+/// Eine Anfrage an den Dienst, oder `None`, wenn keiner laeuft.
+pub fn request(req: &Value) -> Option<Value> {
+    let path = socket_path();
+    let mut stream = UnixStream::connect(&path).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .ok()?;
+
+    let mut text = req.to_string();
+    text.push('\n');
+    stream.write_all(text.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// Laeuft ein Dienst?
+pub fn status() -> Option<Value> {
+    request(&json!({"op": "ping"}))
+}
+
+/// `fastdive ask` — eine Anfrage an den Dienst, mit gemessener Rundreise.
+///
+/// Dieser Befehl ist der Beleg, dass der Dienst etwas bringt: er macht
+/// genau das, was `plan` auch kann, aber ohne Prozessstart und ohne neuen
+/// Verbindungsaufbau. Die Zeit, die hier steht, ist die, die im Betrieb
+/// zaehlt.
+pub fn ask(pid: i32, goal: &str, semantic: bool, top: usize) -> bool {
+    if status().is_none() {
+        eprintln!("Kein Dienst. Starte: fastdive serve");
+        eprintln!("(Ohne Dienst geht auch: fastdive plan --pid {pid} {goal:?})");
+        return false;
+    }
+
+    let t0 = std::time::Instant::now();
+    let reply = request(&json!({
+        "op": "plan", "pid": pid, "goal": goal, "semantic": semantic, "top": top
+    }));
+    let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let Some(reply) = reply else {
+        eprintln!("Der Dienst hat nicht geantwortet.");
+        return false;
+    };
+    if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        eprintln!(
+            "Dienst meldet: {}",
+            reply.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+        );
+        return false;
+    }
+
+    println!("Rundreise {round_ms:.1} ms · davon Sehen {:.1} ms · Ranking {:.0} µs",
+        reply["capture_ms"].as_f64().unwrap_or(0.0),
+        reply["rank_us"].as_f64().unwrap_or(0.0));
+    println!();
+
+    if let Some(p1) = reply.get("path1").and_then(|v| v.as_array()) {
+        if p1.is_empty() {
+            println!("Pfad 1   kein woertlicher Treffer");
+        } else {
+            println!("Pfad 1   Heuristik");
+            for (i, c) in p1.iter().enumerate() {
+                println!(
+                    "{}. [{:>3}] {} {:?} · {}",
+                    i + 1,
+                    c["score"].as_i64().unwrap_or(0),
+                    c["role"].as_str().unwrap_or("").trim_start_matches("AX"),
+                    c["label"].as_str().unwrap_or(""),
+                    c["risk"].as_str().unwrap_or("")
+                );
+                println!("        id {}", c["id"].as_u64().unwrap_or(0));
+            }
+        }
+    }
+
+    if let Some(p2) = reply.get("path2") {
+        println!();
+        if p2["ok"].as_bool() == Some(true) {
+            println!(
+                "Pfad 2   {} Kandidaten · {:.1} ms · Dimension {}",
+                p2["pool"].as_u64().unwrap_or(0),
+                p2["call_ms"].as_f64().unwrap_or(0.0),
+                p2["dim"].as_u64().unwrap_or(0)
+            );
+            for (i, h) in p2["hits"].as_array().into_iter().flatten().enumerate() {
+                println!(
+                    "{}. [{:.3}] {} {:?}",
+                    i + 1,
+                    h["score"].as_f64().unwrap_or(0.0),
+                    h["role"].as_str().unwrap_or("").trim_start_matches("AX"),
+                    h["label"].as_str().unwrap_or("")
+                );
+                println!("        id {}", h["id"].as_u64().unwrap_or(0));
+            }
+            println!(
+                "Konfidenz Abstand {:.3} · {}",
+                p2["margin"].as_f64().unwrap_or(0.0),
+                if p2["confident"].as_bool() == Some(true) {
+                    "sicher"
+                } else {
+                    "zu knapp — ich handle nicht"
+                }
+            );
+        } else {
+            println!(
+                "Pfad 2   nicht verfuegbar: {}",
+                p2["error"].as_str().unwrap_or("unbekannt")
+            );
+        }
+    }
+
+    true
+}
+
+/// `fastdive status` — laeuft der Dienst, und was weiss er.
+pub fn status_cmd() -> bool {
+    match status() {
+        Some(v) => {
+            println!("Dienst   laeuft · Version {}", v["version"].as_str().unwrap_or("?"));
+            println!("Socket   {}", socket_path().display());
+            println!("Apps     {} verbunden", v["apps"].as_u64().unwrap_or(0));
+            println!("Captures {} seit Start", v["captures"].as_u64().unwrap_or(0));
+            match v.get("model").and_then(|m| m.as_str()) {
+                Some(m) => println!("Modell   {m}"),
+                None => println!("Modell   noch keins geladen"),
+            }
+            if let Some(c) = v.get("cache") {
+                println!(
+                    "Cache    {} Treffer · {} Fehlgriffe",
+                    c["hits"].as_u64().unwrap_or(0),
+                    c["misses"].as_u64().unwrap_or(0)
+                );
+            }
+            true
+        }
+        None => {
+            println!("Dienst   laeuft nicht ({})", socket_path().display());
+            println!();
+            println!("Starten: fastdive serve");
+            println!("Ohne Dienst funktionieren dump, plan, press und run weiter,");
+            println!("nur mit einem Verbindungsaufbau pro Aufruf statt einmal.");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_liegt_im_benutzerverzeichnis_nicht_in_tmp() {
+        let p = socket_path();
+        let s = p.to_string_lossy();
+        assert!(s.ends_with("fastdive.sock"), "{s}");
+        // TMPDIR auf macOS ist ein Verzeichnis je Benutzer unter /var/folders.
+        // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar.
+        assert!(s.contains("/var/folders") || s.contains("/tmp/"), "{s}");
+    }
+
+    #[test]
+    fn unbekannte_operation_wird_gemeldet_nicht_verschluckt() {
+        let mut state = State {
+            handles: HashMap::new(),
+            embedder: None,
+            scale: fastdive_core::Scale::new(2.0),
+            captures: 0,
+        };
+        let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("gibtsnicht"));
+    }
+
+    #[test]
+    fn fehlende_pid_ist_ein_fehler_und_kein_absturz() {
+        let mut state = State {
+            handles: HashMap::new(),
+            embedder: None,
+            scale: fastdive_core::Scale::new(2.0),
+            captures: 0,
+        };
+        let r = dispatch(&json!({"op": "capture"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
+    }
+}

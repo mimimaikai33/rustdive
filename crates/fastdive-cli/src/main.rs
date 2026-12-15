@@ -6,6 +6,7 @@ mod net;
 mod plan;
 mod probe;
 mod run;
+mod serve;
 mod models;
 mod press;
 mod watch;
@@ -18,6 +19,9 @@ AUFRUF
     fastdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
     fastdive dump [--pid P]      Accessibility-Tree als JSONL
     fastdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
+    fastdive serve               Dienst: haelt Verbindungen und Cache warm
+    fastdive status              Laeuft der Dienst, und was weiss er
+    fastdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
     fastdive models              Welche Modelle da sind, und wie schnell
     fastdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
     fastdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
@@ -25,7 +29,7 @@ AUFRUF
     fastdive --version | --help
 
 NOCH NICHT GEBAUT
-    replay, daemon, menubar, policy-Compiler
+    replay, menubar, policy-Compiler
 ";
 
 fn main() -> ExitCode {
@@ -128,6 +132,44 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!("Aufruf: fastdive run --pid N ZIEL [--confirm] [--settle 180]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("serve") => {
+            if serve::serve() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("status") => {
+            if serve::status_cmd() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("ask") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let top = flag_value(&args, "--top")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(3);
+            let semantic = args.iter().any(|a| a == "--semantic");
+            let goal = positional(&args, &["--pid", "--top"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    if serve::ask(p, goal.trim(), semantic, top) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: fastdive ask --pid N ZIEL [--semantic] [--top 3]");
                     ExitCode::from(64)
                 }
             }

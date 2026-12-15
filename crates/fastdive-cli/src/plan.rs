@@ -13,7 +13,7 @@
 //! Treffern genauer, weil er keine Aehnlichkeit schaetzen muss. Deshalb
 //! zuerst Pfad 1, und Pfad 2 nur, wenn Pfad 1 nichts findet oder unsicher ist.
 
-use fastdive_core::vector::{Confidence, Scored, Thresholds, assess};
+use fastdive_core::vector::{Confidence, Scored, Thresholds};
 use fastdive_core::{Node, Risk, RiskInput, classify, decide};
 
 use crate::embed::{Embedder, Endpoint, Unavailable};
