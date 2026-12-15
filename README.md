@@ -1,9 +1,13 @@
 # RustDive
 
-[![ci](https://github.com/bemlerlabs/rustdive/actions/workflows/ci.yml/badge.svg)](https://github.com/bemlerlabs/rustdive/actions/workflows/ci.yml)
 [![lizenz](https://img.shields.io/badge/lizenz-Apache--2.0-blue.svg)](LICENSE)
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-black.svg)](#installieren)
 [![tests](https://img.shields.io/badge/tests-221-brightgreen.svg)](#stand)
+
+> Die GitHub-CI ist eingerichtet, bekommt auf diesem Konto aber derzeit keinen
+> Runner: die Jobs melden nach fünf Sekunden `failure`, ohne dass ein Schritt
+> gelaufen ist. Die Prüfungen laufen deshalb lokal — `bash scripts/check.sh`
+> macht genau dieselben drei.
 
 Computer-Use auf dem eigenen Rechner. Lokal, in Rust, ohne Konto, ohne Cloud, ohne API-Schlüssel.
 
