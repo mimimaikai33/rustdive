@@ -132,6 +132,28 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/rustdive.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 APP="$WORKDIR/RustDive.app"
 
+# The icon. Drawn from source on every build, so the repository carries the
+# design and not a binary that can drift from it: scripts/make-icon.swift is
+# the design, and the same source produces the same .icns.
+#
+# Unlike the speech helper and the menu bar above, this one does not degrade
+# when its tool is missing. Those are programs — their absence is a smaller
+# bundle and the build says so in a line. The icon is the bundle's identity:
+# the Info.plist names a file, and if that file is not there nothing reports
+# it, the Dock simply draws a generic page icon. A build that ships that is
+# wrong without a symptom, so it stops here. The Command Line Tools are a
+# precondition of this project anyway — the README says so, and release.sh
+# refuses to run without swiftc.
+if ! command -v swift > /dev/null || ! command -v iconutil > /dev/null; then
+  echo "Error: no swift or no iconutil, so no icon." >&2
+  echo "       The bundle would claim an icon that is not in it." >&2
+  echo "       Install the Command Line Tools: xcode-select --install" >&2
+  exit 1
+fi
+echo "== icon =="
+swift scripts/make-icon.swift target/icon
+ICON="target/icon/RustDive.icns"
+
 echo "== assemble =="
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
@@ -173,6 +195,10 @@ fi
 platzieren "$APP/Contents/MacOS/rustdive-ui" target/release/rustdive-ui \
   target/x86_64-apple-darwin/release/rustdive-ui
 install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html"
+# The name has to be the one the Info.plist carries under CFBundleIconFile,
+# without the extension. The Dock, the Finder, the application menu and the
+# About panel all resolve the icon through that key.
+install -m 644 "$ICON" "$APP/Contents/Resources/RustDive.icns"
 
 # The menu bar. Swift, because the interaction is three seconds long and SwiftUI
 # is already in this bundle for the speech helper. It speaks to the service over
@@ -225,6 +251,43 @@ sign_one "$APP"
 
 echo "== verify =="
 codesign --verify --deep --strict "$APP" && echo "  signature valid"
+
+# The icon is the one thing in this bundle that can be wrong without a
+# symptom. A name in the Info.plist that matches a missing or half-filled file
+# is not an error to any tool: the Dock draws a generic page icon and the About
+# panel shows a blank square. So the .icns is unpacked again with Apple's own
+# reader, and the ten representations a full set needs are compared by name —
+# the names are what iconutil has to find, so a rep that did not survive the
+# container shows up here and not on a user's screen.
+icon_check() {
+  local icns="$1" dir="$2" got want
+  if [ ! -f "$icns" ]; then
+    echo "Error: $icns is missing, the Dock would draw a generic icon." >&2
+    return 1
+  fi
+  rm -rf "$dir"
+  if ! iconutil -c iconset -o "$dir" "$icns" > /dev/null 2>&1; then
+    echo "Error: $icns is not an .icns that iconutil can read." >&2
+    return 1
+  fi
+  got="$(ls "$dir" | sort | tr '\n' ' ')"
+  want="$(printf '%s\n' icon_16x16.png icon_16x16@2x.png \
+    icon_32x32.png icon_32x32@2x.png icon_128x128.png icon_128x128@2x.png \
+    icon_256x256.png icon_256x256@2x.png icon_512x512.png \
+    icon_512x512@2x.png | sort | tr '\n' ' ')"
+  if [ "$got" != "$want" ]; then
+    echo "Error: $icns does not carry the ten representations." >&2
+    echo "  found: $got" >&2
+    echo "  want:  $want" >&2
+    return 1
+  fi
+  echo "10 representations, 16-1024 px, $(stat -f%z "$icns") bytes"
+}
+
+ICON_REPORT="$(icon_check "$APP/Contents/Resources/RustDive.icns" \
+  "$WORKDIR/icon-check.iconset")" || exit 1
+echo "  Icon:        $ICON_REPORT"
+
 DETAIL="$(codesign -dv --verbose=4 "$APP" 2>&1)"
 echo "  Archs:       $(lipo -archs "$APP/Contents/MacOS/RustDive")"
 echo "  Signature:   $(printf '%s' "$DETAIL" | sed -n 's/^Authority=//p' | head -1)"

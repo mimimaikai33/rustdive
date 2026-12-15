@@ -33,6 +33,27 @@ Speaking acts, and the tree is read as a stream.
   arrive late or not at all (p50 352 ms, 60 % without a report on this machine),
   so a stream that is paced by the tree read is the fastest true thing available.
 
+- **An app icon, and a Dock tile for the window.** The icon is drawn from source
+  on every build (`scripts/make-icon.swift`): a surface line and two chevrons
+  descending below it, in a superellipse on the 824-of-1024 grid Big Sur uses.
+  Ten representations, 16 to 1024 px. No graphics file, no font, no licence —
+  and the same input produces the same `sha256`
+  (`20a038b292610922…`, checked twice).
+
+  The identity is now stated in one place: `CFBundleIconFile`/`CFBundleIconName`
+  name the `.icns`, `CFBundleDisplayName` and `CFBundleName` say RustDive, and
+  `LSApplicationCategoryType` files it under Productivity. The menu bar stays an
+  accessory: `LSUIElement` is still set, and the window leaves that default
+  behind at runtime (`setActivationPolicy:` with Regular), so the bundle has one
+  icon and exactly one Dock slot.
+
+  Measured, because "the Dock shows it" is otherwise belief: `NSWorkspace`
+  resolves the built bundle to a 1024 px representation; the same bundle with
+  the two icon keys removed resolves to the generic placeholder instead — the
+  icon every RustDive build before this one showed. `plutil -lint` OK,
+  `codesign --verify --deep --strict` OK, `iconutil -c iconset` unpacks all ten
+  sizes back out.
+
 ## [0.0.11] – 2026-12-16
 
 Talking to it, and a goal in the window.

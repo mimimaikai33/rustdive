@@ -248,6 +248,12 @@ ranking and chat models with the source they came from, and the journal as it is
 written. It reads; it does not press. The goal input is disabled on purpose — a
 button that clicks without showing the consequence is the wrong order.
 
+It is also the only part of the bundle that takes a Dock slot, under the name
+RustDive and with the app's own icon; the menu bar item stays an accessory. The
+icon is drawn from `scripts/make-icon.swift` on every build — ten
+representations, 16 to 1024 px — so it cannot drift from the design and no
+graphics file in the repository has to be trusted.
+
 How it is built, and why: the page is HTML/CSS/JS in a **WKWebView**, driven by a
 second Rust program inside the bundle (`rustdive-ui`, under 1 MB). That is the
 same engine Tauri uses on macOS — without Tauri's dependency tree, its CLI and
