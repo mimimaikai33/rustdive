@@ -1117,6 +1117,105 @@ impl AppHandle {
 
     /// Der Griff zu einem Knoten aus dem letzten Walk.
     ///
+    /// Liest nur die Menueleiste: ihre Eintraege und deren Punkte.
+    ///
+    /// Die Leiste haengt an der App, nicht an einem Fenster. Der normale Walk
+    /// beginnt bei den Fenstern und sieht sie deshalb nie — auch dann nicht,
+    /// wenn `include_menus` gesetzt ist. Sie immer mitzulesen ist keine
+    /// Option: sie bringt 116 (TextEdit) bis 176 (Finder) Punkte mit, die
+    /// fast nie das Ziel sind. Gemessen an einem Finder-Fenster mit 2157
+    /// Knoten: Capture ohne Menue 3093 ms, mit eingeschaltetem `include_menus`
+    /// 3020 ms — die Leiste kam dabei gar nicht mit, das Flag allein aendert
+    /// nichts.
+    ///
+    /// Deshalb dieser eigene, gezielte Zugriff: vier Attribute je Punkt statt
+    /// acht, und nur wenn jemand danach fragt. Ein reiner Titel-Scan ueber die
+    /// Leiste kostet warm 7 bis 10 ms.
+    ///
+    /// Untermenues (ein Punkt, der selbst ein Menue oeffnet) werden nicht
+    /// mitgelesen: ihre Punkte entstehen erst beim Aufklappen. Wer "Sortieren
+    /// nach Name" will, oeffnet erst "Sortieren nach" — das ist ein Schritt
+    /// wie jeder andere und keine Ausnahme im Leser.
+    pub fn menu_nodes(&self) -> Result<Vec<Node>, SourceError> {
+        let mut out = Vec::new();
+        // SAFETY: das Handle haelt die App-Verbindung; alle Zeiger stammen aus
+        // ApplicationServices und werden ueber `Cf` genau einmal freigegeben.
+        unsafe {
+            let Some(bar) = attr(self.app.raw(), "AXMenuBar") else {
+                // Dock und Hintergrunddienste haben keine Menueleiste. Das ist
+                // kein Defekt und deshalb kein Fehler.
+                return Ok(out);
+            };
+
+            let mut elements = HashMap::new();
+            let eintraege = children(bar.raw());
+            for (i, eintrag) in eintraege.iter().enumerate() {
+                for (j, menu) in children(eintrag.raw()).iter().enumerate() {
+                    for (k, punkt) in children(menu.raw()).iter().enumerate() {
+                        let role = attr_string(punkt.raw(), "AXRole").unwrap_or_default();
+                        if role != "AXMenuItem" {
+                            continue;
+                        }
+                        let label = attr_string(punkt.raw(), "AXTitle").unwrap_or_default();
+                        if label.is_empty() {
+                            // Trenner und Unsichtbares: keine Ziele.
+                            continue;
+                        }
+                        let enabled = attr(punkt.raw(), "AXEnabled")
+                            .and_then(|c| c.as_bool())
+                            .unwrap_or(true);
+                        let actions = actions_of(punkt.raw());
+
+                        // Der Pfad ist die Lage in der Leiste, nicht die
+                        // Beschriftung: zwei Menues duerfen denselben Punkt
+                        // heissen, und "Sichern" bleibt "Sichern", auch wenn
+                        // daneben "Sichern unter …" steht.
+                        let id = NodeId::derive(
+                            &self.app_id,
+                            "menubar",
+                            &role,
+                            &label,
+                            &[i as u32, j as u32, k as u32],
+                        );
+
+                        if !actions.is_empty() {
+                            CFRetain(punkt.raw());
+                            if let Some(held) = Cf::new(punkt.raw()) {
+                                elements.insert(
+                                    id.0,
+                                    Held {
+                                        el: held,
+                                        role: role.clone(),
+                                        label: label.clone(),
+                                    },
+                                );
+                            }
+                        }
+
+                        out.push(Node {
+                            id,
+                            role,
+                            subrole: String::new(),
+                            label,
+                            value: String::new(),
+                            identifier: String::new(),
+                            // Ein Menuepunkt hat keine Flaeche auf dem Schirm,
+                            // die man zeigen koennte, solange das Menue zu ist.
+                            bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
+                            actions,
+                            enabled,
+                            focused: false,
+                        });
+                    }
+                }
+            }
+            // Die Griffe kommen dazu, sie ersetzen nichts: nach einem
+            // Menue-Zugriff muss der Knopf im Fenster weiter drueckbar sein.
+            self.last_elements.borrow_mut().extend(elements);
+        }
+        Ok(out)
+    }
+
     /// Gibt einen eigenen Griff zurueck (retained), damit der Aufrufer ihn
     /// halten kann, ohne den Baum zu halten.
     ///
@@ -1185,6 +1284,17 @@ impl AppHandle {
         // ein Druck auf ein fremdes Element ist ein Schaden.
         if !meint_noch(element, &node.role, &node.label) {
             return Err(perform_failure(-25202));
+        }
+
+        // Ein deaktiviertes Element ist ein stiller No-Op: `AXPress` quittiert
+        // ihn mit Erfolg und tut nichts (gemessen an einem ausgegrauten
+        // Menuepunkt: Code 0 in 0,1 ms, keine Wirkung). Wer das als Erfolg
+        // nimmt, meldet eine Handlung, die nie stattgefunden hat.
+        if !node.enabled {
+            return Err(SourceError::Os(format!(
+                "Element {:?} ist deaktiviert — erreichbar, aber nicht ausloesbar; nichts gedrueckt",
+                node.label
+            )));
         }
 
         let action = pick_action(&node.actions);

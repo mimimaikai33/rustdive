@@ -89,6 +89,18 @@ pub trait Host {
         budget_ms: u64,
         expect: Option<&Expect>,
     ) -> Result<Verdict, String>;
+
+    /// Die Menueleiste, gelesen nur wenn danach gefragt wird.
+    ///
+    /// Getrennt von `capture`, weil sie an der App haengt und nicht am
+    /// Fenster: der Fenster-Walk sieht sie nie. Sie in jeden Capture zu
+    /// haengen waere der einfache Weg und der falsche — 116 bis 176 Punkte,
+    /// die fast nie das Ziel sind, in jedem Schritt. Die Vorgabe ist leer,
+    /// damit jede Attrappe ohne Menue auskommt und ein Host ohne Leiste
+    /// nichts erfindet.
+    fn menus(&mut self) -> Vec<Node> {
+        Vec::new()
+    }
 }
 
 /// Der echte Host: eine geoeffnete Verbindung zur App.
@@ -100,12 +112,21 @@ pub struct MacHost {
     /// muesste der Druck den Baum ein zweites Mal lesen, nur um denselben
     /// Knoten wiederzufinden — und das ist der teuerste Teil der Handlung.
     tree: Option<rustdive_mac::ax::AxTree>,
+    /// Die Menuepunkte des letzten Menue-Zugriffs.
+    ///
+    /// Sie stehen in keinem Fensterbaum, also muss `press` sie hier finden:
+    /// der Knoten kommt aus `menus`, der Griff aus dem Handle.
+    menus: Vec<Node>,
 }
 
 impl MacHost {
     pub fn attach(pid: i32, scale: rustdive_core::Scale) -> Result<MacHost, String> {
         AppHandle::attach(pid, scale)
-            .map(|handle| MacHost { handle, tree: None })
+            .map(|handle| MacHost {
+                handle,
+                tree: None,
+                menus: Vec::new(),
+            })
             .map_err(|e| e.to_string())
     }
 }
@@ -127,6 +148,15 @@ impl Host for MacHost {
         Ok(snapshot)
     }
 
+    fn menus(&mut self) -> Vec<Node> {
+        // Ein Lesefehler ist hier kein Grund abzubrechen: ohne Leiste gibt es
+        // nichts zu finden, und der Aufrufer meldet das Ziel als nicht
+        // gefunden — dieselbe Auskunft wie "App ohne Menueleiste".
+        let nodes = self.handle.menu_nodes().unwrap_or_default();
+        self.menus = nodes.clone();
+        nodes
+    }
+
     fn front(&mut self) -> Option<i32> {
         rustdive_mac::ax::frontmost_pid()
     }
@@ -138,7 +168,13 @@ impl Host for MacHost {
         let Some(tree) = self.tree.as_ref() else {
             return Err("kein Baum gelesen — nichts gedrueckt".into());
         };
-        let Some(node) = tree.nodes.iter().find(|n| n.id == id) else {
+        // Fenster zuerst, dann Menue: ein Menuepunkt steht in keinem Fenster.
+        let node = tree
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .or_else(|| self.menus.iter().find(|n| n.id == id));
+        let Some(node) = node else {
             return Err("Knoten nicht im Baum dieses Schritts — nichts gedrueckt".into());
         };
         let Some(element) = self.handle.element(id) else {
@@ -372,17 +408,41 @@ fn one_step(
         .capture()
         .map_err(|e| format!("Baum nicht lesbar: {e}"))?;
 
+    // Erst im Fenster, dann in der Menueleiste. Die Leiste kostet einen
+    // eigenen Zugriff (gemessen 7 bis 10 ms warm), deshalb erst dann, wenn der
+    // Fensterbaum nichts hergibt — und nicht in jedem Schritt.
+    // Nur im Menue-Zweig belegt; der Borrow von `choice` haengt daran.
+    let mut erweitert: Vec<Node>;
     let choice = match resolve(&before.nodes, goal, settings.semantic) {
         Ok(c) => c,
         Err(miss) => {
-            println!("  {}", miss_line(&miss, goal));
-            return Ok(Report {
-                index: n,
-                goal: goal.to_string(),
-                green: false,
-                dry: false,
-                reason: "ziel",
-            });
+            let menus = host.menus();
+            if menus.is_empty() {
+                println!("  {}", miss_line(&miss, goal));
+                return Ok(Report {
+                    index: n,
+                    goal: goal.to_string(),
+                    green: false,
+                    dry: false,
+                    reason: "ziel",
+                });
+            }
+            println!("  Menue    {} Punkte gelesen", menus.len());
+            erweitert = before.nodes.clone();
+            erweitert.extend(menus);
+            match resolve(&erweitert, goal, settings.semantic) {
+                Ok(c) => c,
+                Err(zweit) => {
+                    println!("  {}", miss_line(&zweit, goal));
+                    return Ok(Report {
+                        index: n,
+                        goal: goal.to_string(),
+                        green: false,
+                        dry: false,
+                        reason: "ziel",
+                    });
+                }
+            }
         }
     };
 
@@ -515,6 +575,11 @@ pub enum Found {
         margin: f32,
         call_ms: f64,
     },
+    /// Ein Menuepunkt, per Titel gefunden.
+    Menu {
+        /// Erreichbar, aber nicht ausloesbar: ausgegraut.
+        disabled: bool,
+    },
 }
 
 /// Was aus einem Ziel im Baum geworden ist: ein Knoten, sein Risiko, das
@@ -543,6 +608,13 @@ impl Choice<'_> {
                 margin,
                 call_ms,
             } => format!("Pfad 2 · Embedding {score:.3} · Abstand {margin:.3} · {call_ms:.1} ms"),
+            Found::Menu { disabled } => {
+                if *disabled {
+                    "Pfad 1 · Menueleiste · deaktiviert: erreichbar, nicht ausloesbar".to_string()
+                } else {
+                    "Pfad 1 · Menueleiste · Titel genau".to_string()
+                }
+            }
         }
     }
 }
@@ -594,12 +666,77 @@ pub fn assess(node: &Node, nodes: &[Node]) -> (Risk, Decision) {
     (risk, decide(risk))
 }
 
+/// Der Titel eines Menuepunkts ohne Kuerzel.
+///
+/// Menuepunkte tragen ihr Kuerzel oft im selben Feld: "Sichern  Cmd-S". Zwei
+/// Leerzeichen trennen Titel und Kuerzel, ein Tabulator auch. Alles danach ist
+/// Anzeige, nicht Name — und wer "Sichern" sagt, meint nicht "Sichern  Cmd-S".
+fn menu_title(label: &str) -> &str {
+    let ohne_tab = match label.find('\t') {
+        Some(i) => &label[..i],
+        None => label,
+    };
+    match ohne_tab.find("  ") {
+        Some(i) => ohne_tab[..i].trim_end(),
+        None => ohne_tab.trim_end(),
+    }
+}
+
+/// Der Menuepunkt, dessen Titel genau das Ziel ist.
+///
+/// Ein aktiver exakter Treffer schlaegt einen ausgegrauten; ein ausgegrauter
+/// wird zurueckgegeben, wenn es keinen aktiven gibt, damit der Aufrufer ihn
+/// als "erreichbar, nicht ausloesbar" melden kann statt ihn zu ueberspringen.
+fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
+    let gesucht = menu_title(goal).to_lowercase();
+    if gesucht.is_empty() {
+        return None;
+    }
+    let mut ausgegraut: Option<&'a Node> = None;
+    for n in nodes {
+        if n.role != "AXMenuItem" {
+            continue;
+        }
+        if menu_title(&n.label).to_lowercase() != gesucht {
+            continue;
+        }
+        if n.enabled {
+            return Some(n);
+        }
+        if ausgegraut.is_none() {
+            ausgegraut = Some(n);
+        }
+    }
+    ausgegraut
+}
+
 /// Pfad 1 zuerst, Pfad 2 nur wenn Pfad 1 nichts findet und sich sicher ist.
 ///
 /// Das ist die einzige Stelle, an der ein Ziel zu einem Knoten wird. `run`, die
 /// Kette und der Dienst fragen hier; vorher stand die Regel dreimal im Code,
 /// und jede Kopie hatte ihre eigene Meinung dazu, wann ein Abstand reicht.
 pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
+    // Menuepunkte zuerst, aber nur bei exakter Gleichheit. Ein Menue ist eine
+    // Liste von Befehlen, und "Sichern" neben "Sichern unter …" ist der Fall,
+    // an dem jede Aehnlichkeit daneben greift: ein Praefix ist ein anderer
+    // Befehl mit anderen Folgen. Deshalb entscheidet hier Gleichheit, nicht
+    // Naehe — und ein ausgegrauter Punkt gewinnt trotzdem gegen den Praefix,
+    // damit nicht "Sichern unter …" gedrueckt wird, weil "Sichern" grau ist.
+    if let Some(node) = exact_menu(nodes, goal) {
+        let (risk, decision) = assess(node, nodes);
+        return Ok(Choice {
+            node,
+            risk,
+            // Ein deaktivierter Punkt ist ein stiller No-Op: `AXPress` meldet
+            // Erfolg und tut nichts. Er wird gefunden und dann angehalten,
+            // nicht gedrueckt und als Erfolg gezaehlt.
+            decision: if node.enabled { decision } else { Decision::Ask },
+            how: Found::Menu {
+                disabled: !node.enabled,
+            },
+        });
+    }
+
     if let Some(c) = plan::rank(nodes, goal).first() {
         return Ok(Choice {
             node: c.node,
@@ -1016,6 +1153,123 @@ mod tests {
             !text.contains("gesendet="),
             "es wurde nichts gesendet: {text}"
         );
+    }
+
+    /// Ein Menuepunkt, wie ihn die Leiste liefert: Rolle, Titel, aktiviert.
+    fn menue(label: &str, enabled: bool) -> Node {
+        let mut n = knopf(label);
+        n.role = "AXMenuItem".into();
+        n.id = NodeId::derive("app", "menubar", "AXMenuItem", label, &[0, 0, 0]);
+        n.enabled = enabled;
+        n
+    }
+
+    /// Die Falle, an der jede Aehnlichkeit daneben greift: "Sichern" darf
+    /// nicht "Sichern unter …" treffen. Ein Praefix ist ein anderer Befehl.
+    #[test]
+    fn menue_titel_genau_vor_praefix() {
+        let nodes = vec![
+            menue("Sichern unter …", true),
+            menue("Sichern", true),
+        ];
+        let choice = resolve(&nodes, "Sichern", false).expect("Sichern muss sich finden");
+        assert_eq!(choice.node.label, "Sichern");
+        assert!(
+            matches!(choice.how, Found::Menu { disabled: false }),
+            "aus der Leiste, nicht aus dem Fenster"
+        );
+    }
+
+    /// Das Kuerzel steht oft im selben Feld. Es ist Anzeige, nicht Name.
+    #[test]
+    fn menue_titel_haelt_ein_kuerzel_aus() {
+        let nodes = vec![menue("Sichern  Cmd-S", true)];
+        let choice = resolve(&nodes, "Sichern", false).expect("Sichern trotz Kuerzel");
+        assert_eq!(choice.node.label, "Sichern  Cmd-S");
+    }
+
+    /// Ein ausgegrauter Punkt ist erreichbar, aber nicht ausloesbar. Er wird
+    /// gefunden und angehalten — und er gewinnt gegen den Praefix, damit nicht
+    /// "Sichern unter …" gedrueckt wird, weil "Sichern" grau ist.
+    #[test]
+    fn ausgegrauter_menuepunkt_wird_angehalten_statt_gedrueckt() {
+        let nodes = vec![
+            menue("Sichern unter …", true),
+            menue("Sichern", false),
+        ];
+        let choice = resolve(&nodes, "Sichern", false).expect("gefunden, nur nicht ausloesbar");
+        assert_eq!(choice.node.label, "Sichern");
+        assert!(
+            choice.decision == Decision::Ask,
+            "ein stiller No-Op ist kein Durchwinken"
+        );
+        assert!(
+            choice.source().contains("deaktiviert"),
+            "die Quelle sagt, warum: {}",
+            choice.source()
+        );
+    }
+
+    /// Ein Host, in dessen Fenster es das Ziel nicht gibt — nur in der Leiste.
+    struct NurMenue {
+        punkte: Vec<Node>,
+        gedrueckt: usize,
+    }
+
+    impl Host for NurMenue {
+        fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            Ok(snapshot(Vec::new()))
+        }
+
+        fn menus(&mut self) -> Vec<Node> {
+            self.punkte.clone()
+        }
+
+        fn front(&mut self) -> Option<i32> {
+            Some(4711)
+        }
+
+        fn press(&mut self, _id: NodeId) -> Result<Press, String> {
+            self.gedrueckt += 1;
+            Ok(Press {
+                action: "AXPress".into(),
+                performed: true,
+            })
+        }
+
+        fn settle(
+            &mut self,
+            _before: &SceneSnapshot,
+            _node: NodeId,
+            _front_before: Option<i32>,
+            _budget_ms: u64,
+            _expect: Option<&Expect>,
+        ) -> Result<Verdict, String> {
+            Ok(verdict(true))
+        }
+    }
+
+    /// Die Kette findet den Punkt in der Leiste und haelt beim Gate an: kein
+    /// Druck, kein Nachsehen, und der Abbruch steht im Journal.
+    #[test]
+    fn kette_haelt_bei_einem_ausgegrauten_menuepunkt() {
+        let path = journal("menue");
+        let mut host = NurMenue {
+            punkte: vec![menue("Sichern", false), menue("Sichern unter …", true)],
+            gedrueckt: 0,
+        };
+        let goals = vec!["Sichern".to_string()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(host.gedrueckt, 0, "ein ausgegrauter Punkt wird nicht gedrueckt");
+        assert_eq!(summary.stop, Stop::Rot);
+        assert_eq!(summary.stopped_at, Some(1));
+        assert_eq!(summary.reports.len(), 1);
+        assert_eq!(summary.reports[0].reason, "gate");
+
+        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
+        assert!(text.contains("abbruch=gate"), "{text}");
     }
 
     #[test]
