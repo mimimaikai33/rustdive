@@ -305,6 +305,20 @@ fn fastdive_risk(nodes: &[rustdive_core::Node], n: &rustdive_core::Node) -> &'st
     rustdive_core::classify(&rustdive_core::risk_input(n, context)).tag()
 }
 
+/// Das umgebende App-Bundle, falls es eins gibt.
+///
+/// Die Unterscheidung ist nicht kosmetisch. Ein Prozess in einem Bundle hat
+/// eine Identitaet, die das System kennt: er erscheint in den
+/// Systemeinstellungen, er kann Freigaben halten, und die Nutzungs-
+/// beschreibungen aus seiner Info.plist gelten. Ein loses Programm hat davon
+/// nichts — es erbt, was das Terminal hat, und verliert es, sobald es anders
+/// gestartet wird.
+pub fn bundle_root(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    exe.ancestors()
+        .find(|a| a.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(|a| a.to_path_buf())
+}
+
 fn dispatch(req: &Value, state: &mut State) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -322,6 +336,32 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "apps": state.handles.len(),
                 "cache": {"hits": hits, "misses": misses},
                 "model": state.embedder.as_ref().map(|e| e.endpoint.label()),
+            })
+        }
+
+        // Der Freigabestand, den *dieser* Prozess hat — nicht der des Aufrufers.
+        //
+        // Das ist der ganze Grund fuer diesen Zweig. `rustdive doctor` aus dem
+        // Terminal heraus meldet die Freigabe des Terminals, denn die haengt an
+        // der Signatur des aufrufenden Programms. Fuer den Dienst gilt das
+        // nicht: er ist ein eigenes Programm mit eigener Signatur und eigener
+        // Freigabe. Wer beim Nutzer nachsieht, muss ihn fragen, nicht sich.
+        "trust" => {
+            let prompt = req.get("prompt").and_then(|v| v.as_bool()).unwrap_or(false);
+            let status = rustdive_mac::tcc_status();
+            let accessibility = if prompt {
+                rustdive_mac::request_accessibility()
+            } else {
+                status.accessibility
+            };
+            let exe = std::env::current_exe().ok();
+            json!({
+                "ok": true,
+                "accessibility": accessibility,
+                "screen_recording": status.screen_recording,
+                "pid": std::process::id(),
+                "path": exe.as_ref().map(|p| p.display().to_string()),
+                "bundle": exe.as_deref().and_then(bundle_root).map(|b| b.display().to_string()),
             })
         }
 
@@ -683,6 +723,77 @@ pub fn request(req: &Value) -> Option<Value> {
 /// Laeuft ein Dienst?
 pub fn status() -> Option<Value> {
     request(&json!({"op": "ping"}))
+}
+
+/// Der Freigabestand des Dienstes, nicht der eigene.
+pub fn trust(prompt: bool) -> Option<Value> {
+    request(&json!({"op": "trust", "prompt": prompt}))
+}
+
+/// `rustdive trust` — was der Dienst darf, und was ihm fehlt.
+///
+/// Der Befehl heisst `trust` und nicht `permissions`, weil die Frage nicht
+/// lautet, welche Rechte es gibt, sondern ob man diesem Programm traut. Die
+/// Antwort steht im System, nicht hier — dieser Befehl liest sie nur ab und
+/// sagt, was zu tun ist, wenn sie fehlt.
+pub fn trust_cmd(prompt: bool) -> bool {
+    let Some(v) = trust(prompt) else {
+        eprintln!("Kein Dienst erreichbar.");
+        eprintln!("Starten:   open -a RustDive.app");
+        eprintln!("Ohne Bundle: rustdive serve &");
+        return false;
+    };
+
+    let ax = v.get("accessibility").and_then(Value::as_bool).unwrap_or(false);
+    let screen = v
+        .get("screen_recording")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let path = v.get("path").and_then(Value::as_str).unwrap_or("?");
+    let pid = v.get("pid").and_then(Value::as_i64).unwrap_or(0);
+    let bundle = v.get("bundle").and_then(Value::as_str);
+
+    match bundle {
+        Some(b) => println!("Dienst  {b}  (pid {pid})"),
+        None => println!("Dienst  {path}  (pid {pid}, kein Bundle)"),
+    }
+    println!();
+    println!(
+        "Bedienungshilfen   {}",
+        if ax { "erteilt" } else { "fehlt" }
+    );
+    println!(
+        "Bildschirmaufnahme {}",
+        if screen { "erteilt" } else { "fehlt" }
+    );
+
+    if ax && screen {
+        return true;
+    }
+
+    println!();
+    if bundle.is_some() && !prompt {
+        println!("Der Dienst laeuft in einem Bundle. Also fragt er selbst:");
+        println!("    rustdive trust --ask");
+        println!("Das zeigt den Systemdialog. Ohne ihn wartet das Programm auf eine");
+        println!("Freigabe, die nie erfragt wurde.");
+    } else if bundle.is_none() {
+        println!("Der Dienst laeuft ohne Bundle. Dann haengt seine Freigabe an dem");
+        println!("Programm, das ihn gestartet hat — beim Terminal also am Terminal,");
+        println!("und nicht an RustDive. Fuer eine eigene Freigabe braucht es das Bundle:");
+        println!("    scripts/package.sh");
+        println!("    open -a RustDive.app");
+    } else {
+        println!("Der Dialog war zu sehen. Wenn die Freigabe noch fehlt, ist sie");
+        println!("jetzt in den Systemeinstellungen zu erteilen:");
+        println!("    Datenschutz & Sicherheit > Bedienungshilfen > RustDive");
+        println!();
+        println!("Danach den Dienst neu starten — ein laufender Prozess merkt die");
+        println!("Freigabe nicht von selbst:");
+        println!("    pkill -f 'RustDive.app/Contents/MacOS/RustDive' && open -a RustDive.app");
+    }
+
+    false
 }
 
 /// `rustdive ask` — eine Anfrage an den Dienst, mit gemessener Rundreise.

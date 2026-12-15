@@ -6,9 +6,24 @@ license.workspace = true
 rust-version.workspace = true
 description = "Computer-Use lokal. Kein Account, kein Netz, kein Key."
 
+[lib]
+name = "rustdive"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rustdive"
 path = "src/main.rs"
+
+# Das Programm im App-Bundle.
+#
+# Es heisst hier `rustdive-app` und nicht `RustDive`, weil macOS das
+# Dateisystem standardmaessig ohne Gross-/Kleinschreibung fuehrt: `RustDive`
+# und `rustdive` waeren im Zielverzeichnis dieselbe Datei. Den Namen `RustDive`
+# bekommt die Datei erst beim Packen, in `Contents/MacOS/` — dort steht sie
+# allein und dort wird sie gelesen.
+[[bin]]
+name = "rustdive-app"
+path = "src/app.rs"
 
 [dependencies]
 rustdive-core.workspace = true

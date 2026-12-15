@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use rustdive_core::Platform;
 
 use crate::probe;
+use crate::serve;
+use serde_json::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -134,14 +136,53 @@ pub fn run(fix: bool) -> bool {
         },
     ));
 
-    // Ein von einem Terminal gestartetes CLI erbt dessen Grants. Das ist die
-    // haeufigste Verwechslung beim Debuggen von TCC.
-    let from_terminal = std::env::var("TERM_PROGRAM").is_ok();
-    if from_terminal && !tcc.complete() {
-        perms.push(line(
+    // Wessen Freigabe steht hier eigentlich?
+    //
+    // Das ist die Ursache der haeufigsten Verwechslung beim Debuggen von TCC,
+    // und sie hat hier schon Stunden gekostet: die Freigabe haengt an der
+    // Signatur des *aufrufenden* Programms. Ein aus dem Terminal gestartetes
+    // rustdive meldet den Stand des Terminals. Der Dienst im Bundle hat einen
+    // anderen. Und der Aufruf der Bundle-Kommandozeile hat wieder einen
+    // anderen, naemlich den des Terminals, aus dem er gestartet wurde.
+    //
+    // Deshalb steht ab hier dabei, wer gemeint ist — sonst liest man "fehlt",
+    // erteilt die Freigabe an der falschen Stelle und liest weiter "fehlt".
+    let caller = std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(serve::bundle_root);
+    let daemon = serve::trust(false);
+
+    match &caller {
+        Some(root) => perms.push(line(
+            State::Ok,
+            "Bundle",
+            &format!("{}", root.display()),
+        )),
+        None => perms.push(line(
             State::Info,
-            "Hinweis",
-            "aus einem Terminal gestartet: die Grants gelten fuer das Terminal, nicht fuer rustdive",
+            "Bundle",
+            "keins · diese Freigaben gelten fuer das aufrufende Programm, nicht fuer RustDive",
+        )),
+    }
+
+    if let Some(v) = &daemon {
+        let ax = v.get("accessibility").and_then(Value::as_bool).unwrap_or(false);
+        let bundle = v.get("bundle").and_then(Value::as_str);
+        perms.push(line(
+            if ax { State::Ok } else { State::Missing },
+            "Dienst",
+            &match (ax, bundle) {
+                (true, Some(_)) => "laeuft im Bundle, Bedienungshilfen erteilt".to_string(),
+                (false, Some(b)) => format!(
+                    "laeuft in {b}, Bedienungshilfen fehlen · `rustdive trust --ask` fragt das System"
+                ),
+                (true, None) => "laeuft ohne Bundle, Freigabe vom Startprogramm geerbt".to_string(),
+                (false, None) => {
+                    "laeuft ohne Bundle, Freigabe fehlt · `scripts/package.sh` gibt ihm eine eigene"
+                        .to_string()
+                }
+            },
         ));
     }
 

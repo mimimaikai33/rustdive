@@ -130,6 +130,24 @@ mod imp {
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXIsProcessTrusted() -> Boolean;
+        fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> Boolean;
+        static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryCreate(
+            allocator: *const std::ffi::c_void,
+            keys: *const *const std::ffi::c_void,
+            values: *const *const std::ffi::c_void,
+            num_values: isize,
+            key_callbacks: *const std::ffi::c_void,
+            value_callbacks: *const std::ffi::c_void,
+        ) -> *const std::ffi::c_void;
+        fn CFRelease(cf: *const std::ffi::c_void);
+        static kCFBooleanTrue: *const std::ffi::c_void;
+        static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
+        static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
     }
 
     /// Geometrie des Hauptdisplays.
@@ -171,6 +189,45 @@ mod imp {
         }
     }
 
+    /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
+    /// Dialog.
+    ///
+    /// Der Unterschied zu `tcc_status` ist der ganze Punkt: `AXIsProcessTrusted`
+    /// *antwortet* nur, es *fragt* nie. Ein Programm, das ausschliesslich das
+    /// aufruft, wartet auf eine Freigabe, die nie erfragt wurde — und der
+    /// Nutzer sieht nirgends, dass etwas fehlt. `AXIsProcessTrustedWithOptions`
+    /// mit `kAXTrustedCheckOptionPrompt` zeigt den Systemdialog, und der hat
+    /// den Knopf, der die richtige Seite der Systemeinstellungen oeffnet.
+    ///
+    /// Gibt zurueck, ob das Recht im Augenblick des Aufrufs schon bestand.
+    /// `false` heisst hier nicht "abgelehnt", sondern "noch nicht erteilt" —
+    /// die Entscheidung faellt im Dialog, nicht in dieser Funktion.
+    pub fn request_accessibility() -> bool {
+        // SAFETY: die Kennung `kAXTrustedCheckOptionPrompt` und
+        // `kCFBooleanTrue` sind gueltige, vom Framework exportierte Objekte.
+        // Das Woerterbuch wird mit einem Eintrag angelegt und nach Gebrauch
+        // freigegeben; `CFRelease` darauf ist die einzige Eigentuemerschaft,
+        // die entsteht.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks as *const std::ffi::c_void,
+                &kCFTypeDictionaryValueCallBacks as *const std::ffi::c_void,
+            );
+            if options.is_null() {
+                return AXIsProcessTrusted() != 0;
+            }
+            let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+            CFRelease(options);
+            trusted
+        }
+    }
+
     pub fn tcc_status() -> TccStatus {
         // SAFETY: beide Funktionen sind reine Statusabfragen ohne Seiteneffekt.
         unsafe {
@@ -191,7 +248,51 @@ mod imp {
         None
     }
 
+    /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
+    /// Dialog.
+    ///
+    /// Der Unterschied zu `tcc_status` ist der ganze Punkt: `AXIsProcessTrusted`
+    /// *antwortet* nur, es *fragt* nie. Ein Programm, das ausschliesslich das
+    /// aufruft, wartet auf eine Freigabe, die nie erfragt wurde — und der
+    /// Nutzer sieht nirgends, dass etwas fehlt. `AXIsProcessTrustedWithOptions`
+    /// mit `kAXTrustedCheckOptionPrompt` zeigt den Systemdialog, und der hat
+    /// den Knopf, der die richtige Seite der Systemeinstellungen oeffnet.
+    ///
+    /// Gibt zurueck, ob das Recht im Augenblick des Aufrufs schon bestand.
+    /// `false` heisst hier nicht "abgelehnt", sondern "noch nicht erteilt" —
+    /// die Entscheidung faellt im Dialog, nicht in dieser Funktion.
+    pub fn request_accessibility() -> bool {
+        // SAFETY: die Kennung `kAXTrustedCheckOptionPrompt` und
+        // `kCFBooleanTrue` sind gueltige, vom Framework exportierte Objekte.
+        // Das Woerterbuch wird mit einem Eintrag angelegt und nach Gebrauch
+        // freigegeben; `CFRelease` darauf ist die einzige Eigentuemerschaft,
+        // die entsteht.
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let options = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks as *const std::ffi::c_void,
+                &kCFTypeDictionaryValueCallBacks as *const std::ffi::c_void,
+            );
+            if options.is_null() {
+                return AXIsProcessTrusted() != 0;
+            }
+            let trusted = AXIsProcessTrustedWithOptions(options) != 0;
+            CFRelease(options);
+            trusted
+        }
+    }
+
     pub fn tcc_status() -> TccStatus {
         TccStatus::default()
+    }
+
+    /// Auf Systemen ohne Bedienungshilfen gibt es nichts zu erfragen.
+    pub fn request_accessibility() -> bool {
+        true
     }
 }

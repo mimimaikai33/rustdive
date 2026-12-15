@@ -1,18 +1,7 @@
-mod cache;
-mod doctor;
-mod dump;
-mod embed;
-mod net;
-mod plan;
-mod probe;
-mod replay;
-mod run;
-mod serve;
-mod models;
-mod press;
-mod watch;
 
 use std::process::ExitCode;
+
+use rustdive::{doctor, dump, models, plan, press, replay, run, serve, watch};
 
 const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
@@ -22,6 +11,7 @@ AUFRUF
     rustdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
     rustdive serve               Dienst: haelt Verbindungen und Cache warm
     rustdive status              Laeuft der Dienst, und was weiss er
+    rustdive trust [--ask]       Was der Dienst darf; --ask fragt das System
     rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
     rustdive replay              Journal pruefen: Kette, Kopf, letzte Eintraege
     rustdive models              Welche Modelle da sind, und wie schnell
@@ -147,6 +137,14 @@ fn main() -> ExitCode {
         }
         Some("status") => {
             if serve::status_cmd() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("trust") => {
+            let ask = args.iter().any(|a| a == "--ask");
+            if serve::trust_cmd(ask) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

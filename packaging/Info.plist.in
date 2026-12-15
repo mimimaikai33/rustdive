@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Identitaet. An dieser Zeichenkette haengen die Berechtigungen des
+	     Systems: Bedienungshilfen, Mikrofon, Spracherkennung. Sie darf sich
+	     zwischen zwei Versionen nie aendern, sonst fragt macOS erneut und der
+	     Nutzer muss die Freigabe noch einmal erteilen. -->
+	<key>CFBundleIdentifier</key>
+	<string>dev.rustdive.RustDive</string>
+
+	<key>CFBundleName</key>
+	<string>RustDive</string>
+	<key>CFBundleDisplayName</key>
+	<string>RustDive</string>
+
+	<!-- Muss der Datei in Contents/MacOS/ entsprechen. -->
+	<key>CFBundleExecutable</key>
+	<string>RustDive</string>
+
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@@VERSION@@</string>
+	<key>CFBundleVersion</key>
+	<string>@@VERSION@@</string>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<!-- Kein Symbol im Dock und kein Eintrag im Programmwechsel. Der Dienst
+	     soll laufen, nicht angeben. Das ist die eine Stelle, an der eine
+	     Menueleiste spaeter etwas aendert: sie braucht trotzdem kein Dock-
+	     Symbol, nur ein Element oben in der Leiste. -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<!-- Diese beiden Schluessel sind der eigentliche Grund fuer das Bundle.
+	     Ohne sie beendet macOS ein Kommandozeilenprogramm, sobald es das
+	     Mikrofon oder die Spracherkennung anfasst — nicht mit einer
+	     Fehlermeldung, sondern durch Beenden des Prozesses. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>RustDive hoert dir zu, waehrend du sprichst, damit du Aufgaben diktieren kannst statt sie zu tippen. Die Aufnahme bleibt auf diesem Rechner.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>RustDive wandelt deine Sprache auf diesem Rechner in Text um. Die Erkennung laeuft lokal, es wird nichts gesendet.</string>
+
+	<!-- Es gibt keinen Schluessel fuer Bedienungshilfen. Die Freigabe wird
+	     nicht ueber die Info.plist beschrieben, sondern vom System erfragt,
+	     sobald das Programm zum ersten Mal einen Accessibility-Aufruf macht.
+	     Ein erfundener Schluessel wie NSAccessibilityUsageDescription haette
+	     keine Wirkung — und hier stand er zwischenzeitlich. -->
+</dict>
+</plist>
