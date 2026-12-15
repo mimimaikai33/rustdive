@@ -1,41 +1,43 @@
 name: ci
 
-# Currently disabled in the repository settings: this account does not receive
-# runners, so every push would show a red X for a reason that has nothing to do
-# with the change. Until that is fixed, `bash scripts/check.sh` runs the same
-# three checks locally. Re-enable with: gh workflow enable ci.yml
+# This workflow checks the platform-free part of the project, on Linux, because
+# a Linux runner is the only kind this account is given.
+#
+# The evidence, from run 49557923901: the `linux` job ran seven steps on runner
+# "GitHub Actions 1000000005" and succeeded. The `macos` job in the same run
+# never got a runner — empty runner_name, zero steps — and left the whole run
+# parked in `queued`. A job that cannot start is not a red test, but on the
+# repository page it looks like one, and it blocks every run behind it.
+#
+# So there is no macOS job in this file. Everything that needs a Mac — the app
+# bundle, the Objective-C bridge, the universal binary, the real accessibility
+# tree, the microphone — is checked by `bash scripts/check.sh` on a Mac, which
+# runs the same three commands plus the bundle build.
+
+permissions:
+  contents: read
 
 on:
   push:
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  macos:
-    # The development platform. Tests and lints run here.
-    #
-    # `-latest` and not `macos-15`: fixed numbers disappear, and then the job
-    # never starts — it reports "failure" after five seconds without a single
-    # step having run. That was this project's first run. A job without a
-    # runner looks like a red test and is not one.
-    runs-on: macos-latest
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-          targets: x86_64-apple-darwin
+          components: rustfmt
+      # Formatting is the same on both platforms, so it does not need a Mac.
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --release
-      - run: cargo build --release --target x86_64-apple-darwin --bin rustdive
-
-  linux:
-    # The core is platform-free and should stay that way. This checks that it
-    # builds without Objective-C — on x86_64, not aarch64. The linux crate is a
-    # scaffold with no backend, so a check is all there is to run.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check -p rustdive-core -p rustdive-linux --all-targets
-      - run: cargo test -p rustdive-core --release
+      # `--locked` makes the run use the committed lockfile. Without it a run
+      # can resolve versions newer than the ones anybody tested and go red for
+      # a reason that is not in the diff.
+      - run: cargo check -p rustdive-core -p rustdive-linux --all-targets --locked
+      - run: cargo test -p rustdive-core --release --locked
