@@ -17,6 +17,7 @@ use rustdive_core::vector::{Confidence, Scored, Thresholds};
 use rustdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
 
 use crate::embed::{Embedder, Endpoint, Unavailable};
+use crate::task;
 
 /// A candidate with its reasoning.
 pub struct Candidate<'a> {
@@ -45,16 +46,27 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     };
     let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    // Tree first, the menu bar as well. A menu item stands in no window, so the
+    // tree never holds it: without this the preview said "no candidate" for a
+    // command that `run` then found and pressed, and the two verbs disagreed
+    // about the same goal. `run` reads the bar on a miss; here the ranking is
+    // the answer, so it is read before ranking and reported separately.
+    let mut nodes = tree.nodes.clone();
+    let menus = handle.menu_nodes().unwrap_or_default();
+    let menu_count = menus.len();
+    nodes.extend(menus);
+
     let t1 = std::time::Instant::now();
-    let mut ranked = rank(&tree.nodes, goal);
+    let mut ranked = rank(&nodes, goal);
     ranked.truncate(top);
     let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
     println!(
-        "{} · {} nodes · {} candidates · capture {:.1} ms · ranking {:.0} µs",
+        "{} · {} nodes + {} menu items · {} candidates · capture {:.1} ms · ranking {:.0} µs",
         short_app(&tree.app_id),
         tree.nodes.len(),
-        tree.nodes.iter().filter(|n| n.is_target()).count(),
+        menu_count,
+        nodes.iter().filter(|n| n.is_target()).count(),
         capture_ms,
         rank_us
     );
@@ -64,7 +76,38 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     println!();
 
     // ---- Path 1
-    if ranked.is_empty() {
+    //
+    // The menu bar has its own rule — equality, not closeness — and `resolve`
+    // checks it before any ranking. The preview has to show it first, otherwise
+    // it reports "no candidate" for the very item that `run` then presses.
+    let menu_hit = task::exact_menu(&nodes, goal);
+    if let Some(n) = menu_hit {
+        println!("Path 1   menu bar · title exact");
+        println!(
+            "1. {} {} {:?}",
+            n.role_short(),
+            if n.enabled { "" } else { "(disabled)" },
+            truncate(&n.label, 42)
+        );
+        println!(
+            "        {} → {}",
+            classify(&risk_input(n, tree_context(&nodes))).tag(),
+            decide(classify(&risk_input(n, tree_context(&nodes)))).tag()
+        );
+        println!("        id {}", n.id.0);
+        println!();
+    }
+    if menu_hit.is_some() {
+        // The bar already answered. The ranking stands beside it for
+        // comparison, not as a second answer — a second "Path 1" heading would
+        // read like two competing results.
+        if !ranked.is_empty() {
+            println!("Also     heuristic ranking, without a model");
+            for (i, c) in ranked.iter().enumerate() {
+                print_candidate(i + 1, c);
+            }
+        }
+    } else if ranked.is_empty() {
         println!("Path 1   no candidate with a literal signal");
     } else {
         println!("Path 1   heuristic, without a model");
@@ -76,14 +119,14 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     // ---- Path 2
     if semantic {
         println!();
-        match semantic_scan(&tree.nodes, goal, top) {
+        match semantic_scan(&nodes, goal, top) {
             Ok(s) => {
                 println!(
                     "Path 2   {} · {} candidates · {:.1} ms · dimension {}",
                     s.model, s.pool_len, s.call_ms, s.dim
                 );
                 for (i, h) in s.hits.iter().enumerate() {
-                    let n = &tree.nodes[h.node_index];
+                    let n = &nodes[h.node_index];
                     println!(
                         "{}. [{:.3}] {} {} {:?}",
                         i + 1,
@@ -109,12 +152,26 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
                 println!("         Path 1 still stands.");
             }
         }
-    } else if ranked.is_empty() {
+    } else if ranked.is_empty() && menu_hit.is_none() {
         println!();
         println!("Hint     With --semantic, path 2 decides (embeddings, ~60 ms).");
     }
 
     println!();
+    // A menu hit is the answer of this run, so it names the next step. Without
+    // this the output offered --semantic although the item stood right there.
+    if let Some(n) = menu_hit {
+        let risk = classify(&risk_input(n, tree_context(&nodes)));
+        if risk.needs_human() {
+            println!("Suggestion: look first — the gate wants a human here.");
+        } else {
+            println!(
+                "Suggestion: rustdive press --pid {pid} {} --confirm",
+                n.id.0
+            );
+        }
+        return true;
+    }
     match ranked.first().map(|c| c.risk) {
         Some(r) if !r.needs_human() => {
             println!(

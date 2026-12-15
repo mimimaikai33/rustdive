@@ -608,7 +608,7 @@ struct Held {
 }
 
 /// Does this handle still mean the node with this role and label?
-fn meint_noch(el: &Cf, role: &str, label: &str) -> bool {
+fn still_means(el: &Cf, role: &str, label: &str) -> bool {
     let jetzt_role = unsafe { attr_string(el.raw(), "AXRole") }.unwrap_or_default();
     if jetzt_role != role {
         return false;
@@ -1043,7 +1043,19 @@ impl AppHandle {
                 &mut HashMap::new(),
             )
         }?;
-        let node = tree.nodes.iter().find(|n| n.id == target).cloned();
+        let mut node = tree.nodes.iter().find(|n| n.id == target).cloned();
+
+        // A menu item stands in no window, so the window walk cannot reach it.
+        // The bar is read only when the tree has no answer — and reading it also
+        // registers the element, so the press that follows can use the handle.
+        // Without this, the ID that `plan` prints was good for nothing but a
+        // "no node with this ID".
+        if node.is_none() {
+            node = self
+                .menu_nodes()
+                .ok()
+                .and_then(|menus| menus.into_iter().find(|n| n.id == target));
+        }
 
         let action = node.as_ref().map(|n| pick_action(&n.actions)).unwrap_or("");
         let action = action.to_string();
@@ -1229,7 +1241,7 @@ impl AppHandle {
         let mut map = self.last_elements.borrow_mut();
         let passt = {
             let h = map.get(&target.0)?;
-            meint_noch(&h.el, &h.role, &h.label)
+            still_means(&h.el, &h.role, &h.label)
         };
         if !passt {
             map.remove(&target.0);
@@ -1281,7 +1293,7 @@ impl AppHandle {
         // The handle comes from outside, from a tree that is a few milliseconds
         // old. If it does not even mean the node by role, nothing is pressed: a
         // failure is information, a press on a foreign element is damage.
-        if !meint_noch(element, &node.role, &node.label) {
+        if !still_means(element, &node.role, &node.label) {
             return Err(perform_failure(-25202));
         }
 
@@ -1337,7 +1349,7 @@ impl AppHandle {
         // missing or the element names no fitting action is the tree read as
         // before.
         if let Some(element) = self.element(target)
-            && let Some(action) = self.usable_action(&element, &["AXPress", "AXConfirm"])
+            && let Some(action) = self.usable_action(&element, rustdive_core::TRIGGER_ACTIONS)
         {
             let t0 = std::time::Instant::now();
             self.perform_checked(&element, &action)?;
@@ -1421,13 +1433,11 @@ impl AppHandle {
 /// `AXConfirm` is the second grip: text fields and some dialogs offer no
 /// `AXPress`, and whoever only asks for that gets an action that does not exist.
 fn pick_action(actions: &[String]) -> &'static str {
-    if actions.iter().any(|a| a == "AXPress") {
-        "AXPress"
-    } else if actions.iter().any(|a| a == "AXConfirm") {
-        "AXConfirm"
-    } else {
-        ""
-    }
+    rustdive_core::TRIGGER_ACTIONS
+        .iter()
+        .find(|want| actions.iter().any(|a| a == *want))
+        .copied()
+        .unwrap_or("")
 }
 
 /// What a failed `AXUIElementPerformAction` means.

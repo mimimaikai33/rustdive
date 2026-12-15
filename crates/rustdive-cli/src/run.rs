@@ -64,7 +64,20 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // and the output: the numbers under "See" and "Rank" are what the
     // user compares, and they arise at the call site.
     let t_rank = std::time::Instant::now();
-    let resolved = task::resolve(&before.nodes, goal, true);
+    // Tree first, the menu bar only when the tree has no answer. A menu item
+    // stands in no window, so the tree never holds it: Finder's tree has 24
+    // nodes and its menu bar 138 items, and a command like "New Window" lives
+    // only in the second set. Reading the bar costs 7 to 10 ms warm, so it is
+    // read after the first miss rather than on every run — the same order the
+    // chain uses, so that both paths find the same goal.
+    let mut nodes = before.nodes.clone();
+    let mut menus_read = 0usize;
+    if task::resolve(&nodes, goal, true).is_err() {
+        let menus = handle.menu_nodes().unwrap_or_default();
+        menus_read = menus.len();
+        nodes.extend(menus);
+    }
+    let resolved = task::resolve(&nodes, goal, true);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
     let choice = match resolved {
@@ -83,6 +96,9 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     println!("Source   {}", choice.source());
     println!("Risk     {} → {}", choice.risk.tag(), choice.decision.tag());
     println!("See      {see_ms:.1} ms · rank {rank_us:.0} µs");
+    if menus_read > 0 {
+        println!("Menu     {menus_read} items read");
+    }
 
     // ---- 3. Gate
     //
@@ -124,7 +140,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         return false;
     };
     let t_act = std::time::Instant::now();
-    let outcome = match handle.press_resolved(&before.nodes, node, &element) {
+    let outcome = match handle.press_resolved(&nodes, node, &element) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("Action failed: {e}");

@@ -684,7 +684,7 @@ fn menu_title(label: &str) -> &str {
 /// An active exact hit beats a greyed-out one; a greyed-out one
 /// is returned when there is no active one, so that the caller can report it
 /// as "reachable, not triggerable" instead of skipping it.
-fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
+pub(crate) fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
     let gesucht = menu_title(goal).to_lowercase();
     if gesucht.is_empty() {
         return None;

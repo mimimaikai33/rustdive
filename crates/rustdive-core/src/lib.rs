@@ -17,8 +17,8 @@ pub mod vector;
 
 pub use expect::{Expect, ExpectContext};
 pub use gate::{
-    Decision, Risk, RiskInput, TreeContext, classify, decide, may_speculate, risk_input,
-    tree_context,
+    Decision, Risk, RiskInput, TRIGGER_ACTIONS, TreeContext, classify, decide, may_speculate,
+    risk_input, tree_context,
 };
 pub use journal::{Broken, Entry, Journal, Kind};
 pub use kill::{ESCAPE_WINDOW, EVENT_TAG, InputArbiter, KillSwitch, Origin, StopReason};

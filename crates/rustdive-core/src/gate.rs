@@ -281,7 +281,21 @@ const COMPENSABLE: &[&str] = &[
     "slider",
 ];
 
-/// Actions that never do any damage.
+/// The actions this tool triggers, in the order it prefers them.
+///
+/// One list for both sides. The gate rates the action that will actually be
+/// performed, and the press path performs the first of these that the element
+/// offers. Two lists drift apart, and a gate that rates `AXPress` while the
+/// press path performs `AXOpen` is a rating about something that never happens.
+///
+/// `AXOpen` belongs here and was missing: Finder delivers every desktop entry as
+/// `AXImage` with `AXOpen`, so "open Screenshots" was rated reversible and then
+/// performed nothing — the action came back empty and no press happened.
+pub const TRIGGER_ACTIONS: &[&str] = &["AXPress", "AXOpen", "AXConfirm"];
+
+/// Actions that never do any damage when they are the one we invoke.
+/// `AXConfirm` is deliberately absent: it confirms a dialog, and a dialog is
+/// exactly where a harmless-sounding label means nothing.
 const HARMLESS_ACTIONS: &[&str] = &[
     "AXOpen",
     "AXPress",
@@ -293,8 +307,13 @@ const HARMLESS_ACTIONS: &[&str] = &[
     "AXRaise",
 ];
 
-/// Roles whose AXPress is pure navigation: dock, tabs, menu items, links. The
-/// click opens something, it deletes nothing.
+/// Roles whose AXPress is pure navigation: dock, tabs, links. The click opens
+/// something, it deletes nothing.
+///
+/// `AXMenuItem` used to stand here and does not any more: what a menu command
+/// does is defined by the app, not by the role. "Sichern" is no navigation, and
+/// calling it one would be a rating that lies. Menu items are rated by the
+/// labeled rule instead.
 /// Roles where a harmless call only changes the view.
 ///
 /// `AXImage` and `AXRow` stand here because Finder and the file lists deliver
@@ -304,7 +323,6 @@ const HARMLESS_ACTIONS: &[&str] = &[
 const NAVIGATION_ROLES: &[&str] = &[
     "AXDockItem",
     "AXTab",
-    "AXMenuItem",
     "AXLink",
     "AXRadioButton",
     "AXDisclosureTriangle",
@@ -337,7 +355,7 @@ pub fn classify(input: &RiskInput) -> Risk {
         let looks_like_default = input
             .actions
             .iter()
-            .any(|a| a == "AXPress" || a == "AXConfirm");
+            .any(|a| TRIGGER_ACTIONS.contains(&a.as_str()));
         let short_label = input.label.chars().count() <= 12;
         if looks_like_default && short_label {
             return Risk::Unknown;
@@ -356,11 +374,18 @@ pub fn classify(input: &RiskInput) -> Risk {
     // 4. Pure navigation and focus. The context here is the role, not the label:
     //    a folder in Finder is an AXImage with AXOpen, and opening it changes no
     //    data.
-    let only_harmless = !input.actions.is_empty()
-        && input
-            .actions
-            .iter()
-            .all(|a| HARMLESS_ACTIONS.contains(&a.as_str()));
+    // The action that will actually be performed decides this, not the whole
+    // advertised set. Finder's menu items answer with ["AXCancel", "AXPress",
+    // "AXPick"] — 175 of 177 measured — and a set that offers AXCancel can
+    // never satisfy "all actions are harmless". That is how every menu command
+    // reached `Unknown` while the resolver had already found it exactly, and
+    // how `--confirm` still refused it. Mirror of `pick_action`.
+    let invoked = TRIGGER_ACTIONS
+        .iter()
+        .find(|want| input.actions.iter().any(|a| a == *want))
+        .copied()
+        .unwrap_or("");
+    let only_harmless = HARMLESS_ACTIONS.contains(&invoked);
     if only_harmless && NAVIGATION_ROLES.contains(&input.role) {
         return Risk::Reversible;
     }
@@ -372,7 +397,7 @@ pub fn classify(input: &RiskInput) -> Risk {
     //    The reverse holds as well: a MISSING label is not proof of harmlessness
     //    but the absence of any information. Exactly these two cases were
     //    swapped: labeled counted as unknown, unlabeled as harmless.
-    if only_harmless && !input.label.trim().is_empty() {
+    if only_harmless && input.label.chars().any(char::is_alphabetic) {
         return Risk::Compensable;
     }
 
@@ -451,6 +476,75 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn a_menu_item_with_a_title_is_compensable() {
+        // Measured: Finder's bar answers ["AXCancel", "AXPress", "AXPick"] for
+        // 175 of 177 items. The old test — "every advertised action is
+        // harmless" — could therefore never pass, and every menu command fell
+        // through to Unknown while the resolver had already found it exactly.
+        let a = vec![
+            "AXCancel".to_string(),
+            "AXPress".to_string(),
+            "AXPick".to_string(),
+        ];
+        let mut i = input("AXMenuItem", "Neues Fenster", &a);
+        i.undo_available = true; // Finder always offers Undo
+        assert_eq!(classify(&i), Risk::Compensable);
+        i.label = "New Window";
+        assert_eq!(classify(&i), Risk::Compensable);
+    }
+
+    #[test]
+    fn a_padded_action_set_is_no_reason_to_refuse() {
+        // The regression itself: AXCancel in the advertised set blocked the
+        // labeled rule for every menu item on the system.
+        let a = vec![
+            "AXCancel".to_string(),
+            "AXPress".to_string(),
+            "AXPick".to_string(),
+        ];
+        assert_eq!(
+            classify(&input("AXMenuItem", "New Window", &a)),
+            Risk::Compensable
+        );
+    }
+
+    #[test]
+    fn a_menu_item_with_a_danger_word_stays_irreversible() {
+        // The title rule must not lift the veto.
+        let a = press();
+        for label in ["Alle löschen", "Papierkorb leeren", "Delete All"] {
+            assert_eq!(
+                classify(&input("AXMenuItem", label, &a)),
+                Risk::Irreversible,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shortcut_only_title_names_nothing() {
+        // "⌘⌫" is a shortcut, not an effect: no letter, no name, no allow.
+        let a = press();
+        for label in ["⌘⌫", "—", "⋯"] {
+            assert_eq!(
+                classify(&input("AXMenuItem", label, &a)),
+                Risk::Unknown,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_menu_item_without_any_action_is_not_pressable() {
+        // Nothing to invoke means nothing to rate: `pick_action` returns an
+        // empty action and no press happens.
+        assert_eq!(
+            classify(&input("AXMenuItem", "Neues Fenster", &[])),
+            Risk::Unknown
+        );
     }
 
     #[test]
@@ -610,7 +704,7 @@ mod navigation_tests {
     use crate::rect::Rect;
     use crate::scene::{Node, NodeId};
 
-    fn mit(role: &str, label: &str, actions: &[&str]) -> Node {
+    fn node_with(role: &str, label: &str, actions: &[&str]) -> Node {
         Node {
             id: NodeId::derive("app", "win", role, label, &[0]),
             role: role.into(),
@@ -634,7 +728,7 @@ mod navigation_tests {
     fn opening_a_folder_is_reversible() {
         // The case that made the agent unusable: Finder delivers its entries as
         // AXImage with AXOpen and AXShowMenu.
-        let ordner = mit(
+        let ordner = node_with(
             "AXImage",
             "03_Finanzen, 2 Objekte",
             &["AXOpen", "AXShowMenu"],
@@ -646,9 +740,9 @@ mod navigation_tests {
     fn a_delete_command_stays_irreversible_even_with_axopen() {
         // The lexicon comes first. An extension of the harmless actions may not
         // drag a deletion along with it.
-        let boese = mit("AXImage", "Alle löschen", &["AXOpen"]);
-        assert_eq!(risiko(&boese), Risk::Irreversible);
-        assert!(risiko(&boese).needs_human());
+        let evil = node_with("AXImage", "Alle löschen", &["AXOpen"]);
+        assert_eq!(risiko(&evil), Risk::Irreversible);
+        assert!(risiko(&evil).needs_human());
     }
 
     #[test]
@@ -657,7 +751,7 @@ mod navigation_tests {
         // because the harmless check fails, but because the action name itself
         // lands in the haystack: "AXDelete" contains "delete", and the lexicon
         // comes first. Better than "unknown", because it is the truer statement.
-        let gemischt = mit("AXImage", "Bericht", &["AXOpen", "AXDelete"]);
+        let gemischt = node_with("AXImage", "Bericht", &["AXOpen", "AXDelete"]);
         assert_eq!(risiko(&gemischt), Risk::Irreversible);
     }
 
@@ -666,14 +760,14 @@ mod navigation_tests {
         // The view-role rule only applies to view roles. An AXButton with AXOpen
         // is no folder, so not `Reversible` ("without asking") — but as a
         // labeled, pressable node without a danger word it is `Compensable`.
-        let knopf = mit("AXButton", "Bericht", &["AXOpen"]);
+        let knopf = node_with("AXButton", "Bericht", &["AXOpen"]);
         assert_eq!(risiko(&knopf), Risk::Compensable);
         assert_ne!(risiko(&knopf), Risk::Reversible);
     }
 
     #[test]
     fn without_an_action_it_is_no_navigation() {
-        let stumm = mit("AXImage", "Bericht", &[]);
+        let stumm = node_with("AXImage", "Bericht", &[]);
         assert_eq!(risiko(&stumm), Risk::Unknown);
     }
 }

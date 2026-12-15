@@ -859,14 +859,32 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
 
             let t0 = std::time::Instant::now();
-            let nodes = match state
-                .handle(pid)
-                .and_then(|h| h.capture().map_err(|e| e.to_string()))
+            let mut nodes;
+            let mut menus_read = 0usize;
+            let capture_ms;
             {
-                Ok(t) => t.nodes,
-                Err(e) => return json!({"ok": false, "error": e}),
-            };
-            let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                // The handle borrows `state`, so the capture counter is written
+                // after this block, not inside it.
+                let handle = match state.handle(pid).map_err(|e| e.to_string()) {
+                    Ok(h) => h,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                nodes = match handle.capture().map_err(|e| e.to_string()) {
+                    Ok(t) => t.nodes,
+                    Err(e) => return json!({"ok": false, "error": e}),
+                };
+                capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                // Tree first, menu bar only if the tree has no answer — the
+                // same order as `run` and the chain. Without this the service
+                // answers "not found" for every menu command: a menu item
+                // stands in no window, so a tree-only resolve cannot see it.
+                if crate::task::resolve(&nodes, goal, true).is_err() {
+                    let menus = handle.menu_nodes().unwrap_or_default();
+                    menus_read = menus.len();
+                    nodes.extend(menus);
+                }
+            }
             state.captures += 1;
 
             let t1 = std::time::Instant::now();
@@ -878,6 +896,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     "ok": true,
                     "capture_ms": capture_ms,
                     "rank_us": rank_us,
+                    "menus_read": menus_read,
                     "target": {
                         "id": c.node.id.0,
                         "role": c.node.role_short(),
@@ -891,6 +910,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     "ok": true,
                     "capture_ms": capture_ms,
                     "rank_us": rank_us,
+                    "menus_read": menus_read,
                     "target": null,
                     "miss": miss_json(&miss),
                 }),
@@ -930,10 +950,23 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 Err(e) => return json!({"ok": false, "error": e}),
             };
 
-            // Without the node in the tree there is nothing to classify. Then
+            // A menu item stands in no window, so the tree never holds it: it
+            // is looked up in the menu bar when the tree has no answer. Only for
+            // the lookup — the snapshot before and after stays the tree's,
+            // because that is what the postcondition compares.
+            //
+            // Without a node of that ID there is nothing to classify, and then
             // nothing is pressed either: an ID nobody sees any more could point
             // at something else by now.
-            let Some(node) = before.nodes.iter().find(|n| n.id.0 == id) else {
+            let mut nodes = before.nodes.clone();
+            if !nodes.iter().any(|n| n.id.0 == id) {
+                let menus = match state.handle(pid) {
+                    Ok(h) => h.menu_nodes().unwrap_or_default(),
+                    Err(e) => return json!({"ok": false, "error": e.to_string()}),
+                };
+                nodes.extend(menus);
+            }
+            let Some(node) = nodes.iter().find(|n| n.id.0 == id) else {
                 return json!({
                     "ok": false,
                     "error": "node not in the current tree — nothing pressed",
@@ -943,7 +976,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // One classification for all: whoever wants to press a node asks
             // `task::assess`. Before, the same line stood here, in `run` and in
             // the chain — three places that had to agree.
-            let (risk, decision) = crate::task::assess(node, &before.nodes);
+            let (risk, decision) = crate::task::assess(node, &nodes);
             if !node.enabled {
                 return json!({
                     "ok": false,
@@ -955,7 +988,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // Two windows of the same app with the same title yield the same node
             // IDs. `find` would then take the first occurrence, not necessarily
             // the one the ranker saw.
-            let matches = before.nodes.iter().filter(|n| n.id.0 == id).count();
+            let matches = nodes.iter().filter(|n| n.id.0 == id).count();
             if matches > 1 {
                 return json!({
                     "ok": false,
@@ -975,12 +1008,12 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             if decision == rustdive_core::Decision::Preview
                 || decision == rustdive_core::Decision::Ask
             {
-                let frage = decision == rustdive_core::Decision::Ask;
+                let asks = decision == rustdive_core::Decision::Ask;
                 return json!({
                     "ok": false,
                     "risk": risk.tag(),
-                    "asked": frage,
-                    "error": if frage {
+                    "asked": asks,
+                    "error": if asks {
                         format!(
                             "gate: {} is unknown — I ask instead of guessing",
                             risk.tag()
@@ -1015,7 +1048,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
-                h.press_resolved(&before.nodes, node, &element)
+                h.press_resolved(&nodes, node, &element)
                     .map_err(|e| e.to_string())
             }) {
                 Ok(o) => o,
