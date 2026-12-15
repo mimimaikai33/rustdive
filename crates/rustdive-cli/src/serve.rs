@@ -741,7 +741,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
         "plan" => {
             let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
-                return json!({"ok": false, "error": "pid fehlt"});
+                return json!({"ok": false, "error": "pid missing"});
             };
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
             let top = req.get("top").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
@@ -761,7 +761,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 .unwrap_or(false);
 
             let t0 = std::time::Instant::now();
-            let nodes = match state
+            let mut nodes = match state
                 .handle(pid)
                 .and_then(|h| h.capture().map_err(|e| e.to_string()))
             {
@@ -772,22 +772,56 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             state.captures += 1;
 
             let t1 = std::time::Instant::now();
-            let ranked = plan::rank(&nodes, goal);
+            let mut ranked = plan::rank(&nodes, goal);
+            // A menu item stands in no window, so without the bar `ask` reported
+            // "no literal match" for the command that `run` then pressed. Read
+            // only on a miss, like everywhere else.
+            //
+            // The exact title is checked by hand because `rank` never surfaces a
+            // menu item: those nodes carry no area on screen, and the scorer
+            // ranks what it can point at.
+            let mut menu_hit = None;
+            if ranked.is_empty()
+                && let Ok(menus) = state
+                    .handle(pid)
+                    .map(|h| h.menu_nodes().unwrap_or_default())
+                && !menus.is_empty()
+            {
+                nodes.extend(menus);
+                ranked = plan::rank(&nodes, goal);
+                if ranked.is_empty() {
+                    menu_hit = crate::task::exact_menu(&nodes, goal);
+                }
+            }
             let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
-            let path1_empty = ranked.is_empty();
+            let path1_empty = ranked.is_empty() && menu_hit.is_none();
 
             let mut out = json!({
                 "ok": true,
                 "capture_ms": capture_ms,
                 "rank_us": rank_us,
-                "path1": ranked.iter().take(top).map(|c| json!({
-                    "id": c.node.id.0,
-                    "role": c.node.role,
-                    "label": c.node.label,
-                    "score": c.score,
-                    "risk": c.risk.tag(),
-                    "reasons": c.reasons,
-                })).collect::<Vec<_>>(),
+                "path1": match menu_hit {
+                    Some(n) => vec![json!({
+                        "id": n.id.0,
+                        "role": n.role,
+                        "label": n.label,
+                        "score": 100,
+                        "risk": rustdive_core::classify(&rustdive_core::risk_input(
+                            n,
+                            rustdive_core::tree_context(&nodes),
+                        ))
+                        .tag(),
+                        "reasons": ["menu bar", "title exact"],
+                    })],
+                    None => ranked.iter().take(top).map(|c| json!({
+                        "id": c.node.id.0,
+                        "role": c.node.role,
+                        "label": c.node.label,
+                        "score": c.score,
+                        "risk": c.risk.tag(),
+                        "reasons": c.reasons,
+                    })).collect::<Vec<_>>(),
+                },
             });
 
             let semantic = semantic_always || (semantic_if_needed && path1_empty);
@@ -879,7 +913,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 // same order as `run` and the chain. Without this the service
                 // answers "not found" for every menu command: a menu item
                 // stands in no window, so a tree-only resolve cannot see it.
-                if crate::task::resolve(&nodes, goal, true).is_err() {
+                if crate::task::resolve(&nodes, goal, false).is_err() {
                     let menus = handle.menu_nodes().unwrap_or_default();
                     menus_read = menus.len();
                     nodes.extend(menus);
@@ -904,6 +938,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                         "source": c.source(),
                         "risk": c.risk.tag(),
                         "decision": c.decision.tag(),
+                        // Data, not text: the client used to guess "disabled"
+                        // out of the source string, which is exactly the
+                        // text-matching this file warns about elsewhere.
+                        "enabled": c.node.enabled,
                     },
                 }),
                 Err(miss) => json!({
@@ -1308,6 +1346,22 @@ pub fn speech_cmd(file: &str, locale: &str) -> bool {
                     eprintln!("{err}");
                 }
             }
+            // The service reports why it could not (helper missing, file
+            // unreadable, recognizer refused). That field was never read, so
+            // `speech --file` exited 1 with zero bytes on both streams — a
+            // failure a user cannot see is worse than one that is loud.
+            if let Some(err) = v.get("error").and_then(Value::as_str) {
+                eprintln!("{err}");
+            }
+            if !ok
+                && v.get("error").is_none()
+                && v.get("raw")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                eprintln!("Speech failed and the service gave no reason. Reply: {v}");
+            }
             ok
         }
         None => {
@@ -1627,9 +1681,17 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     // service one level deeper stopped them. The verdict now comes finished
     // from `task::resolve` and is the same on both paths.
     if decision == "preview" || decision == "ask" {
-        eprintln!("Gate: preview — {risk} is not speculative.");
+        // Three different reasons used to share one sentence, so "Drucken …"
+        // read as "not speculative" although it was simply greyed out.
+        if target["enabled"].as_bool() == Some(false) {
+            eprintln!("Gate: the item is disabled — pressing it would do nothing.");
+        } else if decision == "ask" {
+            eprintln!("Gate: {risk} is unknown — I ask instead of guessing.");
+        } else {
+            eprintln!("Gate: preview — {risk} is not reversible.");
+        }
         if confirm {
-            eprintln!("--confirm set: an irreversible action is still refused.");
+            eprintln!("--confirm does not lift this.");
         } else {
             eprintln!("Without --confirm nothing happens.");
         }

@@ -413,7 +413,10 @@ fn one_step(
     // window tree yields nothing — and not in every step.
     // Bound only in the menu branch; the borrow of `choice` hangs on it.
     let mut erweitert: Vec<Node>;
-    let choice = match resolve(&before.nodes, goal, settings.semantic) {
+    // Literal first, and the menu bar before the model — same reason as in
+    // `run`: an exact menu title beats a cosine score, and the bar is only read
+    // once the tree has nothing to say.
+    let choice = match resolve(&before.nodes, goal, false) {
         Ok(c) => c,
         Err(miss) => {
             let menus = host.menus();
@@ -669,14 +672,23 @@ pub fn assess(node: &Node, nodes: &[Node]) -> (Risk, Decision) {
 /// Two spaces separate title and shortcut, a tab as well. Everything after
 /// that is display, not name — and whoever says "Save" does not mean "Save  Cmd-S".
 fn menu_title(label: &str) -> &str {
-    let ohne_tab = match label.find('\t') {
+    let without_tab = match label.find('\t') {
         Some(i) => &label[..i],
         None => label,
     };
-    match ohne_tab.find("  ") {
-        Some(i) => ohne_tab[..i].trim_end(),
-        None => ohne_tab.trim_end(),
-    }
+    let without_shortcut = match without_tab.find("  ") {
+        Some(i) => &without_tab[..i],
+        None => without_tab,
+    };
+    // "Drucken …" names the same command as "Drucken": the ellipsis says a
+    // dialog follows, it is not part of the name. Without this, half a File menu
+    // is unreachable — measured on TextEdit, where "Drucken …" stood in the bar
+    // and `run "Drucken"` found nothing at all.
+    without_shortcut
+        .trim_end()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim_end()
 }
 
 /// The menu item whose title is exactly the goal.
@@ -1238,6 +1250,20 @@ mod tests {
 
     /// The chain finds the item in the bar and stops at the gate: no
     /// press, no look, and the abort stands in the journal.
+    #[test]
+    fn a_trailing_ellipsis_is_not_part_of_the_name() {
+        // Measured on TextEdit: the bar says "Drucken …" and "Sichern unter …",
+        // and `run "Drucken"` found nothing at all. The ellipsis announces a
+        // dialog, it is not part of the command name.
+        assert_eq!(menu_title("Drucken …"), "Drucken");
+        assert_eq!(menu_title("Sichern unter …"), "Sichern unter");
+        assert_eq!(menu_title("Öffnen..."), "Öffnen");
+        assert_eq!(menu_title("Sichern"), "Sichern");
+        // A shortcut stays display: two spaces or a tab separate it.
+        assert_eq!(menu_title("Save  Cmd-S"), "Save");
+        assert_eq!(menu_title("Save\tCmd-S"), "Save");
+    }
+
     #[test]
     fn kette_haelt_bei_einem_ausgegrauten_menuepunkt() {
         let path = journal("menu");

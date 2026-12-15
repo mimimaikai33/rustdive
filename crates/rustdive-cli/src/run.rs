@@ -64,15 +64,18 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // and the output: the numbers under "See" and "Rank" are what the
     // user compares, and they arise at the call site.
     let t_rank = std::time::Instant::now();
-    // Tree first, the menu bar only when the tree has no answer. A menu item
-    // stands in no window, so the tree never holds it: Finder's tree has 24
-    // nodes and its menu bar 138 items, and a command like "New Window" lives
-    // only in the second set. Reading the bar costs 7 to 10 ms warm, so it is
-    // read after the first miss rather than on every run — the same order the
-    // chain uses, so that both paths find the same goal.
+    // Tree first, the menu bar only when the tree has no answer — and the bar
+    // before the model. An exact menu title is stronger evidence than a cosine
+    // score: asked for "Neues Fenster" in a TextEdit whose only window was a
+    // document called "fd.txt", path 2 offered that window with 0.613 and a
+    // margin of 0.247, which is a confident wrong answer. Only the gate stopped
+    // it. So the embedding stage runs after the bar has been read, never before.
+    //
+    // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
+    // than on every run.
     let mut nodes = before.nodes.clone();
     let mut menus_read = 0usize;
-    if task::resolve(&nodes, goal, true).is_err() {
+    if task::resolve(&nodes, goal, false).is_err() {
         let menus = handle.menu_nodes().unwrap_or_default();
         menus_read = menus.len();
         nodes.extend(menus);
@@ -110,15 +113,17 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // everything the heuristic does not understand.
     let decision = choice.decision;
     if decision == Decision::Preview || decision == Decision::Ask {
-        match decision {
-            Decision::Ask => {
-                eprintln!("Gate: I did not understand this — I ask instead of guessing.");
-                eprintln!("Reason: {} is unknown.", choice.risk.tag());
-            }
-            _ => {
-                eprintln!("Gate: preview. Without --confirm nothing happens.");
-                eprintln!("Reason: {} is not speculatable.", choice.risk.tag());
-            }
+        if !node.enabled {
+            // A disabled item is not a risk question. `AXPress` answers with
+            // success and does nothing, and calling that "preview" told the
+            // user the wrong reason.
+            eprintln!("Gate: the item is disabled — pressing it would do nothing.");
+        } else if decision == Decision::Ask {
+            eprintln!("Gate: I did not understand this — I ask instead of guessing.");
+            eprintln!("Reason: {} is unknown.", choice.risk.tag());
+        } else {
+            eprintln!("Gate: preview. Without --confirm nothing happens.");
+            eprintln!("Reason: {} is not reversible.", choice.risk.tag());
         }
         return false;
     }
