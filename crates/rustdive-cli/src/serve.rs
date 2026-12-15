@@ -49,8 +49,8 @@ pub const PROTO: u32 = 2;
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
-    "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech", "stop", "stopped",
-    "trust", "type",
+    "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech", "stop",
+    "stopped", "trust", "type",
 ];
 
 /// Where the socket lives.
@@ -964,6 +964,21 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             })
         }
 
+        "apps" => {
+            // Which app a goal would go to, and which others are there. The order
+            // is the window list's, front to back, so the first entry is the app
+            // the user is looking at — the same anchor `run` uses when it is given
+            // no pid.
+            let apps = rustdive_mac::ax::apps();
+            json!({
+                "ok": true,
+                "apps": apps
+                    .iter()
+                    .map(|(pid, name)| json!({"pid": pid, "name": name}))
+                    .collect::<Vec<_>>(),
+            })
+        }
+
         "capture" => {
             let Some(pid) = req_pid(req) else {
                 return json!({"ok": false, "error": "pid missing"});
@@ -1423,7 +1438,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // callers. Before, it stood here a second time, and the comment below
             // already warned that the same click can turn out differently on the
             // two paths. A postcondition that depends on the call path is none.
-            let verdict = {
+            let mut verdict = {
                 let handle = match state.handle(pid) {
                     Ok(h) => h,
                     Err(e) => {
@@ -1451,6 +1466,38 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     }
                 }
             };
+
+            // A successful AXPress with a red verdict is the web case, measured on
+            // a WebKit sidebar row: the element is an `AXLink`, `AXPress` reports
+            // success, and nothing moves. What a person does there is click, so a
+            // click at the element's centre is tried once — but only while the
+            // target app is in front, because a click lands where the coordinates
+            // are and a covered window would receive it. The same postcondition
+            // then decides whether it worked; the journal keeps both attempts.
+            let mut clicked: Option<(f64, f64)> = None;
+            if !verdict.ok() && node.bounds.area() > 0.0 {
+                let scale = state.scale.factor.max(0.1);
+                let point = (
+                    (node.bounds.x + node.bounds.w / 2.0) / scale,
+                    (node.bounds.y + node.bounds.h / 2.0) / scale,
+                );
+                let in_front = rustdive_mac::ax::frontmost_pid() == Some(pid);
+                if in_front && rustdive_mac::input::click_at(point.0, point.1) {
+                    clicked = Some(point);
+                    if let Ok(handle) = state.handle(pid) {
+                        if let Ok(again) = crate::postcondition::check(
+                            handle,
+                            &snap_before,
+                            rustdive_core::NodeId(id),
+                            front_before,
+                            settle,
+                            None,
+                        ) {
+                            verdict = again;
+                        }
+                    }
+                }
+            }
 
             let intent_changed = verdict.intent_changed;
             let exact_changed = verdict.exact_changed;
@@ -1495,6 +1542,13 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     outcome.action, outcome.performed
                 ),
             ));
+            if let Some((x, y)) = clicked {
+                merke(record(
+                    state,
+                    Kind::Act,
+                    format!("pid={pid} id={id} action=click at={x:.0},{y:.0}"),
+                ));
+            }
             merke(record(
                 state,
                 Kind::Verify,
@@ -1517,6 +1571,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "verify_read_ms": verdict.read_ms,
                 "verify_waited_ms": verdict.waited_ms,
                 "green": outcome.performed && changed,
+                // Which second attempt decided it, so a caller can say so instead
+                // of reporting a plain press that did nothing.
+                "fallback": clicked.map(|(x, y)| json!({"click": {"x": x, "y": y}})),
                 "journal_head": head,
                 "journal": match &journal_problem {
                     None => state.journal_state.clone(),

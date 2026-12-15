@@ -1,10 +1,14 @@
 //! The window.
 //!
 //! What this program is: a page in a WKWebView, fed by the service. It shows
-//! what the tool is doing — reachable, how fast, which brake, which models — and
-//! the last thing the journal recorded. It deliberately does not press anything
-//! yet: the input needs a message bridge back into Rust, and a window that can
-//! click but not show the consequence is the wrong order.
+//! what the tool is doing — reachable, how fast, which brake, which models — the
+//! last thing the journal recorded, and it takes a goal: the person names an app
+//! and a sentence, and `run` does the rest through the same gate the command line
+//! uses. The window makes no decision of its own; it asks the service.
+//!
+//! The goal comes back as a URL fragment rather than through a script message
+//! handler, and `objc.rs::Fenster::adresse` is where it is read. See the comment
+//! there for why.
 //!
 //! The thread split is the same as in the menu bar: `serve::request` waits up to
 //! 120 s, so it never runs on the thread that owns the window. A closed window
@@ -33,12 +37,18 @@ fn main() -> std::process::ExitCode {
         }
     };
 
+    // What the last goal did. Written by the worker, read by the poll: a run
+    // takes seconds, and a window that freezes for them is a window nobody
+    // trusts twice.
+    let bericht = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
     // The poll runs off the main thread: a service that does not answer must not
     // freeze the window, and it must not delay the first paint either.
     let (tx, rx) = mpsc::channel::<String>();
+    let bericht_fuer_poll = std::sync::Arc::clone(&bericht);
     std::thread::spawn(move || {
         loop {
-            let snapshot = zustand();
+            let snapshot = zustand(&bericht_fuer_poll);
             if tx.send(snapshot).is_err() {
                 return;
             }
@@ -57,6 +67,23 @@ fn main() -> std::process::ExitCode {
         }
         while let Ok(state) = rx.try_recv() {
             fenster.js(&format!("window.rd && window.rd.update({state})"));
+        }
+        if let Some(url) = fenster.adresse() {
+            if let Some((pid, goal)) = auftrag(&url) {
+                // Cleared before the run starts, so the same goal cannot be read
+                // twice from a URL that is still there on the next tick.
+                fenster.js("history.replaceState(null, '', location.pathname)");
+                let bericht = std::sync::Arc::clone(&bericht);
+                std::thread::spawn(move || {
+                    let ok = rustdive::run::run(pid, &goal, true, 180);
+                    let mut slot = bericht.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = if ok {
+                        format!("done · {goal}")
+                    } else {
+                        format!("not done · {goal} — see the journal")
+                    };
+                });
+            }
         }
         // 50 ms: fast enough that a click feels immediate, slow enough that an
         // idle window costs nothing measurable.
@@ -90,9 +117,61 @@ fn seite() -> String {
     String::from("/dev/null")
 }
 
+/// The goal a page submitted, if its address carries one.
+///
+/// Splitting is deliberate: the fragment is `rd-run:` + URL-encoded JSON. A
+/// plain string would break on the first `#` or `&` in a sentence, and sentences
+/// have those.
+#[cfg(target_os = "macos")]
+fn auftrag(url: &str) -> Option<(i32, String)> {
+    let fragment = url.split_once("#rd-run:")?.1;
+    let json = serde_json::from_str::<serde_json::Value>(&entkodiere(fragment)).ok()?;
+    let pid = json.get("pid")?.as_i64()? as i32;
+    let goal = json.get("goal")?.as_str()?.trim().to_string();
+    if pid <= 0 || goal.is_empty() {
+        return None;
+    }
+    Some((pid, goal))
+}
+
+/// `%20` and `+` back to what was typed. Only what `encodeURIComponent` produces
+/// is decoded, so a literal `%` in the JSON cannot be mangled by accident.
+#[cfg(target_os = "macos")]
+fn entkodiere(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Everything the page shows, as one JSON object.
 #[cfg(target_os = "macos")]
-fn zustand() -> String {
+fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>) -> String {
     use std::time::Instant;
 
     let t0 = Instant::now();
@@ -142,6 +221,30 @@ fn zustand() -> String {
 
     let journal = journal_tail();
 
+    // Which app a goal would go to. From the same window list `run` uses when it
+    // is given no pid, so the picker cannot offer an app the tool would not pick.
+    let apps = rustdive::serve::request(&serde_json::json!({"op": "apps"}));
+    let own = std::process::id() as i64;
+    let apps = apps
+        .as_ref()
+        .and_then(|v| v.get("apps"))
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            // This window is an app with a window like any other, and the service
+            // can only filter itself. Aiming a goal at the tool's own window is
+            // the one target that can never be right — so it goes, here, where
+            // the own pid is known.
+            list.iter()
+                .filter(|a| a.get("pid").and_then(|p| p.as_i64()) != Some(own))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let report = bericht
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+
     serde_json::json!({
         "reachable": erreichbar,
         "version": version,
@@ -159,6 +262,8 @@ fn zustand() -> String {
             None => serde_json::json!(null),
         },
         "journal": journal,
+        "apps": apps,
+        "report": report,
     })
     .to_string()
 }
@@ -205,4 +310,44 @@ fn journal_tail() -> Vec<serde_json::Value> {
         .into_iter()
         .rev()
         .collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_submitted_goal_survives_encoding() {
+        // What the page builds with encodeURIComponent, from
+        // {"pid":679,"goal":"open a window & save"}
+        let url = "file:///Users/x/ui.html#rd-run:%7B%22pid%22%3A679%2C%22goal%22%3A%22open%20a%20window%20%26%20save%22%7D";
+        assert_eq!(
+            auftrag(url),
+            Some((679, "open a window & save".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_address_without_a_goal_is_no_goal() {
+        assert_eq!(auftrag("file:///Users/x/ui.html"), None);
+        assert_eq!(auftrag("file:///Users/x/ui.html#rd-run:"), None);
+        // A pid of zero or a missing goal must not reach `run`.
+        assert_eq!(
+            auftrag("file:///x#rd-run:%7B%22pid%22%3A0%2C%22goal%22%3A%22a%22%7D"),
+            None
+        );
+        assert_eq!(
+            auftrag("file:///x#rd-run:%7B%22pid%22%3A679%2C%22goal%22%3A%22%20%22%7D"),
+            None
+        );
+    }
+
+    #[test]
+    fn decoding_leaves_what_it_does_not_understand() {
+        assert_eq!(entkodiere("open%20a%20window"), "open a window");
+        assert_eq!(entkodiere("100%25"), "100%");
+        assert_eq!(entkodiere("50%"), "50%");
+        assert_eq!(entkodiere("%zz"), "%zz");
+        assert_eq!(entkodiere("a+b"), "a b");
+    }
 }

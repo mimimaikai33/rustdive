@@ -46,12 +46,18 @@
   .card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
   .goal{padding:12px}
   .goal .row{display:flex;gap:8px}
+  .goal .row2{display:flex;gap:8px;margin-top:8px;align-items:center}
   .goal input{flex:1;background:var(--panel2);border:1px solid var(--line);color:var(--text);
     padding:9px 11px;border-radius:8px;font-size:13px;outline:none}
   .goal input:focus{border-color:#2a3644}
-  .goal button{background:#1a2130;color:var(--muted);border:1px solid var(--line);
-    padding:9px 16px;border-radius:8px;font-size:13px;cursor:not-allowed}
+  .goal select{background:var(--panel2);border:1px solid var(--line);color:var(--text);
+    padding:7px 9px;border-radius:8px;font-size:12px;outline:none;max-width:220px}
+  .goal button{background:#1f2b3d;color:var(--text);border:1px solid #2b3a52;
+    padding:9px 16px;border-radius:8px;font-size:13px;cursor:pointer}
+  .goal button:hover{background:#243349}
+  .goal button:disabled{background:#141922;color:var(--dim);border-color:var(--line);cursor:not-allowed}
   .goal .hint{margin-top:8px;color:var(--dim);font-size:11.5px}
+  .goal .report{margin-top:8px;font-size:11.5px;color:var(--muted);white-space:pre-wrap}
 
   .stat{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border-radius:10px;overflow:hidden}
   .stat div{background:var(--panel);padding:11px 12px}
@@ -108,10 +114,17 @@
         <h2>Goal</h2>
         <div class="card goal">
           <div class="row">
-            <input id="goal" placeholder="&ldquo;open a new window&rdquo; — or hold the fn key and speak" disabled>
-            <button disabled>Run</button>
+            <input id="goal" placeholder="&ldquo;open a new window&rdquo; &mdash; or press &#8963;&#8997;Space and speak">
+            <button id="run">Run</button>
           </div>
-          <div class="hint">The window reads state. Sending a goal needs the message bridge into Rust — that is the next build, not a hidden feature.</div>
+          <div class="row2">
+            <label for="app" class="hint" style="margin:0">Acts on</label>
+            <select id="app"><option value="">reading apps…</option></select>
+            <span class="spacer"></span>
+            <span class="hint" id="brakenote" style="margin:0"></span>
+          </div>
+          <div class="hint">The gate decides: reversible acts run, a delete or a send does not. Everything lands in the journal below.</div>
+          <div class="report" id="report"></div>
         </div>
       </section>
 
@@ -194,6 +207,26 @@ window.rd = {
       $("llm-s").textContent = "rustdive config set --role llm …";
     }
 
+    // The picker keeps what the person chose. Rebuilding the options every 500 ms
+    // would otherwise reset the selection to the frontmost app while they type.
+    const picker = $("app");
+    const wanted = picker.value;
+    const apps = s.apps || [];
+    if (apps.length && picker.dataset.sig !== apps.map(a => a.pid + a.name).join("|")) {
+      picker.dataset.sig = apps.map(a => a.pid + a.name).join("|");
+      picker.textContent = "";
+      apps.forEach((a, i) => {
+        const o = document.createElement("option");
+        o.value = String(a.pid);
+        o.textContent = a.name + (i === 0 ? "  (front)" : "");
+        picker.appendChild(o);
+      });
+      picker.value = apps.some(a => String(a.pid) === wanted) ? wanted : String(apps[0].pid);
+    }
+    $("brakenote").textContent = s.brake ? "stopped — nothing is pressed" : "";
+    $("report").textContent = s.report || "";
+    $("run").disabled = !s.reachable || s.brake || !picker.value;
+
     const card = $("brake-card");
     card.className = s.brake ? "brake on" : "brake";
     $("brake-text").textContent = s.brake ? "Stopped" : "Running";
@@ -208,6 +241,23 @@ window.rd = {
     }
   }
 };
+// The bridge into Rust. A fragment and not a script message handler: the handler
+// needs a WKScriptMessageHandler class built at runtime with class_addMethod and
+// a C function pointer, and a wrong signature there does not fail — it returns
+// nonsense. A hash change is a document-level navigation the host reads from the
+// webview's URL, costs nothing and cannot corrupt memory. The host clears it as
+// soon as it has been read, so no goal runs twice.
+function submit() {
+  const goal = $("goal").value.trim();
+  const pid = $("app").value;
+  if (!goal || !pid) return;
+  $("report").textContent = "sent …";
+  location.hash = "rd-run:" + encodeURIComponent(JSON.stringify({ pid: Number(pid), goal: goal }));
+}
+
+$("run").addEventListener("click", submit);
+$("goal").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+
 </script>
 </body>
 </html>

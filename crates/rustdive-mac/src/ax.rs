@@ -451,9 +451,11 @@ fn app_path(pid: Pid) -> String {
 const KCG_WINDOW_LAYER: &str = "kCGWindowLayer";
 const KCG_WINDOW_OWNER_PID: &str = "kCGWindowOwnerPID";
 const KCG_WINDOW_OWNER_NAME: &str = "kCGWindowOwnerName";
+const KCG_WINDOW_BOUNDS: &str = "kCGWindowBounds";
 const CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1;
 const CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
 const CF_NUMBER_SINT32: i32 = 3;
+const CF_NUMBER_FLOAT64: i32 = 6;
 
 /// The frontmost application, determined through the window list.
 ///
@@ -476,6 +478,9 @@ unsafe fn frontmost_app() -> Option<(Pid, String)> {
                 continue;
             };
             if layer != 0 || pid <= 0 || pid == std::process::id() as Pid {
+                continue;
+            }
+            if !is_real_window(dict_size(&w, KCG_WINDOW_BOUNDS)) {
                 continue;
             }
             let name = dict_string(&w, KCG_WINDOW_OWNER_NAME).unwrap_or_default();
@@ -509,6 +514,68 @@ unsafe fn dict_i32(dict: &Cf, key: &str) -> Option<i32> {
             &mut out as *mut _ as *mut std::ffi::c_void,
         );
         if ok == 0 { None } else { Some(out) }
+    }
+}
+
+/// Width and height of a window from `kCGWindowBounds`, in points.
+///
+/// The nested dictionary is borrowed from the outer one and is *not* wrapped in
+/// `Cf`: that type releases what it holds, and a borrowed value released here
+/// took the service down on the first call. The raw pointer lives as long as the
+/// window info it came from, which is the whole of this call.
+///
+/// `CF_NUMBER_FLOAT64`, because bounds are doubles: asking for an SInt32 writes
+/// four bytes into an eight-byte slot and leaves a denormal behind.
+unsafe fn dict_size(dict: &Cf, key: &str) -> Option<(f64, f64)> {
+    unsafe {
+        let bounds = dict_value(dict, key)?;
+        if CFGetTypeID(bounds) != CFDictionaryGetTypeID() {
+            return None;
+        }
+        let key_w = cfstring("Width")?;
+        let key_h = cfstring("Height")?;
+        let (mut w, mut h): (f64, f64) = (0.0, 0.0);
+        let num_w = CFDictionaryGetValue(bounds, key_w.raw());
+        let num_h = CFDictionaryGetValue(bounds, key_h.raw());
+        if num_w.is_null() || num_h.is_null() {
+            return None;
+        }
+        if CFGetTypeID(num_w) != CFNumberGetTypeID() || CFGetTypeID(num_h) != CFNumberGetTypeID() {
+            return None;
+        }
+        let ok_w = CFNumberGetValue(
+            num_w,
+            CF_NUMBER_FLOAT64,
+            &mut w as *mut _ as *mut std::ffi::c_void,
+        );
+        let ok_h = CFNumberGetValue(
+            num_h,
+            CF_NUMBER_FLOAT64,
+            &mut h as *mut _ as *mut std::ffi::c_void,
+        );
+        if ok_w == 0 || ok_h == 0 {
+            return None;
+        }
+        Some((w, h))
+    }
+}
+
+/// Below this a window is not a window somebody works in.
+///
+/// Measured with Stage Manager on: the window list carries "App Icon Window"
+/// (66x82) and "Gesture Blocking Overlay" (110x148) at layer 0, owned by
+/// WindowManager. The window list is sorted, so the first entry then reads as the
+/// frontmost app — and every app was reported as WindowManager: the picker in the
+/// window offered it as a target, and the guard on `type` would have refused a
+/// correctly named app. Real windows are far larger.
+const MIN_WINDOW_W: f64 = 200.0;
+const MIN_WINDOW_H: f64 = 150.0;
+
+fn is_real_window(size: Option<(f64, f64)>) -> bool {
+    match size {
+        Some((w, h)) => w >= MIN_WINDOW_W && h >= MIN_WINDOW_H,
+        // No size is no evidence of a window.
+        None => false,
     }
 }
 
@@ -1010,6 +1077,63 @@ pub fn frontmost_pid() -> Option<Pid> {
     unsafe { frontmost_app().map(|(pid, _)| pid) }
 }
 
+/// The apps that have a normal window on screen, front to back.
+///
+/// From the same list `frontmost_app` reads, and for the same reason: the window
+/// list is ordered, so the first entry is the app the user is looking at. A
+/// picker in the window needs exactly this — which app a goal would go to, and
+/// which others are there — without an app of the same name appearing twice
+/// because it owns three windows.
+pub fn apps() -> Vec<(Pid, String)> {
+    // SAFETY: a pure query of the window list.
+    let raw = unsafe {
+        let Some(list) = Cf::new(CGWindowListCopyWindowInfo(
+            CG_WINDOW_LIST_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP,
+            0,
+        )) else {
+            return Vec::new();
+        };
+        let Some(windows) = list.as_array_owned() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(Pid, String)> = Vec::new();
+        for w in windows {
+            let (Some(layer), Some(pid)) = (
+                dict_i32(&w, KCG_WINDOW_LAYER),
+                dict_i32(&w, KCG_WINDOW_OWNER_PID),
+            ) else {
+                continue;
+            };
+            // Own windows only in the list, not as targets: this program appears
+            // in the window list like any other app, and a picker that offers
+            // itself is a loop nobody wants.
+            if layer != 0 || pid <= 0 || pid == std::process::id() as Pid {
+                continue;
+            }
+            // Stage Manager's icon windows and gesture overlays are layer 0 and
+            // would otherwise take the first place — see `MIN_WINDOW_W`.
+            if !is_real_window(dict_size(&w, KCG_WINDOW_BOUNDS)) {
+                continue;
+            }
+            out.push((
+                pid,
+                dict_string(&w, KCG_WINDOW_OWNER_NAME).unwrap_or_default(),
+            ));
+        }
+        out
+    };
+    unique_apps(raw)
+}
+
+/// First occurrence wins, which keeps the front-to-back order.
+fn unique_apps(entries: Vec<(Pid, String)>) -> Vec<(Pid, String)> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .filter(|(pid, _)| seen.insert(*pid))
+        .collect()
+}
+
 /// Diagnostics only: is there an AX connection at all?
 pub fn has_accessibility() -> bool {
     // SAFETY: a pure status query through the window list, not through
@@ -1468,6 +1592,37 @@ fn perform_failure(code: i32) -> SourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sizes measured on this machine with Stage Manager on. The two small ones
+    /// belong to WindowManager and used to be reported as the frontmost app.
+    #[test]
+    fn stage_manager_helpers_are_not_windows() {
+        assert!(!is_real_window(Some((66.0, 82.0))));
+        assert!(!is_real_window(Some((110.0, 148.0))));
+        assert!(!is_real_window(None));
+        assert!(is_real_window(Some((1040.0, 732.0))));
+        assert!(is_real_window(Some((200.0, 150.0))));
+    }
+
+    /// Three windows of one app are one entry in a picker, and the order stays
+    /// the window list's: front to back.
+    #[test]
+    fn an_app_appears_once_and_stays_in_order() {
+        let entries = vec![
+            (700, "Vibe".to_string()),
+            (679, "Finder".to_string()),
+            (700, "Vibe".to_string()),
+            (681, "Notes".to_string()),
+        ];
+        assert_eq!(
+            unique_apps(entries),
+            vec![
+                (700, "Vibe".to_string()),
+                (679, "Finder".to_string()),
+                (681, "Notes".to_string())
+            ]
+        );
+    }
 
     /// The most frequent reason for a failure is an element that vanished
     /// between resolution and press. The text has to say that — the user reads

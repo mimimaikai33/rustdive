@@ -174,6 +174,33 @@ pub fn s_void_id_id(obj: Id, name: &str, a: Id, b: Id) {
     send!(unsafe extern "C" fn(Id, Sel, Id, Id), obj, name, a, b);
 }
 
+/// Reads an NSString-returning getter as Rust text.
+///
+/// `UTF8String` and not `description`: the former is a plain C string with no
+/// lifetime of its own, the latter a formatted one that would also work for
+/// numbers and objects this must never accept.
+pub fn s_text(obj: Id, name: &str) -> Option<String> {
+    let s = s_id(obj, name);
+    if s.is_null() {
+        return None;
+    }
+    let raw = send!(
+        unsafe extern "C" fn(Id, Sel) -> *const c_char,
+        s,
+        "UTF8String"
+    );
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated C string owned by the string object, which is
+    // alive for the length of this call.
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .to_string(),
+    )
+}
+
 /// `evaluateJavaScript:completionHandler:` — the completion is nil, which the
 /// method accepts: the answer is not needed, because the page reports back
 /// through its own state.
@@ -299,6 +326,15 @@ impl Fenster {
     /// Pushes state into the page.
     pub fn js(&self, code: &str) {
         run_js(self.web, code);
+    }
+
+    /// The page's current address, which carries the goal the person submitted.
+    pub fn adresse(&self) -> Option<String> {
+        let url = s_id(self.web, "URL");
+        if url.is_null() {
+            return None;
+        }
+        s_text(url, "absoluteString")
     }
 
     /// Is the window still open? A closed window means: quit.

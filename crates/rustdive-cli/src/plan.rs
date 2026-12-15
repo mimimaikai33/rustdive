@@ -294,6 +294,16 @@ pub fn embed_text(node: &Node) -> Option<String> {
 /// only makes the question harder.
 pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
     let mut out = Vec::new();
+    // One entry per text, the first in tree order.
+    //
+    // WebKit exposes the same button more than once — measured on Vibe's
+    // "Neue Sitzung": three nodes, one label, the same rectangle. Every copy went
+    // into the pool, the three scores came back 0.676 / 0.673 / 0.673, and the
+    // margin between the best and the second was 0.002: the gate read that as
+    // "unsure" and refused a goal that was unambiguous to anyone looking at the
+    // screen. An embedding cannot tell two identical texts apart, so the copies
+    // were never information — only noise in the one number the gate reads.
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for (i, n) in nodes.iter().enumerate() {
         if !n.enabled || n.actions.is_empty() || n.bounds.area() <= 0.0 {
@@ -302,6 +312,9 @@ pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
         let Some(text) = embed_text(n) else {
             continue;
         };
+        if !seen.insert(text.clone()) {
+            continue;
+        }
 
         out.push(PoolEntry {
             node_index: i,
@@ -619,6 +632,24 @@ mod tests {
     #[test]
     fn einahnengsel_ohne_hauptteil_wird_nicht_verschluckt() {
         assert_eq!(clean_label(", Fehler"), ", Fehler");
+    }
+
+    /// Measured on a WebKit sidebar: the same button three times in one tree.
+    /// The copies made the semantic margin 0.002, and the gate refused a goal
+    /// that was obvious on screen.
+    #[test]
+    fn pool_haelt_ein_label_einmal() {
+        let nodes = vec![
+            node("AXButton", "Neue Sitzung", &["AXPress"], true),
+            node("AXButton", "Neue Sitzung", &["AXPress"], true),
+            node("AXButton", "Neue Sitzung", &["AXPress"], true),
+            node("AXButton", "Kontext", &["AXPress"], true),
+        ];
+        let pool = semantic_pool(&nodes, 48);
+        assert_eq!(pool.len(), 2);
+        // The first occurrence wins, so the index still points into the tree.
+        assert_eq!(pool[0].node_index, 0);
+        assert_eq!(pool[1].node_index, 3);
     }
 
     #[test]

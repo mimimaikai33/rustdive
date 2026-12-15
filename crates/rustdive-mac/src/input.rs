@@ -191,6 +191,28 @@ pub fn press_key(key: Key) -> bool {
     }
 }
 
+/// Clicks once at a point, in points from the top-left of the main screen.
+///
+/// The fallback for everything `AXPress` cannot do. Measured on a WebKit
+/// sidebar: the row is an `AXLink`, `AXPress` reports success, and nothing
+/// moves — the postcondition says "silent no-op", truthfully. A real click at
+/// the element's centre is what a person does there, and it works.
+///
+/// The pointer is moved first: a click that arrives without a move lands in
+/// windows that track hover, and some web apps open a menu on `mouseMoved` and
+/// swallow the press otherwise.
+pub fn click_at(x: f64, y: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        sys::click(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     use super::chunks;
@@ -221,9 +243,67 @@ mod sys {
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
     }
 
+    /// kCGEventLeftMouseDown / kCGEventLeftMouseUp.
+    const LEFT_DOWN: u32 = 1;
+    const LEFT_UP: u32 = 2;
+    /// kCGMouseButtonLeft, and kCGHIDEventTap again: a click from here must be
+    /// indistinguishable from a click from the mouse.
+    const LEFT_BUTTON: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            kind: u32,
+            at: CGPoint,
+            button: u32,
+        ) -> CGEventRef;
+        fn CGWarpMouseCursorPosition(at: CGPoint) -> i32;
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+    }
+
+    /// Moves the pointer, then presses and releases the left button.
+    pub(super) fn click(x: f64, y: f64) -> bool {
+        let point = CGPoint { x, y };
+        // SAFETY: two events created and released exactly once; the source is
+        // released after them. Posting copies the event into the system.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(point);
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            let down = CGEventCreateMouseEvent(source, LEFT_DOWN, point, LEFT_BUTTON);
+            let up = CGEventCreateMouseEvent(source, LEFT_UP, point, LEFT_BUTTON);
+            let mut ok = false;
+            if !down.is_null() && !up.is_null() {
+                CGEventPost(HID_TAP, down);
+                // A click with no dwell is a click in the same millisecond as the
+                // move, and some apps rate-limit that into nothing.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                CGEventPost(HID_TAP, up);
+                ok = true;
+            }
+            if !down.is_null() {
+                CFRelease(down as *const c_void);
+            }
+            if !up.is_null() {
+                CFRelease(up as *const c_void);
+            }
+            CFRelease(source as *const c_void);
+            ok
+        }
     }
 
     /// Posts a key pair. `text` only when typing, otherwise `None`.
