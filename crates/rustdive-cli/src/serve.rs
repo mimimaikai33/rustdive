@@ -1128,7 +1128,13 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             state.captures += 1;
 
             let t1 = std::time::Instant::now();
-            let resolved = crate::task::resolve(&nodes, goal, true);
+            // The same function the direct path uses, expansion included. Two
+            // paths that resolve differently are two products: `run` behaved
+            // differently depending on whether the service happened to run.
+            let deep = crate::task::resolve_deep(&nodes, goal, true);
+            let expanded = deep.phrases.clone();
+            let expand_label = deep.label.clone();
+            let resolved = deep.choice;
             let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
             match resolved {
@@ -1137,6 +1143,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     "capture_ms": capture_ms,
                     "rank_us": rank_us,
                     "menus_read": menus_read,
+                    // What the chat model named, so the caller can say it out
+                    // loud. An answer that came from a 35B model and a lucky hit
+                    // look identical otherwise.
+                    "expanded": expanded,
+                    "expand_label": expand_label,
                     "target": {
                         "id": c.node.id.0,
                         "role": c.node.role_short(),
@@ -1155,6 +1166,8 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     "capture_ms": capture_ms,
                     "rank_us": rank_us,
                     "menus_read": menus_read,
+                    "expanded": expanded,
+                    "expand_label": expand_label,
                     "target": null,
                     "miss": miss_json(&miss),
                 }),
@@ -2237,6 +2250,23 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
         antwort["capture_ms"].as_f64().unwrap_or(0.0),
         antwort["rank_us"].as_f64().unwrap_or(0.0),
     );
+    if let Some(phrases) = antwort.get("expanded").and_then(|v| v.as_array()) {
+        if !phrases.is_empty() {
+            let list: Vec<String> = phrases
+                .iter()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect();
+            let label = antwort
+                .get("expand_label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("model");
+            println!(
+                "Expand   {} phrasing(s) from {label} · {}",
+                list.len(),
+                list.join(" / ")
+            );
+        }
+    }
 
     let ziel = antwort.get("target").filter(|t| !t.is_null());
 

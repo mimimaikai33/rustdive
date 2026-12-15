@@ -5,6 +5,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.5] – 2026-12-15
+
+The model helped on one path only.
+
+### Fixed
+
+- **`run` skipped the model whenever the service was up.** The direct path
+  resolved through `task::resolve_expanded`, the service's `resolve` op through
+  `task::resolve` — so the same command behaved differently depending on whether
+  RustDive.app happened to run. Both resolve through `task::resolve_deep` now.
+- **The expansion was invisible on the service path.** The phrases were printed
+  by the process that asked for them, and that was the service, whose output
+  nobody reads. The reply carries `expanded` and `expand_label`, and the command
+  prints them: `Expand 3 phrasing(s) from Qwen4-35B-A3B · 367 ms · …`.
+
 ## [0.0.4] – 2026-12-15
 
 A model of your own, and a job for a big one.

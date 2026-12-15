@@ -782,41 +782,58 @@ pub fn candidates(
     (nodes, read)
 }
 
-/// The phrasings a goal had to be translated into, when nothing matched.
+/// What a resolution did, and who helped.
+///
+/// The phrases are carried out of the ranking because the person in front of the
+/// screen has to see when a model was asked: a silent answer from a large model
+/// looks exactly like a lucky hit.
+pub struct Resolution<'a> {
+    pub choice: Result<Choice<'a>, Miss>,
+    /// The phrasings the model named. Empty when it was not asked or failed.
+    pub phrases: Vec<String>,
+    /// `model · ms`, when the model was asked.
+    pub label: Option<String>,
+    /// Why the model gave nothing, when it was asked and did not deliver.
+    pub note: Option<String>,
+}
+
+/// The phrasings a goal has to be translated into, when nothing matched.
 ///
 /// The one place a large chat model earns its round trip. "mach das Fenster zu"
 /// shares no word with "Schließen", and an embedding cannot invent a word it has
 /// never seen — a chat model can. What comes back is words, not a decision: the
-/// same ranking and the same gate run over them as over the goal itself, so a
-/// model that names the wrong label still has to pass the check.
+/// same ranking and the same gate run over them as over the goal itself.
 ///
-/// `None` when no model is configured: then nothing is asked and nothing is
-/// slower. The second return value carries a reason when a model was asked and
-/// did not answer — a silent fallback would look like the model had nothing.
-pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>) {
+/// Empty when no model is configured: then nothing is asked and nothing is
+/// slower.
+pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>, Option<String>) {
     let (Some(model), source) = crate::llm::configured() else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     };
     let mut llm = match crate::llm::Llm::connect(model.clone()) {
         Ok(l) => l,
         Err(e) => {
-            return (Vec::new(), Some(format!("{} · {source}: {e}", model.model)));
+            return (
+                Vec::new(),
+                None,
+                Some(format!("{} · {source}: {e}", model.model)),
+            );
         }
     };
     let t0 = std::time::Instant::now();
     match crate::llm::expand(&mut llm, goal) {
-        Ok(phrases) => {
-            println!(
-                "Expand   {} phrasings from {} · {:.0} ms · {}",
-                phrases.len(),
+        Ok(phrases) => (
+            phrases,
+            Some(format!(
+                "{} · {:.0} ms",
                 model.model,
-                t0.elapsed().as_secs_f64() * 1000.0,
-                phrases.join(" / ")
-            );
-            (phrases, None)
-        }
+                t0.elapsed().as_secs_f64() * 1000.0
+            )),
+            None,
+        ),
         Err(e) => (
             Vec::new(),
+            None,
             Some(format!(
                 "{} · {source}: {e} · {:.0} ms",
                 model.model,
@@ -828,28 +845,55 @@ pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>) {
 
 /// `resolve`, and when it misses, the same resolve over the model's phrasings.
 ///
-/// A miss is the only case worth a round trip. A goal that already matched
-/// literally is not sent anywhere: the model would add latency to the one case
-/// that needed nothing.
+/// A miss is the only case worth a round trip: a goal that already matched
+/// literally is not sent anywhere.
+pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolution<'a> {
+    let first = resolve(nodes, goal, semantic);
+    if first.is_ok() {
+        return Resolution {
+            choice: first,
+            phrases: Vec::new(),
+            label: None,
+            note: None,
+        };
+    }
+    let (phrases, label, note) = expand_goal(goal);
+    for phrase in &phrases {
+        if let Ok(choice) = resolve(nodes, phrase, semantic) {
+            return Resolution {
+                choice: Ok(choice),
+                phrases,
+                label,
+                note,
+            };
+        }
+    }
+    Resolution {
+        choice: first,
+        phrases,
+        label,
+        note,
+    }
+}
+
+/// `resolve_deep`, with the expansion printed — the shape the command line uses.
 pub fn resolve_expanded<'a>(
     nodes: &'a [Node],
     goal: &str,
     semantic: bool,
 ) -> Result<Choice<'a>, Miss> {
-    let first = resolve(nodes, goal, semantic);
-    if first.is_ok() {
-        return first;
-    }
-    let (phrases, note) = expand_goal(goal);
-    if let Some(note) = note {
+    let deep = resolve_deep(nodes, goal, semantic);
+    if let Some(note) = &deep.note {
         eprintln!("Expand failed — {note}");
     }
-    for phrase in phrases {
-        if let Ok(choice) = resolve(nodes, &phrase, semantic) {
-            return Ok(choice);
-        }
+    if let Some(label) = &deep.label {
+        println!(
+            "Expand   {} phrasing(s) from {label} · {}",
+            deep.phrases.len(),
+            deep.phrases.join(" / ")
+        );
     }
-    first
+    deep.choice
 }
 
 pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
