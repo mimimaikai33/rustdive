@@ -1,7 +1,7 @@
 
 use std::process::ExitCode;
 
-use rustdive::{doctor, dump, latency, models, plan, press, replay, run, serve, watch};
+use rustdive::{doctor, dump, latency, models, plan, press, replay, run, serve, task, watch};
 
 const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
@@ -20,6 +20,7 @@ AUFRUF
     rustdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
     rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
     rustdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
+    rustdive task --pid P Z1 Z2  Mehrere Akte, jeder mit eigener Nachbedingung
     rustdive --version | --help
 
 NOCH NICHT GEBAUT
@@ -126,6 +127,27 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!("Aufruf: rustdive run --pid N ZIEL [--confirm] [--settle 180]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("task") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let confirm = args.iter().any(|a| a == "--confirm");
+            // Jedes freie Argument ist ein Schritt. Anders als bei `run` wird
+            // hier nichts zusammengeklebt: "Speichern unter" waere sonst ein
+            // Ziel, das aus zwei Schritten besteht.
+            let goals: Vec<String> = positional(&args, &["--pid"]).cloned().collect();
+            match pid {
+                Some(p) if !goals.is_empty() => {
+                    if task::run(p, &goals, confirm) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: rustdive task --pid N ZIEL [ZIEL ...] [--confirm]");
                     ExitCode::from(64)
                 }
             }

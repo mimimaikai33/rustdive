@@ -23,4 +23,5 @@ pub mod probe;
 pub mod replay;
 pub mod run;
 pub mod serve;
+pub mod task;
 pub mod watch;

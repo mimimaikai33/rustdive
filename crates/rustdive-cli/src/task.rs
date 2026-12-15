@@ -1,0 +1,768 @@
+//! Die kleinste Kette: mehrere Schritte, jeder mit einer eigenen Nachbedingung.
+//!
+//! Ein Akt plus eine Pruefung ist eine Demo. Drei Akte mit je einer eigenen
+//! Nachbedingung sind ein Werkzeug — zum ersten Mal haengt eine Entscheidung
+//! von der vorigen ab.
+//!
+//! Was hier bewusst nicht passiert:
+//!
+//! * **Kein Zustand zwischen den Schritten ausser der Nummer.** Node-IDs
+//!   werden aus (Bundle, Fenster, Rolle, Label, Pfad) abgeleitet und
+//!   ueberleben eine Handlung nicht: ein Dialog oeffnet sich, ein Menue klappt
+//!   zu, und dieselbe Zahl zeigt danach auf etwas anderes oder auf nichts.
+//!   Jeder Schritt liest den Baum deshalb frisch. Das kostet rund 4 ms und ist
+//!   die einzige Variante, die nicht irgendwann auf einen toten Knoten klickt.
+//! * **Kein Replan und keine Wiederholung.** Nach dem ersten roten Schritt ist
+//!   Schluss, auch wenn der naechste harmlos waere. Ein Werkzeug, das nach
+//!   einem Misserfolg weitermacht, macht aus einem falschen Klick drei.
+//! * **Keine Nebenlaeufigkeit.** Die Schritte laufen nacheinander; sie
+//!   veraendern denselben Bildschirm, den der naechste wieder liest.
+//! * **Eine App je Kette.** Das Handle haengt an der PID aus der
+//!   Kommandozeile. Ein Schritt, der die App wechselt, ist ein zweiter Aufruf
+//!   und keine Fortsetzung — sonst liest Schritt 2 den Baum einer App, die
+//!   gar nicht mehr vorn ist.
+//!
+//! Warum die Nachbedingung nicht neu erfunden wird: `postcondition::check` ist
+//! die eine Definition, und ein `Expect` darf mitgegeben werden. Heute gibt die
+//! Kette keins mit — sie kennt ein Ziel als Text, keinen Zielzustand. Der Haken
+//! dafuer steht in `Host::settle`: die Attrappe in den Tests liefert das Urteil,
+//! der echte Host ruft `check`.
+//!
+//! Warum ein Trait und nicht direkt `AppHandle`: `run` und `serve` tragen ihre
+//! Orchestrierung noch selbst, und sie zusammenzulegen ist ein eigener Schritt.
+//! Bis dahin ist dieser Trait die Naht, an der die Kette ohne Rechner pruefbar
+//! ist — und genau die zwei Eigenschaften, auf die es ankommt ("haelt beim
+//! ersten roten Schritt", "haelt die Obergrenze"), lassen sich damit beweisen
+//! statt behaupten.
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Instant;
+
+use rustdive_core::{
+    Decision, Expect, Journal, Kind, Node, NodeId, Platform, Risk, SceneSnapshot, classify, decide,
+    risk_input, tree_context,
+};
+use rustdive_mac::ax::AppHandle;
+
+use crate::plan;
+use crate::postcondition::{self, Verdict};
+
+/// Mehr Schritte nimmt eine Kette nicht an.
+///
+/// Die Zahl ist keine Messung, sondern eine Notbremse: eine Kette, die sich
+/// selbst verlaengert, ist ein Fehler, kein Merkmal. Zwoelf Schritte decken
+/// jeden Ablauf, den dieses Werkzeug heute sinnvoll kann.
+pub const MAX_STEPS: usize = 12;
+
+/// Was eine Handlung gemeldet hat.
+pub struct Press {
+    pub action: String,
+    pub performed: bool,
+}
+
+/// Alles, was die Kette von der Welt braucht.
+///
+/// Vier Methoden, weil ein Schritt genau vier Dinge tut: sehen, pruefen,
+/// handeln, nachsehen. Mehr Schnittstelle waere eine Wette auf eine Zukunft,
+/// die noch niemand kennt.
+pub trait Host {
+    /// Liest den Baum und versiegelt ihn.
+    fn capture(&mut self) -> Result<SceneSnapshot, String>;
+
+    /// Welche App ist vorn? Der Fokuswechsel ist eines der Signale.
+    fn front(&mut self) -> Option<i32>;
+
+    /// Drueckt einen Knoten.
+    fn press(&mut self, id: NodeId) -> Result<Press, String>;
+
+    /// Sieht nach, ob die Handlung gewirkt hat.
+    ///
+    /// Die Signatur ist die von `postcondition::check` ohne das Handle — der
+    /// echte Host reicht nur durch. Damit gibt es eine Definition davon, was
+    /// "gewirkt" heisst, und die Kette kann trotzdem ohne Rechner laufen.
+    fn settle(
+        &mut self,
+        before: &SceneSnapshot,
+        node: NodeId,
+        front_before: Option<i32>,
+        budget_ms: u64,
+        expect: Option<&Expect>,
+    ) -> Result<Verdict, String>;
+}
+
+/// Der echte Host: eine geoeffnete Verbindung zur App.
+pub struct MacHost {
+    handle: AppHandle,
+}
+
+impl MacHost {
+    pub fn attach(pid: i32, scale: rustdive_core::Scale) -> Result<MacHost, String> {
+        AppHandle::attach(pid, scale)
+            .map(|handle| MacHost { handle })
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl Host for MacHost {
+    fn capture(&mut self) -> Result<SceneSnapshot, String> {
+        let tree = self.handle.capture().map_err(|e| e.to_string())?;
+        Ok(SceneSnapshot::seal_with(
+            Platform::MacOs,
+            rustdive_mac::display_info(),
+            tree.nodes,
+            tree.degraded || tree.truncated,
+        ))
+    }
+
+    fn front(&mut self) -> Option<i32> {
+        rustdive_mac::ax::frontmost_pid()
+    }
+
+    fn press(&mut self, id: NodeId) -> Result<Press, String> {
+        let outcome = self.handle.press(id).map_err(|e| e.to_string())?;
+        Ok(Press {
+            action: outcome.action,
+            performed: outcome.performed,
+        })
+    }
+
+    fn settle(
+        &mut self,
+        before: &SceneSnapshot,
+        node: NodeId,
+        front_before: Option<i32>,
+        budget_ms: u64,
+        expect: Option<&Expect>,
+    ) -> Result<Verdict, String> {
+        postcondition::check(&self.handle, before, node, front_before, budget_ms, expect)
+    }
+}
+
+/// Was die Kette wissen muss, ohne dass es im Code steht.
+pub struct Settings<'a> {
+    pub confirm: bool,
+    /// Wie lange eine Nachbedingung hoechstens nachsehen darf.
+    pub budget_ms: u64,
+    /// Pfad 2 befragen, wenn Pfad 1 nichts findet. Im Test aus, weil er einen
+    /// lokalen Embedding-Dienst braucht und ein Test ohne Dienst nichts prueft.
+    pub semantic: bool,
+    /// Wohin die Kette schreibt. Als Parameter, damit ein Test nicht ins
+    /// Journal des Benutzers schreibt.
+    pub journal: &'a Path,
+}
+
+/// Warum die Kette zu Ende ist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Alle Schritte gelaufen oder im Trockenlauf geplant.
+    Kein,
+    /// Ein Schritt war rot. Ab hier wurde nichts mehr gedrueckt.
+    Rot,
+    /// Die Kette war von vornherein zu lang.
+    ZuVieleSchritte,
+    /// Das Journal liess sich nicht lesen oder nicht schreiben.
+    KeinJournal,
+}
+
+/// Das Ergebnis eines Schritts.
+pub struct Report {
+    pub index: usize,
+    pub goal: String,
+    pub green: bool,
+    pub dry: bool,
+    /// Kurzform fuer das Journal: gruen, trocken, ziel, gate, gesendet, rot.
+    pub reason: &'static str,
+}
+
+/// Was die Kette im Ganzen ergeben hat.
+pub struct Summary {
+    pub reports: Vec<Report>,
+    pub stop: Stop,
+    /// Bei `Stop::Rot` der Schritt, bei dem es aufgehoert hat (1-basiert).
+    pub stopped_at: Option<usize>,
+    pub green: usize,
+    pub dry: usize,
+    pub total_ms: f64,
+}
+
+impl Summary {
+    /// Gilt der Lauf als Erfolg? Trockenlauf zaehlt als Erfolg — es ist nichts
+    /// schiefgegangen, es ist nur nichts passiert.
+    pub fn ok(&self) -> bool {
+        self.stop == Stop::Kein
+    }
+}
+
+/// `rustdive task --pid P ZIEL ZIEL ...` — der Einstieg von der Kommandozeile.
+pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
+    let display = rustdive_mac::display_info();
+    let scale = display.map(|d| d.scale).unwrap_or_default();
+
+    let mut host = match MacHost::attach(pid, scale) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Verbindung zur App {pid} fehlgeschlagen: {e}");
+            return false;
+        }
+    };
+
+    let path = crate::serve::journal_path();
+    let settings = Settings {
+        confirm,
+        budget_ms: 180,
+        semantic: true,
+        journal: &path,
+    };
+
+    run_chain(&mut host, goals, &settings).ok()
+}
+
+/// Fuehrt die Kette aus. Haelt beim ersten roten Schritt.
+pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> Summary {
+    let t0 = Instant::now();
+    let total = goals.len();
+
+    let leer = |stop: Stop, t0: Instant| Summary {
+        reports: Vec::new(),
+        stop,
+        stopped_at: None,
+        green: 0,
+        dry: 0,
+        total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+
+    if total == 0 {
+        println!("Keine Schritte angegeben.");
+        return leer(Stop::Kein, t0);
+    }
+
+    // Vor dem ersten Zugriff, nicht mittendrin: eine Kette, die bei Schritt 7
+    // merkt, dass sie zu lang war, hat sechs Aktionen zu viel getan.
+    if total > MAX_STEPS {
+        println!("Kette abgelehnt: {total} Schritte, hoechstens {MAX_STEPS}. Nichts ausgefuehrt.");
+        return leer(Stop::ZuVieleSchritte, t0);
+    }
+
+    let mut journal = match open_journal(settings.journal) {
+        Ok(j) => j,
+        Err(e) => {
+            // Fail-closed wie im Dienst: ohne pruefbaren Nachweis wird nicht
+            // gehandelt. Ein Lauf, den niemand belegen kann, ist ein Lauf, den
+            // man spaeter nicht von einem Unfall unterscheiden kann.
+            eprintln!("{e}");
+            eprintln!("Nichts ausgefuehrt. Pruefen mit: rustdive replay");
+            return leer(Stop::KeinJournal, t0);
+        }
+    };
+
+    let mut reports: Vec<Report> = Vec::with_capacity(total);
+    let mut green = 0usize;
+    let mut dry = 0usize;
+    let mut stop = Stop::Kein;
+    let mut stopped_at = None;
+
+    for (i, goal) in goals.iter().enumerate() {
+        let n = i + 1;
+        println!("Schritt {n}/{total}  {goal:?}");
+
+        let report = match one_step(host, &mut journal, settings, n, total, goal) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("  Abbruch: {e}");
+                stop = Stop::Rot;
+                stopped_at = Some(n);
+                break;
+            }
+        };
+
+        let ist_rot = !report.green && !report.dry;
+        let ist_trocken = report.dry;
+        let reason = report.reason;
+        reports.push(report);
+
+        if ist_trocken {
+            dry += 1;
+            continue;
+        }
+        if !ist_rot {
+            green += 1;
+            continue;
+        }
+
+        // Der Abbruch gehoert ins Journal, sonst liest sich die Kette spaeter
+        // wie eine, die drei Schritte hatte und nicht vier.
+        let _ = record(
+            &mut journal,
+            settings.journal,
+            Kind::Decide,
+            format!("schritt={n}/{total} abbruch={reason}"),
+        );
+        println!("  Kette haelt bei Schritt {n} von {total}.");
+        stop = Stop::Rot;
+        stopped_at = Some(n);
+        break;
+    }
+
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    print_summary(&reports, stop, stopped_at, green, dry, total, total_ms);
+
+    Summary {
+        reports,
+        stop,
+        stopped_at,
+        green,
+        dry,
+        total_ms,
+    }
+}
+
+/// Ein Schritt: sehen, entscheiden, handeln, nachsehen.
+///
+/// `Err` heisst Infrastruktur kaputt (Baum nicht lesbar, Journal nicht
+/// schreibbar). Ein nicht gefundenes Ziel ist dagegen ein regulaeres rotes
+/// Ergebnis — es ist die Antwort, nicht der Ausfall.
+fn one_step(
+    host: &mut dyn Host,
+    journal: &mut Journal,
+    settings: &Settings,
+    n: usize,
+    total: usize,
+    goal: &str,
+) -> Result<Report, String> {
+    let before = host
+        .capture()
+        .map_err(|e| format!("Baum nicht lesbar: {e}"))?;
+
+    let choice = match resolve(&before.nodes, goal, settings.semantic) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("  {e}");
+            return Ok(Report {
+                index: n,
+                goal: goal.to_string(),
+                green: false,
+                dry: false,
+                reason: "ziel",
+            });
+        }
+    };
+
+    let decision = decide(choice.risk);
+    println!("  Ziel     {} {:?}", choice.role, choice.label);
+    println!("  Quelle   {}", choice.source);
+    println!("  Risiko   {} -> {}", choice.risk.tag(), decision.tag());
+
+    if decision == Decision::Preview {
+        // Dasselbe Gate wie im Einzelakt: was nicht spekulationsfaehig ist,
+        // wird nicht gedrueckt. In der Kette ist das ein Abbruch, kein
+        // Ueberspringen — der naechste Schritt baute auf einem Zustand auf,
+        // der nie erreicht wurde.
+        println!("  Gate     haelt an: nicht spekulationsfaehig, nichts gedrueckt");
+        return Ok(Report {
+            index: n,
+            goal: goal.to_string(),
+            green: false,
+            dry: false,
+            reason: "gate",
+        });
+    }
+
+    if !settings.confirm {
+        record(
+            journal,
+            settings.journal,
+            Kind::Decide,
+            format!(
+                "schritt={n}/{total} ziel={goal:?} trockenlauf id={} risiko={}",
+                choice.id.0,
+                choice.risk.tag()
+            ),
+        )?;
+        println!("  Trockenlauf: nichts gedrueckt");
+        return Ok(Report {
+            index: n,
+            goal: goal.to_string(),
+            green: true,
+            dry: true,
+            reason: "trocken",
+        });
+    }
+
+    let front_before = host.front();
+
+    let pressed = host.press(choice.id)?;
+    record(
+        journal,
+        settings.journal,
+        Kind::Act,
+        format!(
+            "schritt={n}/{total} ziel={goal:?} id={} aktion={} gesendet={}",
+            choice.id.0, pressed.action, pressed.performed
+        ),
+    )?;
+
+    println!(
+        "  Aktion   {} · gesendet {}",
+        pressed.action, pressed.performed
+    );
+    if !pressed.performed {
+        return Ok(Report {
+            index: n,
+            goal: goal.to_string(),
+            green: false,
+            dry: false,
+            reason: "gesendet",
+        });
+    }
+
+    let verdict = host.settle(&before, choice.id, front_before, settings.budget_ms, None)?;
+
+    record(
+        journal,
+        settings.journal,
+        Kind::Verify,
+        format!(
+            "schritt={n}/{total} gruen={} zugriffe={} lesen={:.1}ms",
+            verdict.ok(),
+            verdict.attempts,
+            verdict.read_ms
+        ),
+    )?;
+
+    println!(
+        "  Pruefung {} · {} Zugriff(e) · {:.1} ms Lesen",
+        if verdict.ok() { "gruen" } else { "rot" },
+        verdict.attempts,
+        verdict.read_ms
+    );
+
+    Ok(Report {
+        index: n,
+        goal: goal.to_string(),
+        green: verdict.ok(),
+        dry: false,
+        reason: if verdict.ok() { "gruen" } else { "rot" },
+    })
+}
+
+/// Welcher Knoten ist mit diesem Ziel gemeint?
+struct Choice {
+    id: NodeId,
+    role: String,
+    label: String,
+    source: String,
+    risk: Risk,
+}
+
+/// Pfad 1 zuerst, Pfad 2 nur wenn Pfad 1 nichts findet und sich sicher ist.
+///
+/// Dieselbe Regel wie in `run`, hier noch einmal: die beiden Wege
+/// zusammenzulegen ist der naechste Schritt, nicht dieser. Was hier nicht
+/// passiert, ist das Verschweigen — ein unsicheres Ergebnis wird als Grund
+/// gemeldet und nicht als Treffer ausgegeben.
+fn resolve(nodes: &[Node], goal: &str, semantic: bool) -> Result<Choice, String> {
+    if let Some(c) = plan::rank(nodes, goal).first() {
+        return Ok(Choice {
+            id: c.node.id,
+            role: c.node.role_short().to_string(),
+            label: c.node.label.clone(),
+            source: format!("Pfad 1 · Score {}", c.score),
+            risk: c.risk,
+        });
+    }
+
+    if !semantic {
+        return Err(format!("Ziel nicht gefunden: {goal:?}"));
+    }
+
+    match plan::semantic_scan(nodes, goal, 3) {
+        Ok(scan) => match scan.hits.first() {
+            Some(hit) if scan.confidence.confident => {
+                let node = &nodes[hit.node_index];
+                Ok(Choice {
+                    id: node.id,
+                    role: node.role_short().to_string(),
+                    label: node.label.clone(),
+                    source: format!(
+                        "Pfad 2 · {:.3} · Abstand {:.3} · {:.1} ms",
+                        hit.score, scan.confidence.margin, scan.call_ms
+                    ),
+                    risk: classify(&risk_input(node, tree_context(nodes))),
+                })
+            }
+            Some(hit) => Err(format!(
+                "Pfad 2 fand {:?} mit {:.3}, Abstand nur {:.3} — zu knapp, ich handle nicht",
+                nodes[hit.node_index].label, hit.score, scan.confidence.margin
+            )),
+            None => Err("Pfad 2 lieferte keinen Kandidaten".into()),
+        },
+        Err(e) => Err(format!("Ziel nicht gefunden: {goal:?} ({e})")),
+    }
+}
+
+/// Liest die Kette von Platte, oder beginnt eine leere.
+fn open_journal(path: &Path) -> Result<Journal, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Journal::from_jsonl(&text)
+            .map_err(|e| format!("Journal {} nicht lesbar: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::new()),
+        Err(e) => Err(format!("Journal {} nicht lesbar: {e}", path.display())),
+    }
+}
+
+/// Haengt einen Eintrag an die Kette und an die Datei.
+///
+/// Die Datei wird nur angehaengt, nie neu geschrieben: eine Datei, die bei
+/// jedem Schritt ersetzt wird, ist genau dann halb geschrieben, wenn der Strom
+/// ausgeht. Anders als im Dienst wird ein Fehler hier nicht verschluckt — die
+/// Kette haelt an, weil ein Schritt ohne Eintrag spaeter nicht zu belegen ist.
+///
+/// Das ist der zweite Schreiber auf dieselbe Datei. `serve::record` und diese
+/// Funktion gehoeren zusammengelegt, sobald die beiden Orchestratoren
+/// zusammengelegt werden; heute sind sie durch den Dateinamen verbunden und
+/// nicht durch Code.
+fn record(journal: &mut Journal, path: &Path, kind: Kind, payload: String) -> Result<(), String> {
+    let entry = journal
+        .append(kind, payload)
+        .map_err(|b| format!("Journal verweigert den Eintrag: {b}"))?;
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("Journal {} nicht schreibbar: {e}", path.display()))?;
+
+    let line =
+        serde_json::to_string(&entry).map_err(|e| format!("Eintrag nicht serialisierbar: {e}"))?;
+
+    writeln!(file, "{line}").map_err(|e| format!("Eintrag nicht schreibbar: {e}"))
+}
+
+fn print_summary(
+    reports: &[Report],
+    stop: Stop,
+    stopped_at: Option<usize>,
+    green: usize,
+    dry: usize,
+    total: usize,
+    total_ms: f64,
+) {
+    println!();
+    let stand = match (dry, stop) {
+        (d, _) if d > 0 => format!("{d} von {total} geplant, nichts gedrueckt"),
+        (_, Stop::Rot) => format!("{green} von {total} gruen"),
+        (_, Stop::ZuVieleSchritte) => "nichts ausgefuehrt".to_string(),
+        (_, Stop::KeinJournal) => "nichts ausgefuehrt, Journal nicht verfuegbar".to_string(),
+        _ => format!("{green} von {total} gruen, vollstaendig"),
+    };
+
+    // Der Grund steht am letzten Bericht. Bricht die Kette vorher ab (Baum
+    // nicht lesbar), gibt es keinen — dann bleibt der Schritt ohne Klammer,
+    // statt ein Fragezeichen zu zeigen, das wie ein Fehler aussieht.
+    let wo = match stopped_at {
+        Some(n) => match reports.last() {
+            Some(r) => format!(" · gestoppt bei Schritt {n} ({})", r.reason),
+            None => format!(" · gestoppt bei Schritt {n}"),
+        },
+        None => String::new(),
+    };
+
+    println!("Kette   {stand}{wo} · {total_ms:.1} ms");
+    // Eine Zeile, die man spaeter wiedererkennt: das Journal ist die Quelle,
+    // diese Ausgabe ist die Zusammenfassung davon.
+    println!("Journal {}", crate::serve::journal_path().display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustdive_core::{DisplayInfo, Rect, Scale};
+    use std::path::PathBuf;
+
+    fn knopf(label: &str) -> Node {
+        Node {
+            id: NodeId::derive("app", "win", "AXButton", label, &[0]),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(10.0, 100.0, 80.0, 24.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    fn snapshot(nodes: Vec<Node>) -> SceneSnapshot {
+        SceneSnapshot::seal(
+            Platform::MacOs,
+            Some(DisplayInfo {
+                physical_w: 3024,
+                physical_h: 1964,
+                scale: Scale::new(2.0),
+            }),
+            nodes,
+        )
+    }
+
+    fn verdict(gruen: bool) -> Verdict {
+        Verdict {
+            intent_changed: gruen,
+            exact_changed: false,
+            node_gone: false,
+            focus_changed: false,
+            expect_met: None,
+            attempts: 1,
+            read_ms: 1.0,
+            waited_ms: 0.0,
+        }
+    }
+
+    /// Die Attrappe: derselbe Baum bei jedem Zugriff, ein vorgegebenes Urteil
+    /// je Schritt, und ein Protokoll der Druecke. Damit ist die Kette ohne
+    /// Rechner und ohne App pruefbar.
+    struct Attrappe {
+        nodes: Vec<Node>,
+        urteil: Vec<bool>,
+        gelesen: usize,
+        gedrueckt: Vec<NodeId>,
+    }
+
+    impl Attrappe {
+        fn neu(nodes: Vec<Node>, urteil: Vec<bool>) -> Attrappe {
+            Attrappe {
+                nodes,
+                urteil,
+                gelesen: 0,
+                gedrueckt: Vec::new(),
+            }
+        }
+    }
+
+    impl Host for Attrappe {
+        fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            Ok(snapshot(self.nodes.clone()))
+        }
+
+        fn front(&mut self) -> Option<i32> {
+            Some(4711)
+        }
+
+        fn press(&mut self, id: NodeId) -> Result<Press, String> {
+            self.gedrueckt.push(id);
+            Ok(Press {
+                action: "AXPress".into(),
+                performed: true,
+            })
+        }
+
+        fn settle(
+            &mut self,
+            _before: &SceneSnapshot,
+            _node: NodeId,
+            _front_before: Option<i32>,
+            _budget_ms: u64,
+            _expect: Option<&Expect>,
+        ) -> Result<Verdict, String> {
+            let gruen = self.urteil.get(self.gelesen).copied().unwrap_or(true);
+            self.gelesen += 1;
+            Ok(verdict(gruen))
+        }
+    }
+
+    /// Ein eigenes Journal je Test: `cargo test` laeuft parallel, und zwei
+    /// Tests auf derselben Datei waeren ein Fehler, der wie ein Zufall aussieht.
+    fn journal(name: &str) -> PathBuf {
+        let p =
+            std::env::temp_dir().join(format!("rustdive-task-{}-{name}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn einstellungen(path: &Path, confirm: bool) -> Settings<'_> {
+        Settings {
+            confirm,
+            budget_ms: 50,
+            semantic: false,
+            journal: path,
+        }
+    }
+
+    /// Die Kernforderung: nach dem ersten roten Schritt passiert nichts mehr.
+    /// Nachgewiesen an drei Stellen — der Zaehler der Druecke, die Laenge der
+    /// Berichte und die Abbruchzeile im Journal.
+    #[test]
+    fn kette_haelt_beim_ersten_roten_schritt() {
+        let path = journal("rot");
+        let mut host = Attrappe::neu(vec![knopf("weiter")], vec![true, false, true]);
+        let goals = vec!["weiter".to_string(), "weiter".into(), "weiter".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::Rot);
+        assert_eq!(summary.stopped_at, Some(2));
+        assert_eq!(summary.green, 1);
+        assert_eq!(summary.reports.len(), 2, "Schritt 3 darf nicht mehr laufen");
+        assert_eq!(host.gedrueckt.len(), 2, "genau zwei Druecke, nicht drei");
+
+        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
+        assert!(
+            text.contains("schritt=2/3"),
+            "der Abbruch nennt den Schritt: {text}"
+        );
+        assert!(text.contains("abbruch=rot"), "{text}");
+        assert!(
+            !text.contains("schritt=3/3"),
+            "Schritt 3 hat nie stattgefunden: {text}"
+        );
+    }
+
+    /// Die Obergrenze greift vor dem ersten Zugriff, nicht mittendrin.
+    #[test]
+    fn obergrenze_greift_vor_dem_ersten_schritt() {
+        let path = journal("cap");
+        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
+        let goals: Vec<String> = (0..MAX_STEPS + 1).map(|_| "weiter".to_string()).collect();
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::ZuVieleSchritte);
+        assert!(summary.reports.is_empty());
+        assert!(host.gedrueckt.is_empty(), "kein einziger Druck");
+    }
+
+    /// Trockenlauf: jeder Schritt wird geplant, keiner gedrueckt.
+    #[test]
+    fn trockenlauf_plant_alles_und_drueckt_nichts() {
+        let path = journal("trocken");
+        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
+        let goals: Vec<String> = vec!["weiter".into(), "weiter".into(), "weiter".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, false));
+
+        assert!(summary.ok());
+        assert_eq!(summary.dry, 3);
+        assert_eq!(summary.reports.len(), 3);
+        assert!(
+            host.gedrueckt.is_empty(),
+            "im Trockenlauf wird nichts gedrueckt"
+        );
+    }
+
+    /// Ein Ziel, das niemand findet, ist rot — und haelt die Kette an.
+    #[test]
+    fn nicht_gefundenes_ziel_ist_rot() {
+        let path = journal("ziel");
+        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
+        let goals = vec!["gibtsnicht".to_string(), "weiter".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::Rot);
+        assert_eq!(summary.stopped_at, Some(1));
+        assert_eq!(summary.reports.len(), 1);
+        assert!(host.gedrueckt.is_empty());
+    }
+}

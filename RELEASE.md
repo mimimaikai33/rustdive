@@ -14,8 +14,8 @@ Eine Liste, die man von oben nach unten abarbeitet. Kein Marketing.
         --apple-id "du@example.com" --team-id "ABCDE12345" \
         --password "app-spezifisches-passwort"
 
-- [ ] `LICENSE` anlegen. Fehlt in diesem Stand; `Cargo.toml` nennt Apache-2.0,
-      `NOTICE` verweist darauf.
+- [x] `LICENSE` liegt bei (Apache-2.0, vollstaendiger Text). `Cargo.toml` und
+      `NOTICE` nennen dieselbe Lizenz.
 - [ ] Werkzeuge: Xcode mit `swiftc`, `hdiutil`, `ditto`, `shasum`.
 
 ## Vor dem Schnitt

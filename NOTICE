@@ -1,10 +1,9 @@
 RustDive
 Copyright 2026 the RustDive contributors
 
-Dieses Werk steht unter der Apache License 2.0. Die Datei LICENSE fehlt in
-diesem Stand noch und muss vor der ersten Veroeffentlichung angelegt werden;
-Cargo.toml nennt die Lizenz bereits. Bis dahin gilt: was hier ueber Rechte
-steht, ist eine Beschreibung, keine Urkunde.
+Dieses Werk steht unter der Apache License 2.0. Der vollstaendige Text liegt
+in der Datei LICENSE bei; Cargo.toml nennt dieselbe Lizenz. Wer das Projekt
+weitergibt, gibt diese Datei mit.
 
 ## Was unter dieser Lizenz steht
 
