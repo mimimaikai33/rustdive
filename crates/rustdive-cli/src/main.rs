@@ -34,7 +34,8 @@ USAGE
     rustdive listen [--file F]   Speech as it happens, partial results; without
                                  --file the microphone; --pid acts on the final
                                  result, and only with --confirm. --json prints
-                                 one event per line, for a surface that draws it
+                                 one event per line, for a surface that draws it;
+                                 --follow keeps one stream open across sentences
     rustdive stop [--clear]      The brake: nothing is pressed until --clear
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
@@ -444,6 +445,9 @@ fn main() -> ExitCode {
             // Acting on the result stays with `rustdive run`: a stream that mixes
             // events with a run report is a stream nobody can parse.
             let json = args.iter().any(|a| a == "--json");
+            // `--follow` keeps one stream open across utterances: a live session
+            // instead of one sentence per call.
+            let follow = args.iter().any(|a| a == "--follow");
             // Speech only works through the service, which is the program holding
             // the microphone permission. Saying that with 69 lets a script tell
             // "start the app" from "the recognizer heard nothing".
@@ -465,7 +469,14 @@ fn main() -> ExitCode {
                 eprintln!("--json prints events; acting on the result is `rustdive run`.");
                 return ExitCode::from(64);
             }
-            if serve::listen(file.as_deref(), &locale, pid, confirm, json) {
+            if follow && pid.is_some() {
+                eprintln!(
+                    "--follow keeps listening; acting on every segment is not a flag. \
+                     Use one `rustdive run` per goal."
+                );
+                return ExitCode::from(64);
+            }
+            if serve::listen(file.as_deref(), &locale, pid, confirm, json, follow) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

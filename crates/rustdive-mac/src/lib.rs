@@ -58,6 +58,46 @@ impl SnapshotSource for MacSource {
 pub struct TccStatus {
     pub accessibility: bool,
     pub screen_recording: bool,
+    /// Voice is optional, so this is a tri-state and not a boolean: "not asked
+    /// yet" is not "denied", and a panel that shows the second when the first is
+    /// true sends people to a settings pane where nothing was ever refused.
+    pub microphone: Consent,
+    pub speech: Consent,
+}
+
+/// An optional right, with the difference that matters to a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Consent {
+    #[default]
+    NotAsked,
+    Granted,
+    /// Refused, or restricted by a policy the user cannot change here.
+    Denied,
+    /// The framework or class is not there — an older system, or a build that
+    /// never asked.
+    Unavailable,
+}
+
+impl Consent {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Consent::NotAsked => "not asked",
+            Consent::Granted => "granted",
+            Consent::Denied => "denied",
+            Consent::Unavailable => "unavailable",
+        }
+    }
+
+    /// The three codes both frameworks use: 0 not determined, 1 restricted,
+    /// 2 denied, 3 authorized.
+    pub fn from_code(code: i64) -> Consent {
+        match code {
+            0 => Consent::NotAsked,
+            1 | 2 => Consent::Denied,
+            3 => Consent::Granted,
+            _ => Consent::Unavailable,
+        }
+    }
 }
 
 impl TccStatus {
@@ -79,6 +119,7 @@ impl TccStatus {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::Consent;
     use super::{DisplayInfo, TccStatus};
     use rustdive_core::Scale;
 
@@ -119,6 +160,27 @@ mod imp {
         fn CGDisplayModeRelease(mode: CGDisplayModeRef);
         fn CGPreflightScreenCaptureAccess() -> Boolean;
         fn CGRequestScreenCaptureAccess() -> Boolean;
+    }
+
+    // AVFoundation and Speech, for the two optional rights. The statics are read
+    // for the linker's sake: a framework nothing references is dropped, its
+    // classes are never registered, and `objc_getClass` returns null while the
+    // code looks fine — the same trap WebKit set in the window crate.
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static AVMediaTypeAudio: *const std::ffi::c_void;
+    }
+
+    #[link(name = "Speech", kind = "framework")]
+    unsafe extern "C" {
+        static SFSpeechErrorDomain: *const std::ffi::c_void;
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const std::os::raw::c_char) -> *const std::ffi::c_void;
+        fn sel_registerName(name: *const std::os::raw::c_char) -> *const std::ffi::c_void;
+        fn objc_msgSend();
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -233,12 +295,66 @@ mod imp {
         }
     }
 
+    /// Asks a class method that answers with one of the three TCC codes.
+    ///
+    /// `media` is the media-type string the class expects, for the microphone;
+    /// `None` asks the argument-less variant, which is what the speech recognizer
+    /// offers. Both are class methods, so the receiver is the class object.
+    unsafe fn consent_of(
+        cls: &str,
+        selector: &str,
+        media: Option<*const std::ffi::c_void>,
+    ) -> Consent {
+        unsafe {
+            let Ok(name) = std::ffi::CString::new(cls) else {
+                return Consent::Unavailable;
+            };
+            let class = objc_getClass(name.as_ptr());
+            if class.is_null() {
+                // The framework is not loaded, or the class does not exist on this
+                // system. Saying "denied" here would be a lie about the user.
+                return Consent::Unavailable;
+            }
+            let Ok(sel_name) = std::ffi::CString::new(selector) else {
+                return Consent::Unavailable;
+            };
+            let sel = sel_registerName(sel_name.as_ptr());
+            let code: i64 = match media {
+                Some(m) => {
+                    let f: unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *const std::ffi::c_void,
+                        *const std::ffi::c_void,
+                    ) -> i64 = std::mem::transmute(objc_msgSend as *const ());
+                    f(class, sel, m)
+                }
+                None => {
+                    let f: unsafe extern "C" fn(
+                        *const std::ffi::c_void,
+                        *const std::ffi::c_void,
+                    ) -> i64 = std::mem::transmute(objc_msgSend as *const ());
+                    f(class, sel)
+                }
+            };
+            Consent::from_code(code)
+        }
+    }
+
     pub fn tcc_status() -> TccStatus {
         // SAFETY: both functions are pure status queries without a side effect.
         unsafe {
+            // Read so the frameworks are linked in; the class lookup alone does
+            // not keep them.
+            let _ = (AVMediaTypeAudio, SFSpeechErrorDomain);
             TccStatus {
                 accessibility: AXIsProcessTrusted() != 0,
                 screen_recording: CGPreflightScreenCaptureAccess() != 0,
+                microphone: consent_of(
+                    "AVCaptureDevice",
+                    "authorizationStatusForMediaType:",
+                    Some(AVMediaTypeAudio),
+                ),
+                speech: consent_of("SFSpeechRecognizer", "authorizationStatus", None),
             }
         }
     }

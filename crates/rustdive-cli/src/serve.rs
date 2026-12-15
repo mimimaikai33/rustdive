@@ -46,6 +46,20 @@ use crate::plan;
 /// to be visible before the first keystroke, not after it.
 pub const PROTO: u32 = 2;
 
+/// A tree that a goal may resolve against, with the moment it was read.
+struct WarmTree {
+    at: std::time::Instant,
+    nodes: Vec<rustdive_core::Node>,
+}
+
+/// How old a tree may be to name a target in it.
+///
+/// Half a second: long enough that a sentence and the goal it becomes share one
+/// walk, short enough that a person who switched windows in between is not served
+/// the old one. Bigger numbers are tempting and wrong — the failure they buy is a
+/// target named from a screen that is gone.
+const WARM_TTL: Duration = Duration::from_millis(500);
+
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
@@ -106,6 +120,26 @@ const MAX_HANDLES: usize = 16;
 // test: a test run that checks a constant checks yesterday's source.
 const _: () = assert!(MAX_HANDLES >= 4 && MAX_HANDLES <= 64);
 
+/// How many bought expansions the service keeps.
+///
+/// Each entry is a few hundred bytes of text, so size is not the concern; the
+/// concern is a cache that no longer describes the session. Sixty-four covers far
+/// more goals than a person says in one sitting, and past it the map is emptied
+/// rather than grown: a wrong-but-plausible phrase list from an hour ago is worse
+/// than a fresh question.
+const MAX_EXPANSIONS: usize = 64;
+
+/// An expansion the service bought once and can hand out again.
+///
+/// Named rather than a tuple in a map: three anonymous `Option`s in a row are
+/// read in the wrong order exactly once, and that once costs a wrong press.
+#[derive(Clone)]
+struct Bought {
+    phrases: Vec<String>,
+    label: Option<String>,
+    note: Option<String>,
+}
+
 /// The state of the service.
 struct State {
     handles: HashMap<i32, Griff>,
@@ -119,6 +153,29 @@ struct State {
     journal_path: PathBuf,
     /// "ok" or "rotated" when a broken chain was set aside at startup.
     journal_state: String,
+    /// The last tree per app, kept for the life of a few goals only.
+    ///
+    /// Resolving and acting have different tolerances for staleness, so they get
+    /// different sources. Naming a target survives a tree half a second old — the
+    /// label of a button does not change because a toast appeared. Pressing does
+    /// not: `press` reads the tree again and refuses a node that is no longer in
+    /// it, which is the check that made this cache safe to add.
+    ///
+    /// The alternative — a timer that re-walks every app at 3 Hz — costs a third
+    /// of a core and buys nothing: 107 ms per walk is spent whether or not
+    /// anybody asks a question.
+    warm: HashMap<i32, WarmTree>,
+    /// Expansions already bought, by app and goal.
+    ///
+    /// A model roundtrip is 417–638 ms against 350–700 µs of ranking, and it is
+    /// asked the same question for the same goal every time. Asking twice is not
+    /// caution, it is the single largest avoidable cost in naming a target.
+    ///
+    /// Keyed by app as well as goal: the phrases are matched against that app's
+    /// vocabulary, so "open settings" learning Finder's "New Folder" must not
+    /// follow it into Vibe. Only real answers are kept — a failed call is not an
+    /// answer, and caching it would turn one bad second into ten bad minutes.
+    expand: HashMap<(i32, String), Bought>,
     /// Result of the path 2 warm-up. Empty means: it is still running.
     ///
     /// A state of its own and not an `Option<Embedder>`, because the three cases
@@ -410,6 +467,8 @@ pub fn serve() -> bool {
         journal,
         journal_path,
         journal_state,
+        warm: HashMap::new(),
+        expand: HashMap::new(),
         warm_state: String::new(),
         kill: rustdive_core::KillSwitch::new(),
     }));
@@ -738,6 +797,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "ok": true,
                 "accessibility": accessibility,
                 "screen_recording": screen_recording,
+                // Voice is the one right a person may never be asked for and
+                // still use the program. Reported as three states, because "not
+                // asked yet" and "denied" send someone to two different places.
+                "microphone": status.microphone.tag(),
+                "speech": status.speech.tag(),
                 "pid": std::process::id(),
                 "path": exe.as_ref().map(|p| p.display().to_string()),
                 "bundle": exe.as_deref().and_then(bundle_root).map(|b| b.display().to_string()),
@@ -1166,6 +1230,17 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let mut nodes;
             let menus_read;
             let capture_ms;
+            let warm_age_ms;
+            // Naming a target tolerates a half-second-old tree; pressing does not,
+            // and `press` reads its own. That split is what makes this cache safe —
+            // and it is the whole reason a goal no longer pays for a walk it does
+            // not need.
+            let cached = state
+                .warm
+                .get(&pid)
+                .filter(|w| w.at.elapsed() < WARM_TTL)
+                .map(|w| (w.nodes.clone(), w.at.elapsed().as_secs_f64() * 1000.0));
+            let reused = cached.is_some();
             {
                 // The handle borrows `state`, so the capture counter is written
                 // after this block, not inside it.
@@ -1173,24 +1248,93 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     Ok(h) => h,
                     Err(e) => return json!({"ok": false, "error": e}),
                 };
-                nodes = match handle.capture().map_err(|e| e.to_string()) {
-                    Ok(t) => t.nodes,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                match cached {
+                    Some((nodes_from_cache, age_ms)) => {
+                        nodes = nodes_from_cache;
+                        warm_age_ms = age_ms;
+                        capture_ms = 0.0;
+                    }
+                    None => {
+                        nodes = match handle.capture().map_err(|e| e.to_string()) {
+                            Ok(t) => t.nodes,
+                            Err(e) => return json!({"ok": false, "error": e}),
+                        };
+                        warm_age_ms = 0.0;
+                        capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                }
 
                 // One place decides where a goal may live: `candidates`.
                 let (with_menus, read) = crate::task::candidates(handle, &nodes, goal);
                 nodes = with_menus;
                 menus_read = read;
             }
-            state.captures += 1;
+            if reused {
+                // Only when the menu lookup grew the tree: that lookup is a walk of
+                // its own, and a list nobody confirmed must not become the basis of
+                // the next answer. Dropping it on every reuse made every second
+                // goal cold again — measured 154 ms, 2 ms, 145 ms, 1 ms before this
+                // line was conditional.
+                if menus_read > 0 {
+                    state.warm.remove(&pid);
+                }
+            } else {
+                state.captures += 1;
+                state.warm.insert(
+                    pid,
+                    WarmTree {
+                        at: std::time::Instant::now(),
+                        nodes: nodes.clone(),
+                    },
+                );
+            }
 
             let t1 = std::time::Instant::now();
             // The same function the direct path uses, expansion included. Two
             // paths that resolve differently are two products: `run` behaved
             // differently depending on whether the service happened to run.
-            let deep = crate::task::resolve_deep(&nodes, goal, true);
+            let key = (pid, goal.to_string());
+            let (deep, expand_cached) = match state.expand.get(&key).cloned() {
+                Some(Bought {
+                    phrases,
+                    label,
+                    note,
+                }) => {
+                    // The model answered once, and the milliseconds beside its name
+                    // belong to that answer. Reported as-is next to an 11 ms call
+                    // they would claim a roundtrip that did not happen — in the one
+                    // field a caller reads aloud to the person who is waiting.
+                    let label = label.map(|l| match l.rsplit_once(" · ") {
+                        Some((model, _)) => format!("{model} · remembered"),
+                        None => format!("{l} · remembered"),
+                    });
+                    (
+                        crate::task::resolve_deep_with(
+                            &nodes, goal, true, phrases, label, note, None,
+                        ),
+                        true,
+                    )
+                }
+                None => {
+                    let deep = crate::task::resolve_deep(&nodes, goal, true);
+                    // A model that answered is worth keeping; one that failed is
+                    // a reason to ask again, not a result.
+                    if deep.expand_ms.is_some() && deep.label.is_some() {
+                        if state.expand.len() >= MAX_EXPANSIONS {
+                            state.expand.clear();
+                        }
+                        state.expand.insert(
+                            key,
+                            Bought {
+                                phrases: deep.phrases.clone(),
+                                label: deep.label.clone(),
+                                note: deep.note.clone(),
+                            },
+                        );
+                    }
+                    (deep, false)
+                }
+            };
             let expanded = deep.phrases.clone();
             let expand_label = deep.label.clone();
             let resolved = deep.choice;
@@ -1207,8 +1351,17 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 Ok(c) => json!({
                     "ok": true,
                     "capture_ms": capture_ms,
+                    // Whether the target was named from the tree that was already
+                    // there, and how old it was. A caller that shows a latency
+                    // should be able to tell a fast walk from no walk.
+                    "warm": reused,
+                    "warm_age_ms": (warm_age_ms * 10.0_f64).round() / 10.0,
                     "rank_us": rank_us,
                     "menus_read": menus_read,
+                    // Whether the phrasing came from an earlier answer. A caller
+                    // showing a latency has to be able to tell a fresh model round
+                    // trip from a remembered one: same result, 400 ms apart.
+                    "expand_cached": expand_cached,
                     // The rectangle in points, so the overlay can draw a ring
                     // around the thing that is about to be pressed. The tree
                     // carries pixels; a screen that draws in points needs this.
@@ -1239,8 +1392,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 Err(miss) => json!({
                     "ok": true,
                     "capture_ms": capture_ms,
+                    "warm": reused,
+                    "warm_age_ms": (warm_age_ms * 10.0_f64).round() / 10.0,
                     "rank_us": rank_us,
                     "menus_read": menus_read,
+                    "expand_cached": expand_cached,
                     "expanded": expanded,
                     "expand_label": expand_label,
                     "target": null,
@@ -1912,7 +2068,46 @@ pub fn speech_cmd(file: &str, locale: &str) -> bool {
 /// The helper is the only program with the speech permission: it sits in the
 /// bundle and is signed with it. So even a file stream goes through the service,
 /// not around it.
+/// One session or many: the difference is a loop, not a second code path.
+///
+/// `follow` keeps the stream open across utterances, which is what a live
+/// session needs: the caller reads one stream and gets a segment per sentence,
+/// instead of reconnecting (and re-opening the microphone) between them. Each
+/// segment still runs its own helper, because the helper ends on silence by
+/// design — measured gap between two segments is the helper's start-up, roughly
+/// a tenth of a second, and it is named in the changelog rather than hidden.
 fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
+    let follow = req.get("follow").and_then(Value::as_bool) == Some(true);
+    if !follow {
+        stream_listen_once(req, writer, true)?;
+        return Ok(());
+    }
+
+    let total_s = req
+        .get("total_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(600)
+        .clamp(5, 7200);
+    let until = std::time::Instant::now() + Duration::from_secs(total_s);
+    loop {
+        // A silent segment in a running session is a person thinking, not a
+        // failure: it is not reported as an error, and the next segment starts
+        // without the caller noticing anything but time passing.
+        stream_listen_once(req, writer, false)?;
+        if std::time::Instant::now() >= until {
+            return Ok(());
+        }
+    }
+}
+
+/// One utterance: start the recognizer, relay until it decides, stop it.
+///
+/// `Ok(true)` means a final line went out, `Ok(false)` means the deadline won.
+fn stream_listen_once(
+    req: &Value,
+    writer: &mut UnixStream,
+    report_silence: bool,
+) -> Result<bool, String> {
     let file = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
     let (locale, _) =
         match normalize_locale(req.get("locale").and_then(|v| v.as_str()).unwrap_or("")) {
@@ -2030,22 +2225,31 @@ fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
         }
     }
 
-    if timed_out || failure.is_some() {
+    if let Some(e) = failure {
         let _ = child.kill();
         let _ = child.wait();
-        let reason = failure.unwrap_or_else(|| {
-            format!("no result within {max_s} s — the microphone heard nothing")
-        });
+        return Err(e);
+    }
+
+    if timed_out {
+        let _ = child.kill();
+        let _ = child.wait();
+        let reason = format!("no result within {max_s} s — the microphone heard nothing");
         // Said to the caller as an event, so a HUD can show why the panel went
         // quiet instead of looking broken. Returned as `Ok` because the error is
         // already on the wire: returning `Err` as well put the same sentence in
         // the socket twice, once as an event and once as the dispatcher's reply.
-        let line = json!({"ok": false, "final": true, "error": &reason}).to_string() + "\n";
-        let _ = writer
-            .write_all(line.as_bytes())
-            .and_then(|()| writer.flush());
+        //
+        // In a follow session this is silence, not an error, and saying it every
+        // time would fill the stream with a complaint about nothing.
+        if report_silence {
+            let line = json!({"ok": false, "final": true, "error": &reason}).to_string() + "\n";
+            let _ = writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.flush());
+        }
         eprintln!("listen: {reason}");
-        return Ok(());
+        return Ok(false);
     }
 
     let status = child.wait().map_err(|e| e.to_string())?;
@@ -2054,7 +2258,7 @@ fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
         // finding, not something to paper over.
         return Err(format!("helper ended without a result (status {status})"));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// `rustdive listen` — speech while it happens.
@@ -2068,6 +2272,7 @@ pub fn listen(
     act: Option<i32>,
     confirm: bool,
     json: bool,
+    follow: bool,
 ) -> bool {
     let path = socket_path();
     let Ok(mut stream) = UnixStream::connect(&path) else {
@@ -2092,7 +2297,11 @@ pub fn listen(
         "file": file.unwrap_or(""),
         "locale": locale,
         "fast": fast,
-        "max_s": max_s
+        "max_s": max_s,
+        // A live session: the service keeps the stream open and starts a new
+        // segment after every utterance instead of closing the connection.
+        "follow": follow,
+        "total_s": if follow { 600 } else { max_s }
     });
     let mut text = req.to_string();
     text.push('\n');
@@ -2105,6 +2314,7 @@ pub fn listen(
     let mut final_text = String::new();
     let mut got_final = false;
     let mut partials = 0usize;
+    let mut segments = 0usize;
     let mut last_error: Option<String> = None;
 
     for line in BufReader::new(stream).lines() {
@@ -2150,6 +2360,34 @@ pub fn listen(
         if is_final {
             final_text = heard.to_string();
             got_final = true;
+            segments += 1;
+            if follow {
+                // One line per sentence, and the stream stays open. The
+                // alternative — reconnect per sentence — is what a caller would
+                // have to write by hand, and it would show the microphone being
+                // re-opened between two words.
+                let at_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "event": "final",
+                            "text": final_text,
+                            "segment": segments,
+                            "ms": (at_ms * 10.0).round() / 10.0
+                        })
+                    );
+                } else if !final_text.trim().is_empty() {
+                    println!("{final_text}");
+                }
+                if act.is_some() {
+                    // Refused in `main` before the socket; kept here as a second
+                    // door: acting on every segment of a live session is a
+                    // different product, not a flag.
+                    break;
+                }
+                continue;
+            }
             break;
         }
 
@@ -2250,7 +2488,25 @@ pub fn trust_cmd(prompt: bool) -> bool {
         "Screen recording   {}",
         if screen { "granted" } else { "missing" }
     );
+    let mic = v.get("microphone").and_then(Value::as_str).unwrap_or("?");
+    let speech = v.get("speech").and_then(Value::as_str).unwrap_or("?");
+    println!("Microphone         {mic}");
+    println!("Speech recognition {speech}");
 
+    // Voice is reported before anything can return: a report that stops early on
+    // the two rights it needs stayed silent about the one a person is about to
+    // rely on. "Not asked" and "denied" also lead to different places, so the
+    // state is named instead of being folded into a yes or no.
+    if mic != "granted" || speech != "granted" {
+        println!();
+        println!("Voice  {mic} microphone, {speech} speech. Talking to the machine needs");
+        println!("       both, and only the first sentence asks for them:");
+        println!("           rustdive listen");
+    }
+
+    // Screen recording is needed only by the pixel path, which is the fallback for
+    // what the tree cannot see, and voice is optional entirely. Neither makes the
+    // program untrustworthy, so neither fails this report.
     if ax && screen {
         return true;
     }
@@ -2658,6 +2914,8 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm: HashMap::new(),
+            expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
@@ -2679,6 +2937,8 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm: HashMap::new(),
+            expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
@@ -2698,6 +2958,8 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm: HashMap::new(),
+            expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
@@ -2716,6 +2978,8 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
+            warm: HashMap::new(),
+            expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         }

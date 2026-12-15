@@ -854,17 +854,71 @@ pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>, Option<String>) 
 pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolution<'a> {
     let first = resolve(nodes, goal, semantic);
     if first.is_ok() {
-        return Resolution {
-            choice: first,
-            phrases: Vec::new(),
-            label: None,
-            note: None,
-            expand_ms: None,
-        };
+        return missed_without_model(first);
     }
     let asked = std::time::Instant::now();
     let (phrases, label, note) = expand_goal(goal);
     let expand_ms = asked.elapsed().as_secs_f64() * 1000.0;
+    retry_with(
+        nodes,
+        first,
+        semantic,
+        phrases,
+        label,
+        note,
+        Some(expand_ms),
+    )
+}
+
+/// `resolve_deep`, with the expansion bought earlier.
+///
+/// The expansion is a pure function of the goal and the vocabulary it has to be
+/// matched against, and it costs a model roundtrip: measured 417–638 ms against
+/// a 35B model on a local server, while the ranking itself takes 350–700 µs and
+/// the tree read 0–6 ms from the warm cache. A miss therefore paid twenty times
+/// the cost of the whole rest of the pipeline, every single attempt, for the same
+/// answer. The service keeps that answer and hands it in here.
+///
+/// The retry loop is shared with `resolve_deep` on purpose: two loops that retry
+/// differently are two products, and the phrase that matched on the first attempt
+/// would stop matching on the second.
+pub fn resolve_deep_with<'a>(
+    nodes: &'a [Node],
+    goal: &str,
+    semantic: bool,
+    phrases: Vec<String>,
+    label: Option<String>,
+    note: Option<String>,
+    expand_ms: Option<f64>,
+) -> Resolution<'a> {
+    let first = resolve(nodes, goal, semantic);
+    if first.is_ok() {
+        return missed_without_model(first);
+    }
+    retry_with(nodes, first, semantic, phrases, label, note, expand_ms)
+}
+
+/// The answer when the deterministic pass already found it: no model involved,
+/// and nothing that says one was.
+fn missed_without_model(choice: Result<Choice<'_>, Miss>) -> Resolution<'_> {
+    Resolution {
+        choice,
+        phrases: Vec::new(),
+        label: None,
+        note: None,
+        expand_ms: None,
+    }
+}
+
+fn retry_with<'a>(
+    nodes: &'a [Node],
+    first: Result<Choice<'a>, Miss>,
+    semantic: bool,
+    phrases: Vec<String>,
+    label: Option<String>,
+    note: Option<String>,
+    expand_ms: Option<f64>,
+) -> Resolution<'a> {
     for phrase in &phrases {
         if let Ok(choice) = resolve(nodes, phrase, semantic) {
             return Resolution {
@@ -872,7 +926,7 @@ pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolu
                 phrases,
                 label,
                 note,
-                expand_ms: Some(expand_ms),
+                expand_ms,
             };
         }
     }
@@ -881,7 +935,7 @@ pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolu
         phrases,
         label,
         note,
-        expand_ms: Some(expand_ms),
+        expand_ms,
     }
 }
 
@@ -1471,5 +1525,59 @@ mod tests {
         let nodes = vec![knopf("Next")];
         let miss = resolve(&nodes, "doesnotexist", false).expect_err("must find nothing");
         assert!(matches!(miss, Miss::NotAsked));
+    }
+
+    /// A bought phrase list must do the work a fresh one would — without a model.
+    ///
+    /// No model is configured in a test run, so `resolve_deep` cannot find this
+    /// label: the phrase "Weiter" is nowhere in the goal. That makes the test
+    /// proof rather than decoration — a miss here would mean `resolve_deep_with`
+    /// ignored the phrases it was handed.
+    #[test]
+    fn gekaufte_phrase_loest_ohne_modell_auf() {
+        let nodes = vec![knopf("Weiter")];
+        assert!(
+            resolve_deep(&nodes, "click the next button", false)
+                .choice
+                .is_err(),
+            "without phrases and without a model this goal must miss"
+        );
+
+        let deep = resolve_deep_with(
+            &nodes,
+            "click the next button",
+            false,
+            vec!["Weiter".to_string()],
+            Some("stub · remembered".to_string()),
+            None,
+            None,
+        );
+        let choice = deep.choice.expect("the bought phrase must resolve");
+        assert_eq!(choice.node.label, "Weiter");
+        assert_eq!(deep.phrases, vec!["Weiter".to_string()]);
+    }
+
+    /// A deterministic hit does not consult the phrases, even when it has some.
+    ///
+    /// This is what keeps the common case at 1.2 ms: the cache must not turn a
+    /// free answer into a replay of a stale list, and the report must not claim a
+    /// model was involved when the tree already said it.
+    #[test]
+    fn treffer_im_baum_ignoriert_die_gekauften_phrasen() {
+        let nodes = vec![knopf("Save")];
+        let deep = resolve_deep_with(
+            &nodes,
+            "Save",
+            false,
+            vec!["Something else".to_string()],
+            Some("stub · remembered".to_string()),
+            None,
+            None,
+        );
+        let choice = deep.choice.expect("exact label must be found");
+        assert_eq!(choice.node.label, "Save");
+        assert!(deep.phrases.is_empty(), "no phrase was needed");
+        assert!(deep.label.is_none(), "and no model may be claimed");
+        assert!(deep.expand_ms.is_none());
     }
 }
