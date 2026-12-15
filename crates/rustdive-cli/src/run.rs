@@ -68,6 +68,14 @@ impl<'a> Source<'a> {
 }
 
 pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
+    // Erst der Dienst. Er haelt die Verbindung zu jeder App und den
+    // Embedding-Cache warm; gemessen sind das 3 bis 8 ms gegen 37 ms aus
+    // einem frisch gestarteten Prozess. Laeuft keiner, geht es direkt weiter
+    // wie vorher — der Dienst ist eine Abkuerzung, keine Voraussetzung.
+    if let Some(done) = crate::serve::run_via_daemon(pid, goal, confirm, settle_ms) {
+        return done;
+    }
+
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 

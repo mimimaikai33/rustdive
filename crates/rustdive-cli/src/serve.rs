@@ -274,8 +274,18 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             };
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
             let top = req.get("top").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
-            let semantic = req
+            // Zwei Arten, Pfad 2 zu wollen:
+            //   semantic             = immer (fuer die Anzeige in `ask`)
+            //   semantic_if_needed   = nur wenn Pfad 1 nichts findet
+            // Der Unterschied ist nicht kosmetisch: Pfad 2 kostet kalt 290 ms,
+            // und `run` fragte ihn zuerst immer mit, auch wenn Pfad 1 den
+            // Knoten laengst gefunden hatte.
+            let semantic_always = req
                 .get("semantic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let semantic_if_needed = req
+                .get("semantic_if_needed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
@@ -292,6 +302,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let t1 = std::time::Instant::now();
             let ranked = plan::rank(&nodes, goal);
             let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+            let path1_empty = ranked.is_empty();
 
             let mut out = json!({
                 "ok": true,
@@ -306,6 +317,8 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     "reasons": c.reasons,
                 })).collect::<Vec<_>>(),
             });
+
+            let semantic = semantic_always || (semantic_if_needed && path1_empty);
 
             if semantic {
                 let t2 = std::time::Instant::now();
@@ -452,7 +465,12 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             };
             let act_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            std::thread::sleep(Duration::from_millis(180));
+            let settle = req
+                .get("settle_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180)
+                .min(3000);
+            std::thread::sleep(Duration::from_millis(settle));
 
             let after = match state.handle(pid).and_then(|h| {
                 h.capture().map_err(|e| e.to_string())
@@ -694,4 +712,188 @@ pub fn press(pid: i32, id: u64, confirm: bool) -> Option<Value> {
     request(&json!({
         "op": "press", "pid": pid, "id": id, "confirm": confirm
     }))
+}
+
+// ------------------------------------------------- run ueber den Dienst
+
+/// Fuehrt `run` ueber den Dienst aus.
+///
+/// `None` heisst: kein Dienst erreichbar, der Aufrufer soll den direkten Weg
+/// nehmen. `Some(ergebnis)` heisst: erledigt, mit Gruen oder Rot.
+///
+/// Warum das noetig ist: `run` ist der einzige Befehl, der eine Aufgabe
+/// abschliesst, und er ging als einziger am Dienst vorbei. Gemessen kostet
+/// eine Momentaufnahme im Dienst 3 bis 8 ms und aus dem CLI heraus 37 ms —
+/// der Unterschied ist der Verbindungsaufbau zu jeder App, den der Dienst
+/// einmal zahlt. Ein Beleg, der nur fuer `ask` gilt, gilt nicht fuer das
+/// Werkzeug.
+pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Option<bool> {
+    let t0 = std::time::Instant::now();
+    let plan = request(&json!({
+        "op": "plan",
+        "pid": pid,
+        "goal": goal,
+        "semantic_if_needed": true,
+        "top": 3,
+    }))?;
+    let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if plan.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        eprintln!(
+            "Dienst meldet: {}",
+            plan.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+        );
+        return Some(false);
+    }
+
+    println!(
+        "Sehen   {:.1} ms (Dienst) · Ranken {:.0} µs · Rundreise {round_ms:.1} ms",
+        plan["capture_ms"].as_f64().unwrap_or(0.0),
+        plan["rank_us"].as_f64().unwrap_or(0.0),
+    );
+
+    // ---- Wer entscheidet
+    struct Target {
+        id: u64,
+        role: String,
+        label: String,
+        source: String,
+        risk: String,
+    }
+
+    let path1 = plan.get("path1").and_then(|v| v.as_array());
+    let target = match path1.and_then(|a| a.first()) {
+        Some(c) => Target {
+            id: c["id"].as_u64().unwrap_or(0),
+            role: c["role"].as_str().unwrap_or("").trim_start_matches("AX").to_string(),
+            label: c["label"].as_str().unwrap_or("").to_string(),
+            source: format!(
+                "Pfad 1 · Score {} · {}",
+                c["score"].as_i64().unwrap_or(0),
+                c["reasons"]
+                    .as_array()
+                    .map(|a| a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "))
+                    .unwrap_or_default()
+            ),
+            risk: c["risk"].as_str().unwrap_or("unbekannt").to_string(),
+        },
+        None => {
+            // Pfad 1 hat nichts. Pfad 2 nur, wenn es sich deutlich genug ist.
+            let p2 = plan.get("path2");
+            let confident = p2
+                .and_then(|v| v.get("confident"))
+                .and_then(|v| v.as_bool())
+                == Some(true);
+
+            if !confident {
+                println!("Ziel nicht gefunden: {goal:?}");
+                if let Some(p2) = p2 {
+                    if p2["ok"].as_bool() == Some(true) {
+                        let names: Vec<String> = p2["hits"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .map(|h| {
+                                        format!(
+                                            "{}={:.3}",
+                                            h["label"].as_str().unwrap_or(""),
+                                            h["score"].as_f64().unwrap_or(0.0)
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        println!(
+                            "Pfad 2 war unsicher: Abstand {:.3} — ich handle nicht. Kandidaten: {}",
+                            p2["margin"].as_f64().unwrap_or(0.0),
+                            names.join(", ")
+                        );
+                    } else {
+                        println!(
+                            "Pfad 2 nicht verfuegbar: {}",
+                            p2["error"].as_str().unwrap_or("unbekannt")
+                        );
+                    }
+                } else {
+                    println!("Pfad 2 wurde nicht befragt.");
+                }
+                return Some(false);
+            }
+
+            let hit = &p2.expect("confident ohne path2")["hits"][0];
+            Target {
+                id: hit["id"].as_u64().unwrap_or(0),
+                role: hit["role"].as_str().unwrap_or("").trim_start_matches("AX").to_string(),
+                label: hit["label"].as_str().unwrap_or("").to_string(),
+                source: format!(
+                    "Pfad 2 · Embedding {:.3} · Abstand {:.3} · {:.1} ms",
+                    hit["score"].as_f64().unwrap_or(0.0),
+                    p2.and_then(|v| v.get("margin"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    p2.and_then(|v| v.get("call_ms"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                ),
+                risk: "unbekannt".into(),
+            }
+        }
+    };
+
+    println!("Ziel     {} {:?}", target.role, target.label);
+    println!("Quelle   {}", target.source);
+    println!("Risiko   {}", target.risk);
+
+    if !confirm {
+        println!();
+        println!("Trockenlauf. Mit --confirm wird gedrueckt.");
+        return Some(true);
+    }
+
+    // ---- Handeln, mit Nachbedingung im Dienst
+    let t1 = std::time::Instant::now();
+    let done = request(&json!({
+        "op": "press",
+        "pid": pid,
+        "id": target.id,
+        "confirm": true,
+        "settle_ms": settle_ms,
+    }))?;
+    let total_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    if done.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        eprintln!(
+            "Nichts gedrueckt: {}",
+            done.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+        );
+        return Some(false);
+    }
+
+    println!(
+        "Aktion   {} in {:.1} ms · gesendet {}",
+        done["action"].as_str().unwrap_or(""),
+        done["act_ms"].as_f64().unwrap_or(0.0),
+        done["performed"].as_bool().unwrap_or(false),
+    );
+    println!(
+        "  Intent {} · exakt {} · Zielknoten {}",
+        if done["intent_changed"].as_bool() == Some(true) { "geaendert" } else { "gleich" },
+        if done["exact_changed"].as_bool() == Some(true) { "geaendert" } else { "gleich" },
+        if done["node_gone"].as_bool() == Some(true) { "weg" } else { "noch da" },
+    );
+
+    if done["green"].as_bool() == Some(true) {
+        println!("Ergebnis gruen — die Aktion hat gewirkt. ({total_ms:.1} ms gesamt)");
+        Some(true)
+    } else {
+        println!(
+            "Ergebnis rot — stiller No-Op. Das ist der Fall, den ein Klick ohne \
+             Nachbedingung nicht merkt. ({total_ms:.1} ms gesamt)"
+        );
+        Some(false)
+    }
 }
