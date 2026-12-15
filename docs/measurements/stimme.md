@@ -154,3 +154,74 @@ time say -v Anna -o /dev/null "Sortiere meine Downloads nach Datum"
 Die Rohskripte der ersten Messung lagen in `/tmp/sptest` und sind bewusst
 nicht im Repo: sie brauchen eine interaktive Freigabe und laufen deshalb in
 der CI nicht.
+
+---
+
+# Die Notification-Latenz: zweimal gescheitert, und was das sagt
+
+## Versuch 1 — ein Prozess beobachtet sich selbst
+
+Eine eigene Test-App (Knopf plus Textfeld) registriert einen `AXObserver`
+auf sich selbst, drueckt den Knopf 40-mal und misst die Zeit von der
+Rueckkehr des `AXPress` bis zum Eintreffen der Benachrichtigung.
+
+```
+Registriert: 4 Benachrichtigungen
+AXPress ausgeloest: 40
+Benachrichtigungen empfangen: 0
+```
+
+Der Press kommt an (der Zaehler steigt auf 40), die Registrierung gelingt
+fuer alle vier Benachrichtigungen — und es kommt keine einzige an. Ein
+Prozess, der seine eigene App beobachtet, ist kein Messaufbau. Der Dienst
+ist immer ein anderer Prozess als die beobachtete App; genau diesen
+Unterschied hat der erste Versuch weggelassen.
+
+## Versuch 2 — zwei Prozesse, und die Berechtigung fehlt
+
+Ziel-App im einen Prozess, Beobachter im anderen, wie in Wirklichkeit. Der
+Beobachter findet die Elemente der Ziel-App nicht:
+
+```
+Ziel-Elemente nicht gefunden (pid 3685)
+```
+
+Das ist keine Frage des Codes. `AXUIElementCopyAttributeValue` auf einen
+fremden Prozess verlangt Bedienungshilfen-Recht; ohne das liefert der Aufruf
+einen Fehler und die Suche findet nichts. Und das Recht haengt an der
+Signatur — ein ad-hoc signiertes Programm in `/tmp`, aus dem Terminal
+gestartet, ist ein anderes TCC-Subjekt als das Terminal.
+
+## Der gemeinsame Nenner
+
+Zwei unabhaengige Messungen sind an derselben Wand gescheitert:
+
+| Messung | blockiert durch |
+|---|---|
+| Apple Speech (vorher) | Bundle-Identitaet plus einmalige Freigabe |
+| Notification-Latenz | Bedienungshilfen-Recht fuer ein eigenes, stabiles Bundle |
+
+Beides ist keine Frage von Rechenzeit oder Code, sondern von Identitaet und
+Berechtigung. Daraus folgt die Reihenfolge, und sie ist jetzt belegt statt
+vermutet: **das Bundle kommt vor den Messungen, nicht nach ihnen.**
+
+Ein Nebenbefund, der die Groessenordnung stuetzt: die vorhandenen
+0,06-0,07-ms-Rangzeiten und 4,7-ms-Presses sind im Terminal mit geerbtem
+Recht gemessen. Ob sie einem eigenen Bundle genauso gelingen, ist damit
+nicht bewiesen — es ist die naechste Zahl, die nach dem Bundle faellt.
+
+## Was daraus fuer den Aufbau folgt
+
+Der Beobachter muss ein eigenes, signiertes Bundle mit stabilem Pfad sein und
+Bedienungshilfen-Recht besitzen. Fuer die Messung heisst das:
+
+1. Bundle an einen stabilen Ort (nicht `/tmp`, nicht wechselnd).
+2. Mit der Developer ID signieren, damit das Designated Requirement an das
+   Zertifikat gebunden ist und die Freigabe Rebuilds ueberlebt.
+3. Einmal freigeben lassen.
+4. Dann 40 bis 200 Presses gegen die Ziel-App, Zeitstempel der
+   Benachrichtigung minus Rueckkehr des Press, p50 und p95.
+
+Erst danach ist entschieden, ob die adaptive Nachbedingung ueber einen
+`AXObserver` laeuft oder ueber einen Poll mit Fruehabbruch. Beides ist
+baubar; nur eines ist schnell.
