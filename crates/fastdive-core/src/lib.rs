@@ -9,11 +9,13 @@ pub mod gate;
 pub mod rect;
 pub mod scene;
 pub mod seam;
+pub mod vector;
 
 pub use gate::{Decision, Risk, RiskInput, classify, decide, may_speculate};
 pub use rect::{Point, Rect, Scale};
 pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};
+pub use vector::{Confidence, Embedding, Scored, Thresholds, assess, cosine, rank};
 
 /// Herkunft der Daten.
 ///

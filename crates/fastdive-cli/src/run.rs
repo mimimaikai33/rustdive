@@ -1,17 +1,75 @@
 //! `fastdive run` — ein Ziel in einem Durchlauf, mit Nachbedingung.
 //!
 //! Das ist der kleinste vollstaendige Agentenschritt: sehen, ranken, Risiko
-//! pruefen, handeln, pruefen ob es gewirkt hat. Kein Modell. Genau das ist die
-//! Behauptung des Projekts — ein grosser Teil der Arbeit braucht keins.
+//! pruefen, handeln, pruefen ob es gewirkt hat.
+//!
+//! Zwei Entscheider, in dieser Reihenfolge:
+//!   1. die Heuristik — 17 bis 73 µs, deckt woertliche Treffer ab
+//!   2. das Embedding — rund 60 ms, nur wenn 1 nichts findet und nur mit
+//!      ausreichendem Abstand zum zweiten Kandidaten
 //!
 //! Die Nachbedingung ist der Teil, der "richtig" von "sah richtig aus"
 //! trennt: nach der Aktion wird der Intent-Hash neu gebildet. Hat sich nichts
 //! geaendert, war der Klick ein stiller No-Op — und das wird gemeldet, nicht
-//! verschluckt.
+//! verschluckt. Das gilt fuer beide Entscheider gleich: auch ein Modell mit
+//! gutem Abstand kann danebenliegen, und dann muss es sichtbar sein.
 
-use fastdive_core::{Decision, Platform, SceneSnapshot, decide};
+use fastdive_core::{Decision, Node, Platform, Risk, SceneSnapshot, decide};
 
 use crate::plan;
+
+/// Wer das Ziel gewaehlt hat.
+enum Source<'a> {
+    Heuristic(plan::Candidate<'a>),
+    Semantic {
+        node: &'a Node,
+        score: f32,
+        margin: f32,
+        call_ms: f64,
+    },
+}
+
+impl<'a> Source<'a> {
+    fn node(&self) -> &'a Node {
+        match self {
+            Source::Heuristic(c) => c.node,
+            Source::Semantic { node, .. } => node,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Source::Heuristic(c) => format!(
+                "Pfad 1 · Score {} · {}",
+                c.score,
+                c.reasons.join(", ")
+            ),
+            Source::Semantic {
+                score,
+                margin,
+                call_ms,
+                ..
+            } => format!(
+                "Pfad 2 · Embedding {score:.3} · Abstand {margin:.3} · {call_ms:.1} ms"
+            ),
+        }
+    }
+
+    fn risk(&self) -> Risk {
+        match self {
+            Source::Heuristic(c) => c.risk,
+            Source::Semantic { node, .. } => fastdive_core::classify(&fastdive_core::RiskInput {
+                role: &node.role,
+                subrole: &node.subrole,
+                label: &node.label,
+                value: &node.value,
+                actions: &node.actions,
+                dialog_open: false,
+                undo_available: true,
+            }),
+        }
+    }
+}
 
 pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     let display = fastdive_mac::display_info();
@@ -39,38 +97,87 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         before.degraded || before.truncated,
     );
 
-    // ---- 2. Ranken
+    // ---- 2. Entscheiden: Pfad 1, dann Pfad 2
     let t_rank = std::time::Instant::now();
     let ranked = plan::rank(&before.nodes, goal);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
-    let Some(candidate) = ranked.first() else {
+    let mut semantic_note: Option<String> = None;
+
+    let source: Option<Source> = match ranked.first() {
+        Some(c) => Some(Source::Heuristic(plan::Candidate {
+            node: c.node,
+            score: c.score,
+            reasons: c.reasons.clone(),
+            risk: c.risk,
+        })),
+        None => {
+            // Pfad 1 hat nichts gefunden. Jetzt darf das Modell ran — aber
+            // nur, wenn es sich deutlich genug ist. Ein knapper Abstand ist
+            // keine Entscheidung, sondern ein Muenzwurf mit Modell davor.
+            match plan::semantic_scan(&before.nodes, goal, 3) {
+                Ok(scan) => match scan.hits.first() {
+                    Some(hit) if scan.confidence.confident => {
+                        Some(Source::Semantic {
+                            node: &before.nodes[hit.node_index],
+                            score: hit.score,
+                            margin: scan.confidence.margin,
+                            call_ms: scan.call_ms,
+                        })
+                    }
+                    Some(hit) => {
+                        semantic_note = Some(format!(
+                            "Pfad 2 fand {:?} mit {:.3}, aber Abstand nur {:.3} — zu knapp, \
+                             ich handle nicht. Kandidaten: {}",
+                            before.nodes[hit.node_index].label,
+                            hit.score,
+                            scan.confidence.margin,
+                            scan.hits
+                                .iter()
+                                .map(|h| format!(
+                                    "{}={:.3}",
+                                    before.nodes[h.node_index].label, h.score
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        None
+                    }
+                    None => {
+                        semantic_note = Some("Pfad 2 lieferte keinen Kandidaten.".into());
+                        None
+                    }
+                },
+                Err(e) => {
+                    semantic_note = Some(format!("Pfad 2 nicht verfuegbar: {e}"));
+                    None
+                }
+            }
+        }
+    };
+
+    let Some(source) = source else {
         println!("Ziel nicht gefunden: {goal:?}");
-        println!("Kein Kandidat mit Signal im Baum. Pfad 2 waere hier dran.");
+        if let Some(note) = semantic_note {
+            println!("{note}");
+        }
         return false;
     };
 
-    let node = candidate.node;
-    println!(
-        "Ziel     {} {:?} · Score {} · {}",
-        node.role_short(),
-        node.label,
-        candidate.score,
-        candidate.reasons.join(", ")
-    );
-    println!(
-        "Risiko   {} → {}",
-        candidate.risk.tag(),
-        decide(candidate.risk).tag()
-    );
+    let node = source.node();
+    let risk = source.risk();
+
+    println!("Ziel     {} {:?}", node.role_short(), node.label);
+    println!("Quelle   {}", source.describe());
+    println!("Risiko   {} → {}", risk.tag(), decide(risk).tag());
     println!("Sehen   {see_ms:.1} ms · Ranken {rank_us:.0} µs");
 
     // ---- 3. Gate
-    let decision = decide(candidate.risk);
+    let decision = decide(risk);
     if decision == Decision::Preview {
         eprintln!("Gate: Vorschau. Ohne --confirm passiert nichts.");
         if !confirm {
-            eprintln!("Grund: {} ist nicht spekulationsfaehig.", candidate.risk.tag());
+            eprintln!("Grund: {} ist nicht spekulationsfaehig.", risk.tag());
             return false;
         }
         eprintln!("--confirm gesetzt: irreversible Aktion wird trotzdem verweigert.");
@@ -137,10 +244,13 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     );
 
     if intent_changed || exact_changed || node_gone || focus_changed {
-            println!("Ergebnis gruen — die Aktion hat gewirkt.");
+        println!("Ergebnis gruen — die Aktion hat gewirkt.");
         true
     } else {
-        println!("Ergebnis rot — stiller No-Op. Das ist der Fall, den ein Klick ohne Nachbedingung nicht merkt.");
+        println!(
+            "Ergebnis rot — stiller No-Op. Das ist der Fall, den ein Klick ohne \
+             Nachbedingung nicht merkt."
+        );
         false
     }
 }

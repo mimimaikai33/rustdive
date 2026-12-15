@@ -1,10 +1,14 @@
+mod cache;
 mod doctor;
 mod dump;
+mod embed;
+mod net;
 mod plan;
+mod probe;
 mod run;
+mod models;
 mod press;
 mod watch;
-mod probe;
 
 use std::process::ExitCode;
 
@@ -14,13 +18,14 @@ AUFRUF
     fastdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
     fastdive dump [--pid P]      Accessibility-Tree als JSONL
     fastdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
-    fastdive plan --pid P ZIEL   Kandidaten ranken (Pfad 1, ohne Modell)
+    fastdive models              Welche Modelle da sind, und wie schnell
+    fastdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
     fastdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
     fastdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
     fastdive --version | --help
 
 NOCH NICHT GEBAUT
-    replay, models, daemon, menubar, policy-Compiler
+    replay, daemon, menubar, policy-Compiler
 ";
 
 fn main() -> ExitCode {
@@ -82,20 +87,23 @@ fn main() -> ExitCode {
             let top = flag_value(&args, "--top")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(5);
+            let semantic = args.iter().any(|a| a == "--semantic");
             let goal = positional(&args, &["--pid", "--top"])
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
             match pid {
                 Some(p) if !goal.trim().is_empty() => {
-                    if plan::run(p, goal.trim(), top) {
+                    if plan::run(p, goal.trim(), top, semantic) {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(1)
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: fastdive plan --pid N \"was soll passieren\" [--top 5]");
+                    eprintln!(
+                        "Aufruf: fastdive plan --pid N \"was soll passieren\" [--top 5] [--semantic]"
+                    );
                     ExitCode::from(64)
                 }
             }
@@ -122,6 +130,14 @@ fn main() -> ExitCode {
                     eprintln!("Aufruf: fastdive run --pid N ZIEL [--confirm] [--settle 180]");
                     ExitCode::from(64)
                 }
+            }
+        }
+        Some("models") => {
+            let cold = args.iter().any(|a| a == "--cold");
+            if models::run(cold) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         Some("--version") | Some("-V") => {

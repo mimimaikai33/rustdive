@@ -14,3 +14,4 @@ path = "src/main.rs"
 fastdive-core.workspace = true
 fastdive-mac.workspace = true
 serde_json.workspace = true
+blake3.workspace = true

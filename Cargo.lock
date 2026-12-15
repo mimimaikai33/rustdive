@@ -59,6 +59,7 @@ dependencies = [
 name = "fastdive"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "fastdive-core",
  "fastdive-mac",
  "serde_json",
