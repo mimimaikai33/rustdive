@@ -665,35 +665,42 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(180)
                 .min(3000);
-            std::thread::sleep(Duration::from_millis(settle));
 
-            let after = match state.handle(pid).and_then(|h| {
-                h.capture().map_err(|e| e.to_string())
-            }) {
-                Ok(t) => t,
-                Err(e) => return json!({"ok": false, "error": e, "performed": outcome.performed}),
+            // Dieselbe Nachbedingung wie im direkten Weg — eine Definition,
+            // zwei Aufrufer. Vorher stand sie hier ein zweites Mal, und der
+            // Kommentar darunter warnte schon davor, dass derselbe Klick auf
+            // beiden Wegen verschieden ausfallen kann. Eine Nachbedingung, die
+            // vom Aufrufpfad abhaengt, ist keine.
+            let verdict = {
+                let handle = match state.handle(pid) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return json!({
+                            "ok": false, "error": e, "performed": outcome.performed
+                        });
+                    }
+                };
+                match crate::postcondition::check(
+                    handle,
+                    &snap_before,
+                    rustdive_core::NodeId(id),
+                    front_before,
+                    settle,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return json!({
+                            "ok": false, "error": e, "performed": outcome.performed
+                        });
+                    }
+                }
             };
-            let snap_after = SceneSnapshot::seal_with(
-                Platform::MacOs,
-                rustdive_mac::display_info(),
-                after.nodes.clone(),
-                after.degraded || after.truncated,
-            );
 
-            let intent_changed = snap_before.intent != snap_after.intent;
-            let exact_changed = snap_before.hash != snap_after.hash;
-            let node_gone = !after.nodes.iter().any(|n| n.id.0 == id);
-            // Ein Klick, der eine andere App nach vorn holt, hat gewirkt —
-            // auch wenn der Baum gleich bleibt. Der direkte Weg zaehlt das
-            // mit; ohne diese Zeile waere derselbe Klick dort gruen und hier rot.
-            let front_after = rustdive_mac::ax::frontmost_pid();
-            let focus_changed = front_before.is_some() && front_before != front_after;
-
-            // `ok` sagt, ob etwas passiert ist — nicht, ob die Anfrage
-            // syntaktisch in Ordnung war. Vorher war `ok` hart true, auch wenn
-            // AXUIElementPerformAction 0 zurueckgab: ein Aufrufer, der `ok`
-            // liest, haette einen Klick protokolliert, den es nie gab.
-            let changed = intent_changed || exact_changed || node_gone || focus_changed;
+            let intent_changed = verdict.intent_changed;
+            let exact_changed = verdict.exact_changed;
+            let node_gone = verdict.node_gone;
+            let focus_changed = verdict.focus_changed;
+            let changed = verdict.changed();
 
             // Der Nachweis: was gesehen, was gedrueckt, was danach gemessen.
             // Drei Eintraege, weil drei verschiedene Aussagen — eine
@@ -726,7 +733,8 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 state,
                 Kind::Verify,
                 format!(
-                    "pid={pid} intent={intent_changed} exakt={exact_changed} weg={node_gone} gruen={changed}"
+                    "pid={pid} intent={intent_changed} exakt={exact_changed} weg={node_gone} gruen={changed} zugriffe={} lesen={:.1}ms",
+                    verdict.attempts, verdict.read_ms
                 ),
             ));
             let head = state.journal.head();
@@ -739,6 +747,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "exact_changed": exact_changed,
                 "node_gone": node_gone,
                 "focus_changed": focus_changed,
+                "verify_attempts": verdict.attempts,
+                "verify_read_ms": verdict.read_ms,
+                "verify_waited_ms": verdict.waited_ms,
                 "green": outcome.performed && changed,
                 "journal_head": head,
                 "journal": match &journal_problem {

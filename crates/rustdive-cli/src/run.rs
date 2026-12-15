@@ -219,39 +219,33 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     }
 
     // ---- 5. Nachbedingung
-    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
-    let t_verify = std::time::Instant::now();
-    let after = match handle.capture() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("Nachbedingung nicht messbar: {e}");
-            return false;
-        }
-    };
-    let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
-    let snap_after = SceneSnapshot::seal_with(
-        Platform::MacOs,
-        display,
-        after.nodes.clone(),
-        after.degraded || after.truncated,
+    //
+    // Nachsehen, bis sich etwas zeigt, statt zu schlafen und dann einmal zu
+    // schauen. Die Definition dessen, was "gewirkt" heisst, steht in
+    // `postcondition` — an einer Stelle, damit der direkte Weg und der Dienst
+    // nicht auseinanderlaufen.
+    let verdict =
+        match crate::postcondition::check(&handle, &snap_before, node.id, front_before, settle_ms) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Nachbedingung nicht messbar: {e}");
+                return false;
+            }
+        };
+
+    println!(
+        "Pruefung {:.1} ms Lesen in {} Zugriff(en) · gewartet {:.0} ms (Obergrenze {settle_ms})",
+        verdict.read_ms, verdict.attempts, verdict.waited_ms
     );
-
-    let intent_changed = snap_before.intent != snap_after.intent;
-    let exact_changed = snap_before.hash != snap_after.hash;
-    let node_gone = !after.nodes.iter().any(|n| n.id == node.id);
-    let front_after = rustdive_mac::ax::frontmost_pid();
-    let focus_changed = front_before.is_some() && front_before != front_after;
-
-    println!("Pruefung {verify_ms:.1} ms nach {settle_ms} ms Warten");
     println!(
         "  Intent {} · exakt {} · Zielknoten {} · Fokus {}",
-        if intent_changed { "geaendert" } else { "gleich" },
-        if exact_changed { "geaendert" } else { "gleich" },
-        if node_gone { "weg" } else { "noch da" },
-        if focus_changed { "gewechselt" } else { "gleich" }
+        if verdict.intent_changed { "geaendert" } else { "gleich" },
+        if verdict.exact_changed { "geaendert" } else { "gleich" },
+        if verdict.node_gone { "weg" } else { "noch da" },
+        if verdict.focus_changed { "gewechselt" } else { "gleich" }
     );
 
-    if intent_changed || exact_changed || node_gone || focus_changed {
+    if verdict.changed() {
         println!("Ergebnis gruen — die Aktion hat gewirkt.");
         true
     } else {

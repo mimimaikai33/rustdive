@@ -17,6 +17,7 @@ pub mod latency;
 pub mod models;
 pub mod net;
 pub mod plan;
+pub mod postcondition;
 pub mod press;
 pub mod probe;
 pub mod replay;
