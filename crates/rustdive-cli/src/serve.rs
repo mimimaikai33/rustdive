@@ -418,6 +418,41 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             }
         }
 
+        // Tippen laeuft ueber den Dienst, aus demselben Grund wie Sprache.
+        //
+        // Ein CGEvent ist eine Eingabe an das System, und das System fragt
+        // dafuer nach der Bedienungshilfen-Freigabe — der des *absetzenden*
+        // Programms. Ein aus einer Shell gestartetes rustdive setzt das
+        // Ereignis ab und hoert nie etwas davon: `CGEventPost` gibt nichts
+        // zurueck, das Ereignis landet im Nichts, und der Aufruf meldet
+        // Erfolg. Genau das ist beim ersten Versuch passiert. Der Dienst ist
+        // RustDive.app mit eigener Signatur und eigener Freigabe; von dort
+        // kommt das Ereignis an.
+        "type" => {
+            if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
+                let t0 = std::time::Instant::now();
+                let ok = rustdive_mac::input::type_text(text);
+                return json!({
+                    "ok": ok,
+                    "chars": text.chars().count(),
+                    "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            if let Some(name) = req.get("key").and_then(|v| v.as_str()) {
+                let Some(key) = rustdive_mac::input::Key::from_name(name) else {
+                    return json!({"ok": false, "error": format!("unbekannte Taste: {name}")});
+                };
+                let t0 = std::time::Instant::now();
+                let ok = rustdive_mac::input::press_key(key);
+                return json!({
+                    "ok": ok,
+                    "key": name,
+                    "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+            json!({"ok": false, "error": "weder text noch key"})
+        }
+
         "capture" => {
             let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
                 return json!({"ok": false, "error": "pid fehlt"});
@@ -563,6 +598,54 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             out
         }
 
+        // Ein Ziel hinein, ein Knoten heraus — dieselbe Funktion, die `run`
+        // und die Kette benutzen. Der Aufrufer bekommt das Ergebnis und nicht
+        // die Rangfolge: sonst entschiede er ein zweites Mal, wer gewinnt, und
+        // genau das stand vorher in `run_via_daemon`.
+        "resolve" => {
+            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+                return json!({"ok": false, "error": "pid fehlt"});
+            };
+            let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+
+            let t0 = std::time::Instant::now();
+            let nodes = match state.handle(pid).and_then(|h| {
+                h.capture().map_err(|e| e.to_string())
+            }) {
+                Ok(t) => t.nodes,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            state.captures += 1;
+
+            let t1 = std::time::Instant::now();
+            let resolved = crate::task::resolve(&nodes, goal, true);
+            let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+
+            match resolved {
+                Ok(c) => json!({
+                    "ok": true,
+                    "capture_ms": capture_ms,
+                    "rank_us": rank_us,
+                    "target": {
+                        "id": c.node.id.0,
+                        "role": c.node.role_short(),
+                        "label": c.node.label,
+                        "source": c.source(),
+                        "risk": c.risk.tag(),
+                        "decision": c.decision.tag(),
+                    },
+                }),
+                Err(miss) => json!({
+                    "ok": true,
+                    "capture_ms": capture_ms,
+                    "rank_us": rank_us,
+                    "target": null,
+                    "miss": miss_json(&miss),
+                }),
+            }
+        }
+
         "press" => {
             let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
                 return json!({"ok": false, "error": "pid fehlt"});
@@ -605,9 +688,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             };
 
-            let context = rustdive_core::tree_context(&before.nodes);
-            let risk = rustdive_core::classify(&rustdive_core::risk_input(node, context));
-            let decision = rustdive_core::decide(risk);
+            // Eine Klassifikation fuer alle: wer einen Knoten druecken will,
+            // fragt `task::assess`. Vorher stand dieselbe Zeile hier, in `run`
+            // und in der Kette — drei Stellen, die sich einig sein mussten.
+            let (risk, decision) = crate::task::assess(node, &before.nodes);
             if !node.enabled {
                 return json!({
                     "ok": false,
@@ -792,6 +876,68 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
     }
 }
 
+/// Warum kein Knoten gewaehlt wurde, als Daten.
+///
+/// Nicht als fertiger Satz: den Satz baut der Aufrufer, und `run` sagt
+/// dieselbe Sache anders als `run_via_daemon`. Geteilt ist die Entscheidung.
+fn miss_json(miss: &crate::task::Miss) -> Value {
+    use crate::task::Miss;
+
+    match miss {
+        Miss::NotAsked => json!({"kind": "not_asked"}),
+        Miss::Nothing => json!({"kind": "nothing"}),
+        Miss::Unavailable(e) => json!({"kind": "unavailable", "error": e}),
+        Miss::Insecure {
+            best,
+            score,
+            margin,
+            hits,
+        } => json!({
+            "kind": "insecure",
+            "best": best,
+            "score": score,
+            "margin": margin,
+            "hits": hits
+                .iter()
+                .map(|(label, score)| json!({"label": label, "score": score}))
+                .collect::<Vec<_>>(),
+        }),
+    }
+}
+
+/// Der Grund in der Formulierung, die `run` ueber den Dienst zeigt.
+fn miss_note(miss: &Value) -> String {
+    match miss.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+        "insecure" => {
+            let namen: Vec<String> = miss["hits"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|h| {
+                            format!(
+                                "{}={:.3}",
+                                h["label"].as_str().unwrap_or(""),
+                                h["score"].as_f64().unwrap_or(0.0)
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!(
+                "Pfad 2 war unsicher: Abstand {:.3} — ich handle nicht. Kandidaten: {}",
+                miss["margin"].as_f64().unwrap_or(0.0),
+                namen.join(", ")
+            )
+        }
+        "unavailable" => format!(
+            "Pfad 2 nicht verfuegbar: {}",
+            miss["error"].as_str().unwrap_or("unbekannt")
+        ),
+        "nothing" => "Pfad 2 lieferte keinen Kandidaten.".to_string(),
+        _ => "Pfad 2 wurde nicht befragt.".to_string(),
+    }
+}
+
 // ------------------------------------------------------------------ Client
 
 /// Eine Anfrage an den Dienst, oder `None`, wenn keiner laeuft.
@@ -816,6 +962,16 @@ pub fn request(req: &Value) -> Option<Value> {
 /// Laeuft ein Dienst?
 pub fn status() -> Option<Value> {
     request(&json!({"op": "ping"}))
+}
+
+/// Tippen ueber den Dienst.
+pub fn type_text(text: &str) -> Option<Value> {
+    request(&json!({"op": "type", "text": text}))
+}
+
+/// Eine Taste ueber den Dienst.
+pub fn press_key(name: &str) -> Option<Value> {
+    request(&json!({"op": "type", "key": name}))
 }
 
 /// Spracherkennung ueber den Dienst.
@@ -1076,6 +1232,24 @@ mod tests {
         assert!(r["error"].as_str().unwrap_or("").contains("gibtsnicht"));
     }
 
+    /// Der Zweig muss existieren und ohne pid sauber antworten — sonst
+    /// scheitert `run` ueber den Dienst an einer unbekannten Operation.
+    #[test]
+    fn resolve_ohne_pid_ist_ein_fehler_und_kein_absturz() {
+        let mut state = State {
+            handles: HashMap::new(),
+            embedder: None,
+            scale: rustdive_core::Scale::new(2.0),
+            captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
+            journal_state: "ok".into(),
+        };
+        let r = dispatch(&json!({"op": "resolve"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
+    }
+
     #[test]
     fn fehlende_pid_ist_ein_fehler_und_kein_absturz() {
         let mut state = State {
@@ -1117,136 +1291,67 @@ pub fn press(pid: i32, id: u64, confirm: bool) -> Option<Value> {
 /// einmal zahlt. Ein Beleg, der nur fuer `ask` gilt, gilt nicht fuer das
 /// Werkzeug.
 pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Option<bool> {
+    // Transport, keine eigene Rangfolge: der Dienst loest auf, der Aufrufer
+    // zeigt an. Vorher stand hier eine zweite Auswahl (erster Pfad-1-Treffer,
+    // sonst Pfad 2 bei Konfidenz) — dieselbe Regel wie in `run`, nur ein
+    // zweites Mal geschrieben und ueber JSON statt ueber Knoten.
     let t0 = std::time::Instant::now();
-    let plan = request(&json!({
-        "op": "plan",
+    let antwort = request(&json!({
+        "op": "resolve",
         "pid": pid,
         "goal": goal,
-        "semantic_if_needed": true,
-        "top": 3,
     }))?;
     let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    if plan.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+    if antwort.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         eprintln!(
             "Dienst meldet: {}",
-            plan.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+            antwort.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
         );
         return Some(false);
     }
 
     println!(
         "Sehen   {:.1} ms (Dienst) · Ranken {:.0} µs · Rundreise {round_ms:.1} ms",
-        plan["capture_ms"].as_f64().unwrap_or(0.0),
-        plan["rank_us"].as_f64().unwrap_or(0.0),
+        antwort["capture_ms"].as_f64().unwrap_or(0.0),
+        antwort["rank_us"].as_f64().unwrap_or(0.0),
     );
 
-    // ---- Wer entscheidet
-    struct Target {
-        id: u64,
-        role: String,
-        label: String,
-        source: String,
-        risk: String,
-    }
+    let ziel = antwort.get("target").filter(|t| !t.is_null());
 
-    let path1 = plan.get("path1").and_then(|v| v.as_array());
-    let target = match path1.and_then(|a| a.first()) {
-        Some(c) => Target {
-            id: c["id"].as_u64().unwrap_or(0),
-            role: c["role"].as_str().unwrap_or("").trim_start_matches("AX").to_string(),
-            label: c["label"].as_str().unwrap_or("").to_string(),
-            source: format!(
-                "Pfad 1 · Score {} · {}",
-                c["score"].as_i64().unwrap_or(0),
-                c["reasons"]
-                    .as_array()
-                    .map(|a| a
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "))
-                    .unwrap_or_default()
-            ),
-            risk: c["risk"].as_str().unwrap_or("unbekannt").to_string(),
-        },
-        None => {
-            // Pfad 1 hat nichts. Pfad 2 nur, wenn es sich deutlich genug ist.
-            let p2 = plan.get("path2");
-            let confident = p2
-                .and_then(|v| v.get("confident"))
-                .and_then(|v| v.as_bool())
-                == Some(true);
-
-            if !confident {
-                println!("Ziel nicht gefunden: {goal:?}");
-                if let Some(p2) = p2 {
-                    if p2["ok"].as_bool() == Some(true) {
-                        let names: Vec<String> = p2["hits"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .map(|h| {
-                                        format!(
-                                            "{}={:.3}",
-                                            h["label"].as_str().unwrap_or(""),
-                                            h["score"].as_f64().unwrap_or(0.0)
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        println!(
-                            "Pfad 2 war unsicher: Abstand {:.3} — ich handle nicht. Kandidaten: {}",
-                            p2["margin"].as_f64().unwrap_or(0.0),
-                            names.join(", ")
-                        );
-                    } else {
-                        println!(
-                            "Pfad 2 nicht verfuegbar: {}",
-                            p2["error"].as_str().unwrap_or("unbekannt")
-                        );
-                    }
-                } else {
-                    println!("Pfad 2 wurde nicht befragt.");
-                }
-                return Some(false);
-            }
-
-            let hit = &p2.expect("confident ohne path2")["hits"][0];
-            Target {
-                id: hit["id"].as_u64().unwrap_or(0),
-                role: hit["role"].as_str().unwrap_or("").trim_start_matches("AX").to_string(),
-                label: hit["label"].as_str().unwrap_or("").to_string(),
-                source: format!(
-                    "Pfad 2 · Embedding {:.3} · Abstand {:.3} · {:.1} ms",
-                    hit["score"].as_f64().unwrap_or(0.0),
-                    p2.and_then(|v| v.get("margin"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                    p2.and_then(|v| v.get("call_ms"))
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                ),
-                risk: "unbekannt".into(),
-            }
+    let Some(target) = ziel else {
+        println!("Ziel nicht gefunden: {goal:?}");
+        match antwort.get("miss") {
+            Some(miss) => println!("{}", miss_note(miss)),
+            None => println!("Pfad 2 wurde nicht befragt."),
         }
+        return Some(false);
     };
 
-    println!("Ziel     {} {:?}", target.role, target.label);
-    println!("Quelle   {}", target.source);
-    println!("Risiko   {}", target.risk);
+    let id = target["id"].as_u64().unwrap_or(0);
+    let risk = target["risk"].as_str().unwrap_or("unbekannt");
+    let decision = target["decision"].as_str().unwrap_or("frage");
+
+    println!(
+        "Ziel     {} {:?}",
+        target["role"].as_str().unwrap_or(""),
+        target["label"].as_str().unwrap_or("")
+    );
+    println!("Quelle   {}", target["source"].as_str().unwrap_or(""));
+    println!("Risiko   {risk}");
 
     // Das Gate steht vor dem Trockenlauf, nicht dahinter. Vorher endete
     // derselbe Befehl direkt mit Exit 1 und ueber den Dienst mit Exit 0 —
     // eine Automation, die auf den Exitcode schaut, haette den Unterschied
     // nie bemerkt.
-    let needs_human = target.risk == "irreversible" || target.risk == "unbekannt";
-    if needs_human {
-        eprintln!(
-            "Gate: Vorschau — {} ist nicht spekulationsfaehig.",
-            target.risk
-        );
+    //
+    // Entschieden wird ueber das Urteil, nicht ueber den Text: hier stand
+    // `risk == "irreversible"` gegen ein Tag, das "irreversibel" heisst — die
+    // Bedingung war fuer irreversible Ziele nie wahr, aufgehalten hat sie
+    // erst der Dienst eine Ebene tiefer. Das Urteil kommt jetzt fertig aus
+    // `task::resolve` und ist in beiden Wegen dasselbe.
+    if decision == "vorschau" || decision == "frage" {
+        eprintln!("Gate: Vorschau — {risk} ist nicht spekulationsfaehig.");
         if confirm {
             eprintln!("--confirm gesetzt: irreversible Aktion wird trotzdem verweigert.");
         } else {
@@ -1266,7 +1371,7 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     let reply = request(&json!({
         "op": "press",
         "pid": pid,
-        "id": target.id,
+        "id": id,
         "confirm": true,
         "settle_ms": settle_ms,
     }));

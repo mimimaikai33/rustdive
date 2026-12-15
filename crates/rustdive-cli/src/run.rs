@@ -8,64 +8,20 @@
 //!   2. das Embedding — rund 60 ms, nur wenn 1 nichts findet und nur mit
 //!      ausreichendem Abstand zum zweiten Kandidaten
 //!
+//! Beide Entscheider stehen seit dem Umbau in `task::resolve` — dieselbe
+//! Funktion, die die Kette und der Dienst benutzen. Hier bleibt die Messung
+//! und die Ausgabe; was gewaehlt wird, wird nicht mehr an drei Stellen
+//! entschieden.
+//!
 //! Die Nachbedingung ist der Teil, der "richtig" von "sah richtig aus"
 //! trennt: nach der Aktion wird der Intent-Hash neu gebildet. Hat sich nichts
 //! geaendert, war der Klick ein stiller No-Op — und das wird gemeldet, nicht
 //! verschluckt. Das gilt fuer beide Entscheider gleich: auch ein Modell mit
 //! gutem Abstand kann danebenliegen, und dann muss es sichtbar sein.
 
-use rustdive_core::{
-    Decision, Node, Platform, Risk, SceneSnapshot, TreeContext, decide, risk_input, tree_context,
-};
+use rustdive_core::{Decision, Platform, SceneSnapshot};
 
-use crate::plan;
-
-/// Wer das Ziel gewaehlt hat.
-enum Source<'a> {
-    Heuristic(plan::Candidate<'a>),
-    Semantic {
-        node: &'a Node,
-        score: f32,
-        margin: f32,
-        call_ms: f64,
-    },
-}
-
-impl<'a> Source<'a> {
-    fn node(&self) -> &'a Node {
-        match self {
-            Source::Heuristic(c) => c.node,
-            Source::Semantic { node, .. } => node,
-        }
-    }
-
-    fn describe(&self) -> String {
-        match self {
-            Source::Heuristic(c) => format!(
-                "Pfad 1 · Score {} · {}",
-                c.score,
-                c.reasons.join(", ")
-            ),
-            Source::Semantic {
-                score,
-                margin,
-                call_ms,
-                ..
-            } => format!(
-                "Pfad 2 · Embedding {score:.3} · Abstand {margin:.3} · {call_ms:.1} ms"
-            ),
-        }
-    }
-
-    fn risk(&self, context: TreeContext) -> Risk {
-        match self {
-            Source::Heuristic(c) => c.risk,
-            Source::Semantic { node, .. } => {
-                rustdive_core::classify(&risk_input(node, context))
-            }
-        }
-    }
-}
+use crate::task::{self, Miss};
 
 pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // Erst der Dienst. Er haelt die Verbindung zu jeder App und den
@@ -101,83 +57,35 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         before.degraded || before.truncated,
     );
 
-    // ---- 2. Entscheiden: Pfad 1, dann Pfad 2
+    // ---- 2. Entscheiden
+    //
+    // Die Aufloesung steht in `task::resolve` — dieselbe Funktion, die die
+    // Kette und der Dienst benutzen. Was hier bleibt, ist die Messung und die
+    // Ausgabe: die Zahlen unter "Sehen" und "Ranken" sind das, was der Nutzer
+    // vergleicht, und sie entstehen am Aufrufort.
     let t_rank = std::time::Instant::now();
-    let ranked = plan::rank(&before.nodes, goal);
+    let resolved = task::resolve(&before.nodes, goal, true);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
-    let mut semantic_note: Option<String> = None;
-
-    let source: Option<Source> = match ranked.first() {
-        Some(c) => Some(Source::Heuristic(plan::Candidate {
-            node: c.node,
-            score: c.score,
-            reasons: c.reasons.clone(),
-            risk: c.risk,
-        })),
-        None => {
-            // Pfad 1 hat nichts gefunden. Jetzt darf das Modell ran — aber
-            // nur, wenn es sich deutlich genug ist. Ein knapper Abstand ist
-            // keine Entscheidung, sondern ein Muenzwurf mit Modell davor.
-            match plan::semantic_scan(&before.nodes, goal, 3) {
-                Ok(scan) => match scan.hits.first() {
-                    Some(hit) if scan.confidence.confident => {
-                        Some(Source::Semantic {
-                            node: &before.nodes[hit.node_index],
-                            score: hit.score,
-                            margin: scan.confidence.margin,
-                            call_ms: scan.call_ms,
-                        })
-                    }
-                    Some(hit) => {
-                        semantic_note = Some(format!(
-                            "Pfad 2 fand {:?} mit {:.3}, aber Abstand nur {:.3} — zu knapp, \
-                             ich handle nicht. Kandidaten: {}",
-                            before.nodes[hit.node_index].label,
-                            hit.score,
-                            scan.confidence.margin,
-                            scan.hits
-                                .iter()
-                                .map(|h| format!(
-                                    "{}={:.3}",
-                                    before.nodes[h.node_index].label, h.score
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
-                        None
-                    }
-                    None => {
-                        semantic_note = Some("Pfad 2 lieferte keinen Kandidaten.".into());
-                        None
-                    }
-                },
-                Err(e) => {
-                    semantic_note = Some(format!("Pfad 2 nicht verfuegbar: {e}"));
-                    None
-                }
+    let choice = match resolved {
+        Ok(c) => c,
+        Err(miss) => {
+            println!("Ziel nicht gefunden: {goal:?}");
+            if let Some(note) = miss_note(&miss) {
+                println!("{note}");
             }
+            return false;
         }
     };
 
-    let Some(source) = source else {
-        println!("Ziel nicht gefunden: {goal:?}");
-        if let Some(note) = semantic_note {
-            println!("{note}");
-        }
-        return false;
-    };
-
-    let node = source.node();
-    // Der Kontext kommt aus dem Baum, nicht aus einer Vorgabe: ob ein Dialog
-    // offen ist, entscheidet mit darueber, ob ein harmlos klingendes "OK"
-    // gedrueckt werden darf.
-    let context = tree_context(&before.nodes);
-    let risk = source.risk(context);
-
+    let node = choice.node;
     println!("Ziel     {} {:?}", node.role_short(), node.label);
-    println!("Quelle   {}", source.describe());
-    println!("Risiko   {} → {}", risk.tag(), decide(risk).tag());
+    println!("Quelle   {}", choice.source());
+    println!(
+        "Risiko   {} → {}",
+        choice.risk.tag(),
+        choice.decision.tag()
+    );
     println!("Sehen   {see_ms:.1} ms · Ranken {rank_us:.0} µs");
 
     // ---- 3. Gate
@@ -188,16 +96,16 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // Ein Schalter auf der Kommandozeile ist keine Antwort auf eine Frage, die
     // an den Menschen geht — sonst waere `--confirm` ein Freibrief fuer alles,
     // was die Heuristik nicht versteht.
-    let decision = decide(risk);
+    let decision = choice.decision;
     if decision == Decision::Preview || decision == Decision::Ask {
         match decision {
             Decision::Ask => {
                 eprintln!("Gate: das habe ich nicht verstanden — ich frage statt zu raten.");
-                eprintln!("Grund: {} ist unbekannt.", risk.tag());
+                eprintln!("Grund: {} ist unbekannt.", choice.risk.tag());
             }
             _ => {
                 eprintln!("Gate: Vorschau. Ohne --confirm passiert nichts.");
-                eprintln!("Grund: {} ist nicht spekulationsfaehig.", risk.tag());
+                eprintln!("Grund: {} ist nicht spekulationsfaehig.", choice.risk.tag());
             }
         }
         return false;
@@ -275,4 +183,33 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         );
         false
     }
+}
+
+/// Der Grund, warum kein Knoten gewaehlt wurde — in der Formulierung, die
+/// `run` zeigt.
+///
+/// `Miss` traegt die Zahlen, die Worte stehen hier: die Kette sagt dieselbe
+/// Sache anders, und beide Texte waren schon vor dem Umbau verschieden. Geteilt
+/// ist die Entscheidung, nicht der Satz.
+fn miss_note(miss: &Miss) -> Option<String> {
+    Some(match miss {
+        // Ohne Pfad 2 gab es nie einen zweiten Versuch — dann gibt es auch
+        // nichts zu erklaeren.
+        Miss::NotAsked => return None,
+        Miss::Nothing => "Pfad 2 lieferte keinen Kandidaten.".to_string(),
+        Miss::Unavailable(e) => format!("Pfad 2 nicht verfuegbar: {e}"),
+        Miss::Insecure {
+            best,
+            score,
+            margin,
+            hits,
+        } => format!(
+            "Pfad 2 fand {best:?} mit {score:.3}, aber Abstand nur {margin:.3} — zu knapp, \
+             ich handle nicht. Kandidaten: {}",
+            hits.iter()
+                .map(|(l, s)| format!("{l}={s:.3}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
 }

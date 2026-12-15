@@ -336,8 +336,8 @@ fn one_step(
 
     let choice = match resolve(&before.nodes, goal, settings.semantic) {
         Ok(c) => c,
-        Err(e) => {
-            println!("  {e}");
+        Err(miss) => {
+            println!("  {}", miss_line(&miss, goal));
             return Ok(Report {
                 index: n,
                 goal: goal.to_string(),
@@ -348,17 +348,26 @@ fn one_step(
         }
     };
 
-    let decision = decide(choice.risk);
-    println!("  Ziel     {} {:?}", choice.role, choice.label);
-    println!("  Quelle   {}", choice.source);
-    println!("  Risiko   {} -> {}", choice.risk.tag(), decision.tag());
+    println!(
+        "  Ziel     {} {:?}",
+        choice.node.role_short(),
+        choice.node.label
+    );
+    println!("  Quelle   {}", choice.source());
+    println!(
+        "  Risiko   {} -> {}",
+        choice.risk.tag(),
+        choice.decision.tag()
+    );
 
-    if decision == Decision::Preview {
-        // Dasselbe Gate wie im Einzelakt: was nicht spekulationsfaehig ist,
-        // wird nicht gedrueckt. In der Kette ist das ein Abbruch, kein
-        // Ueberspringen — der naechste Schritt baute auf einem Zustand auf,
-        // der nie erreicht wurde.
-        println!("  Gate     haelt an: nicht spekulationsfaehig, nichts gedrueckt");
+    // Dasselbe Gate wie im Einzelakt, und beide Arten zu halten: `Preview`
+    // heisst, ich weiss was das ist und es ist zu gefaehrlich; `Ask` heisst,
+    // ich weiss es nicht. Nur `Preview` zu pruefen hiesse, die Kette drueckt
+    // genau das, was die Heuristik nicht versteht — ein Freibrief durch
+    // Auslassung. In der Kette ist beides ein Abbruch, kein Ueberspringen:
+    // der naechste Schritt baute auf einem Zustand auf, der nie erreicht wurde.
+    if choice.decision == Decision::Preview || choice.decision == Decision::Ask {
+        println!("  Gate     haelt an: {}", choice.risk.tag());
         return Ok(Report {
             index: n,
             goal: goal.to_string(),
@@ -375,7 +384,7 @@ fn one_step(
             Kind::Decide,
             format!(
                 "schritt={n}/{total} ziel={goal:?} trockenlauf id={} risiko={}",
-                choice.id.0,
+                choice.node.id.0,
                 choice.risk.tag()
             ),
         )?;
@@ -391,14 +400,14 @@ fn one_step(
 
     let front_before = host.front();
 
-    let pressed = host.press(choice.id)?;
+    let pressed = host.press(choice.node.id)?;
     record(
         journal,
         settings.journal,
         Kind::Act,
         format!(
             "schritt={n}/{total} ziel={goal:?} id={} aktion={} gesendet={}",
-            choice.id.0, pressed.action, pressed.performed
+            choice.node.id.0, pressed.action, pressed.performed
         ),
     )?;
 
@@ -416,7 +425,13 @@ fn one_step(
         });
     }
 
-    let verdict = host.settle(&before, choice.id, front_before, settings.budget_ms, None)?;
+    let verdict = host.settle(
+        &before,
+        choice.node.id,
+        front_before,
+        settings.budget_ms,
+        None,
+    )?;
 
     record(
         journal,
@@ -446,58 +461,165 @@ fn one_step(
     })
 }
 
-/// Welcher Knoten ist mit diesem Ziel gemeint?
-struct Choice {
-    id: NodeId,
-    role: String,
-    label: String,
-    source: String,
-    risk: Risk,
+/// Wie das Ziel gefunden wurde.
+///
+/// Die Variante traegt die Zahlen, nicht den fertigen Satz: `run` zeigt die
+/// Begruendungen, die Kette nicht, und der Dienst reicht sie ueber JSON
+/// weiter. Der Satz entsteht beim Aufrufer, die Entscheidung entsteht hier.
+#[derive(Debug, Clone)]
+pub enum Found {
+    Heuristic {
+        score: i32,
+        reasons: Vec<&'static str>,
+    },
+    Semantic {
+        score: f32,
+        margin: f32,
+        call_ms: f64,
+    },
+}
+
+/// Was aus einem Ziel im Baum geworden ist: ein Knoten, sein Risiko, das
+/// Urteil des Gates.
+#[derive(Debug)]
+pub struct Choice<'a> {
+    pub node: &'a Node,
+    pub risk: Risk,
+    pub decision: Decision,
+    pub how: Found,
+}
+
+impl Choice<'_> {
+    /// Die Herkunft als eine Zeile.
+    ///
+    /// Genau diese Zeile steht bei jedem Aufrufer unter "Quelle". Sie hier zu
+    /// bauen ist der Grund, warum sie ueberall gleich aussieht: vorher stand
+    /// sie dreimal im Code, mit drei Gelegenheiten auseinanderzulaufen.
+    pub fn source(&self) -> String {
+        match &self.how {
+            Found::Heuristic { score, reasons } => {
+                format!("Pfad 1 · Score {score} · {}", reasons.join(", "))
+            }
+            Found::Semantic {
+                score,
+                margin,
+                call_ms,
+            } => format!("Pfad 2 · Embedding {score:.3} · Abstand {margin:.3} · {call_ms:.1} ms"),
+        }
+    }
+}
+
+/// Warum kein Knoten gewaehlt wurde.
+#[derive(Debug)]
+pub enum Miss {
+    /// Pfad 2 wurde nicht befragt.
+    NotAsked,
+    /// Pfad 2 lief und lieferte nichts.
+    Nothing,
+    /// Pfad 2 fand etwas, aber der Abstand traegt keine Entscheidung.
+    Insecure {
+        best: String,
+        score: f32,
+        margin: f32,
+        hits: Vec<(String, f32)>,
+    },
+    /// Pfad 2 war nicht erreichbar.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Miss::NotAsked => write!(f, "kein Ziel im Baum"),
+            Miss::Nothing => write!(f, "Pfad 2 lieferte keinen Kandidaten"),
+            Miss::Unavailable(e) => write!(f, "Pfad 2 nicht verfuegbar: {e}"),
+            Miss::Insecure {
+                best,
+                score,
+                margin,
+                ..
+            } => write!(
+                f,
+                "Pfad 2 fand {best:?} mit {score:.3}, Abstand nur {margin:.3} — zu knapp, ich handle nicht"
+            ),
+        }
+    }
+}
+
+/// Risiko und Gate-Urteil eines Knotens.
+///
+/// Die zweite Haelfte dessen, was vorher an drei Stellen stand: `classify` mit
+/// einem Kontext aus dem Baum, danach `decide`. Wer einen Knoten druecken will,
+/// fragt hier — und nicht die Heuristik nach.
+pub fn assess(node: &Node, nodes: &[Node]) -> (Risk, Decision) {
+    let risk = classify(&risk_input(node, tree_context(nodes)));
+    (risk, decide(risk))
 }
 
 /// Pfad 1 zuerst, Pfad 2 nur wenn Pfad 1 nichts findet und sich sicher ist.
 ///
-/// Dieselbe Regel wie in `run`, hier noch einmal: die beiden Wege
-/// zusammenzulegen ist der naechste Schritt, nicht dieser. Was hier nicht
-/// passiert, ist das Verschweigen — ein unsicheres Ergebnis wird als Grund
-/// gemeldet und nicht als Treffer ausgegeben.
-fn resolve(nodes: &[Node], goal: &str, semantic: bool) -> Result<Choice, String> {
+/// Das ist die einzige Stelle, an der ein Ziel zu einem Knoten wird. `run`, die
+/// Kette und der Dienst fragen hier; vorher stand die Regel dreimal im Code,
+/// und jede Kopie hatte ihre eigene Meinung dazu, wann ein Abstand reicht.
+pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
     if let Some(c) = plan::rank(nodes, goal).first() {
         return Ok(Choice {
-            id: c.node.id,
-            role: c.node.role_short().to_string(),
-            label: c.node.label.clone(),
-            source: format!("Pfad 1 · Score {}", c.score),
+            node: c.node,
             risk: c.risk,
+            decision: decide(c.risk),
+            how: Found::Heuristic {
+                score: c.score,
+                reasons: c.reasons.clone(),
+            },
         });
     }
 
     if !semantic {
-        return Err(format!("Ziel nicht gefunden: {goal:?}"));
+        return Err(Miss::NotAsked);
     }
 
     match plan::semantic_scan(nodes, goal, 3) {
         Ok(scan) => match scan.hits.first() {
             Some(hit) if scan.confidence.confident => {
                 let node = &nodes[hit.node_index];
+                let (risk, decision) = assess(node, nodes);
                 Ok(Choice {
-                    id: node.id,
-                    role: node.role_short().to_string(),
-                    label: node.label.clone(),
-                    source: format!(
-                        "Pfad 2 · {:.3} · Abstand {:.3} · {:.1} ms",
-                        hit.score, scan.confidence.margin, scan.call_ms
-                    ),
-                    risk: classify(&risk_input(node, tree_context(nodes))),
+                    node,
+                    risk,
+                    decision,
+                    how: Found::Semantic {
+                        score: hit.score,
+                        margin: scan.confidence.margin,
+                        call_ms: scan.call_ms,
+                    },
                 })
             }
-            Some(hit) => Err(format!(
-                "Pfad 2 fand {:?} mit {:.3}, Abstand nur {:.3} — zu knapp, ich handle nicht",
-                nodes[hit.node_index].label, hit.score, scan.confidence.margin
-            )),
-            None => Err("Pfad 2 lieferte keinen Kandidaten".into()),
+            Some(hit) => Err(Miss::Insecure {
+                best: nodes[hit.node_index].label.clone(),
+                score: hit.score,
+                margin: scan.confidence.margin,
+                hits: scan
+                    .hits
+                    .iter()
+                    .map(|h| (nodes[h.node_index].label.clone(), h.score))
+                    .collect(),
+            }),
+            None => Err(Miss::Nothing),
         },
-        Err(e) => Err(format!("Ziel nicht gefunden: {goal:?} ({e})")),
+        Err(e) => Err(Miss::Unavailable(e.to_string())),
+    }
+}
+
+/// Der Grund in der Formulierung, die die Kette zeigt.
+///
+/// Absichtlich nicht ueber `Display`: `run` sagt dieselbe Sache anders, und
+/// beide Texte standen vorher schon so in der Ausgabe. Geteilt ist die
+/// Entscheidung, nicht der Satz.
+fn miss_line(miss: &Miss, goal: &str) -> String {
+    match miss {
+        Miss::NotAsked => format!("Ziel nicht gefunden: {goal:?}"),
+        Miss::Unavailable(e) => format!("Ziel nicht gefunden: {goal:?} ({e})"),
+        other => other.to_string(),
     }
 }
 
@@ -765,4 +887,48 @@ mod tests {
         assert_eq!(summary.reports.len(), 1);
         assert!(host.gedrueckt.is_empty());
     }
+
+    /// Die gemeinsame Aufloesung muss denselben Knoten liefern wie vorher die
+    /// Kopie in `run` — und dieselbe Zeile unter "Quelle". Der Text ist der
+    /// Teil, den der Nutzer sieht; wenn er sich aendert, hat der Umbau etwas
+    /// veraendert, was niemand wollte.
+    #[test]
+    fn gemeinsame_aufloesung_zeigt_denselben_text_wie_vorher() {
+        let nodes = vec![knopf("Weiter"), knopf("Weiter zurueck"), knopf("Zurueck")];
+        let choice = resolve(&nodes, "weiter zurueck", false).expect("muss finden");
+
+        // So hat `run` die Zeile gebaut, bevor sie hierher wanderte.
+        let alt = plan::rank(&nodes, "weiter zurueck");
+        let erwartet = format!(
+            "Pfad 1 · Score {} · {}",
+            alt[0].score,
+            alt[0].reasons.join(", ")
+        );
+
+        assert_eq!(choice.source(), erwartet);
+        assert_eq!(choice.node.id, alt[0].node.id);
+        assert_eq!(choice.risk, alt[0].risk);
+        assert_eq!(choice.decision, decide(alt[0].risk));
+    }
+
+    /// Das Urteil des Gates gehoert zur Aufloesung, nicht zum Aufrufer: sonst
+    /// muesste jeder Aufrufer `decide` noch einmal rufen und koennte es
+    /// vergessen.
+    #[test]
+    fn aufloesung_traegt_das_gate_urteil_mit() {
+        let nodes = vec![knopf("Alles loeschen")];
+        let choice = resolve(&nodes, "loeschen", false).expect("muss finden");
+        assert_eq!(choice.risk, Risk::Irreversible);
+        assert_eq!(choice.decision, Decision::Preview);
+    }
+
+    /// Ein Ziel ohne Treffer ist keine Ausnahme, sondern ein `Miss` — die
+    /// Aufrufer formulieren daraus ihren Satz.
+    #[test]
+    fn aufloesung_ohne_treffer_ist_ein_miss() {
+        let nodes = vec![knopf("Weiter")];
+        let miss = resolve(&nodes, "gibtsnicht", false).expect_err("darf nichts finden");
+        assert!(matches!(miss, Miss::NotAsked));
+    }
+
 }

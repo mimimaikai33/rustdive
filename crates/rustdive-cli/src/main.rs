@@ -21,6 +21,8 @@ AUFRUF
     rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
     rustdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
     rustdive task --pid P Z1 Z2  Mehrere Akte, jeder mit eigener Nachbedingung
+    rustdive type --text TEXT    In das fokussierte Element tippen
+    rustdive type --key NAME     Eine Taste: return, tab, escape, backspace, up/down/left/right
     rustdive --version | --help
 
 NOCH NICHT GEBAUT
@@ -196,6 +198,71 @@ fn main() -> ExitCode {
                     eprintln!(
                         "Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]"
                     );
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("type") => {
+            // Tippen geht in das fokussierte Element und nirgendwo sonst.
+            // Deshalb gibt es hier keinen --pid: das Ziel ist das, was den
+            // Fokus hat, und wer den Fokus setzt, ist der Aufrufer.
+            let text = flag_value(&args, "--text");
+            let key = flag_value(&args, "--key");
+
+            match (text, key) {
+                // Ueber den Dienst, nicht aus diesem Prozess: ein Ereignis
+                // braucht die Freigabe des absetzenden Programms, und das ist
+                // das Bundle. Ohne Dienst bleibt der direkte Weg als
+                // Rueckfall — er funktioniert nur, wenn der Aufrufer selbst
+                // das Recht hat.
+                (Some(t), None) => {
+                    if let Some(v) = serve::type_text(&t) {
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let ms = v.get("ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        if ok {
+                            println!("{} Zeichen in {ms:.1} ms", t.chars().count());
+                        } else {
+                            eprintln!("Der Dienst konnte nicht tippen: {v}");
+                        }
+                        if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                    } else if rustdive_mac::input::type_text(&t) {
+                        ExitCode::SUCCESS
+                    } else {
+                        eprintln!(
+                            "Nichts getippt. Entweder fehlt die Bedienungshilfen-Freigabe, \
+                             oder das Ereignis liess sich nicht erzeugen."
+                        );
+                        ExitCode::from(1)
+                    }
+                }
+                (None, Some(name)) => {
+                    if let Some(v) = serve::press_key(&name) {
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if !ok {
+                            eprintln!("Der Dienst konnte die Taste nicht zustellen: {v}");
+                        }
+                        return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+                    }
+                    match rustdive_mac::input::Key::from_name(&name) {
+                    Some(k) => {
+                        if rustdive_mac::input::press_key(k) {
+                            ExitCode::SUCCESS
+                        } else {
+                            eprintln!("Taste {name} liess sich nicht zustellen.");
+                            ExitCode::from(1)
+                        }
+                    }
+                    None => {
+                        eprintln!("Unbekannte Taste: {name}");
+                        eprintln!(
+                            "Bekannt: return, tab, escape, backspace, left, right, up, down"
+                        );
+                        ExitCode::from(64)
+                    }
+                    }
+                }
+                _ => {
+                    eprintln!("Aufruf: rustdive type --text \"Hallo\" | rustdive type --key return");
                     ExitCode::from(64)
                 }
             }
