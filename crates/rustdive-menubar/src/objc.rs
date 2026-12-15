@@ -237,13 +237,7 @@ impl Menubar {
         let knopf = unsafe { s_id(eintrag, "button") };
 
         let titel = text("RustDive");
-        let menue = unsafe {
-            s_id_id(
-                s_id(klasse("NSMenu"), "alloc"),
-                "initWithTitle:",
-                titel.0,
-            )
-        };
+        let menue = unsafe { s_id_id(s_id(klasse("NSMenu"), "alloc"), "initWithTitle:", titel.0) };
         // Ohne das entscheidet AppKit selbst, ob ein Punkt waehlbar ist, und
         // schaltet alles ohne Ziel auf grau. Genau das soll hier nicht passieren.
         unsafe { s_void_bool(menue, "setAutoenablesItems:", false) };
@@ -281,12 +275,16 @@ impl Menubar {
             return;
         }
         let name = text(form.symbol());
+        // Die Beschreibung geht an das Bild, nicht ans Nichts. Sie ist der
+        // Text, den VoiceOver fuer das Symbol liest, bevor es die Schaltflaeche
+        // beschreibt — ohne sie steht dort nur der Name des Symbols.
+        let beschreibung = text(form.hinweis());
         let bild = unsafe {
             s_id_id_id(
                 klasse("NSImage"),
                 "imageWithSystemSymbolName:accessibilityDescription:",
                 name.0,
-                std::ptr::null(),
+                beschreibung.0,
             )
         };
 
@@ -306,6 +304,11 @@ impl Menubar {
             let t = text(form.ersatz());
             unsafe { s_void_id(self.knopf, "setTitle:", t.0) };
         }
+
+        // Tooltip und Beschriftung, beide aus demselben Satz. Zwei Texte
+        // koennten auseinanderlaufen; einer kann es nicht.
+        unsafe { s_void_id(self.knopf, "setToolTip:", beschreibung.0) };
+        unsafe { s_void_id(self.knopf, "setAccessibilityLabel:", beschreibung.0) };
 
         self.form = Some(form);
     }
@@ -344,7 +347,10 @@ impl Menubar {
             let (eintrag, unser) = match z {
                 // +separatorItem ist autoreleased: der Pool gibt ihn frei,
                 // das Menue haelt ihn. Hier darf nicht freigegeben werden.
-                Zeile::Trenner => (unsafe { s_id(klasse("NSMenuItem"), "separatorItem") }, false),
+                Zeile::Trenner => (
+                    unsafe { s_id(klasse("NSMenuItem"), "separatorItem") },
+                    false,
+                ),
                 Zeile::Text(t) => {
                     let titel = text(t);
                     (
@@ -377,9 +383,7 @@ impl Menubar {
                         )
                     };
                     if !eintrag.is_null() {
-                        let nsurl = unsafe {
-                            s_id_id(klasse("NSURL"), "URLWithString:", u.0)
-                        };
+                        let nsurl = unsafe { s_id_id(klasse("NSURL"), "URLWithString:", u.0) };
                         unsafe {
                             s_void_id(eintrag, "setTarget:", self.ziel);
                             s_void_id(eintrag, "setRepresentedObject:", nsurl);

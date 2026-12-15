@@ -236,7 +236,10 @@ mod tests {
             r1.iter().map(|s| s.index).collect::<Vec<_>>(),
             r2.iter().map(|s| s.index).collect::<Vec<_>>()
         );
-        assert_eq!(r1.iter().map(|s| s.index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            r1.iter().map(|s| s.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -265,7 +268,10 @@ mod tests {
         let nur_einer = [0.2f32, 0.98];
         let r = rank(&goal, &[&nur_einer]);
         let c = assess(&r, Thresholds::default());
-        assert!(!c.confident, "ein einzelner schwacher Kandidat ist kein Freibrief: {c:?}");
+        assert!(
+            !c.confident,
+            "ein einzelner schwacher Kandidat ist kein Freibrief: {c:?}"
+        );
     }
 
     #[test]

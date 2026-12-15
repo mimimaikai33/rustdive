@@ -43,10 +43,20 @@ pub trait SnapshotSource {
 /// kann und dass ein Knoten, der sich verschiebt, trotzdem getroffen wird.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Action {
-    Click { target: NodeId },
-    Type { target: Option<NodeId>, text: String },
-    Key { chord: String },
-    Scroll { target: NodeId, dy: i32 },
+    Click {
+        target: NodeId,
+    },
+    Type {
+        target: Option<NodeId>,
+        text: String,
+    },
+    Key {
+        chord: String,
+    },
+    Scroll {
+        target: NodeId,
+        dy: i32,
+    },
 }
 
 impl Action {

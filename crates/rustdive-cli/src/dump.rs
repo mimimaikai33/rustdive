@@ -7,11 +7,11 @@
 
 use std::collections::HashMap;
 
-use rustdive_core::{Node, Platform, SceneSnapshot, Scale};
+use rustdive_core::{Node, Platform, SceneSnapshot};
 
 pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_else(Scale::default);
+    let scale = display.map(|d| d.scale).unwrap_or_default();
 
     // Repeat im selben Prozess trennt Verbindungsaufbau von echter Arbeit.
     // Ein Daemon zahlt den Aufbau einmal, ein CLI bei jedem Aufruf.
@@ -60,7 +60,10 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
     let started = std::time::Instant::now();
     if let (true, Some(p)) = (a11y, pid) {
         let on = rustdive_mac::ax::enable_manual_accessibility(p);
-        eprintln!("A11y     manueller Baum {}", if on { "eingeschaltet" } else { "nicht setzbar" });
+        eprintln!(
+            "A11y     manueller Baum {}",
+            if on { "eingeschaltet" } else { "nicht setzbar" }
+        );
     }
 
     let captured = match pid {
@@ -88,7 +91,11 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
 
     let actionable = snapshot.actionable().count();
     let targets = snapshot.targets().count();
-    let named = snapshot.nodes.iter().filter(|n| !n.label.is_empty()).count();
+    let named = snapshot
+        .nodes
+        .iter()
+        .filter(|n| !n.label.is_empty())
+        .count();
 
     if let Some(d) = display {
         eprintln!(

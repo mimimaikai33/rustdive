@@ -4,12 +4,13 @@
 //! C-FFI gegen CoreGraphics und ApplicationServices — kein ObjC-Runtime,
 //! deshalb bleibt der Kern plattformfrei.
 
-use rustdive_core::{DisplayInfo, Platform, SceneSnapshot, SnapshotSource, SourceError, Scale};
+use rustdive_core::{DisplayInfo, Platform, Scale, SceneSnapshot, SnapshotSource, SourceError};
 
 #[cfg(target_os = "macos")]
 pub mod ax;
 pub mod input;
 pub mod notify;
+pub mod proc;
 
 pub use imp::*;
 
@@ -44,7 +45,9 @@ impl SnapshotSource for MacSource {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Err(SourceError::Unsupported("AX-Snapshot gibt es nur auf macOS"))
+            Err(SourceError::Unsupported(
+                "AX-Snapshot gibt es nur auf macOS",
+            ))
         }
     }
 }
@@ -54,7 +57,7 @@ impl SnapshotSource for MacSource {
 /// Beide Rechte sind Pflicht. Bildschirmaufnahme brauchen wir fuer die
 /// Verifikation (hat der Klick gelandet?), Bedienungshilfen fuer den
 /// Accessibility-Tree und die Injektion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TccStatus {
     pub accessibility: bool,
     pub screen_recording: bool,
@@ -74,15 +77,6 @@ impl TccStatus {
             out.push("Bedienungshilfen");
         }
         out
-    }
-}
-
-impl Default for TccStatus {
-    fn default() -> Self {
-        Self {
-            accessibility: false,
-            screen_recording: false,
-        }
     }
 }
 

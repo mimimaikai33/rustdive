@@ -176,9 +176,7 @@ impl Conn {
                         }
                         Ok(n) => {
                             if self.buf.len() + n > MAX_RESPONSE {
-                                return Err(format!(
-                                    "Antwort groesser als {MAX_RESPONSE} Bytes"
-                                ));
+                                return Err(format!("Antwort groesser als {MAX_RESPONSE} Bytes"));
                             }
                             self.buf.extend_from_slice(&chunk[..n]);
                             None
@@ -318,9 +316,7 @@ pub fn decode_chunked(body: &[u8]) -> Option<(Vec<u8>, usize)> {
         // `size` kommt aus dem Netz. Ohne checked_add wickelt 16 Hex-Ziffern
         // in release die Summe um, die Pruefung wird falsch und der
         // Slice-Zugriff panisch.
-        let Some(end) = pos.checked_add(size).and_then(|v| v.checked_add(2)) else {
-            return None;
-        };
+        let end = pos.checked_add(size).and_then(|v| v.checked_add(2))?;
         if end > body.len() {
             return None;
         }
@@ -430,16 +426,27 @@ mod tests {
     fn zeitlimit_im_rumpf_ist_ein_fehler_und_kein_halbfertiger_erfolg() {
         // Kopfzeilen versprechen 100 Bytes, geliefert werden 10, dann Stille.
         // Vorher galt das als vollstaendige Antwort.
-        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":", true);
-        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
+        let port = schluckauf_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":",
+            true,
+        );
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
         let r = c.post_json("/x", "{}");
-        assert!(r.is_err(), "halbfertiger Rumpf darf kein Erfolg sein: {r:?}");
+        assert!(
+            r.is_err(),
+            "halbfertiger Rumpf darf kein Erfolg sein: {r:?}"
+        );
     }
 
     #[test]
     fn nach_einem_fehler_wird_die_verbindung_nicht_weiterbenutzt() {
-        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":", true);
-        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
+        let port = schluckauf_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":",
+            true,
+        );
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(300)).expect("verbunden");
         assert!(c.post_json("/x", "{}").is_err());
         assert!(c.is_dead());
 
@@ -454,7 +461,8 @@ mod tests {
     #[test]
     fn eine_ganze_antwort_wird_gelesen() {
         let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", true);
-        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
         assert_eq!(c.post_json("/x", "{}").unwrap(), "{}");
     }
 
@@ -464,10 +472,14 @@ mod tests {
             b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nkaputt",
             true,
         );
-        let mut c = Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("verbunden");
         let r = c.post_json("/x", "{}");
         assert!(r.is_err());
-        assert!(r.unwrap_err().contains("500"), "der Status muss durchkommen");
+        assert!(
+            r.unwrap_err().contains("500"),
+            "der Status muss durchkommen"
+        );
     }
 
     #[test]

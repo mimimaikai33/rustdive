@@ -8,12 +8,14 @@
 //! Ohne `--confirm` wird nichts ausgefuehrt. Das ist Absicht: ein Befehl, der
 //! versehentlich klickt, ist schlimmer als einer, der zu viel fragt.
 
-use rustdive_core::{Risk, classify, decide, risk_input};
 use rustdive_core::NodeId;
+use rustdive_core::{Risk, classify, decide, risk_input};
 
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let Ok(id) = raw_id.parse::<u64>() else {
-        eprintln!("Node-ID muss eine Zahl sein. Beispiel: rustdive press --pid 679 1285095612713491432");
+        eprintln!(
+            "Node-ID muss eine Zahl sein. Beispiel: rustdive press --pid 679 1285095612713491432"
+        );
         return false;
     };
     let target = NodeId(id);
@@ -46,8 +48,16 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let risk = classify(&risk_input(&node, outcome.context));
     let decision = decide(risk);
 
-    println!("Ziel     {} {} \"{}\"", node.role, node.subrole, truncate(&node.label, 48));
-    println!("Flaeche  {:.0},{:.0} {:.0}x{:.0}", node.bounds.x, node.bounds.y, node.bounds.w, node.bounds.h);
+    println!(
+        "Ziel     {} {} \"{}\"",
+        node.role,
+        node.subrole,
+        truncate(&node.label, 48)
+    );
+    println!(
+        "Flaeche  {:.0},{:.0} {:.0}x{:.0}",
+        node.bounds.x, node.bounds.y, node.bounds.w, node.bounds.h
+    );
     println!("Aktionen {}", node.actions.join(" "));
     println!("Aktiv    {}", node.enabled);
     println!("Risiko   {} → {}", risk.tag(), decision.tag());
@@ -64,7 +74,9 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     }
 
     if risk == Risk::Irreversible {
-        eprintln!("Verweigert: irreversible Aktion. Das Gate laesst sie nur ueber den Menschen durch.");
+        eprintln!(
+            "Verweigert: irreversible Aktion. Das Gate laesst sie nur ueber den Menschen durch."
+        );
         return false;
     }
 

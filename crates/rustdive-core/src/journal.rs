@@ -205,9 +205,7 @@ impl Journal {
     /// an eine kaputte Kette zu haengen wuerde die Kaputtheit mit einem
     /// gueltig aussehenden Hash ueberdecken.
     pub fn append(&mut self, kind: Kind, payload: impl Into<String>) -> Result<Entry, Broken> {
-        if let Err(b) = self.verify() {
-            return Err(b);
-        }
+        self.verify()?;
 
         let seq = self.entries.len() as u64;
         let payload = payload.into();
@@ -274,8 +272,8 @@ impl Journal {
             if line.is_empty() {
                 continue;
             }
-            let entry: Entry = serde_json::from_str(line)
-                .map_err(|e| format!("Zeile {}: {e}", i + 1))?;
+            let entry: Entry =
+                serde_json::from_str(line).map_err(|e| format!("Zeile {}: {e}", i + 1))?;
             journal.entries.push(entry);
         }
 
@@ -363,10 +361,7 @@ mod tests {
     fn unbekannte_art_wird_erkannt() {
         let mut j = kette(1);
         j.entries[0].kind = "zauberei".into();
-        assert!(matches!(
-            j.verify(),
-            Err(Broken::UnknownKind { .. })
-        ));
+        assert!(matches!(j.verify(), Err(Broken::UnknownKind { .. })));
     }
 
     #[test]

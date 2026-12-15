@@ -18,10 +18,10 @@
 //! aus zwei gleichzeitigen Klicks, deren Nachbedingungen sich vermischen.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustdive_core::{Journal, Kind, Platform, SceneSnapshot};
@@ -30,6 +30,25 @@ use serde_json::{Value, json};
 
 use crate::embed::{Embedder, Endpoint};
 use crate::plan;
+
+/// Fassung des Dienstprotokolls.
+///
+/// Erhoehen, wenn eine Op verschwindet, umbenannt wird oder ihren Typ aendert.
+/// Ein zusaetzliches Feld erhoeht sie NICHT — das ist additiv und stoert keinen.
+///
+/// Warum es diese Zahl gibt: der Fehler ist schon zweimal aufgetreten. Nach
+/// einem Neubau des Bundles lief noch der alte Dienst, die neue Kommandozeile
+/// schickte eine Op, die er nicht kannte, und die Antwort war "unbekannte
+/// Operation" — eine Meldung, die nach einem Tippfehler klingt und in
+/// Wahrheit nach einem Dienst von gestern.
+pub const PROTO: u32 = 1;
+
+/// Alles, was der Dienst beantwortet. Eine Stelle, damit `hello` und der
+/// Rueckfall im Match nicht auseinanderlaufen koennen. Sortiert, und ein Test
+/// haelt die Sortierung fest.
+pub const OPS: &[&str] = &[
+    "capture", "hello", "ping", "plan", "press", "resolve", "speech", "trust", "type",
+];
 
 /// Wo der Socket liegt.
 ///
@@ -51,18 +70,48 @@ pub fn socket_path() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         let dir = PathBuf::from(home).join("Library/Caches/rustdive");
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::set_permissions(
-            &dir,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        );
+        let _ = std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         return dir.join("rustdive.sock");
     }
     PathBuf::from("/tmp/rustdive.sock")
 }
 
+/// Ein festgehaltener Griff auf eine App, mit dem Nachweis, WELCHE Instanz
+/// gemeint ist.
+///
+/// Der Griff ist der teure Teil: 85 ms fuer einen Baum, den der naechste Druck
+/// sonst nochmal liest. Ihn zu halten ist verdient. Ihn an einer pid
+/// festzumachen ist es nicht — macOS vergibt Nummern wieder, und dann zeigt der
+/// Griff in ein fremdes Programm, mit unseren Rechten. Die Startzeit des
+/// Prozesses macht daraus eine Identitaet.
+struct Griff {
+    handle: AppHandle,
+    start: (u64, u64),
+    /// Zaehler, wann dieser Griff zuletzt gebraucht wurde. Nur fuer die
+    /// Obergrenze unten.
+    used: u64,
+}
+
+/// Wie viele fremde Programme der Dienst gleichzeitig festhalten darf.
+///
+/// Ohne Grenze waechst die Karte mit jedem Programm, das je angefragt wurde,
+/// und gibt nichts zurueck: jeder Griff haelt einen AX-Verweis je Knoten.
+/// Sechzehn deckt jeden Ablauf ab, den ein Mensch in einer Sitzung hat
+/// (Dateien, Editor, Browser, Mail, Terminal), und ist klein genug, dass die
+/// Karte nicht zur Halde wird.
+const MAX_HANDLES: usize = 16;
+
+// Eine Obergrenze von 0 wuerde den Griff bei jedem Aufruf verwerfen und die
+// 85 ms wieder einziehen, die er spart; eine sehr grosse waere keine Grenze.
+// Als Zusicherung zur Uebersetzungszeit, nicht als Test: ein Testlauf, der
+// eine Konstante prueft, prueft den Quelltext von gestern.
+const _: () = assert!(MAX_HANDLES >= 4 && MAX_HANDLES <= 64);
+
 /// Der Zustand des Dienstes.
 struct State {
-    handles: HashMap<i32, AppHandle>,
+    handles: HashMap<i32, Griff>,
+    /// Zaehlt Anfragen, damit "zuletzt gebraucht" ohne Uhr messbar ist.
+    tick: u64,
     embedder: Option<Embedder>,
     scale: rustdive_core::Scale,
     captures: u64,
@@ -121,11 +170,51 @@ fn record(state: &mut State, kind: Kind, payload: String) -> Result<(), String> 
 
 impl State {
     fn handle(&mut self, pid: i32) -> Result<&AppHandle, String> {
-        if !self.handles.contains_key(&pid) {
-            let h = AppHandle::attach(pid, self.scale).map_err(|e| e.to_string())?;
-            self.handles.insert(pid, h);
+        self.tick += 1;
+        let tick = self.tick;
+
+        // Ein Griff auf eine wiederbenutzte pid ist schlimmer als kein Griff:
+        // er zeigt auf ein fremdes Programm und traegt unsere Freigabe.
+        let veraltet = self
+            .handles
+            .get(&pid)
+            .is_some_and(|g| !rustdive_mac::proc::is_same_instance(pid, g.start));
+        if veraltet {
+            self.handles.remove(&pid);
         }
-        Ok(self.handles.get(&pid).expect("gerade eingefuegt"))
+
+        if !self.handles.contains_key(&pid) {
+            // Erst die Instanz, dann der Griff. Wer den Griff zuerst holt und
+            // die Startzeit danach, haelt im Fehlerfall das Falsche.
+            let start = rustdive_mac::proc::start_time(pid)
+                .ok_or_else(|| format!("Prozess {pid} laeuft nicht"))?;
+            let handle = AppHandle::attach(pid, self.scale).map_err(|e| e.to_string())?;
+            self.handles.insert(
+                pid,
+                Griff {
+                    handle,
+                    start,
+                    used: tick,
+                },
+            );
+            self.evict();
+        }
+
+        let g = self.handles.get_mut(&pid).expect("gerade eingefuegt");
+        g.used = tick;
+        Ok(&g.handle)
+    }
+
+    /// Tote Griffe raus, Obergrenze halten.
+    fn evict(&mut self) {
+        self.handles
+            .retain(|pid, g| rustdive_mac::proc::is_same_instance(*pid, g.start));
+        while self.handles.len() > MAX_HANDLES {
+            let Some((&alt, _)) = self.handles.iter().min_by_key(|(_, g)| g.used) else {
+                break;
+            };
+            self.handles.remove(&alt);
+        }
     }
 
     fn embedder(&mut self) -> Result<&mut Embedder, String> {
@@ -162,10 +251,9 @@ pub fn serve() -> bool {
     // der Dienst nicht gestartet: ein Socket, der Anfragen zum Druecken
     // annimmt und dessen Rechte niemandem aufgefallen sind, ist schlimmer
     // als ein Dienst, der nicht laeuft.
-    if let Err(e) = std::fs::set_permissions(
-        &path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    ) {
+    if let Err(e) =
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    {
         eprintln!("Rechte auf {} nicht setzbar: {e}", path.display());
         eprintln!("Der Dienst startet nicht, weil sonst jeder den Socket nutzen koennte.");
         let _ = std::fs::remove_file(&path);
@@ -224,6 +312,7 @@ pub fn serve() -> bool {
 
     let state = Arc::new(Mutex::new(State {
         handles: HashMap::new(),
+        tick: 0,
         embedder: None,
         scale,
         captures: 0,
@@ -386,6 +475,20 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
     match op {
+        "hello" => {
+            // Die einzige Op, die nichts tut ausser sich zu erklaeren. Sie
+            // dient der Frage "welcher Dienst antwortet mir hier eigentlich",
+            // und sie ist billig genug, um sie in `doctor` zu stellen.
+            json!({
+                "ok": true,
+                "proto": PROTO,
+                "ops": OPS,
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "socket": socket_path().display().to_string(),
+            })
+        }
+
         "ping" => {
             let (hits, misses) = state
                 .embedder
@@ -467,7 +570,11 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             }
 
             let started = std::time::Instant::now();
-            match std::process::Command::new(&helper).arg(file).arg(locale).output() {
+            match std::process::Command::new(&helper)
+                .arg(file)
+                .arg(locale)
+                .output()
+            {
                 Ok(out) => {
                     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     json!({
@@ -577,9 +684,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 .unwrap_or(false);
 
             let t0 = std::time::Instant::now();
-            let nodes = match state.handle(pid).and_then(|h| {
-                h.capture().map_err(|e| e.to_string())
-            }) {
+            let nodes = match state
+                .handle(pid)
+                .and_then(|h| h.capture().map_err(|e| e.to_string()))
+            {
                 Ok(t) => t.nodes,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
@@ -650,7 +758,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                                         "call_ms": r.call_ms,
                                     });
                                 }
-                                Err(e) => out["path2"] = json!({"ok": false, "error": e.to_string()}),
+                                Err(e) => {
+                                    out["path2"] = json!({"ok": false, "error": e.to_string()})
+                                }
                             }
                         }
                     }
@@ -673,9 +783,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
 
             let t0 = std::time::Instant::now();
-            let nodes = match state.handle(pid).and_then(|h| {
-                h.capture().map_err(|e| e.to_string())
-            }) {
+            let nodes = match state
+                .handle(pid)
+                .and_then(|h| h.capture().map_err(|e| e.to_string()))
+            {
                 Ok(t) => t.nodes,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
@@ -735,9 +846,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // Nachbedingung: der Dienst nimmt den Hash vorher und nachher
             // selbst ab. Das ist der einzige Weg, "hat gewirkt" zu belegen,
             // ohne dass der Aufrufer dem Aufrufer glaubt.
-            let before = match state.handle(pid).and_then(|h| {
-                h.capture().map_err(|e| e.to_string())
-            }) {
+            let before = match state
+                .handle(pid)
+                .and_then(|h| h.capture().map_err(|e| e.to_string()))
+            {
                 Ok(t) => t,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
@@ -948,7 +1060,19 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             })
         }
 
-        other => json!({"ok": false, "error": format!("unbekannte Operation: {other}")}),
+        other => json!({
+            "ok": false,
+            "error": format!("unbekannte Operation: {other}"),
+            // Der Fehler traegt die Antwort auf die Frage, die man sich danach
+            // stellt: welcher Dienst laeuft hier, und was kann er? Vorher stand
+            // hier nur der Name der Op — das klingt nach einem Tippfehler und
+            // war in Wahrheit ein Dienst von gestern.
+            "err": "unknown_op",
+            "op": other,
+            "proto": PROTO,
+            "ops": OPS,
+            "pid": std::process::id(),
+        }),
     }
 }
 
@@ -1099,7 +1223,10 @@ pub fn trust_cmd(prompt: bool) -> bool {
         return false;
     };
 
-    let ax = v.get("accessibility").and_then(Value::as_bool).unwrap_or(false);
+    let ax = v
+        .get("accessibility")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let screen = v
         .get("screen_recording")
         .and_then(Value::as_bool)
@@ -1177,14 +1304,19 @@ pub fn ask(pid: i32, goal: &str, semantic: bool, top: usize) -> bool {
     if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         eprintln!(
             "Dienst meldet: {}",
-            reply.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+            reply
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unbekannt")
         );
         return false;
     }
 
-    println!("Rundreise {round_ms:.1} ms · davon Sehen {:.1} ms · Ranking {:.0} µs",
+    println!(
+        "Rundreise {round_ms:.1} ms · davon Sehen {:.1} ms · Ranking {:.0} µs",
         reply["capture_ms"].as_f64().unwrap_or(0.0),
-        reply["rank_us"].as_f64().unwrap_or(0.0));
+        reply["rank_us"].as_f64().unwrap_or(0.0)
+    );
     println!();
 
     if let Some(p1) = reply.get("path1").and_then(|v| v.as_array()) {
@@ -1249,10 +1381,16 @@ pub fn ask(pid: i32, goal: &str, semantic: bool, top: usize) -> bool {
 pub fn status_cmd() -> bool {
     match status() {
         Some(v) => {
-            println!("Dienst   laeuft · Version {}", v["version"].as_str().unwrap_or("?"));
+            println!(
+                "Dienst   laeuft · Version {}",
+                v["version"].as_str().unwrap_or("?")
+            );
             println!("Socket   {}", socket_path().display());
             println!("Apps     {} verbunden", v["apps"].as_u64().unwrap_or(0));
-            println!("Captures {} seit Start", v["captures"].as_u64().unwrap_or(0));
+            println!(
+                "Captures {} seit Start",
+                v["captures"].as_u64().unwrap_or(0)
+            );
             match v.get("model").and_then(|m| m.as_str()) {
                 Some(m) => println!("Modell   {m}"),
                 None => println!("Modell   noch keins geladen"),
@@ -1282,75 +1420,6 @@ pub fn status_cmd() -> bool {
             println!("nur mit einem Verbindungsaufbau pro Aufruf statt einmal.");
             false
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_liegt_im_benutzerverzeichnis_nicht_in_tmp() {
-        let p = socket_path();
-        let s = p.to_string_lossy();
-        assert!(s.ends_with("rustdive.sock"), "{s}");
-        // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar. Der
-        // alte Test liess genau das durch, weil er "oder /tmp" akzeptierte —
-        // er behauptete das Gegenteil dessen, was er prueft.
-        assert!(!s.starts_with("/tmp/"), "nicht in /tmp: {s}");
-    }
-
-    #[test]
-    fn unbekannte_operation_wird_gemeldet_nicht_verschluckt() {
-        let mut state = State {
-            handles: HashMap::new(),
-            embedder: None,
-            scale: rustdive_core::Scale::new(2.0),
-            captures: 0,
-            journal: Journal::new(),
-            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
-            journal_state: "ok".into(),
-            warm_state: String::new(),
-        };
-        let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
-        assert_eq!(r["ok"], json!(false));
-        assert!(r["error"].as_str().unwrap_or("").contains("gibtsnicht"));
-    }
-
-    /// Der Zweig muss existieren und ohne pid sauber antworten — sonst
-    /// scheitert `run` ueber den Dienst an einer unbekannten Operation.
-    #[test]
-    fn resolve_ohne_pid_ist_ein_fehler_und_kein_absturz() {
-        let mut state = State {
-            handles: HashMap::new(),
-            embedder: None,
-            scale: rustdive_core::Scale::new(2.0),
-            captures: 0,
-            journal: Journal::new(),
-            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
-            journal_state: "ok".into(),
-            warm_state: String::new(),
-        };
-        let r = dispatch(&json!({"op": "resolve"}), &mut state);
-        assert_eq!(r["ok"], json!(false));
-        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
-    }
-
-    #[test]
-    fn fehlende_pid_ist_ein_fehler_und_kein_absturz() {
-        let mut state = State {
-            handles: HashMap::new(),
-            embedder: None,
-            scale: rustdive_core::Scale::new(2.0),
-            captures: 0,
-            journal: Journal::new(),
-            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
-            journal_state: "ok".into(),
-            warm_state: String::new(),
-        };
-        let r = dispatch(&json!({"op": "capture"}), &mut state);
-        assert_eq!(r["ok"], json!(false));
-        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
     }
 }
 
@@ -1393,7 +1462,10 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     if antwort.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         eprintln!(
             "Dienst meldet: {}",
-            antwort.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
+            antwort
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unbekannt")
         );
         return Some(false);
     }
@@ -1495,10 +1567,26 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     );
     println!(
         "  Intent {} · exakt {} · Zielknoten {} · Fokus {}",
-        if done["intent_changed"].as_bool() == Some(true) { "geaendert" } else { "gleich" },
-        if done["exact_changed"].as_bool() == Some(true) { "geaendert" } else { "gleich" },
-        if done["node_gone"].as_bool() == Some(true) { "weg" } else { "noch da" },
-        if done["focus_changed"].as_bool() == Some(true) { "gewechselt" } else { "gleich" },
+        if done["intent_changed"].as_bool() == Some(true) {
+            "geaendert"
+        } else {
+            "gleich"
+        },
+        if done["exact_changed"].as_bool() == Some(true) {
+            "geaendert"
+        } else {
+            "gleich"
+        },
+        if done["node_gone"].as_bool() == Some(true) {
+            "weg"
+        } else {
+            "noch da"
+        },
+        if done["focus_changed"].as_bool() == Some(true) {
+            "gewechselt"
+        } else {
+            "gleich"
+        },
     );
     if let Some(j) = done.get("journal").and_then(|v| v.as_str()) {
         if j != "ok" {
@@ -1515,5 +1603,167 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
              Nachbedingung nicht merkt. ({total_ms:.1} ms gesamt)"
         );
         Some(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_liegt_im_benutzerverzeichnis_nicht_in_tmp() {
+        let p = socket_path();
+        let s = p.to_string_lossy();
+        assert!(s.ends_with("rustdive.sock"), "{s}");
+        // Ein fester Pfad in /tmp waere fuer andere Konten erreichbar. Der
+        // alte Test liess genau das durch, weil er "oder /tmp" akzeptierte —
+        // er behauptete das Gegenteil dessen, was er prueft.
+        assert!(!s.starts_with("/tmp/"), "nicht in /tmp: {s}");
+    }
+
+    #[test]
+    fn unbekannte_operation_wird_gemeldet_nicht_verschluckt() {
+        let mut state = State {
+            handles: HashMap::new(),
+            tick: 0,
+            embedder: None,
+            scale: rustdive_core::Scale::new(2.0),
+            captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
+            journal_state: "ok".into(),
+            warm_state: String::new(),
+        };
+        let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("gibtsnicht"));
+    }
+
+    /// Der Zweig muss existieren und ohne pid sauber antworten — sonst
+    /// scheitert `run` ueber den Dienst an einer unbekannten Operation.
+    #[test]
+    fn resolve_ohne_pid_ist_ein_fehler_und_kein_absturz() {
+        let mut state = State {
+            handles: HashMap::new(),
+            tick: 0,
+            embedder: None,
+            scale: rustdive_core::Scale::new(2.0),
+            captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
+            journal_state: "ok".into(),
+            warm_state: String::new(),
+        };
+        let r = dispatch(&json!({"op": "resolve"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
+    }
+
+    #[test]
+    fn fehlende_pid_ist_ein_fehler_und_kein_absturz() {
+        let mut state = State {
+            handles: HashMap::new(),
+            tick: 0,
+            embedder: None,
+            scale: rustdive_core::Scale::new(2.0),
+            captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
+            journal_state: "ok".into(),
+            warm_state: String::new(),
+        };
+        let r = dispatch(&json!({"op": "capture"}), &mut state);
+        assert_eq!(r["ok"], json!(false));
+        assert!(r["error"].as_str().unwrap_or("").contains("pid"));
+    }
+
+    fn leerer_zustand() -> State {
+        State {
+            handles: HashMap::new(),
+            tick: 0,
+            embedder: None,
+            scale: rustdive_core::Scale::new(2.0),
+            captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
+            journal_state: "ok".into(),
+            warm_state: String::new(),
+        }
+    }
+
+    #[test]
+    fn ein_toter_prozess_bekommt_keinen_griff() {
+        // Die Pruefung steht VOR dem Anhaengen. Frueher wurde erst angehaengt
+        // und nie geprueft, ob die Nummer noch denselben Prozess meint: ein
+        // wiederbenutzter pid haette einen Griff auf ein fremdes Programm
+        // ergeben, samt unserer Freigabe.
+        let mut state = leerer_zustand();
+        let r = state.handle(999_999);
+        assert!(r.is_err());
+        assert!(r.err().unwrap().contains("laeuft nicht"));
+        assert!(
+            state.handles.is_empty(),
+            "kein Griff fuer einen toten Prozess"
+        );
+    }
+
+    #[test]
+    fn hello_meldet_fassung_und_alle_ops() {
+        let mut state = leerer_zustand();
+        let r = dispatch(&json!({"op": "hello"}), &mut state);
+        assert_eq!(r["ok"], json!(true));
+        assert_eq!(r["proto"], json!(PROTO));
+        let ops: Vec<&str> = r["ops"]
+            .as_array()
+            .expect("ops ist eine Liste")
+            .iter()
+            .map(|v| v.as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(ops, OPS.to_vec());
+        assert_eq!(r["pid"], json!(std::process::id()));
+    }
+
+    #[test]
+    fn unbekannte_op_nennt_fassung_und_opliste() {
+        // Der eigentliche Zweck: eine Meldung, aus der man den Zustand des
+        // Dienstes ablesen kann, statt "unbekannte Operation" zu lesen und an
+        // einen Tippfehler zu glauben. Der Fehler traegt seine Antwort selbst.
+        let mut state = leerer_zustand();
+        let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
+        assert_eq!(r["err"], json!("unknown_op"));
+        assert_eq!(r["op"], json!("gibtsnicht"));
+        assert_eq!(r["proto"], json!(PROTO));
+        assert_eq!(r["ops"].as_array().map(|a| a.len()), Some(OPS.len()));
+        assert_eq!(r["pid"], json!(std::process::id()));
+    }
+
+    #[test]
+    fn ops_sind_sortiert_und_eindeutig() {
+        // Sortiert, damit die Liste in einer Meldung lesbar bleibt; eindeutig,
+        // damit ein Eintrag nicht zwei Wahrheiten behauptet.
+        let mut sorted = OPS.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, OPS.to_vec());
+        assert!(!OPS.is_empty());
+        assert!(OPS.contains(&"hello"));
+    }
+
+    #[test]
+    fn jede_op_ruft_nicht_den_unbekannt_zweig() {
+        // Der Drift-Test, den ein JSON-Schema auch nicht besser hinbekommt:
+        // eine Op, die in OPS steht, aber im Match fehlt, muss auffallen.
+        //
+        // `type` wird nicht aufgerufen. Es tippt in das vorderste Fenster, und
+        // ein Test, der in ein echtes Fenster tippt, ist kein Test mehr. Der
+        // Preis ist, dass genau diese eine Op nicht mitgeprueft wird — das ist
+        // besser als ein Test, der beim Ausfuehren Schaden anrichten kann.
+        let mut state = leerer_zustand();
+        let geprueft: Vec<&str> = OPS.iter().copied().filter(|o| *o != "type").collect();
+        assert_eq!(geprueft.len(), OPS.len() - 1);
+        for op in geprueft {
+            let r = dispatch(&json!({"op": op}), &mut state);
+            assert_ne!(r["err"], json!("unknown_op"), "op fehlt im Match: {op}");
+        }
     }
 }

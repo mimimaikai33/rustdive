@@ -101,10 +101,12 @@ pub fn run(pid: Option<i32>, seconds: f64) -> bool {
         }
     }
 
-    let mode = if handle.is_some() { "eine Verbindung" } else { "je Aufruf neu" };
-    println!(
-        "watch · {seconds:.0} s · {mode} · {captures} Captures · {failures} Fehlschlaege"
-    );
+    let mode = if handle.is_some() {
+        "eine Verbindung"
+    } else {
+        "je Aufruf neu"
+    };
+    println!("watch · {seconds:.0} s · {mode} · {captures} Captures · {failures} Fehlschlaege");
     println!(
         "  Latenz    p50 {:.1} ms · p95 {:.1} ms · p99 {:.1} ms",
         latency.pct(0.50),

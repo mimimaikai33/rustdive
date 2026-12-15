@@ -20,7 +20,7 @@
 use std::time::{Duration, Instant};
 
 use rustdive_core::NodeId;
-use rustdive_mac::notify::{Observer, ALL};
+use rustdive_mac::notify::{ALL, Observer};
 
 /// Was ein Element ausloesen kann, in der Reihenfolge, in der es zaehlt.
 ///
@@ -47,7 +47,9 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         }
     }
     if targets.is_empty() {
-        eprintln!("Mindestens eine Node-ID. Beispiel: rustdive latency --pid 679 1285095612713491432");
+        eprintln!(
+            "Mindestens eine Node-ID. Beispiel: rustdive latency --pid 679 1285095612713491432"
+        );
         return false;
     }
 
@@ -61,7 +63,10 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
     };
 
     // Erst an den Elementen, dann am Programm — beides, nicht eins von beidem.
-    let elements: Vec<_> = targets.iter().filter_map(|t| handle.element_for(*t)).collect();
+    let elements: Vec<_> = targets
+        .iter()
+        .filter_map(|t| handle.element_for(*t))
+        .collect();
 
     // Welche Aktion jedes Element anbietet, einmal ermittelt und nicht pro
     // Durchlauf: die Abfrage ist selbst ein Rundlauf.
@@ -88,8 +93,8 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         return false;
     }
     let refs: Vec<&_> = elements.iter().collect();
-    let Some(observer) = Observer::attach_at_many(pid, &refs, ALL)
-        .or_else(|| Observer::attach(pid, ALL))
+    let Some(observer) =
+        Observer::attach_at_many(pid, &refs, ALL).or_else(|| Observer::attach(pid, ALL))
     else {
         eprintln!("Der Beobachter konnte sich nicht anmelden.");
         eprintln!("Meistens fehlt das Bedienungshilfen-Recht fuer dieses Programm:");

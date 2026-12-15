@@ -23,6 +23,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-lto = "thin"
+# Fat LTO statt thin: der Linker sieht das ganze Programm. Preis ist Buildzeit,
+# nicht Laufzeit. Gemessen auf diesem Rechner, kalt:
+#   rustdive      1.255.760 -> 972.672 Byte
+#   rustdive-app    975.952 -> 723.904 Byte
+#   Build            9,13 s ->  15,50 s
+lto = true
 codegen-units = 1
-strip = "debuginfo"
+# Symbole ganz weg, nicht nur Debuginfo. Ein lokales Werkzeug wird nicht
+# nachtraeglich entbuggt; wenn doch, baut man mit --profile dev.
+strip = true
+
+# Kein `panic = "abort"`, obwohl es gemessen 99 KB (rustdive 972.672 -> 873.376)
+# und 4 s Buildzeit spart. Der Dienst faengt Paniken je Anfrage ab
+# (serve.rs, catch_unwind), damit ein Fehler in einer Anfrage nicht Cache,
+# AppHandle und Socket mitnimmt und einen toten Socket hinterlaesst. Mit abort
+# gibt es kein Entspannen, also auch kein Abfangen: die erste Panik toetet den
+# Dienst. 99 KB sind kein Preis fuer diese Isolation.

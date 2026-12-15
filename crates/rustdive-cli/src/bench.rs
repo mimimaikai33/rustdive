@@ -232,7 +232,9 @@ pub fn run(
     settle_ms: u64,
 ) -> bool {
     if runs == 0 {
-        eprintln!("Aufruf: rustdive bench --pid N ZIEL [--runs N] [--repeat] [--no-act] [--confirm]");
+        eprintln!(
+            "Aufruf: rustdive bench --pid N ZIEL [--runs N] [--repeat] [--no-act] [--confirm]"
+        );
         return false;
     }
 
@@ -319,12 +321,7 @@ pub fn run(
         // Geklont wie in `run`: die Stufe "Sehen" endet mit dem Baumlesen,
         // das Versiegeln gehoert zum Gesamtweg. Wer hier klont, misst einen
         // anderen Pfad als den, den das Werkzeug geht.
-        let snap = SceneSnapshot::seal_with(
-            Platform::MacOs,
-            display,
-            tree.nodes.clone(),
-            luecke,
-        );
+        let snap = SceneSnapshot::seal_with(Platform::MacOs, display, tree.nodes.clone(), luecke);
         if start.is_none() {
             start = Some(snap.intent);
         }
@@ -444,9 +441,17 @@ pub fn run(
         if !gruen {
             println!(
                 "  {i:>2}. rot — Intent {} · Zielknoten {} · Fokus {} · {:.0} ms Lesen in {} Zugriff(en)",
-                if verdict.intent_changed { "geaendert" } else { "gleich" },
+                if verdict.intent_changed {
+                    "geaendert"
+                } else {
+                    "gleich"
+                },
                 if verdict.node_gone { "weg" } else { "noch da" },
-                if verdict.focus_changed { "gewechselt" } else { "gleich" },
+                if verdict.focus_changed {
+                    "gewechselt"
+                } else {
+                    "gleich"
+                },
                 verdict.read_ms,
                 verdict.attempts
             );
@@ -556,11 +561,17 @@ pub fn run(
         println!();
         println!("Nichts gemessen: kein Lauf kam bis zur Nachbedingung.");
         if aus.gate > 0 {
-            println!("Das Gate hat {} Laeufe angehalten — das ist ein Befund ueber", aus.gate);
+            println!(
+                "Das Gate hat {} Laeufe angehalten — das ist ein Befund ueber",
+                aus.gate
+            );
             println!("das Gate, nicht ueber die Latenz.");
         }
         if aus.kein_ziel > 0 {
-            println!("{} Laeufe fanden kein Ziel — das ist ein Befund ueber den", aus.kein_ziel);
+            println!(
+                "{} Laeufe fanden kein Ziel — das ist ein Befund ueber den",
+                aus.kein_ziel
+            );
             println!("Ranker, nicht ueber die Latenz.");
         }
         return false;
@@ -650,9 +661,18 @@ mod tests {
         let h = super::aufgaben_hash;
         let a = [1u8; 32];
         let b = [2u8; 32];
-        assert_eq!(h("com.apple.TextEdit", "Neu", &a), h("com.apple.TextEdit", "Neu", &a));
-        assert_ne!(h("com.apple.TextEdit", "Neu", &a), h("com.apple.TextEdit", "Oeffnen", &a));
-        assert_ne!(h("com.apple.TextEdit", "Neu", &a), h("com.apple.TextEdit", "Neu", &b));
+        assert_eq!(
+            h("com.apple.TextEdit", "Neu", &a),
+            h("com.apple.TextEdit", "Neu", &a)
+        );
+        assert_ne!(
+            h("com.apple.TextEdit", "Neu", &a),
+            h("com.apple.TextEdit", "Oeffnen", &a)
+        );
+        assert_ne!(
+            h("com.apple.TextEdit", "Neu", &a),
+            h("com.apple.TextEdit", "Neu", &b)
+        );
         assert_eq!(h("com.apple.TextEdit", "Neu", &a).len(), 16);
     }
 }

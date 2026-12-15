@@ -730,7 +730,11 @@ pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choi
             // Ein deaktivierter Punkt ist ein stiller No-Op: `AXPress` meldet
             // Erfolg und tut nichts. Er wird gefunden und dann angehalten,
             // nicht gedrueckt und als Erfolg gezaehlt.
-            decision: if node.enabled { decision } else { Decision::Ask },
+            decision: if node.enabled {
+                decision
+            } else {
+                Decision::Ask
+            },
             how: Found::Menu {
                 disabled: !node.enabled,
             },
@@ -1144,7 +1148,10 @@ mod tests {
         assert!(summary.reports.is_empty(), "kein Bericht ohne Druck");
 
         let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
-        assert!(text.contains("abbruch="), "der Abbruch steht im Journal: {text}");
+        assert!(
+            text.contains("abbruch="),
+            "der Abbruch steht im Journal: {text}"
+        );
         assert!(
             text.contains("verschwunden"),
             "und zwar mit dem Grund: {text}"
@@ -1168,10 +1175,7 @@ mod tests {
     /// nicht "Sichern unter …" treffen. Ein Praefix ist ein anderer Befehl.
     #[test]
     fn menue_titel_genau_vor_praefix() {
-        let nodes = vec![
-            menue("Sichern unter …", true),
-            menue("Sichern", true),
-        ];
+        let nodes = vec![menue("Sichern unter …", true), menue("Sichern", true)];
         let choice = resolve(&nodes, "Sichern", false).expect("Sichern muss sich finden");
         assert_eq!(choice.node.label, "Sichern");
         assert!(
@@ -1193,10 +1197,7 @@ mod tests {
     /// "Sichern unter …" gedrueckt wird, weil "Sichern" grau ist.
     #[test]
     fn ausgegrauter_menuepunkt_wird_angehalten_statt_gedrueckt() {
-        let nodes = vec![
-            menue("Sichern unter …", true),
-            menue("Sichern", false),
-        ];
+        let nodes = vec![menue("Sichern unter …", true), menue("Sichern", false)];
         let choice = resolve(&nodes, "Sichern", false).expect("gefunden, nur nicht ausloesbar");
         assert_eq!(choice.node.label, "Sichern");
         assert!(
@@ -1262,7 +1263,10 @@ mod tests {
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
-        assert_eq!(host.gedrueckt, 0, "ein ausgegrauter Punkt wird nicht gedrueckt");
+        assert_eq!(
+            host.gedrueckt, 0,
+            "ein ausgegrauter Punkt wird nicht gedrueckt"
+        );
         assert_eq!(summary.stop, Stop::Rot);
         assert_eq!(summary.stopped_at, Some(1));
         assert_eq!(summary.reports.len(), 1);
@@ -1278,5 +1282,4 @@ mod tests {
         let miss = resolve(&nodes, "gibtsnicht", false).expect_err("darf nichts finden");
         assert!(matches!(miss, Miss::NotAsked));
     }
-
 }

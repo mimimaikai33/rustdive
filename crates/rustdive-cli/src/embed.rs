@@ -56,7 +56,10 @@ impl Endpoint {
         if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL") {
             let url = url.trim();
             if let Some((host, port)) = url.rsplit_once(':') {
-                ep.host = host.trim_matches('/').trim_start_matches("http://").to_string();
+                ep.host = host
+                    .trim_matches('/')
+                    .trim_start_matches("http://")
+                    .to_string();
                 if let Ok(p) = port.parse() {
                     ep.port = p;
                 }
@@ -148,9 +151,16 @@ impl Embedder {
             // Der Name enthaelt den Dienst, nicht nur das Modell: derselbe
             // Modellname auf einem anderen Rechner liefert Vektoren gleicher
             // Dimension, die sich nicht vergleichen lassen.
-            EmbedCache::open(&format!("{}:{}|{}", endpoint.host, endpoint.port, endpoint.model))
+            EmbedCache::open(&format!(
+                "{}:{}|{}",
+                endpoint.host, endpoint.port, endpoint.model
+            ))
         };
-        Ok(Embedder { conn, endpoint, cache })
+        Ok(Embedder {
+            conn,
+            endpoint,
+            cache,
+        })
     }
 
     /// Wie oft der Cache getroffen hat, seit der Prozess laeuft.
@@ -237,7 +247,8 @@ impl Embedder {
 
         // Ollama nativ. Antwortet mit {"embeddings": [[...]]}.
         let native = serde_json::json!({ "model": self.endpoint.model, "input": texts });
-        let body = serde_json::to_string(&native).map_err(|e| Unavailable::BadReply(e.to_string()))?;
+        let body =
+            serde_json::to_string(&native).map_err(|e| Unavailable::BadReply(e.to_string()))?;
 
         match self.conn.post_json("/api/embed", &body) {
             Ok(raw) => {
@@ -254,7 +265,7 @@ impl Embedder {
                         texts.len()
                     )));
                 }
-                Err(Unavailable::BadReply(format!("{}", trunc(&raw, 120))))
+                Err(Unavailable::BadReply(trunc(&raw, 120).to_string()))
             }
             Err(e) if e.contains("HTTP 404") => {
                 // Aelterer Ollama-Dienst: /api/embeddings nimmt einen Text.
@@ -262,7 +273,8 @@ impl Embedder {
             }
             Err(e) if e.contains("HTTP 4") => {
                 // Vielleicht ein llama.cpp-Server: OpenAI-Form probieren.
-                self.embed_openai(texts).map_err(|_| Unavailable::NoModel(e))
+                self.embed_openai(texts)
+                    .map_err(|_| Unavailable::NoModel(e))
             }
             Err(e) => Err(Unavailable::NoConnection(e)),
         }
@@ -277,8 +289,8 @@ impl Embedder {
                 .conn
                 .post_json("/api/embeddings", &body)
                 .map_err(Unavailable::NoConnection)?;
-            let v: serde_json::Value = serde_json::from_str(&raw)
-                .map_err(|e| Unavailable::BadReply(e.to_string()))?;
+            let v: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| Unavailable::BadReply(e.to_string()))?;
             let arr = v
                 .get("embedding")
                 .and_then(|e| e.as_array())
@@ -438,7 +450,11 @@ pub fn list_models(endpoint: &Endpoint) -> Result<Vec<(String, Vec<String>)>, St
 
     let mut out = Vec::new();
     for m in models {
-        let name = m.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let name = m
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
         let caps = m
             .get("capabilities")
             .and_then(|c| c.as_array())

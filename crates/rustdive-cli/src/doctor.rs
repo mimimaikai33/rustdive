@@ -46,7 +46,11 @@ fn line(state: State, label: impl Into<String>, detail: impl Into<String>) -> Li
 }
 
 fn section(title: &str, lines: &[Line]) {
-    let width = lines.iter().map(|l| l.label.chars().count()).max().unwrap_or(0);
+    let width = lines
+        .iter()
+        .map(|l| l.label.chars().count())
+        .max()
+        .unwrap_or(0);
     println!("{title}");
     for l in lines {
         println!(
@@ -78,7 +82,11 @@ pub fn run(fix: bool) -> bool {
     env.push(line(
         State::Ok,
         "System",
-        format!("macOS {os} · {} · {}", std::env::consts::ARCH, Platform::current().tag()),
+        format!(
+            "macOS {os} · {} · {}",
+            std::env::consts::ARCH,
+            Platform::current().tag()
+        ),
     ));
 
     if let Some(cpu) = probe::cpu_brand() {
@@ -117,7 +125,11 @@ pub fn run(fix: bool) -> bool {
     let mut perms = Vec::new();
 
     perms.push(line(
-        if tcc.screen_recording { State::Ok } else { State::Missing },
+        if tcc.screen_recording {
+            State::Ok
+        } else {
+            State::Missing
+        },
         "Bildschirmaufnahme",
         if tcc.screen_recording {
             "erteilt"
@@ -127,7 +139,11 @@ pub fn run(fix: bool) -> bool {
     ));
 
     perms.push(line(
-        if tcc.accessibility { State::Ok } else { State::Missing },
+        if tcc.accessibility {
+            State::Ok
+        } else {
+            State::Missing
+        },
         "Bedienungshilfen",
         if tcc.accessibility {
             "erteilt"
@@ -154,11 +170,7 @@ pub fn run(fix: bool) -> bool {
     let daemon = serve::trust(false);
 
     match &caller {
-        Some(root) => perms.push(line(
-            State::Ok,
-            "Bundle",
-            &format!("{}", root.display()),
-        )),
+        Some(root) => perms.push(line(State::Ok, "Bundle", format!("{}", root.display()))),
         None => perms.push(line(
             State::Info,
             "Bundle",
@@ -167,7 +179,10 @@ pub fn run(fix: bool) -> bool {
     }
 
     if let Some(v) = &daemon {
-        let ax = v.get("accessibility").and_then(Value::as_bool).unwrap_or(false);
+        let ax = v
+            .get("accessibility")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let bundle = v.get("bundle").and_then(Value::as_str);
         perms.push(line(
             if ax { State::Ok } else { State::Missing },
@@ -209,11 +224,7 @@ pub fn run(fix: bool) -> bool {
                 infer.push(line(State::Ok, "Ollama", format!("{v} auf :11434")));
             }
             if o.models.is_empty() {
-                infer.push(line(
-                    State::Warn,
-                    "Modelle",
-                    "keine · rustdive pull tiny",
-                ));
+                infer.push(line(State::Warn, "Modelle", "keine · rustdive pull tiny"));
             } else {
                 for m in &o.models {
                     infer.push(line(State::Ok, m.name.clone(), gb(m.size_bytes)));

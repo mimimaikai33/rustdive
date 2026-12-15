@@ -19,9 +19,9 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 4] = b"FDEC";
 
@@ -213,7 +213,12 @@ fn parse(raw: &[u8]) -> HashMap<[u8; 16], Vec<f32>> {
         let mut v = Vec::with_capacity(dim);
         for i in 0..dim {
             let b = pos + i * 4;
-            v.push(f32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]));
+            v.push(f32::from_le_bytes([
+                raw[b],
+                raw[b + 1],
+                raw[b + 2],
+                raw[b + 3],
+            ]));
         }
         pos += dim * 4;
         map.insert(key, v);
@@ -323,11 +328,8 @@ mod tests {
         c.put("a", vec![1.0]);
 
         let name = |n: u64| {
-            c.path.with_extension(format!(
-                "{}.{}.tmp",
-                std::process::id(),
-                n
-            ))
+            c.path
+                .with_extension(format!("{}.{}.tmp", std::process::id(), n))
         };
         assert_ne!(name(0), name(1));
         assert!(!name(0).to_string_lossy().ends_with(".tmp.tmp"));

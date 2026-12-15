@@ -5,9 +5,11 @@
 //! Objective-C- und libc-Links, damit derselbe Code auf macOS und auf
 //! aarch64-Linux baut.
 
+pub mod clocks;
 pub mod expect;
 pub mod gate;
 pub mod journal;
+pub mod kill;
 pub mod rect;
 pub mod scene;
 pub mod seam;
@@ -18,10 +20,11 @@ pub use gate::{
     Decision, Risk, RiskInput, TreeContext, classify, decide, may_speculate, risk_input,
     tree_context,
 };
+pub use journal::{Broken, Entry, Journal, Kind};
+pub use kill::{ESCAPE_WINDOW, EVENT_TAG, InputArbiter, KillSwitch, Origin, StopReason};
 pub use rect::{Point, Rect, Scale};
 pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};
-pub use journal::{Broken, Entry, Journal, Kind};
 pub use vector::{Confidence, Embedding, Scored, Thresholds, assess, cosine, rank};
 
 /// Herkunft der Daten.
@@ -59,11 +62,7 @@ impl Platform {
         {
             Platform::Windows
         }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows"
-        )))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             Platform::Linux
         }

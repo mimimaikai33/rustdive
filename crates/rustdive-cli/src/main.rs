@@ -1,7 +1,8 @@
-
 use std::process::ExitCode;
 
-use rustdive::{bench, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch};
+use rustdive::{
+    bench, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
+};
 
 const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
@@ -46,7 +47,9 @@ fn main() -> ExitCode {
             let limit = flag_value(&args, "--limit").and_then(|v| v.parse::<usize>().ok());
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
             let a11y = args.iter().any(|a| a == "--a11y");
-            let repeat = flag_value(&args, "--repeat").and_then(|v| v.parse().ok()).unwrap_or(1);
+            let repeat = flag_value(&args, "--repeat")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
             if dump::run(limit, pid, a11y, repeat) {
                 ExitCode::SUCCESS
             } else {
@@ -227,9 +230,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!(
-                        "Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]"
-                    );
+                    eprintln!("Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]");
                     ExitCode::from(64)
                 }
             }
@@ -256,7 +257,11 @@ fn main() -> ExitCode {
                         } else {
                             eprintln!("Der Dienst konnte nicht tippen: {v}");
                         }
-                        if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                        if ok {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        }
                     } else if rustdive_mac::input::type_text(&t) {
                         ExitCode::SUCCESS
                     } else {
@@ -273,28 +278,34 @@ fn main() -> ExitCode {
                         if !ok {
                             eprintln!("Der Dienst konnte die Taste nicht zustellen: {v}");
                         }
-                        return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
-                    }
-                    match rustdive_mac::input::Key::from_name(&name) {
-                    Some(k) => {
-                        if rustdive_mac::input::press_key(k) {
+                        return if ok {
                             ExitCode::SUCCESS
                         } else {
-                            eprintln!("Taste {name} liess sich nicht zustellen.");
                             ExitCode::from(1)
+                        };
+                    }
+                    match rustdive_mac::input::Key::from_name(&name) {
+                        Some(k) => {
+                            if rustdive_mac::input::press_key(k) {
+                                ExitCode::SUCCESS
+                            } else {
+                                eprintln!("Taste {name} liess sich nicht zustellen.");
+                                ExitCode::from(1)
+                            }
                         }
-                    }
-                    None => {
-                        eprintln!("Unbekannte Taste: {name}");
-                        eprintln!(
-                            "Bekannt: return, tab, escape, backspace, left, right, up, down"
-                        );
-                        ExitCode::from(64)
-                    }
+                        None => {
+                            eprintln!("Unbekannte Taste: {name}");
+                            eprintln!(
+                                "Bekannt: return, tab, escape, backspace, left, right, up, down"
+                            );
+                            ExitCode::from(64)
+                        }
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive type --text \"Hallo\" | rustdive type --key return");
+                    eprintln!(
+                        "Aufruf: rustdive type --text \"Hallo\" | rustdive type --key return"
+                    );
                     ExitCode::from(64)
                 }
             }
@@ -395,16 +406,19 @@ fn positional<'a>(
     flags_with_value: &'a [&'a str],
 ) -> impl Iterator<Item = &'a String> {
     let mut skip_next = false;
-    args.iter().skip(1).filter_map(move |a| {
+    // `filter`, nicht `filter_map`: jeder Zweig gibt das Argument entweder
+    // unveraendert durch oder gar nicht. Ein `Option<&String>`, das nur
+    // Some(a) und None kennt, ist eine Filterbedingung mit Umweg.
+    args.iter().skip(1).filter(move |a| {
         if skip_next {
             skip_next = false;
-            return None;
+            return false;
         }
         if a.starts_with("--") {
             skip_next = flags_with_value.contains(&a.as_str());
-            return None;
+            return false;
         }
-        Some(a)
+        true
     })
 }
 

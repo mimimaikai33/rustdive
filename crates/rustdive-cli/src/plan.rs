@@ -80,10 +80,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
             Ok(s) => {
                 println!(
                     "Pfad 2   {} · {} Kandidaten · {:.1} ms · Dimension {}",
-                    s.model,
-                    s.pool_len,
-                    s.call_ms,
-                    s.dim
+                    s.model, s.pool_len, s.call_ms, s.dim
                 );
                 for (i, h) in s.hits.iter().enumerate() {
                     let n = &tree.nodes[h.node_index];
@@ -181,7 +178,11 @@ pub fn clean_label(label: &str) -> String {
             break;
         };
         let t = tail.trim();
-        let starts_digit = t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let starts_digit = t
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false);
 
         let status = t == "Fehler"
             || t.contains("Objekt")
@@ -259,7 +260,13 @@ pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
 
 /// Rangt die Knoten semantisch gegen das Ziel.
 pub fn semantic_scan(nodes: &[Node], goal: &str, top: usize) -> Result<SemanticScan, Unavailable> {
-    semantic_scan_with(nodes, goal, top, Endpoint::from_env(), Thresholds::default())
+    semantic_scan_with(
+        nodes,
+        goal,
+        top,
+        Endpoint::from_env(),
+        Thresholds::default(),
+    )
 }
 
 pub fn semantic_scan_with(
@@ -274,7 +281,9 @@ pub fn semantic_scan_with(
     // unterscheidet statt verwischt.
     let pool = semantic_pool(nodes, 48);
     if pool.is_empty() {
-        return Err(Unavailable::BadReply("kein Kandidat mit Text im Baum".into()));
+        return Err(Unavailable::BadReply(
+            "kein Kandidat mit Text im Baum".into(),
+        ));
     }
 
     let texts: Vec<String> = pool.iter().map(|p| p.text.clone()).collect();
@@ -348,7 +357,7 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         }
 
         if label_hits > 0 {
-            score += 40 * label_hits as i32;
+            score += 40 * label_hits;
             reasons.push("Label trifft");
         }
         if ident_hits {
@@ -540,8 +549,14 @@ mod tests {
         // Ein Komma ist kein Statusanhaengsel. "Rechnung, Maerz" muss bleiben.
         assert_eq!(clean_label("Rechnung, Maerz"), "Rechnung, Maerz");
         assert_eq!(clean_label("Schreibtisch"), "Schreibtisch");
-        assert_eq!(clean_label("Foto am 04.12.26 um 01.13, Fehler"), "Foto am 04.12.26 um 01.13");
-        assert_eq!(clean_label("dual-tui-demo.mp4, Fehler"), "dual-tui-demo.mp4");
+        assert_eq!(
+            clean_label("Foto am 04.12.26 um 01.13, Fehler"),
+            "Foto am 04.12.26 um 01.13"
+        );
+        assert_eq!(
+            clean_label("dual-tui-demo.mp4, Fehler"),
+            "dual-tui-demo.mp4"
+        );
     }
 
     #[test]

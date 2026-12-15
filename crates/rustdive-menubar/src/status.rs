@@ -25,7 +25,10 @@ pub enum Zeile {
     Trenner,
     /// Ein fehlender Zugriff. Waehlbar, weil er etwas oeffnet — deshalb ist er
     /// keine Textzeile.
-    Freigabe { name: &'static str, url: &'static str },
+    Freigabe {
+        name: &'static str,
+        url: &'static str,
+    },
     /// Anhalten oder Weiter. Das Wort kommt von hier, nicht aus dem Renderer.
     Stop(String),
     Beenden,
@@ -97,6 +100,28 @@ impl Form {
             Form::Wartet => "du",
             Form::Angehalten => "!",
             Form::Neustart => "neu",
+        }
+    }
+
+    /// Der Satz, der den Zustand erklaert.
+    ///
+    /// Zwei Zustaende brauchen mehr als ein Symbol: "wartet" und "Neustart"
+    /// sagen nicht, worauf gewartet wird oder was neu zu starten ist. Bei einem
+    /// Sechzehn-Punkt-Symbol ist ein Tooltip die einzige Erklaerung, die man
+    /// ohne Klick bekommt — und dieselbe Zeile ist die Beschriftung, die
+    /// VoiceOver vorliest. Ohne sie liest es "Schaltflaeche".
+    ///
+    /// Immer ein ganzer Satz, immer mit demselben Anfang: so ist in einem
+    /// Protokoll auf einen Blick zu sehen, wer spricht.
+    pub fn hinweis(self) -> &'static str {
+        match self {
+            Form::KeinDienst => "RustDive · kein Dienst — starten mit: rustdive serve",
+            Form::Startet => "RustDive · startet den Dienst",
+            Form::Bereit => "RustDive · bereit, nichts zu tun",
+            Form::Laeuft => "RustDive · arbeitet gerade",
+            Form::Wartet => "RustDive · wartet auf dich: eine Freigabe fehlt",
+            Form::Angehalten => "RustDive · angehalten",
+            Form::Neustart => "RustDive · Freigabe erteilt, Neustart des Dienstes noetig",
         }
     }
 }
@@ -173,7 +198,12 @@ pub fn form(b: &Blick) -> Form {
             Form::Startet
         };
     }
-    if b.ping.as_ref().and_then(|p| p.get("ok")).and_then(Value::as_bool) != Some(true) {
+    if b.ping
+        .as_ref()
+        .and_then(|p| p.get("ok"))
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
         return Form::Angehalten;
     }
     if b.gebeten && b.bildschirm_nein() {
@@ -430,7 +460,9 @@ mod tests {
         assert!(hat(&f, "Bedienungshilfen erteilen …"));
         assert!(hat(&f, "Bildschirmaufnahme erteilen …"));
         // Vor den Werten, nicht dahinter.
-        let i = f.iter().position(|z| z.as_deref() == Some("Freigaben 2 von 2 fehlt"));
+        let i = f
+            .iter()
+            .position(|z| z.as_deref() == Some("Freigaben 2 von 2 fehlt"));
         let j = f
             .iter()
             .position(|z| z.as_deref().unwrap_or("").starts_with("Rundreise"));
@@ -473,9 +505,11 @@ mod tests {
     #[test]
     fn journal_erscheint_nur_wenn_der_dienst_ihn_liefert() {
         let ohne = flach(&menue(&laeuft()));
-        assert!(!ohne
-            .iter()
-            .any(|z| z.as_deref().unwrap_or("").starts_with("Journal")));
+        assert!(
+            !ohne
+                .iter()
+                .any(|z| z.as_deref().unwrap_or("").starts_with("Journal"))
+        );
 
         let mut b = laeuft();
         if let Some(p) = b.ping.as_mut() {
@@ -483,5 +517,34 @@ mod tests {
         }
         let mit = flach(&menue(&b));
         assert!(hat(&mit, "Journal 8f3a1c · 41 Eintraege"));
+    }
+
+    #[test]
+    fn jeder_zustand_erklaert_sich_selbst() {
+        // Ohne diesen Satz liest VoiceOver bei einem Sechzehn-Punkt-Symbol nur
+        // "Schaltflaeche", und ein Mensch ohne Klick gar nichts. Der Test haelt
+        // fest, dass keiner der sieben Zustaende ohne Erklaerung bleibt und
+        // dass alle mit demselben Wort anfangen — sonst ist im Protokoll nicht
+        // zu erkennen, wer spricht.
+        let alle = [
+            Form::KeinDienst,
+            Form::Startet,
+            Form::Bereit,
+            Form::Laeuft,
+            Form::Wartet,
+            Form::Angehalten,
+            Form::Neustart,
+        ];
+        for f in alle {
+            let h = f.hinweis();
+            assert!(h.starts_with("RustDive · "), "Anfang fehlt: {h}");
+            assert!(h.len() > 20, "zu knapp fuer eine Erklaerung: {h}");
+        }
+        // Die beiden Handlungszustaende muessen sagen, was zu tun ist.
+        assert!(Form::Wartet.hinweis().contains("Freigabe"));
+        assert!(Form::Neustart.hinweis().contains("Neustart"));
+        // Und sie muessen sich voneinander unterscheiden, sonst ist einer
+        // ueberfluessig.
+        assert_ne!(Form::Wartet.hinweis(), Form::Neustart.hinweis());
     }
 }

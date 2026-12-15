@@ -56,7 +56,11 @@ pub fn run(path: Option<String>, assert_head: Option<String>, show: usize) -> bo
     if !journal.is_empty() {
         let from = journal.len().saturating_sub(show);
         println!();
-        println!("Die letzten {} von {}:", journal.len() - from, journal.len());
+        println!(
+            "Die letzten {} von {}:",
+            journal.len() - from,
+            journal.len()
+        );
         for e in &journal.entries()[from..] {
             println!("  {:>4} {:<8} {}", e.seq, e.kind, truncate(&e.payload, 76));
         }

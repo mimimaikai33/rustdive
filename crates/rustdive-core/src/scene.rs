@@ -292,8 +292,18 @@ mod tests {
 
     #[test]
     fn hash_ist_reihenfolge_unabhaengig() {
-        let a = node("button", "Speichern", &[1], Rect::new(10.0, 20.0, 30.0, 40.0));
-        let b = node("button", "Abbrechen", &[2], Rect::new(50.0, 60.0, 70.0, 80.0));
+        let a = node(
+            "button",
+            "Speichern",
+            &[1],
+            Rect::new(10.0, 20.0, 30.0, 40.0),
+        );
+        let b = node(
+            "button",
+            "Abbrechen",
+            &[2],
+            Rect::new(50.0, 60.0, 70.0, 80.0),
+        );
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a.clone(), b.clone()]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b, a]);
         assert_eq!(s1.hash, s2.hash);
@@ -321,7 +331,12 @@ mod tests {
     #[test]
     fn label_aenderung_aendert_den_hash() {
         let a = node("button", "Speichern", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
-        let b = node("button", "Gespeichert", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
+        let b = node(
+            "button",
+            "Gespeichert",
+            &[0],
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.hash, s2.hash);
@@ -334,8 +349,18 @@ mod tests {
         // kippt, der Intent-Hash nicht.
         // Zelle 4 sind y 256..320. Beide Mittelpunkte (272 und 287) liegen
         // darin, also darf der Intent-Hash nicht kippen.
-        let a = node("button", "Weiter", &[0], Rect::new(100.0, 260.0, 80.0, 24.0));
-        let b = node("button", "Weiter", &[0], Rect::new(100.0, 275.0, 80.0, 24.0));
+        let a = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 260.0, 80.0, 24.0),
+        );
+        let b = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 275.0, 80.0, 24.0),
+        );
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.hash, s2.hash, "exakter Hash muss die Bewegung sehen");
@@ -346,8 +371,18 @@ mod tests {
     fn rastergrenze_kippt_den_intent_bewusst() {
         // Ueber eine Zellgrenze hinweg greift das Makro nicht mehr. Das ist
         // gewollt: ein Miss kostet einen Pfad-1-Schritt, nicht die Korrektheit.
-        let a = node("button", "Weiter", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
-        let b = node("button", "Weiter", &[0], Rect::new(100.0, 420.0, 80.0, 24.0));
+        let a = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 300.0, 80.0, 24.0),
+        );
+        let b = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 420.0, 80.0, 24.0),
+        );
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.intent, s2.intent);
@@ -355,8 +390,18 @@ mod tests {
 
     #[test]
     fn grosser_sprung_kippt_den_intent() {
-        let a = node("button", "Weiter", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
-        let b = node("button", "Weiter", &[0], Rect::new(100.0, 700.0, 80.0, 24.0));
+        let a = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 300.0, 80.0, 24.0),
+        );
+        let b = node(
+            "button",
+            "Weiter",
+            &[0],
+            Rect::new(100.0, 700.0, 80.0, 24.0),
+        );
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.intent, s2.intent);

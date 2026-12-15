@@ -90,13 +90,19 @@ pub struct RiskInput<'a> {
 
 impl RiskInput<'_> {
     fn haystack(&self) -> String {
-        format!("{} {} {} {}", self.label, self.value, self.subrole, self.actions.join(" "))
-            .to_lowercase()
+        format!(
+            "{} {} {} {}",
+            self.label,
+            self.value,
+            self.subrole,
+            self.actions.join(" ")
+        )
+        .to_lowercase()
     }
 }
 
-/// Woerter, nach denen eine Aktion nicht mehr spekulativ laufen darf.
-/// Deutsch und Englisch, weil die Oberflaeche beides mischt.
+// Woerter, nach denen eine Aktion nicht mehr spekulativ laufen darf.
+// Deutsch und Englisch, weil die Oberflaeche beides mischt.
 
 // ------------------------------------------------- Kontext aus dem Baum
 
@@ -125,8 +131,15 @@ const DIALOG_SUBROLES: &[&str] = &["AXDialog", "AXSystemDialog", "AXSheet"];
 
 /// Woerter, die in der Beschriftung eines Dialogs vorkommen.
 const DIALOG_WORDS: &[&str] = &[
-    "sind sie sicher", "are you sure", "wirklich", "warnung", "warning",
-    "bestaetigen sie", "confirm you", "nicht rueckgaengig", "cannot be undone",
+    "sind sie sicher",
+    "are you sure",
+    "wirklich",
+    "warnung",
+    "warning",
+    "bestaetigen sie",
+    "confirm you",
+    "nicht rueckgaengig",
+    "cannot be undone",
 ];
 
 /// Woerter, die auf ein Undo-Angebot hindeuten.
@@ -146,8 +159,7 @@ pub fn tree_context(nodes: &[Node]) -> TreeContext {
             continue;
         }
 
-        if DIALOG_ROLES.contains(&n.role.as_str())
-            || DIALOG_SUBROLES.contains(&n.subrole.as_str())
+        if DIALOG_ROLES.contains(&n.role.as_str()) || DIALOG_SUBROLES.contains(&n.subrole.as_str())
         {
             dialog_open = true;
         }
@@ -194,23 +206,84 @@ pub fn risk_input<'a>(node: &'a Node, context: TreeContext) -> RiskInput<'a> {
 
 const IRREVERSIBLE: &[&str] = &[
     // Englisch
-    "delete", "erase", "trash", "remove", "overwrite", "replace", "format",
-    "shred", "uninstall", "discard", "empty", "reset", "revoke", "terminate",
-    "send", "publish", "post", "submit", "pay", "purchase", "buy", "confirm",
-    "checkout", "transfer", "sign out", "log out", "quit", "close without saving",
+    "delete",
+    "erase",
+    "trash",
+    "remove",
+    "overwrite",
+    "replace",
+    "format",
+    "shred",
+    "uninstall",
+    "discard",
+    "empty",
+    "reset",
+    "revoke",
+    "terminate",
+    "send",
+    "publish",
+    "post",
+    "submit",
+    "pay",
+    "purchase",
+    "buy",
+    "confirm",
+    "checkout",
+    "transfer",
+    "sign out",
+    "log out",
+    "quit",
+    "close without saving",
     // Deutsch
-    "löschen", "loeschen", "entfernen", "überschreiben", "ueberschreiben",
-    "formatieren", "deinstallieren", "verwerfen", "leeren", "zurücksetzen",
-    "zuruecksetzen", "widerrufen", "senden", "veröffentlichen", "veroeffentlichen",
-    "absenden", "bezahlen", "kaufen", "bestellen", "überweisen", "ueberweisen",
-    "abmelden", "beenden", "ohne speichern",
+    "löschen",
+    "loeschen",
+    "entfernen",
+    "überschreiben",
+    "ueberschreiben",
+    "formatieren",
+    "deinstallieren",
+    "verwerfen",
+    "leeren",
+    "zurücksetzen",
+    "zuruecksetzen",
+    "widerrufen",
+    "senden",
+    "veröffentlichen",
+    "veroeffentlichen",
+    "absenden",
+    "bezahlen",
+    "kaufen",
+    "bestellen",
+    "überweisen",
+    "ueberweisen",
+    "abmelden",
+    "beenden",
+    "ohne speichern",
 ];
 
 /// Woerter, die auf eine korrigierbare Aenderung hindeuten.
 const COMPENSABLE: &[&str] = &[
-    "save", "speichern", "sichern", "apply", "anwenden", "rename", "umbenennen",
-    "edit", "bearbeiten", "type", "eingeben", "insert", "einfügen", "einfuegen",
-    "paste", "copy", "kopieren", "check", "checkbox", "toggle", "slider",
+    "save",
+    "speichern",
+    "sichern",
+    "apply",
+    "anwenden",
+    "rename",
+    "umbenennen",
+    "edit",
+    "bearbeiten",
+    "type",
+    "eingeben",
+    "insert",
+    "einfügen",
+    "einfuegen",
+    "paste",
+    "copy",
+    "kopieren",
+    "check",
+    "checkbox",
+    "toggle",
+    "slider",
 ];
 
 /// Aktionen, die nie etwas anrichten.
@@ -234,8 +307,16 @@ const HARMLESS_ACTIONS: &[&str] = &[
 /// Agent fragte bei jedem Schritt — sicher, aber unbrauchbar. Ein Ordner
 /// oeffnen aendert keine Daten; es zeigt andere.
 const NAVIGATION_ROLES: &[&str] = &[
-    "AXDockItem", "AXTab", "AXMenuItem", "AXLink", "AXRadioButton",
-    "AXDisclosureTriangle", "AXCell", "AXImage", "AXRow", "AXListItem",
+    "AXDockItem",
+    "AXTab",
+    "AXMenuItem",
+    "AXLink",
+    "AXRadioButton",
+    "AXDisclosureTriangle",
+    "AXCell",
+    "AXImage",
+    "AXRow",
+    "AXListItem",
 ];
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -281,7 +362,10 @@ pub fn classify(input: &RiskInput) -> Risk {
     //    Label: ein Ordner im Finder ist ein AXImage mit AXOpen, und ihn zu
     //    oeffnen aendert keine Daten.
     let only_harmless = !input.actions.is_empty()
-        && input.actions.iter().all(|a| HARMLESS_ACTIONS.contains(&a.as_str()));
+        && input
+            .actions
+            .iter()
+            .all(|a| HARMLESS_ACTIONS.contains(&a.as_str()));
     if only_harmless && NAVIGATION_ROLES.contains(&input.role) {
         return Risk::Reversible;
     }
@@ -356,7 +440,11 @@ mod tests {
     fn loeschen_ist_irreversibel() {
         let a = press();
         for label in ["Löschen", "Delete", "Move to Trash", "Papierkorb leeren"] {
-            assert_eq!(classify(&input("AXButton", label, &a)), Risk::Irreversible, "{label}");
+            assert_eq!(
+                classify(&input("AXButton", label, &a)),
+                Risk::Irreversible,
+                "{label}"
+            );
         }
     }
 
@@ -364,7 +452,11 @@ mod tests {
     fn senden_ist_irreversibel() {
         let a = press();
         for label in ["Senden", "Send", "Publish", "Überweisen", "Kaufen"] {
-            assert_eq!(classify(&input("AXButton", label, &a)), Risk::Irreversible, "{label}");
+            assert_eq!(
+                classify(&input("AXButton", label, &a)),
+                Risk::Irreversible,
+                "{label}"
+            );
         }
     }
 
@@ -387,10 +479,20 @@ mod tests {
 
     #[test]
     fn dock_und_tabs_sind_navigation() {
-        let a = vec!["AXPress".to_string(), "AXShowMenu".to_string(), "AXShowExpose".to_string()];
-        assert_eq!(classify(&input("AXDockItem", "Notizen", &a)), Risk::Reversible);
+        let a = vec![
+            "AXPress".to_string(),
+            "AXShowMenu".to_string(),
+            "AXShowExpose".to_string(),
+        ];
+        assert_eq!(
+            classify(&input("AXDockItem", "Notizen", &a)),
+            Risk::Reversible
+        );
         let tab = vec!["AXPress".to_string()];
-        assert_eq!(classify(&input("AXTab", "Einstellungen", &tab)), Risk::Reversible);
+        assert_eq!(
+            classify(&input("AXTab", "Einstellungen", &tab)),
+            Risk::Reversible
+        );
     }
 
     #[test]
@@ -540,7 +642,11 @@ mod navigation_tests {
     fn ein_ordner_oeffnen_ist_reversibel() {
         // Der Fall, der den Agenten unbrauchbar machte: Finder liefert seine
         // Eintraege als AXImage mit AXOpen und AXShowMenu.
-        let ordner = mit("AXImage", "03_Finanzen, 2 Objekte", &["AXOpen", "AXShowMenu"]);
+        let ordner = mit(
+            "AXImage",
+            "03_Finanzen, 2 Objekte",
+            &["AXOpen", "AXShowMenu"],
+        );
         assert_eq!(risiko(&ordner), Risk::Reversible);
     }
 
@@ -659,7 +765,10 @@ mod kontext_tests {
         // Genau hier ist die Grenze der Heuristik — sie ist bewusst grob und
         // lieber zu vorsichtig als zu freigiebig.
         let c = tree_context(&[node("AXButton", "Undo-Einstellungen öffnen", "")]);
-        assert!(c.undo_available, "bewusst konservativ: lieber Undo annehmen");
+        assert!(
+            c.undo_available,
+            "bewusst konservativ: lieber Undo annehmen"
+        );
     }
 
     #[test]
@@ -670,7 +779,7 @@ mod kontext_tests {
         // Sicherheitsdialog ist eine Bestaetigung.
         let ok = node("AXDockItem", "OK", "");
 
-        let ohne = tree_context(&[ok.clone()]);
+        let ohne = tree_context(std::slice::from_ref(&ok));
         let mit = tree_context(&[node("AXSheet", "", ""), ok.clone()]);
 
         assert_eq!(classify(&risk_input(&ok, ohne)), Risk::Reversible);
@@ -681,11 +790,8 @@ mod kontext_tests {
     fn ohne_dialog_aendert_nichts_an_der_einstufung() {
         // Gegenprobe: derselbe Knoten, derselbe Kontext, gleiches Ergebnis.
         let ok = node("AXDockItem", "OK", "");
-        let c = tree_context(&[ok.clone()]);
-        assert_eq!(
-            classify(&risk_input(&ok, c)),
-            classify(&risk_input(&ok, c))
-        );
+        let c = tree_context(std::slice::from_ref(&ok));
+        assert_eq!(classify(&risk_input(&ok, c)), classify(&risk_input(&ok, c)));
     }
 
     #[test]
@@ -693,7 +799,11 @@ mod kontext_tests {
         // Grenze der Heuristik, offen benannt: ein langes Label faellt nicht
         // in den Dialogzweig. "Sind Sie sicher, dass Sie fortfahren wollen"
         // bleibt damit, was es ohne Dialog waere.
-        let lang = node("AXDockItem", "Sind Sie sicher, dass Sie fortfahren wollen", "");
+        let lang = node(
+            "AXDockItem",
+            "Sind Sie sicher, dass Sie fortfahren wollen",
+            "",
+        );
         let mit = tree_context(&[node("AXSheet", "", ""), lang.clone()]);
         assert!(mit.dialog_open);
         assert_eq!(
@@ -708,7 +818,7 @@ mod kontext_tests {
         // Vorher stand hier undo_available: true ohne Beleg. Jetzt zaehlt,
         // was im Baum steht.
         let b = node("AXButton", "Speichern", "");
-        let ohne = classify(&risk_input(&b, tree_context(&[b.clone()])));
+        let ohne = classify(&risk_input(&b, tree_context(std::slice::from_ref(&b))));
         let mit = classify(&risk_input(
             &b,
             tree_context(&[b.clone(), node("AXButton", "Rückgängig", "")]),

@@ -81,11 +81,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     let node = choice.node;
     println!("Ziel     {} {:?}", node.role_short(), node.label);
     println!("Quelle   {}", choice.source());
-    println!(
-        "Risiko   {} → {}",
-        choice.risk.tag(),
-        choice.decision.tag()
-    );
+    println!("Risiko   {} → {}", choice.risk.tag(), choice.decision.tag());
     println!("Sehen   {see_ms:.1} ms · Ranken {rank_us:.0} µs");
 
     // ---- 3. Gate
@@ -175,10 +171,22 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     );
     println!(
         "  Intent {} · exakt {} · Zielknoten {} · Fokus {}",
-        if verdict.intent_changed { "geaendert" } else { "gleich" },
-        if verdict.exact_changed { "geaendert" } else { "gleich" },
+        if verdict.intent_changed {
+            "geaendert"
+        } else {
+            "gleich"
+        },
+        if verdict.exact_changed {
+            "geaendert"
+        } else {
+            "gleich"
+        },
         if verdict.node_gone { "weg" } else { "noch da" },
-        if verdict.focus_changed { "gewechselt" } else { "gleich" }
+        if verdict.focus_changed {
+            "gewechselt"
+        } else {
+            "gleich"
+        }
     );
 
     if verdict.ok() {

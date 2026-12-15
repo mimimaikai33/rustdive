@@ -19,7 +19,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::ax::{cfstring, cfstring_to_rust, AXUIElementCreateApplication};
+use crate::ax::{AXUIElementCreateApplication, cfstring, cfstring_to_rust};
 
 type AXObserverRef = *mut std::ffi::c_void;
 // `*const`, nicht `*mut`: AXUIElementRef ist ein CFTypeRef, und der ist

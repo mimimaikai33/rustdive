@@ -16,7 +16,6 @@
 //!   jeden Aufruf mehrere Sekunden, und der Agent stirbt an einer fremden
 //!   Anwendung.
 
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -281,7 +280,11 @@ pub(crate) unsafe fn cfstring(name: &str) -> Option<Cf> {
     // SAFETY: CString ist nullterminiert, der String wird kopiert.
     unsafe {
         let c = std::ffi::CString::new(name).ok()?;
-        Cf::create(CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8))
+        Cf::create(CFStringCreateWithCString(
+            std::ptr::null(),
+            c.as_ptr(),
+            UTF8,
+        ))
     }
 }
 
@@ -382,10 +385,7 @@ unsafe fn actions_of(element: AXUIElementRef) -> Vec<String> {
         let Some(items) = arr.as_array_owned() else {
             return Vec::new();
         };
-        items
-            .into_iter()
-            .filter_map(|c| c.as_string())
-            .collect()
+        items.into_iter().filter_map(|c| c.as_string()).collect()
     }
 }
 
@@ -463,8 +463,10 @@ unsafe fn frontmost_app() -> Option<(Pid, String)> {
         ))?;
 
         for w in list.as_array_owned()? {
-            let (Some(layer), Some(pid)) = (dict_i32(&w, KCG_WINDOW_LAYER), dict_i32(&w, KCG_WINDOW_OWNER_PID))
-            else {
+            let (Some(layer), Some(pid)) = (
+                dict_i32(&w, KCG_WINDOW_LAYER),
+                dict_i32(&w, KCG_WINDOW_OWNER_PID),
+            ) else {
                 continue;
             };
             if layer != 0 || pid <= 0 || pid == std::process::id() as Pid {
@@ -729,9 +731,6 @@ unsafe fn read_windows(
     // SAFETY: alle Zeiger stammen aus ApplicationServices und werden ueber
     // `Cf` genau einmal freigegeben oder sind retained.
     unsafe {
-        let include_menus = include_menus;
-        let timings = timings;
-
         // Fenster sind der Scope: eine Node-ID gilt nur innerhalb eines
         // Fensters, sonst kollidieren gleiche Buttons in zwei Fenstern.
         let t_windows = std::time::Instant::now();
@@ -744,11 +743,14 @@ unsafe fn read_windows(
         // Keine Fenster ist kein Defekt: das Dock und Menueleisten-Apps
         // haben schlicht keine.
         let roots: Vec<(String, Cf)> = if windows.is_empty() {
-            vec![("app".to_string(), Cf::new({
-                CFRetain(app.raw());
-                app.raw()
-            })
-            .expect("app ist retained"))]
+            vec![(
+                "app".to_string(),
+                Cf::new({
+                    CFRetain(app.raw());
+                    app.raw()
+                })
+                .expect("app ist retained"),
+            )]
         } else {
             windows
                 .into_iter()
@@ -768,8 +770,6 @@ unsafe fn read_windows(
         let mut truncated = false;
         let mut depth_reached = 0usize;
         let mut blank = 0usize;
-        let want = want;
-
         for (scope, root) in &roots {
             let mut path: Vec<u32> = Vec::new();
             walk(
@@ -858,7 +858,10 @@ unsafe fn walk(
 
         let position = vals[A_POSITION].as_ref().and_then(|c| axvalue_point(c));
 
-        let bounds = match (position, vals[A_SIZE].as_ref().and_then(|c| axvalue_size(c))) {
+        let bounds = match (
+            position,
+            vals[A_SIZE].as_ref().and_then(|c| axvalue_size(c)),
+        ) {
             (Some((x, y)), Some((w, h))) => Rect::new(x, y, w, h).from_logical(scale),
             _ => Rect::new(0.0, 0.0, 0.0, 0.0),
         };
@@ -881,35 +884,35 @@ unsafe fn walk(
             // verliert man den Teilbaum darunter.
             *blank += 1;
         } else {
-        let id = NodeId::derive(app_id, scope, &role, &label, path);
-        let actionable = !actions.is_empty();
-        out.push(Node {
-            id,
-            subrole: vals[A_SUBROLE]
-                .as_ref()
-                .and_then(|c| c.as_string())
-                .unwrap_or_default(),
-            role,
-            label,
-            value: vals[A_VALUE]
-                .as_ref()
-                .and_then(|c| c.as_string())
-                .unwrap_or_default(),
-            identifier: vals[A_IDENTIFIER]
-                .as_ref()
-                .and_then(|c| c.as_string())
-                .unwrap_or_default(),
-            bounds,
-            actions,
-            enabled: vals[A_ENABLED]
-                .as_ref()
-                .and_then(|c| c.as_bool())
-                .unwrap_or(true),
-            focused: vals[A_FOCUSED]
-                .as_ref()
-                .and_then(|c| c.as_bool())
-                .unwrap_or(false),
-        });
+            let id = NodeId::derive(app_id, scope, &role, &label, path);
+            let actionable = !actions.is_empty();
+            out.push(Node {
+                id,
+                subrole: vals[A_SUBROLE]
+                    .as_ref()
+                    .and_then(|c| c.as_string())
+                    .unwrap_or_default(),
+                role,
+                label,
+                value: vals[A_VALUE]
+                    .as_ref()
+                    .and_then(|c| c.as_string())
+                    .unwrap_or_default(),
+                identifier: vals[A_IDENTIFIER]
+                    .as_ref()
+                    .and_then(|c| c.as_string())
+                    .unwrap_or_default(),
+                bounds,
+                actions,
+                enabled: vals[A_ENABLED]
+                    .as_ref()
+                    .and_then(|c| c.as_bool())
+                    .unwrap_or(true),
+                focused: vals[A_FOCUSED]
+                    .as_ref()
+                    .and_then(|c| c.as_bool())
+                    .unwrap_or(false),
+            });
 
             // Jedes Element, das eine Aktion traegt, wird mitgenommen — der
             // Griff ist hier in der Hand, und ihn spaeter ueber die Node-ID
@@ -922,7 +925,14 @@ unsafe fn walk(
                         .last()
                         .map(|n| (n.role.clone(), n.label.clone()))
                         .unwrap_or_default();
-                    elements.insert(id.0, Held { el: held, role, label });
+                    elements.insert(
+                        id.0,
+                        Held {
+                            el: held,
+                            role,
+                            label,
+                        },
+                    );
                 }
             }
 
