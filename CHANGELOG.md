@@ -5,6 +5,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## Unreleased
+
+- **A Swift menu bar app** (`packaging/menubar/RustDiveBar.swift`): status item, a
+  popover with the brake as the one big control, the permissions, both model
+  roles, and the four numbers. It talks to the service over the same socket the
+  CLI uses — 0.85 ms for `ping` — so no decision about safety lives in it.
+  Compiled and measured, not in the installer yet.
+- **Why Swift and not a Rust UI framework.** GPUI (Zed) is Apache-2.0 since
+  December 2026 and Floem (Lapce) is MIT, so both are open to us. But this
+  interaction is three seconds long, and each of them brings a window system and a
+  dependency tree to a 2 MB bundle. SwiftUI is already in the bundle for speech.
+  GPUI stays the option for a native dashboard, not for a popover.
+
 ## [0.0.7] – 2026-12-15
 
 There is a window now.

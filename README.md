@@ -168,8 +168,10 @@ rustdive serve | status       the service
 rustdive replay               verify the journal: chain, head, entries
 ```
 
-Not built yet: the status-bar item (reading an app's menu bar has worked since
-0.0.2), and a policy compiler.
+Not built yet: the Swift status-bar app is compiled and its socket client measured
+(`packaging/menubar/RustDiveBar.swift`, 199 KB, `ping` in 0.85 ms) but it is not in
+the installer yet — the popover still needs a click to prove it, and a component
+that was only compiled is not shipped. Also not built: a policy compiler.
 
 ## Use another model
 
