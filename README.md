@@ -169,10 +169,23 @@ nicht gemessen worden.
 | Dienst über Socket | 3,7–7,9 ms |
 | Tippen, 14 Zeichen | 33 ms |
 | Spracherkennung, 4,05 s Audio | 330 ms (12× Echtzeit) |
+| Speicher des Dienstes | 3,6 MB (`vmmap`, physischer Footprint) |
+| `rustdive-app` | 723.904 Byte |
+| `rustdive` | 972.672 Byte |
 
-Ein generatives Modell als Router wurde gemessen und verworfen: zu langsam für den
-Gewinn. Die Entscheidung fällt heuristisch, semantisch nur bei Zweifel — und bei
-Zweifel wird nicht gehandelt.
+Die 8,9 MB, die `ps` als RSS meldet, sind nicht der Bedarf — darin stecken
+geteilte dyld- und `__TEXT`-Seiten, die es physisch einmal gibt. Die ehrliche
+Zahl ist der Footprint aus `vmmap`. Ein generatives Modell als Router wurde
+gemessen und verworfen: zu langsam für den Gewinn. Die Entscheidung fällt
+heuristisch, semantisch nur bei Zweifel — und bei Zweifel wird nicht gehandelt.
+
+## Neben Freefall
+
+OpenAIs Skydive hat einen offenen Nachbau, [Freefall](https://github.com/walidboulanouar/freefall)
+(MIT): Python-Gehirn, Swift-Oberfläche, Bildschirmstrom an ein Modell. Wir haben
+seinen Quelltext gelesen und aufgeschrieben, was es besser macht und was wir
+übernommen haben — und einen Fehler darin gefunden: eine Notbremse, die nie
+auslöst. Die Einzelheiten stehen in [docs/vergleich-freefall.md](docs/vergleich-freefall.md).
 
 ## Grenzen
 
