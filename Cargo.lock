@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "blake3",
  "rustdive-core",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "blake3",
  "serde",
@@ -118,21 +118,21 @@ dependencies = [
 
 [[package]]
 name = "rustdive-linux"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "rustdive-core",
 ]
 
 [[package]]
 name = "rustdive-mac"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "rustdive-core",
 ]
 
 [[package]]
 name = "rustdive-menubar"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "rustdive",
  "serde_json",

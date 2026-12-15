@@ -1135,7 +1135,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let expanded = deep.phrases.clone();
             let expand_label = deep.label.clone();
             let resolved = deep.choice;
-            let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+            // The ranking, without the model. A caller reading "ranking 374 ms"
+            // would think the tree was slow when the network was.
+            let total_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+            let rank_us = (total_us - deep.expand_ms.unwrap_or(0.0) * 1000.0).max(0.0);
 
             match resolved {
                 Ok(c) => json!({

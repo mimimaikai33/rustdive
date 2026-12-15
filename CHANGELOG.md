@@ -5,6 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.6] – 2026-12-15
+
+The ranking number carried the model's time.
+
+### Fixed
+
+- **`rank_us` in the service reply included the chat round trip.** `run` printed
+  "ranking 374 ms" for a tree that takes under a millisecond to read, because the
+  model call sat inside the measured section. The ranking is measured on its own
+  now (`Resolution::expand_ms`), and the model keeps its own line.
+
 ## [0.0.5] – 2026-12-15
 
 The model helped on one path only.

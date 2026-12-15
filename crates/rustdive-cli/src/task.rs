@@ -795,6 +795,10 @@ pub struct Resolution<'a> {
     pub label: Option<String>,
     /// Why the model gave nothing, when it was asked and did not deliver.
     pub note: Option<String>,
+    /// How long the model took, so a caller can report the ranking without it.
+    /// Without this the model's 370 ms land in the number that says how fast the
+    /// tree was read — a measurement that flatters nothing and explains nothing.
+    pub expand_ms: Option<f64>,
 }
 
 /// The phrasings a goal has to be translated into, when nothing matched.
@@ -855,9 +859,12 @@ pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolu
             phrases: Vec::new(),
             label: None,
             note: None,
+            expand_ms: None,
         };
     }
+    let asked = std::time::Instant::now();
     let (phrases, label, note) = expand_goal(goal);
+    let expand_ms = asked.elapsed().as_secs_f64() * 1000.0;
     for phrase in &phrases {
         if let Ok(choice) = resolve(nodes, phrase, semantic) {
             return Resolution {
@@ -865,6 +872,7 @@ pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolu
                 phrases,
                 label,
                 note,
+                expand_ms: Some(expand_ms),
             };
         }
     }
@@ -873,6 +881,7 @@ pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolu
         phrases,
         label,
         note,
+        expand_ms: Some(expand_ms),
     }
 }
 
