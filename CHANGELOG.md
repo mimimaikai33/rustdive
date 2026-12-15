@@ -5,33 +5,63 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
-## [0.0.12] – 2026-12-16
+## [0.0.13] – 2026-12-15
 
-Speaking acts, and the tree is read as a stream.
+A goal is named once, and the tree is read in the window the person is in.
 
 ### Changed
 
-- **A sentence no longer waits for a click.** After the recognizer's final result
-  the panel runs the goal itself, bound to the app that was in front when talking
-  started. Nothing about safety moved: `run --confirm` still asks the gate, the
-  brake still refuses everything, and an irreversible target is still refused. The
-  click that disappeared was a click, not a check. Proven with a stub CLI: one
-  ⌃⌥Space produced `listen --json`, then `run --pid <frontmost> "Open a new
-  window" --confirm`, with the report in the panel — no interaction between.
+- **A goal no longer pays for the model twice.** A goal the tree cannot answer is
+  expanded by the chat model, and that roundtrip measured 417–638 ms against a 35B
+  model on a local server, while the ranking takes 350–700 µs and the tree read
+  0–6 ms from the warm cache. The same goal was asked the same question on every
+  attempt and got the same answer. The service keeps that answer, keyed by app and
+  goal, and keeps only real answers: a failed call is a reason to ask again, not a
+  result. Measured on a 989-node window: 485 ms cold, 11.6 ms on the repeat — with
+  the report saying "remembered" instead of claiming a roundtrip that did not
+  happen.
+
+  The warm tree also stopped being dropped on every reuse. Only a menu lookup that
+  grew the tree invalidates it; dropping it unconditionally made every second goal
+  cold again (154 ms, 2 ms, 145 ms, 1 ms measured before the fix).
+
+- **One round trip per node less.** `AXChildren` was fetched with its own call, so
+  every element paid three Mach round trips to its app instead of two. It travels
+  with the other ten attributes now: p50 107.8 ms → 75.7 ms on the same 989-node
+  window, min 96.8 → 72.8.
+
+  Measured on the way, and worth keeping: `kAXCopyMultipleAttributeOptionsIgnore
+  Errors` is not the safe option. The same eleven attributes answered in full with
+  option 0 and failed the whole call with -25205 under ignore-errors.
+
+- **The walk reads the window that has the focus.** A person works in one window,
+  and the tool read every window an app has: on a Finder with seven windows that
+  was 3000 nodes — the cap — in 2981 ms, and an incomplete tree at the end of it
+  anyway. The focused window of the same app is 188 nodes in 37.2 ms, and the goal
+  that was asked for is found in it in 38.5 ms. `rustdive dump --all` keeps the
+  whole-app view, and both `dump` and the `capture` operation now state "N of M
+  windows" instead of M, because the count an app HAS says nothing about how many
+  were read.
+
+  The scope is decided in one place, because `resolve` names a node and `press`
+  looks that node up again in a fresh walk: two scopes would mean an answer that
+  cannot be found. `press`, `press_dry` and `element_for` read the same scope as
+  `capture`, and a test pins the default so a later refactor cannot put the slow
+  read back silently.
+
+- **The menu bar starts the service it cannot work without.** At login the
+  LaunchAgent started the bar and no service, so a person who logs in saw an icon
+  reporting "no service" until they opened the app themselves. The bar now opens
+  its own bundle and verifies that the socket answers, because a pid is not a
+  service. `createsNewApplicationInstance` turned out to be required: without it
+  LaunchServices handed back a pid and no process existed four seconds later.
+
+- **`rustdive trust` reports the microphone and speech consent** as three states —
+  granted, denied, not asked — and reports them before any early return. A report
+  that stops at the two rights it needs was silent about the one a person is about
+  to rely on when they speak.
 
 ### Added
-
-- **`rustdive live --pid P [--seconds S] [--hz N]`** — the stream, not the step.
-  One connection, the tree read continuously, one JSON line per *change* and
-  nothing per unchanged frame; the statistics go to stderr so a pipe stays
-  parseable. Measured on a 994-node WebKit window: 18 frames in 6.1 s, 3.0 Hz
-  held, capture p50 107.1 ms / p90 112.9 ms, and it caught a tooltip appearing
-  and disappearing (`added`/`removed` labels in the two change lines).
-
-  Why this is the honest counterpart to a video stream: the reading is the
-  bottleneck, not the acting. A press costs 0.1 ms, AX change notifications
-  arrive late or not at all (p50 352 ms, 60 % without a report on this machine),
-  so a stream that is paced by the tree read is the fastest true thing available.
 
 - **An app icon, and a Dock tile for the window.** The icon is drawn from source
   on every build (`scripts/make-icon.swift`): a surface line and two chevrons
@@ -53,6 +83,32 @@ Speaking acts, and the tree is read as a stream.
   icon every RustDive build before this one showed. `plutil -lint` OK,
   `codesign --verify --deep --strict` OK, `iconutil -c iconset` unpacks all ten
   sizes back out.
+
+- **`rustdive live --pid P [--seconds S] [--hz N]`** — the stream, not the step.
+  One connection, the tree read continuously, one JSON line per *change* and
+  nothing per unchanged frame; the statistics go to stderr so a pipe stays
+  parseable. Measured on a 994-node WebKit window: 18 frames in 6.1 s, 3.0 Hz
+  held, capture p50 107.1 ms / p90 112.9 ms, and it caught a tooltip appearing
+  and disappearing (`added`/`removed` labels in the two change lines).
+
+  Why this is the honest counterpart to a video stream: the reading is the
+  bottleneck, not the acting. A press costs 0.1 ms, AX change notifications
+  arrive late or not at all (p50 352 ms, 60 % without a report on this machine),
+  so a stream that is paced by the tree read is the fastest true thing available.
+
+## [0.0.12] – 2026-12-16
+
+Speaking acts, and the tree is read as a stream.
+
+### Changed
+
+- **A sentence no longer waits for a click.** After the recognizer's final result
+  the panel runs the goal itself, bound to the app that was in front when talking
+  started. Nothing about safety moved: `run --confirm` still asks the gate, the
+  brake still refuses everything, and an irreversible target is still refused. The
+  click that disappeared was a click, not a check. Proven with a stub CLI: one
+  ⌃⌥Space produced `listen --json`, then `run --pid <frontmost> "Open a new
+  window" --confirm`, with the report in the panel — no interaction between.
 
 ## [0.0.11] – 2026-12-16
 
