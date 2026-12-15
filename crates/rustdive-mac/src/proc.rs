@@ -1,23 +1,23 @@
-//! Prozessidentitaet: welche Instanz ist gemeint, nicht nur welche Nummer.
+//! Process identity: which instance is meant, not just which number.
 //!
-//! Eine pid allein identifiziert keinen Prozess. macOS vergibt Nummern wieder,
-//! und ein Griff auf die alte Nummer landet dann in einem fremden Programm —
-//! mit Bedienungshilfen-Rechten, die fuer ein anderes gedacht waren. Das ist
-//! derselbe Fehler wie ein festgehaltener AX-Griff, der auf ein anderes Element
-//! zeigt, nur eine Ebene hoeher: dort war es das Element, hier der Prozess.
+//! A pid alone does not identify a process. macOS reuses numbers, and a grip on
+//! the old number then lands in a foreign program — with Accessibility rights
+//! that were meant for another one. That is the same mistake as a held AX
+//! handle that points at a different element, one level up: there it was the
+//! element, here it is the process.
 //!
-//! Die Startzeit schliesst die Luecke. Sie ist je Prozessinstanz eindeutig und
-//! wird nicht wiederverwendet.
+//! The start time closes the gap. It is unique per process instance and is
+//! never reused.
 //!
-//! Die Zahlen unten sind nicht gewaehlt, sondern vom Compiler abgefragt:
+//! The numbers below are not chosen but asked of the compiler:
 //! `sizeof(struct proc_bsdinfo) == 136`, `offsetof(pbi_start_tvsec) == 120`,
-//! `offsetof(pbi_start_tvusec) == 128`. Der Aufruf liefert genau 136 zurueck.
-//! Aendert Apple das Layout, faellt es sofort auf: dann ist die Rueckgabe
-//! nicht mehr 136, und diese Funktion antwortet `None` statt zu raten.
+//! `offsetof(pbi_start_tvusec) == 128`. The call returns exactly 136.
+//! If Apple changes the layout it shows up at once: then the return is no
+//! longer 136, and this function answers `None` instead of guessing.
 
 use std::ffi::c_void;
 
-/// `PROC_PIDTBSDINFO` aus libproc.h: die BSD-Informationen eines Prozesses.
+/// `PROC_PIDTBSDINFO` from libproc.h: the BSD information of a process.
 const PROC_PIDTBSDINFO: i32 = 3;
 
 /// `sizeof(struct proc_bsdinfo)`.
@@ -33,18 +33,17 @@ unsafe extern "C" {
     fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
 }
 
-/// Startzeit eines Prozesses als (Sekunden, Mikrosekunden).
+/// Start time of a process as (seconds, microseconds).
 ///
-/// `None` heisst: den Prozess gibt es nicht, oder er antwortet nicht so, wie
-/// dieses System es erwartet. Beides ist ein Grund, einen Griff zu verwerfen —
-/// nicht, ihn weiterzuverwenden.
+/// `None` means: the process does not exist, or it does not answer the way this
+/// system expects. Either is a reason to drop a handle — not to keep using it.
 pub fn start_time(pid: i32) -> Option<(u64, u64)> {
     if pid <= 0 {
         return None;
     }
     let mut buf = [0u8; BSDINFO_SIZE];
-    // SAFETY: `buf` ist genau so gross, wie der Aufruf es erwartet, und lebt
-    // ueber den Aufruf hinaus. `proc_pidinfo` schreibt hoechstens `size` Bytes.
+    // SAFETY: `buf` is exactly as large as the call expects and lives past the
+    // call. `proc_pidinfo` writes at most `size` bytes.
     let n = unsafe {
         proc_pidinfo(
             pid,
@@ -62,10 +61,10 @@ pub fn start_time(pid: i32) -> Option<(u64, u64)> {
     Some((sec, usec))
 }
 
-/// Laeuft unter dieser Nummer noch dieselbe Instanz?
+/// Is the same instance still running under this number?
 ///
-/// Der einzige Aufruf, den die Aufrufer brauchen: sie merken sich die Startzeit
-/// beim Anhaengen und fragen hier nach, ob sie noch gilt.
+/// The only call the callers need: they remember the start time when attaching
+/// and ask here whether it still holds.
 pub fn is_same_instance(pid: i32, start: (u64, u64)) -> bool {
     start_time(pid) == Some(start)
 }
@@ -75,25 +74,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eigener_prozess_hat_eine_startzeit() {
+    fn own_process_has_a_start_time() {
         let pid = std::process::id() as i32;
         let t = start_time(pid);
-        assert!(t.is_some(), "die eigene Startzeit muss lesbar sein");
+        assert!(t.is_some(), "our own start time must be readable");
         let (sec, usec) = t.unwrap();
-        assert!(
-            sec > 1_000_000_000,
-            "Sekunden seit 1970, nicht Uptime: {sec}"
-        );
+        assert!(sec > 1_000_000_000, "seconds since 1970, not uptime: {sec}");
         assert!(
             usec < 1_000_000,
-            "Mikrosekunden liegen unter einer Sekunde: {usec}"
+            "microseconds stay below one second: {usec}"
         );
     }
 
     #[test]
-    fn die_startzeit_ist_stabil() {
-        // Zwei Abfragen hintereinander muessen dasselbe liefern, sonst taugt
-        // der Wert nicht als Identitaet.
+    fn the_start_time_is_stable() {
+        // Two queries in a row must give the same answer, otherwise the value
+        // is no good as an identity.
         let pid = std::process::id() as i32;
         let a = start_time(pid);
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -102,24 +98,24 @@ mod tests {
     }
 
     #[test]
-    fn fremde_instanz_ist_nicht_dieselbe() {
+    fn a_foreign_instance_is_not_the_same() {
         let pid = std::process::id() as i32;
-        let echt = start_time(pid).expect("eigene Startzeit");
-        assert!(is_same_instance(pid, echt));
-        // Eine Sekunde daneben ist eine andere Instanz — genau der Fall, den
-        // eine wiederbenutzte pid erzeugt.
-        let falsch = (echt.0 + 1, echt.1);
-        assert!(!is_same_instance(pid, falsch));
+        let real = start_time(pid).expect("own start time");
+        assert!(is_same_instance(pid, real));
+        // One second off is another instance — exactly the case a reused pid
+        // produces.
+        let wrong = (real.0 + 1, real.1);
+        assert!(!is_same_instance(pid, wrong));
     }
 
     #[test]
-    fn toter_prozess_hat_keine_startzeit() {
-        // Eine Nummer, die es nicht gibt. macOS liefert dann 0 Bytes zurueck.
+    fn a_dead_process_has_no_start_time() {
+        // A number that does not exist. macOS then returns 0 bytes.
         assert!(start_time(999_999).is_none());
     }
 
     #[test]
-    fn ungueltige_nummern_werden_nicht_abgefragt() {
+    fn invalid_numbers_are_not_queried() {
         assert!(start_time(0).is_none());
         assert!(start_time(-1).is_none());
         assert!(!is_same_instance(0, (0, 0)));

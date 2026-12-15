@@ -1,12 +1,12 @@
-//! `rustdive press` — eine Absicht ausfuehren, statt eine Koordinate zu klicken.
+//! `rustdive press` — execute an intent instead of clicking a coordinate.
 //!
-//! Der Unterschied ist nicht kosmetisch. Ein Mausklick auf (x, y) kann am
-//! Retina-Faktor scheitern, auf einem inzwischen anderen Fenster landen oder
-//! einen deaktivierten Knopf treffen. Eine Node-ID zeigt auf das Element, und
-//! `AXPress` funktioniert auch im Hintergrundfenster.
+//! The difference is not cosmetic. A mouse click on (x, y) can fail on the
+//! Retina factor, land on a window that is by now a different one, or
+//! hit a disabled button. A node ID points at the element, and
+//! `AXPress` also works in the background window.
 //!
-//! Ohne `--confirm` wird nichts ausgefuehrt. Das ist Absicht: ein Befehl, der
-//! versehentlich klickt, ist schlimmer als einer, der zu viel fragt.
+//! Without `--confirm` nothing is executed. That is deliberate: a command
+//! that clicks by accident is worse than one that asks too much.
 
 use rustdive_core::NodeId;
 use rustdive_core::{Risk, classify, decide, risk_input};
@@ -14,7 +14,7 @@ use rustdive_core::{Risk, classify, decide, risk_input};
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let Ok(id) = raw_id.parse::<u64>() else {
         eprintln!(
-            "Node-ID muss eine Zahl sein. Beispiel: rustdive press --pid 679 1285095612713491432"
+            "The node ID must be a number. Example: rustdive press --pid 679 1285095612713491432"
         );
         return false;
     };
@@ -24,72 +24,70 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
-        eprintln!("Verbindung zur App {pid} fehlgeschlagen");
+        eprintln!("Connection to app {pid} failed");
         return false;
     };
 
     let outcome = match handle.press_dry(target) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("Baum nicht lesbar: {e}");
+            eprintln!("Tree not readable: {e}");
             return false;
         }
     };
 
     let Some(node) = outcome.node else {
         eprintln!(
-            "Kein Knoten mit dieser ID. Der Baum hat jetzt {} Knoten — IDs aendern sich, wenn sich der Baum aendert.",
+            "No node with this ID. The tree has {} nodes now — IDs change when the tree changes.",
             outcome.nodes_seen
         );
         return false;
     };
 
-    // Der Kontext kommt aus demselben Baum, aus dem der Knoten stammt.
+    // The context comes from the same tree the node comes from.
     let risk = classify(&risk_input(&node, outcome.context));
     let decision = decide(risk);
 
     println!(
-        "Ziel     {} {} \"{}\"",
+        "Target   {} {} \"{}\"",
         node.role,
         node.subrole,
         truncate(&node.label, 48)
     );
     println!(
-        "Flaeche  {:.0},{:.0} {:.0}x{:.0}",
+        "Area     {:.0},{:.0} {:.0}x{:.0}",
         node.bounds.x, node.bounds.y, node.bounds.w, node.bounds.h
     );
-    println!("Aktionen {}", node.actions.join(" "));
-    println!("Aktiv    {}", node.enabled);
-    println!("Risiko   {} → {}", risk.tag(), decision.tag());
+    println!("Actions  {}", node.actions.join(" "));
+    println!("Active   {}", node.enabled);
+    println!("Risk     {} → {}", risk.tag(), decision.tag());
 
     if !node.enabled {
-        eprintln!("Der Knoten ist deaktiviert. AXPress waere ein stiller No-Op.");
+        eprintln!("The node is disabled. AXPress would be a silent no-op.");
         return false;
     }
 
     if !confirm {
         println!();
-        println!("Nichts ausgefuehrt. Mit --confirm wird AXPress gesendet.");
+        println!("Nothing executed. With --confirm, AXPress is sent.");
         return true;
     }
 
     if risk == Risk::Irreversible {
-        eprintln!(
-            "Verweigert: irreversible Aktion. Das Gate laesst sie nur ueber den Menschen durch."
-        );
+        eprintln!("Refused: irreversible action. The gate only lets it through via a human.");
         return false;
     }
 
     match handle.press(target) {
         Ok(done) => {
             println!(
-                "Gesendet {} in {:.1} ms · Erfolg {}",
+                "Sent {} in {:.1} ms · success {}",
                 done.action, done.elapsed_ms, done.performed
             );
             done.performed
         }
         Err(e) => {
-            eprintln!("Press fehlgeschlagen: {e}");
+            eprintln!("Press failed: {e}");
             false
         }
     }

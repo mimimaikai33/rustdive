@@ -1,47 +1,45 @@
-//! Journal: was der Agent getan hat, in einer pruefbaren Kette.
+//! Journal: what the agent did, in a chain that can be checked.
 //!
-//! Der Zweck ist nicht Protokollierung im üblichen Sinn. Ein Protokoll
-//! schreibt auf, was passiert ist; eine Kette beweist, dass niemand es
-//! nachtraeglich geaendert hat. Das ist der Unterschied zwischen "laut Log
-//! habe ich X gedrueckt" und "hier ist eine Folge von Eintraegen, deren
-//! letzter Hash sich aus allen vorherigen ergibt".
+//! The purpose is not logging in the usual sense. A log writes down what
+//! happened; a chain proves that nobody changed it afterwards. That is the
+//! difference between "according to the log I pressed X" and "here is a
+//! sequence of entries whose last hash follows from all the previous ones".
 //!
-//! Warum das fuer ein Computer-Use-Werkzeug zaehlt: es handelt auf einem
-//! fremden Schreibtisch mit den Rechten des Benutzers. Wer hinterher fragt
-//! "warum liegt dieser Ordner im Papierkorb", soll eine Antwort bekommen,
-//! die sich pruefen laesst — und nicht eine Textdatei, die jeder Bearbeiter
-//! umschreiben kann, ohne dass es auffaellt.
+//! Why that counts for a computer-use tool: it acts on somebody else's desktop
+//! with the user's rights. Whoever asks afterwards "why is this folder in the
+//! trash" should get an answer that can be checked — and not a text file that
+//! any editor can rewrite without it being noticed.
 //!
-//! Aufbau:
+//! Structure:
 //!
 //! ```text
-//! Eintrag (n):  seq | kind | payload | prev | hash
+//! entry (n):  seq | kind | payload | prev | hash
 //! hash (n)  =  BLAKE3("entry.v1" || seq || kind || payload || prev)
 //! prev (n)  =  hash (n-1),  prev(0) = [0; 32]
 //! ```
 //!
-//! Eine Aenderung an Eintrag k bricht den Hash von k und damit alle folgenden.
-//! Ein Entfernen von k bricht die Kette an k+1, weil dessen `prev` nicht mehr
-//! passt. Ein Umsortieren bricht ebenfalls, weil `seq` mitgeht.
+//! A change to entry k breaks the hash of k and with it all the following ones.
+//! Removing k breaks the chain at k+1, because its `prev` no longer fits.
+//! Reordering breaks it too, because `seq` travels with the entry.
 //!
-//! Bewusst nicht hier: Schluessel und Signaturen. Eine Signatur beweist, wer
-//! geschrieben hat; sie braucht einen Schluessel, den jemand verwahren muss.
-//! Die Kette beweist, dass nach dem Schreiben nichts geaendert wurde. Das ist
-//! die billigere und fuer diesen Zweck ausreichende Aussage — aber man sollte
-//! sie nicht mit der anderen verwechseln.
+//! Deliberately not here: keys and signatures. A signature proves who wrote
+//! something; it needs a key that somebody has to keep safe. The chain proves
+//! that nothing was changed after writing. That is the cheaper claim, and the
+//! one that is sufficient for this purpose — but one should not confuse it with
+//! the other.
 
 use serde::{Deserialize, Serialize};
 
-/// Was fuer ein Ereignis ein Eintrag festhaelt.
+/// What kind of event an entry records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
-    /// Eine Momentaufnahme wurde gelesen.
+    /// A snapshot was read.
     Capture,
-    /// Eine Entscheidung wurde getroffen.
+    /// A decision was made.
     Decide,
-    /// Eine Aktion wurde gesendet.
+    /// An action was sent.
     Act,
-    /// Die Nachbedingung wurde geprueft.
+    /// The postcondition was checked.
     Verify,
 }
 
@@ -66,18 +64,18 @@ impl Kind {
     }
 }
 
-/// Ein Eintrag der Kette.
+/// One entry of the chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub seq: u64,
     pub kind: String,
-    /// Was passiert ist. Freie Form, weil ein Capture etwas anderes traegt als
-    /// eine Aktion — aber immer deterministisch serialisiert, sonst waere der
-    /// Hash nicht reproduzierbar.
+    /// What happened. Free form, because a capture carries something different
+    /// from an action — but always serialized deterministically, otherwise the
+    /// hash would not be reproducible.
     pub payload: String,
-    /// Hash des vorherigen Eintrags, hexadezimal.
+    /// Hash of the previous entry, hexadecimal.
     pub prev: String,
-    /// Hash dieses Eintrags, hexadezimal.
+    /// Hash of this entry, hexadecimal.
     pub hash: String,
 }
 
@@ -87,7 +85,7 @@ impl Entry {
     }
 }
 
-/// Der Anfang der Kette: 32 Nullbytes.
+/// The start of the chain: 32 zero bytes.
 pub fn root() -> String {
     hex(&[0u8; 32])
 }
@@ -100,10 +98,10 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Berechnet den Hash eines Eintrags.
+/// Computes the hash of an entry.
 ///
-/// Der Tag `entry.v1` ist Absicht: ohne ihn koennte ein spaeterer Umbau des
-/// Formulars einen alten Eintrag zufaellig als gueltig erscheinen lassen.
+/// The `entry.v1` tag is on purpose: without it, a later rebuild of the form
+/// could make an old entry appear valid by accident.
 pub fn entry_hash(seq: u64, kind: &str, payload: &str, prev: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"entry.v1\0");
@@ -117,24 +115,24 @@ pub fn entry_hash(seq: u64, kind: &str, payload: &str, prev: &str) -> String {
     hex(h.finalize().as_bytes())
 }
 
-/// Warum eine Kette nicht mehr stimmt.
+/// Why a chain no longer holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Broken {
-    /// Die Folgenummer passt nicht zur Position.
+    /// The sequence number does not match the position.
     Sequence {
         position: usize,
         expected: u64,
         found: u64,
     },
-    /// Der Eintrag verweist nicht auf seinen Vorgaenger.
+    /// The entry does not point at its predecessor.
     Link {
         position: usize,
         expected: String,
         found: String,
     },
-    /// Der Hash des Eintrags passt nicht zu seinem Inhalt.
+    /// The hash of the entry does not match its content.
     Content { position: usize },
-    /// Ein Eintrag hat eine unbekannte Art.
+    /// An entry has an unknown kind.
     UnknownKind { position: usize, found: String },
 }
 
@@ -147,7 +145,7 @@ impl std::fmt::Display for Broken {
                 found,
             } => write!(
                 f,
-                "Eintrag {position}: Folgenummer {found} statt {expected} — es fehlt einer oder die Reihenfolge wurde geaendert"
+                "entry {position}: sequence number {found} instead of {expected} — one is missing or the order was changed"
             ),
             Broken::Link {
                 position,
@@ -155,20 +153,20 @@ impl std::fmt::Display for Broken {
                 found,
             } => write!(
                 f,
-                "Eintrag {position}: verweist auf {found} statt auf {expected} — ein Eintrag davor wurde entfernt oder ersetzt"
+                "entry {position}: points at {found} instead of {expected} — an entry before it was removed or replaced"
             ),
             Broken::Content { position } => write!(
                 f,
-                "Eintrag {position}: Inhalt passt nicht zu seinem Hash — er wurde nachtraeglich geaendert"
+                "entry {position}: content does not match its hash — it was changed afterwards"
             ),
             Broken::UnknownKind { position, found } => {
-                write!(f, "Eintrag {position}: unbekannte Art {found:?}")
+                write!(f, "entry {position}: unknown kind {found:?}")
             }
         }
     }
 }
 
-/// Eine Kette von Eintraegen.
+/// A chain of entries.
 #[derive(Debug, Clone, Default)]
 pub struct Journal {
     entries: Vec<Entry>,
@@ -191,7 +189,7 @@ impl Journal {
         &self.entries
     }
 
-    /// Der Hash des letzten Eintrags, oder der Anfangswert.
+    /// The hash of the last entry, or the root value.
     pub fn head(&self) -> String {
         self.entries
             .last()
@@ -199,11 +197,10 @@ impl Journal {
             .unwrap_or_else(root)
     }
 
-    /// Haengt einen Eintrag an und gibt ihn zurueck.
+    /// Appends an entry and returns it.
     ///
-    /// Verweigert, wenn die bisherige Kette schon gebrochen ist: ein Eintrag
-    /// an eine kaputte Kette zu haengen wuerde die Kaputtheit mit einem
-    /// gueltig aussehenden Hash ueberdecken.
+    /// Refuses when the chain so far is already broken: appending an entry to a
+    /// broken chain would cover the brokenness with a hash that looks valid.
     pub fn append(&mut self, kind: Kind, payload: impl Into<String>) -> Result<Entry, Broken> {
         self.verify()?;
 
@@ -223,7 +220,7 @@ impl Journal {
         Ok(entry)
     }
 
-    /// Prueft die ganze Kette.
+    /// Checks the whole chain.
     pub fn verify(&self) -> Result<(), Broken> {
         let mut prev = root();
 
@@ -260,10 +257,10 @@ impl Journal {
         Ok(())
     }
 
-    /// Liest eine Kette aus JSONL.
+    /// Reads a chain from JSONL.
     ///
-    /// Eine kaputte Zeile ist ein Fehler und wird nicht uebersprungen: wer
-    /// eine Zeile nicht lesen kann, kann nicht behaupten, die Kette sei heil.
+    /// A broken line is an error and is not skipped: whoever cannot read a line
+    /// cannot claim that the chain is intact.
     pub fn from_jsonl(text: &str) -> Result<Journal, String> {
         let mut journal = Journal::new();
 
@@ -273,14 +270,14 @@ impl Journal {
                 continue;
             }
             let entry: Entry =
-                serde_json::from_str(line).map_err(|e| format!("Zeile {}: {e}", i + 1))?;
+                serde_json::from_str(line).map_err(|e| format!("line {}: {e}", i + 1))?;
             journal.entries.push(entry);
         }
 
         Ok(journal)
     }
 
-    /// Schreibt die Kette als JSONL, eine Zeile je Eintrag.
+    /// Writes the chain as JSONL, one line per entry.
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
         for e in &self.entries {
@@ -298,13 +295,13 @@ mod tests {
     fn kette(n: usize) -> Journal {
         let mut j = Journal::new();
         for i in 0..n {
-            j.append(Kind::Capture, format!("knoten {i}")).unwrap();
+            j.append(Kind::Capture, format!("node {i}")).unwrap();
         }
         j
     }
 
     #[test]
-    fn leere_kette_ist_gueltig_und_hat_den_anfangswert() {
+    fn an_empty_chain_is_valid_and_has_the_root_value() {
         let j = Journal::new();
         assert!(j.verify().is_ok());
         assert_eq!(j.head(), root());
@@ -312,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn eintraege_haengen_sich_richtig_aneinander() {
+    fn entries_link_up_correctly() {
         let j = kette(3);
         assert!(j.verify().is_ok());
         assert_eq!(j.entries()[0].prev, root());
@@ -322,61 +319,61 @@ mod tests {
     }
 
     #[test]
-    fn gleicher_inhalt_ergibt_gleiche_kette() {
-        // Sonst waere ein Replay nicht vergleichbar.
+    fn the_same_content_gives_the_same_chain() {
+        // Otherwise a replay could not be compared.
         assert_eq!(kette(4).to_jsonl(), kette(4).to_jsonl());
     }
 
     #[test]
-    fn geaenderter_inhalt_wird_erkannt() {
+    fn changed_content_is_detected() {
         let mut j = kette(3);
-        // Der Eintrag behaelt Folgenummer und Vorgaenger, nur der Inhalt
-        // weicht ab. Genau so sieht eine nachtraegliche Aenderung aus, die
-        // niemand bemerken soll.
-        j.entries[1].payload = "etwas anderes".into();
+        // The entry keeps its sequence number and predecessor, only the content
+        // deviates. That is exactly what a later change looks like when nobody
+        // is supposed to notice it.
+        j.entries[1].payload = "something else".into();
         assert_eq!(j.verify(), Err(Broken::Content { position: 1 }));
     }
 
     #[test]
-    fn entfernter_eintrag_wird_erkannt() {
+    fn a_removed_entry_is_detected() {
         let mut j = kette(3);
         j.entries.remove(1);
         let r = j.verify();
         assert!(r.is_err());
-        // Entweder Folgenummer oder Verweis — beides ist ein Bruch.
+        // Either the sequence number or the link — both are a break.
         match r.unwrap_err() {
             Broken::Sequence { .. } | Broken::Link { .. } => {}
-            other => panic!("falscher Bruch: {other}"),
+            other => panic!("wrong kind of break: {other}"),
         }
     }
 
     #[test]
-    fn umsortieren_wird_erkannt() {
+    fn reordering_is_detected() {
         let mut j = kette(3);
         j.entries.swap(0, 2);
         assert!(j.verify().is_err());
     }
 
     #[test]
-    fn unbekannte_art_wird_erkannt() {
+    fn an_unknown_kind_is_detected() {
         let mut j = kette(1);
-        j.entries[0].kind = "zauberei".into();
+        j.entries[0].kind = "sorcery".into();
         assert!(matches!(j.verify(), Err(Broken::UnknownKind { .. })));
     }
 
     #[test]
-    fn an_eine_kaputte_kette_wird_nicht_angehaengt() {
+    fn nothing_is_appended_to_a_broken_chain() {
         let mut j = kette(2);
-        j.entries[0].payload = "geaendert".into();
-        assert!(j.append(Kind::Act, "sollte nicht gehen").is_err());
-        assert_eq!(j.len(), 2, "kein Eintrag darf dazugekommen sein");
+        j.entries[0].payload = "changed".into();
+        assert!(j.append(Kind::Act, "should not work").is_err());
+        assert_eq!(j.len(), 2, "no entry may have been added");
     }
 
     #[test]
-    fn jsonl_erhaelt_die_kette() {
+    fn jsonl_preserves_the_chain() {
         let j = kette(3);
         let text = j.to_jsonl();
-        let back = Journal::from_jsonl(&text).expect("lesbar");
+        let back = Journal::from_jsonl(&text).expect("readable");
         assert_eq!(back.len(), 3);
         assert!(back.verify().is_ok());
         assert_eq!(back.head(), j.head());
@@ -384,27 +381,27 @@ mod tests {
     }
 
     #[test]
-    fn eine_kaputte_zeile_ist_ein_fehler_und_wird_nicht_uebersprungen() {
-        assert!(Journal::from_jsonl("{\"seq\":0}\nunsinn\n").is_err());
+    fn a_broken_line_is_an_error_and_is_not_skipped() {
+        assert!(Journal::from_jsonl("{\"seq\":0}\nnonsense\n").is_err());
     }
 
     #[test]
-    fn leere_zeilen_stoeren_nicht() {
-        let j = Journal::from_jsonl("\n\n").expect("leer");
+    fn empty_lines_do_not_disturb() {
+        let j = Journal::from_jsonl("\n\n").expect("empty");
         assert!(j.is_empty());
     }
 
     #[test]
-    fn eine_zeile_mit_gueltigem_json_aber_falschem_hash_wird_erkannt() {
+    fn a_line_with_valid_json_but_a_wrong_hash_is_detected() {
         let j = kette(2);
         let mut text = j.to_jsonl();
-        text = text.replace("\"knoten 0\"", "\"knoten X\"");
-        let back = Journal::from_jsonl(&text).expect("lesbar");
-        assert!(back.verify().is_err(), "geaenderter Inhalt muss auffallen");
+        text = text.replace("\"node 0\"", "\"node X\"");
+        let back = Journal::from_jsonl(&text).expect("readable");
+        assert!(back.verify().is_err(), "changed content has to stand out");
     }
 
     #[test]
-    fn verschiedene_arten_brechen_die_kette_nicht() {
+    fn different_kinds_do_not_break_the_chain() {
         let mut j = Journal::new();
         j.append(Kind::Capture, "a").unwrap();
         j.append(Kind::Decide, "b").unwrap();
@@ -415,10 +412,9 @@ mod tests {
     }
 
     #[test]
-    fn die_folgenummer_geht_in_den_hash_ein() {
-        // Zwei Eintraege mit gleichem Inhalt an verschiedener Stelle duerfen
-        // nicht denselben Hash haben, sonst liesse sich einer durch den
-        // anderen ersetzen.
+    fn the_sequence_number_goes_into_the_hash() {
+        // Two entries with the same content at different positions must not
+        // have the same hash, otherwise one could be replaced by the other.
         let h0 = entry_hash(0, "capture", "x", &root());
         let h1 = entry_hash(1, "capture", "x", &root());
         assert_ne!(h0, h1);

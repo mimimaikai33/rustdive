@@ -1,9 +1,9 @@
-//! Plattformunabhaengiger Kern von rustdive.
+//! Platform-independent core of RustDive.
 //!
-//! Hier liegt alles, was den Hash beeinflusst: Koordinatenraum, Knoten-IDs,
-//! das Snapshot-Schema und die beiden Seams zur Plattform. Bewusst frei von
-//! Objective-C- und libc-Links, damit derselbe Code auf macOS und auf
-//! aarch64-Linux baut.
+//! Everything that affects the hash lives here: the coordinate space, node IDs,
+//! the snapshot schema and the two seams to the platform. Deliberately free of
+//! Objective-C and libc links, so the same code builds on macOS and on
+//! aarch64 Linux.
 
 pub mod clocks;
 pub mod expect;
@@ -27,12 +27,12 @@ pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};
 pub use vector::{Confidence, Embedding, Scored, Thresholds, assess, cosine, rank};
 
-/// Herkunft der Daten.
+/// Where the data came from.
 ///
-/// Geht in den Snapshot-Hash ein. Ohne diesen Tag wuerden Trajektorien von
-/// zwei Plattformen als identisch gelten, sobald ihre Bounding-Boxen zufaellig
-/// gleich sind — und die CI auf einem zweiten Host wuerde stillschweigend
-/// abweichen statt zu scheitern.
+/// Goes into the snapshot hash. Without this tag, trajectories from two
+/// platforms would count as identical as soon as their bounding boxes happen
+/// to match — and the CI on a second host would silently drift instead of
+/// failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Platform {
     MacOs,

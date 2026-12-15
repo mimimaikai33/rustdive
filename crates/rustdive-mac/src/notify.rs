@@ -1,20 +1,20 @@
-//! Benachrichtigungen aus einem anderen Programm.
+//! Notifications from another program.
 //!
-//! Bis hierher galt fuer jede Nachbedingung dasselbe Muster: handeln, dann
-//! warten. `sleep(180)` steht an den Stellen, an denen die Oberflaeche
-//! nachziehen muss, und diese 180 ms sind Zeit, die niemand braucht — sie
-//! stehen da, weil es keinen Weg gab, zu *wissen*, wann es so weit ist. Eine
-//! Wartezeit ist immer die Obergrenze des Moeglichen, nie die Wirklichkeit.
+//! Up to here the same pattern held for every postcondition: act, then wait.
+//! `sleep(180)` sits at the places where the interface has to catch up, and
+//! those 180 ms are time nobody needs — they are there because there was no
+//! way to *know* when it is done. A wait is always the upper bound of what is
+//! possible, never the truth.
 //!
-//! `AXObserver` schliesst diese Luecke. Das System meldet, sobald sich etwas
-//! aendert, und dann ist es schon passiert. Kein Raten, kein Warten auf
-//! Vorrat, und keine Nachbedingung, die zufaellig stimmt, weil 180 ms
-//! ausreichten.
+//! `AXObserver` closes that gap. The system reports as soon as something
+//! changes, and by then it has already happened. No guessing, no waiting on
+//! credit, and no postcondition that happens to hold because 180 ms were
+//! enough.
 //!
-//! Der Beobachter laeuft in einem eigenen Run-Loop. Die Frist ist exakt:
-//! `CFRunLoopRunInMode` blockiert bis zum Ereignis oder bis die Frist um ist
-//! und kehrt beim ersten Ereignis zurueck. Es wird nicht abgefragt — ein
-//! Abfrageintervall waere wieder eine Wartezeit, nur kleinere.
+//! The observer runs in its own run loop. The deadline is exact:
+//! `CFRunLoopRunInMode` blocks until the event or until the deadline is over
+//! and returns on the first event. Nothing is polled — a polling interval
+//! would be a wait again, only a smaller one.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 use crate::ax::{AXUIElementCreateApplication, cfstring, cfstring_to_rust};
 
 type AXObserverRef = *mut std::ffi::c_void;
-// `*const`, nicht `*mut`: AXUIElementRef ist ein CFTypeRef, und der ist
-// const. Hier stand `*mut`, waehrend ax.rs dieselbe Funktion mit `*const`
-// deklariert — zwei Signaturen fuer ein Symbol. Auf der ABI-Ebene gleich,
-// aber der Compiler warnt zu Recht, und wer eine davon aendert, aendert
-// spaeter nur eine. Die Deklaration kommt jetzt aus ax.rs.
+// `*const`, not `*mut`: AXUIElementRef is a CFTypeRef, and that is const.
+// This used to say `*mut` while ax.rs declared the same function with
+// `*const` — two signatures for one symbol. Identical at the ABI level, but
+// the compiler warns for good reason, and whoever changes one of them later
+// changes only one. The declaration now comes from ax.rs.
 type AXUIElementRef = *const std::ffi::c_void;
 type CFStringRef = *const std::ffi::c_void;
 type CFRunLoopRef = *mut std::ffi::c_void;
@@ -56,25 +56,25 @@ unsafe extern "C" {
     static kCFRunLoopDefaultMode: CFStringRef;
 }
 
-/// Was passiert ist, und wann.
+/// What happened, and when.
 #[derive(Clone, Debug)]
 pub struct Event {
     pub name: String,
     pub at: Instant,
 }
 
-/// Der Puffer zwischen Callback und Messendem.
+/// The buffer between callback and measurer.
 ///
-/// Ein `static` und kein Zeiger durch `refcon`, weil der Callback aus C kommt
-/// und keine Panik ueberspringen darf: `Mutex::lock` gibt ein `Result`
-/// zurueck, das hier geprueft wird. Der Run-Loop laeuft auf demselben Thread
-/// wie der Wartende, deshalb gibt es keinen Wettlauf — aber ein `static` ist
-/// trotzdem die ehrlichere Form, weil der C-Callback keinen Besitz kennt.
+/// A `static` and not a pointer through `refcon`, because the callback comes
+/// from C and must not skip a panic: `Mutex::lock` returns a `Result`, which
+/// is checked here. The run loop runs on the same thread as the waiter, so
+/// there is no race — but a `static` is still the more honest form, because
+/// the C callback knows no ownership.
 static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
 extern "C" fn record(_obs: AXObserverRef, _el: AXUIElementRef, name: CFStringRef, _ctx: *mut Void) {
-    // SAFETY: `name` ist ein gueltiger CFStringRef, den das System fuer die
-    // Dauer des Callbacks haelt. Er wird hier nur gelesen.
+    // SAFETY: `name` is a valid CFStringRef that the system holds for the
+    // duration of the callback. It is only read here.
     let label = unsafe { cfstring_to_rust(name) }.unwrap_or_default();
     let at = Instant::now();
     if let Ok(mut v) = EVENTS.lock() {
@@ -82,45 +82,44 @@ extern "C" fn record(_obs: AXObserverRef, _el: AXUIElementRef, name: CFStringRef
     }
 }
 
-/// Ein Beobachter an einem Programm.
+/// An observer on one program.
 pub struct Observer {
     observer: AXObserverRef,
     pid: i32,
 }
 
-// SAFETY: der Beobachter ist ein CF-Objekt mit interner Sperre; er wird nur
-// von dem Thread benutzt, der ihn angelegt hat, und `record` schreibt in einen
-// gesperrten Puffer.
+// SAFETY: the observer is a CF object with an internal lock; it is only used
+// by the thread that created it, and `record` writes into a locked buffer.
 unsafe impl Send for Observer {}
 
 impl Observer {
-    /// Meldet sich bei einem Programm an.
+    /// Subscribes to a program.
     ///
-    /// Nicht jede Benachrichtigung gibt es an jedem Element — ein Programm
-    /// ohne Textfeld kennt `AXValueChanged` nicht. Was nicht angenommen wird,
-    /// wird uebergangen; der Rest bleibt nutzbar. Gibt `None` zurueck, wenn
-    /// das Programm gar nicht antwortet.
+    /// Not every notification exists on every element — a program without a
+    /// text field does not know `AXValueChanged`. Whatever is not accepted is
+    /// skipped; the rest stays usable. Returns `None` if the program does not
+    /// answer at all.
     pub fn attach(pid: i32, notifications: &[&str]) -> Option<Self> {
         Self::create(pid, &[], notifications)
     }
 
-    /// Meldet sich zusaetzlich an einem bestimmten Element an.
+    /// Subscribes to one particular element as well.
     ///
-    /// Beides ist noetig, nicht entweder-oder: element-eigene Ereignisse
-    /// (`AXSelectedChildrenChanged`, `AXValueChanged`) kommen nur dem, der am
-    /// Element horcht, und Fenster-Ereignisse (`AXWindowCreated`) kommen am
-    /// Programm-Root. Wer nur eine der beiden Adressen anmeldet, verliert die
-    /// Haelfte und haelt das fuer Stille.
+    /// Both are needed, not either-or: element-level events
+    /// (`AXSelectedChildrenChanged`, `AXValueChanged`) only reach whoever
+    /// listens at the element, and window events (`AXWindowCreated`) arrive at
+    /// the program root. Whoever registers only one of the two addresses loses
+    /// half of them and takes that for silence.
     pub fn attach_at(pid: i32, element: &crate::ax::Cf, notifications: &[&str]) -> Option<Self> {
         Self::create(pid, &[element.raw()], notifications)
     }
 
-    /// Meldet sich an mehreren Elementen zugleich an.
+    /// Subscribes to several elements at once.
     ///
-    /// Fuer die Messung noetig, nicht fuer den Betrieb: derselbe Druck auf
-    /// dasselbe Element aendert beim zweiten Mal nichts mehr, und dann meldet
-    /// das System auch nichts. Wer nur einen Knoten drueckt, misst einmal und
-    /// danach Stille — und haelt die Stille fuer Latenz.
+    /// Needed for measurement, not for operation: the same press on the same
+    /// element changes nothing the second time, and then the system reports
+    /// nothing either. Whoever presses only one node measures once and then
+    /// silence — and takes the silence for latency.
     pub fn attach_at_many(
         pid: i32,
         elements: &[&crate::ax::Cf],
@@ -132,8 +131,8 @@ impl Observer {
 
     fn create(pid: i32, extra: &[*const Void], notifications: &[&str]) -> Option<Self> {
         let mut observer: AXObserverRef = std::ptr::null_mut();
-        // SAFETY: `record` hat die von AXObserverCreate erwartete Signatur und
-        // lebt laenger als der Beobachter (es ist eine Funktion, kein Wert).
+        // SAFETY: `record` has the signature AXObserverCreate expects and
+        // lives longer than the observer (it is a function, not a value).
         let rc = unsafe { AXObserverCreate(pid, record, &mut observer as *mut _) };
         if rc != 0 || observer.is_null() {
             return None;
@@ -171,8 +170,8 @@ impl Observer {
             unsafe { CFRelease(observer) };
             return None;
         }
-        // SAFETY: der Run-Loop des aktuellen Threads lebt bis zum Ende des
-        // Threads, also laenger als dieser Beobachter.
+        // SAFETY: the run loop of the current thread lives until the end of
+        // the thread, so longer than this observer.
         unsafe {
             CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
         }
@@ -184,32 +183,31 @@ impl Observer {
         self.pid
     }
 
-    /// Vergisst alles, was bisher angekommen ist.
+    /// Forgets everything that has arrived so far.
     ///
-    /// Muss *vor* der Handlung stehen und nicht danach. Wer erst nach der
-    /// Handlung leert, wirft genau die Meldung weg, auf die er wartet, und
-    /// bekommt beim naechsten Pumpen eine alte aus der Warteschlange — mit
-    /// einem Zeitstempel, der dann zur neuen Handlung zu passen scheint.
+    /// Must stand *before* the action and not after it. Whoever clears after
+    /// the action throws away exactly the message they are waiting for, and on
+    /// the next pump gets an old one out of the queue — with a timestamp that
+    /// then seems to fit the new action.
     pub fn clear(&self) {
         if let Ok(mut v) = EVENTS.lock() {
             v.clear();
         }
     }
 
-    /// Wartet bis zur ersten Benachrichtigung oder bis die Frist um ist.
+    /// Waits for the first notification or until the deadline is over.
     ///
-    /// Die Frist ist exakt und nicht abgefragt: `CFRunLoopRunInMode` kehrt
-    /// zurueck, sobald eine Quelle bedient wurde. `None` heisst, dass in der
-    /// ganzen Frist nichts gemeldet wurde — was selbst eine Messung ist.
+    /// The deadline is exact and not polled: `CFRunLoopRunInMode` returns as
+    /// soon as a source was served. `None` means nothing was reported within
+    /// the whole deadline — which is itself a measurement.
     ///
-    /// Der Zeitstempel des Ereignisses ist der Augenblick, in dem der
-    /// Run-Loop es abholt — nicht der, in dem das System es abgeschickt hat.
-    /// Das ist keine Ungenauigkeit, sondern die Groesse, die zaehlt: frueher
-    /// kann niemand davon wissen. Wer die beiden verwechselt, misst eine
-    /// Latenz, die es nicht gibt.
+    /// The timestamp of the event is the moment the run loop picks it up — not
+    /// the moment the system sent it. That is no imprecision but the quantity
+    /// that counts: nobody could have known earlier. Whoever confuses the two
+    /// measures a latency that does not exist.
     pub fn wait(&self, budget: Duration) -> Option<Event> {
-        // SAFETY: der Modus ist eine vom Framework exportierte Kennung und
-        // gilt fuer die Dauer des Aufrufs.
+        // SAFETY: the mode is an identifier exported by the framework and is
+        // valid for the duration of the call.
         unsafe {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, budget.as_secs_f64(), 1);
         }
@@ -225,17 +223,17 @@ impl Observer {
 
 impl Drop for Observer {
     fn drop(&mut self) {
-        // SAFETY: der Beobachter wurde in `attach` erzeugt und ist bis hier
-        // gehalten; er wird genau einmal freigegeben.
+        // SAFETY: the observer was created in `attach` and held until here; it
+        // is released exactly once.
         unsafe { CFRelease(self.observer) };
     }
 }
 
-/// Die Benachrichtigungen, die fuer eine Nachbedingung in Frage kommen.
+/// The notifications that can come into question for a postcondition.
 ///
-/// Bewusst breit: welche davon ein Programm tatsaechlich sendet, weiss man
-/// erst, wenn man zugehoert hat. Eine zu enge Liste misst null Ereignisse und
-/// sieht dabei aus wie "das System meldet nichts".
+/// Deliberately broad: which of them a program actually sends is only known
+/// once you have listened. Too narrow a list measures zero events and looks
+/// like "the system reports nothing".
 pub const ALL: &[&str] = &[
     "AXFocusedUIElementChanged",
     "AXFocusedWindowChanged",

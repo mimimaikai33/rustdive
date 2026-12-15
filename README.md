@@ -1,217 +1,248 @@
 # RustDive
 
-[![lizenz](https://img.shields.io/badge/lizenz-Apache--2.0-blue.svg)](LICENSE)
-[![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-black.svg)](#installieren)
-[![tests](https://img.shields.io/badge/tests-221-brightgreen.svg)](#stand)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-black.svg)](#install)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 
-> Die GitHub-CI ist eingerichtet, bekommt auf diesem Konto aber derzeit keinen
-> Runner: die Jobs melden nach fünf Sekunden `failure`, ohne dass ein Schritt
-> gelaufen ist. Die Prüfungen laufen deshalb lokal — `bash scripts/check.sh`
-> macht genau dieselben drei.
+**RustDive presses the button you name. Locally, in about a millisecond, with no
+planner and no screen stream.**
 
-Computer-Use auf dem eigenen Rechner. Lokal, in Rust, ohne Konto, ohne Cloud, ohne API-Schlüssel.
+It reads the accessibility tree that macOS already keeps, decides which element
+you meant, acts with `AXPress` or keystrokes, and then checks whether the action
+actually landed. It sends no screenshots anywhere and asks no service for
+permission.
 
-RustDive liest den Accessibility-Baum der laufenden Programme, entscheidet, welches
-Element gemeint ist, handelt per `AXPress` oder Tastatureingabe und prüft danach, ob
-die Handlung gewirkt hat. Es schickt keine Bildschirmfotos an einen Dienst und fragt
-niemanden um Erlaubnis.
+Computer-use, built the opposite way from the screen-streaming agents: not
+"look at the pixels and click coordinates", but "read the tree the system
+already has and press an element". A window is about 25 nodes and 3.9 ms; a
+screen frame is about 1200 tokens and a video pipeline.
 
-## Stand
+## Install
 
-Ehrlich, weil es sonst niemand für dich ist:
-
-**Was läuft.** Ein signiertes App-Bundle mit eigener Identität und eigenem Dienst.
-Einzelne Handlungen mit Nachbedingung. Ketten von bis zu zwölf Schritten, die beim
-ersten Fehlschlag anhalten. Texteingabe und einzelne Tasten. Spracherkennung lokal
-über Apple Speech. Ein Journal, das jede Handlung als Kette belegt.
-
-**Was nicht läuft.** Es gibt noch keine Veröffentlichung: das Projekt hat kein
-Remote, also auch keine Release-Artefakte und keine `SHA256SUMS`. `scripts/install.sh`
-steht und ist gegen ein lokales Zip geprüft — sechs Proben, darunter falsches Team,
-Quarantäne, kaputtes Zip und laufende App, alle mit Abbruch und ohne Rest im
-Zielordner. Der Netzweg ist bis zur ersten Veröffentlichung ungetestet. Eine
-Menüleiste gibt es nicht, also auch keinen Weg für Ungeduldige. Eine Kette fährt
-eine App; ein App-Wechsel ist ein zweiter Aufruf. Und es gibt keinen Planer:
-RustDive denkt nicht über Aufgaben nach, es führt aus, was ihm gesagt wird.
-
-## Installieren
-
-**A. Ein Befehl, kein Dialog.** Das Skript holt, prüft und legt ab. Zwei Zeilen,
-weil die zweite erst nach dem Lesen kommt:
+**A. One command, no dialog.** The script fetches, verifies, and installs. Three
+lines, because reading comes before running:
 
 ```
-curl -fsSLO https://github.com/bemlerlabs/rustdive/releases/download/v0.0.1/install.sh
+curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/install.sh
+less install.sh
 sh install.sh
 ```
 
-Warum das ohne Gatekeeper-Dialog geht: macOS prüft nur Dateien, die ein
-Quarantäne-Attribut tragen, und das setzt ein Browser, nicht `curl`. Das Skript
-prüft dafür selbst, was prüfbar ist — `sha256` gegen die `SHA256SUMS` derselben
-Veröffentlichung, `codesign --verify --deep --strict`, und den `TeamIdentifier`
-`63X96LFZ6Z`. Findet es ein Quarantäne-Attribut auf seiner eigenen Datei, bricht
-es ab und entfernt es nicht: das wäre kein Prüfen, sondern das Abschalten der
-Prüfung.
+Why there is no Gatekeeper dialog on this path: macOS only checks files that
+carry the quarantine attribute, and a browser sets that, not `curl`. The script
+therefore verifies what can be verified — `sha256` against the `SHA256SUMS` from
+the same release, `codesign --verify --deep --strict`, and the signing team. If
+it finds a quarantine attribute on the downloaded zip, it stops and explains
+rather than removing it.
 
-**B. Aus dem Quelltext.** Kein Gatekeeper, weil lokal gebaute Programme kein
-Quarantäne-Attribut tragen. Braucht Rust und die Xcode Command Line Tools.
+Be clear about what each check buys: the checksum catches a broken transfer and
+the wrong file, but it comes from the same host as the binary. Authenticity
+rests on the signature alone.
+
+**B. From source.** No Gatekeeper either, because a locally built program
+carries no quarantine attribute. Needs Rust and the Xcode Command Line Tools.
 
 ```
-git clone <repo> && cd rustdive
-cargo build --release
+git clone https://github.com/mimimaikai33/rustdive
+cd rustdive
 ./scripts/package.sh
 open -a ~/Applications/RustDive.app
 ```
 
-`package.sh` signiert mit Developer ID, wenn es eine gibt, sonst mit einem
-selbstsignierten Zertifikat, das `dev-sign.sh` beim ersten Mal anlegt. Es bricht
-nicht mehr ab, wenn kein Entwicklerkonto da ist — Ad-hoc-Signatur wird es
-allerdings auch nicht, weil deren `cdhash` sich bei jedem Build ändert und die
-Freigaben dann jedes Mal weg sind.
+`package.sh` builds and signs. With a Developer ID in your keychain it uses
+that; without one it creates a local `rustdive-dev` certificate on the spot. It
+never falls back to ad-hoc signing, because the ad-hoc `cdhash` changes on every
+build and your permission grants would be gone each time.
 
-**C. Browser-Download.** Der Weg, den Firmen-Browser, Mail-Anhänge und
-weitergeleitete Links trotzdem nehmen, deshalb hier statt im Fehlerfall. Seit
-macOS 15 gibt es **kein** „Rechtsklick → Öffnen" mehr. Der Weg ist:
+**C. Browser download.** The path that corporate browsers, mail attachments and
+forwarded links take anyway, so it belongs here rather than in a bug report.
+Since macOS 15 there is no control-click → Open any more. The way is:
 
-1. Doppelklick auf die App, Dialog schließen.
-2. **Systemeinstellungen → Datenschutz & Sicherheit**, nach unten scrollen.
-3. Dort steht, die App sei blockiert — **„Dennoch öffnen"**, Passwort, bestätigen.
-4. Nochmal Doppelklick.
+1. Double-click the app, dismiss the dialog.
+2. **System Settings → Privacy & Security**, scroll down.
+3. It says the app was blocked — **Open Anyway**, password, confirm.
+4. Double-click again.
 
-**Was das kostet — und was nicht.** Signiert mit `Developer ID Application:
-Michael Bemler (63X96LFZ6Z)`, gehärtete Laufzeit, mit sicherem Zeitstempel.
-Nicht notarisiert, weil dafür eine bezahlte Apple-Developer-Mitgliedschaft nötig
-ist. `spctl -a -vv` sagt deshalb genau das:
+**What the signature is and is not.** Signed with `Developer ID Application`,
+hardened runtime, with a secure timestamp when Apple's timestamp service
+answered while building. Not notarized, because that needs a paid Apple
+Developer membership. `spctl -a -vv` therefore says exactly this:
 
 ```
 rejected
 source=Unnotarized Developer ID
 ```
 
-Das ist kein Mangel der Signatur, sondern ihr fehlendes Siegel. Die Signatur
-trägt etwas anderes, das mehr wert ist: Bedienungshilfen und
-Bildschirmaufnahme hängen an ihr, also überleben die Freigaben Updates. An
-einem Etikett hängt nichts.
+That is not a defect in the signature, it is the missing seal on it. The
+signature carries something worth more: Accessibility and Screen Recording
+permissions attach to it, so the grants survive updates. Nothing attaches to a
+label.
 
-**Selbst nachrechnen** — die drei Befehle, die jeder nachfahren kann:
+**Check it yourself** — the commands anyone can rerun:
 
 ```
 codesign --verify --deep --strict ~/Applications/RustDive.app
-codesign -dvvv ~/Applications/RustDive.app | grep TeamIdentifier
+codesign -dvvv ~/Applications/RustDive.app | grep -E 'TeamIdentifier|Timestamp'
+curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
 
-**Was am 1. Februar 2027 passiert.** An dem Tag läuft das Zertifikat ab. Die
-Signatur trägt einen Zeitstempel, und die Freigabe-Regel, die macOS für RustDive
-festhält, enthält kein Datum — die Freigaben sollten also halten. Gemessen ist
-das nicht; es lässt sich erst an dem Tag messen. Wer danach selbst baut,
-signiert mit `rustdive-dev`, und das ist eine **andere Identität**: Bedienungshilfen
-und Bildschirmaufnahme müssen dann einmal neu erteilt werden.
+**What happens on 1 February 2027.** The certificate expires that day. The
+signature carries a timestamp and the permission rule macOS records for RustDive
+contains no date, so grants should hold. That is reasoning, not measurement — it
+can only be measured on the day. If you build after that, you sign with
+`rustdive-dev`, which is a **different identity**: Accessibility and Screen
+Recording have to be granted again once.
 
-## Bauen
-
-Vorausgesetzt: macOS 13 oder neuer, Apple Silicon, Rust über Homebrew
-(`brew install rust`), die Xcode Command Line Tools für `swiftc`.
+## First run
 
 ```
-cargo build --release
-./target/release/rustdive doctor
+~/Applications/RustDive.app/Contents/MacOS/rustdive-cli doctor
 ```
 
-Das App-Bundle, mit dem Berechtigungen, Sprache und Tastatureingabe funktionieren:
+The CLI inside the bundle is called `rustdive-cli`, not `rustdive`. It does not
+have to go on your `PATH`, and the installer does not put it there on purpose: a
+`rustdive-cli` started from a terminal inherits the terminal's grants, and the
+grant belongs to the bundle. Start the app once, grant the two permissions, and
+use the full path above. A symlink works, but it invites exactly that mistake.
 
-```
-scripts/package.sh
-open -a ~/Applications/RustDive.app
-```
+Three permissions, each for its own reason, each granted once:
 
-`package.sh` signiert mit einer Developer-ID aus dem Schlüsselbund. Ohne diese
-Identität gibt es keine stabilen Berechtigungen — das Skript bricht dann ab, statt
-eine Ad-hoc-Signatur zu setzen, die beim nächsten Build wieder weg ist.
-
-## Berechtigungen
-
-Drei, jede aus einem eigenen Grund, jede einmalig:
-
-| Recht | Wofür | Ohne es |
+| Permission | What for | Without it |
 |---|---|---|
-| Bedienungshilfen | Baum lesen, drücken, tippen | nichts geht |
-| Bildschirmaufnahme | prüfen, ob ein Klick gelandet ist | nur der Baum als Nachweis |
-| Mikrofon und Spracherkennung | diktieren | keine Spracheingabe |
+| Accessibility | read the tree, press, type | nothing works |
+| Screen Recording | **unused today** — `trust` only reports the status | no effect; needed only once a pixel path exists |
+| Microphone and Speech Recognition | dictation | no voice input |
 
-`rustdive trust` sagt, was fehlt. `rustdive trust --ask` löst die Systemdialoge aus.
-Wichtig: die Rechte gelten für das **Bundle**, nicht für dein Terminal. Ein aus der
-Shell gestartetes `rustdive` erbt die Rechte der Shell — deshalb laufen Tippen und
-Sprache über den Dienst.
+That second row is deliberate. RustDive reads no pixels, so it does not use the
+permission. It is listed because you will see the prompt and deserve to know why
+it is there.
 
-## Befehle
+`rustdive trust` tells you what is missing. `rustdive trust --ask` raises the
+system dialogs. The grants belong to the **bundle**, not to your terminal: a
+`rustdive-cli` started from a shell inherits the shell's grants, which is why
+typing and speech go through the service.
+
+**What a first task looks like.** `P` is a process id — get it from `pgrep`:
 
 ```
-rustdive doctor [--fix]        Umgebung, Berechtigungen, Signatur
-rustdive trust [--ask]         Was der Dienst darf, und was ihm fehlt
-rustdive dump [--pid P]        Accessibility-Baum als JSONL
-rustdive plan --pid P ZIEL     Kandidaten ranken
-rustdive press --pid P ID      Eine Aktion vorsehen oder ausführen
-rustdive run --pid P ZIEL      Sehen, ranken, handeln, prüfen
-rustdive task --pid P Z1 Z2    Mehrere Akte, jeder mit eigener Nachbedingung
-rustdive type --text TEXT      In das fokussierte Element tippen
-rustdive type --key return     Eine Taste drücken
-rustdive speech --file DATEI   Sprache zu Text, lokal
-rustdive latency --pid P ID    Wie spät das System eine Änderung meldet
-rustdive serve | status        Der Dienst
-rustdive replay                Journal prüfen: Kette, Kopf, Einträge
+pgrep -x Finder
+~/Applications/RustDive.app/Contents/MacOS/rustdive-cli run --pid P "New Window"
 ```
 
-Ohne `--confirm` wird nichts gedrückt. Das ist Absicht: ein Befehl, der versehentlich
-klickt, ist schlimmer als einer, der zu viel fragt.
+Without `--confirm` nothing is pressed. That is intentional: a command that
+clicks by accident is worse than one that asks too often.
 
-## Gemessen
+## Commands
 
-Zahlen von diesem Rechner, nicht aus einem Prospekt. Wo eine Zahl fehlt, ist sie
-nicht gemessen worden.
+```
+rustdive doctor [--fix]       environment, permissions, model, signature
+rustdive trust [--ask]        what the service may do, and what is missing
+rustdive dump [--pid P]       accessibility tree as JSONL
+rustdive watch [--pid P]      continuous run over one connection, with percentiles
+rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
+rustdive ask --pid P TARGET   like plan, but through the service
+rustdive press --pid P ID     preview an action; --confirm executes it
+rustdive run --pid P TARGET   see, rank, check, act, verify
+rustdive task --pid P T1 T2   several acts, each with its own postcondition
+rustdive type --text TEXT     type into the focused element
+rustdive type --key NAME      one key: return, tab, escape, backspace, arrows
+rustdive speech --file FILE   speech to text, locally, through the service
+rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
+rustdive latency --pid P ID   how late the system reports a change
+rustdive models               which models are present, and how fast
+rustdive serve | status       the service
+rustdive replay               verify the journal: chain, head, entries
+```
+
+Not built yet: the menu bar, and a policy compiler.
+
+## Measured
+
+Numbers from one MacBook, not from a brochure. Where a number is missing, it was
+not measured.
 
 | | |
 |---|---|
-| Heuristik (Pfad 1) | 17–73 µs |
-| Embeddings (Pfad 2), warm | 16–21 ms |
-| Baum lesen, 25 Knoten | 3,9 ms |
-| Aktion (`AXPress`) | 0,2 ms |
-| Dienst über Socket | 3,7–7,9 ms |
-| Tippen, 14 Zeichen | 33 ms |
-| Spracherkennung, 4,05 s Audio | 330 ms (12× Echtzeit) |
-| Speicher des Dienstes | 3,6 MB (`vmmap`, physischer Footprint) |
-| `rustdive-app` | 723.904 Byte |
-| `rustdive` | 972.672 Byte |
+| Heuristic router (path 1) | 17–73 µs |
+| Embeddings (path 2), warm | 16–21 ms |
+| Read a Finder window, 24 nodes, cold | 39.9 ms |
+| Read a window, 25 nodes, warm | 3.9 ms |
+| Action (`AXPress`) | 0.2 ms |
+| Round trip over the socket | 3.7–7.9 ms |
+| Type 14 characters | 33 ms |
+| Speech, 4.05 s audio | 330 ms (12× realtime) |
+| Service memory | 3.6 MB (`vmmap`, physical footprint) |
+| `rustdive-app` | 723,904 bytes |
+| `rustdive` | 972,672 bytes |
 
-Die 8,9 MB, die `ps` als RSS meldet, sind nicht der Bedarf — darin stecken
-geteilte dyld- und `__TEXT`-Seiten, die es physisch einmal gibt. Die ehrliche
-Zahl ist der Footprint aus `vmmap`. Ein generatives Modell als Router wurde
-gemessen und verworfen: zu langsam für den Gewinn. Die Entscheidung fällt
-heuristisch, semantisch nur bei Zweifel — und bei Zweifel wird nicht gehandelt.
+The 8.9 MB that `ps` reports as RSS is not the requirement: it includes shared
+dyld and `__TEXT` pages that exist once physically. The honest number is the
+footprint.
 
-## Verwandt
+A generative model as router was measured and rejected: too slow for the gain.
+The decision is heuristic, semantic only when in doubt — and when in doubt it
+does not act.
 
-OpenAIs Skydive ist der Anlass, [Freefall](https://github.com/walidboulanouar/freefall)
-der offene Nachbau (MIT). Beide schicken einen Bildschirmstrom an ein Modell.
-RustDive tut das nicht — deshalb ist der Satz „nichts verlässt diesen Rechner"
-hier keine Einstellung, sondern eine Eigenschaft des Entwurfs.
+## Where the "nothing leaves this machine" claim holds
 
-## Grenzen
+Path 2 talks to an Embedding endpoint, which is local by default:
+`127.0.0.1:11434`. There is one setting that changes that, and it exists so you
+can point the path at your own machine across a tailnet:
 
-- **Eine App je Kette.** Der Verbindungshandle hängt an einer PID.
-- **Kein Planer.** RustDive zerlegt keine Aufgaben; die Schritte kommen von dir.
-- **Kein Linux, kein Windows.** `rustdive-linux` ist ein Gerüst.
-- **Keine Sandbox.** Das ist keine Auslassung: `AXUIElement*` und `CGEventPost` sind
-  in der App-Sandbox gesperrt. Ein Programm, das den Rechner steuert, kann nicht
-  eingesperrt sein — es muss signiert sein und dem Menschen gehören.
-- **Kein stiller Erfolg.** Wo eine Aktion nicht angenommen wurde, sagt RustDive das.
-  Ein grünes Ergebnis verlangt ein belastbares Signal: geänderte Absicht,
-  verschwundener Zielknoten oder gewechselter Fokus. Ein sich bewegender Baum
-  genügt nicht — der bewegt sich auch, wenn nichts passiert ist.
+```
+RUSTDIVE_EMBED_URL=host:port
+```
 
-## Lizenz
+If you set it, element labels — the visible text of your windows — go to that
+host. That is the only way out, it is opt-in, and `rustdive status` names the
+endpoint once path 2 has loaded a model. Nothing else opens a connection: there
+is no telemetry, no update check, and no account.
 
-Apache-2.0. Der vollständige Text liegt in [LICENSE](LICENSE).
+## Limits
 
-Der Quelltext steht unter dieser Lizenz. Die Apple-Frameworks, die RustDive aufruft
-— Speech, AVFoundation, ApplicationServices — stehen es nicht. Was das für die
-Weitergabe bedeutet, steht in [NOTICE](NOTICE).
+- **No image path.** Where there is no tree — games, canvases, Electron surfaces
+  without accessibility, remote desktops — RustDive sees nothing. It reads no
+  pixels and cannot fall back to them.
+- **No planner.** RustDive does not decompose a task. The steps come from you or
+  from your caller.
+- **One app per chain.** An app switch is a second invocation.
+- **Menu bar not wired.** The crate exists with seven states; 0.0.1 does not ship
+  it.
+- **No Linux, no Windows.** `rustdive-linux` is a scaffold that builds.
+- **Not notarized.** See above.
+- **No sandbox.** Not an omission: `AXUIElement*` and `CGEventPost` are not
+  available inside App Sandbox. A program that drives the machine cannot be
+  boxed in — it has to be signed and owned by the person using it.
+- **No silent success.** When an action was not accepted, RustDive says so. A
+  green result requires a defensible signal: a changed intent, a vanished target
+  node, or a moved focus. A tree that merely moved is not enough — trees move
+  when nothing happened.
+
+## Related
+
+OpenAI's Skydive is what prompted this. [Freefall](https://github.com/walidboulanouar/freefall)
+is an open reimplementation with the same idea: stream the screen to a model and
+click where it points. RustDive takes the other branch of that fork — it never
+looks at a pixel. That is why the sentence above about nothing leaving the
+machine is a property of the design rather than a setting.
+
+## Development
+
+```
+bash scripts/check.sh
+```
+
+That runs `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`
+and `cargo test --workspace` — the same three checks the GitHub workflow runs.
+The workflow itself is currently disabled: this account does not receive
+runners, and a red X on every commit would say the code is broken when it is
+not. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Apache-2.0. The full text is in [LICENSE](LICENSE).
+
+The source code is under that license. The Apple frameworks RustDive calls —
+Speech, AVFoundation, ApplicationServices — are not. What that means for
+redistribution is in [NOTICE](NOTICE).

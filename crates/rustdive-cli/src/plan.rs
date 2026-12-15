@@ -1,24 +1,24 @@
-//! `rustdive plan` — was der Agent sieht, was er tun wuerde, und warum.
+//! `rustdive plan` — what the agent sees, what it would do, and why.
 //!
-//! Zwei Pfade, gleiche Frage, verschiedene Kosten:
+//! Two paths, same question, different cost:
 //!
-//! * Pfad 1, Heuristik: Label, Identifier, Rolle, Fokus. 17 bis 73 µs, kein
-//!   Modell, kein Netz. Deckt alles ab, was woertlich im Baum steht.
-//! * Pfad 2, semantisch: ein Embedding-Vergleich. Rund 60 ms. Deckt ab, was
-//!   nicht woertlich dasteht — "open notes" gegen "Notizen", "mach das
-//!   Fenster kleiner" gegen "Minimieren".
+//! * Path 1, heuristic: label, identifier, role, focus. 17 to 73 µs, no
+//!   model, no network. Covers everything that stands literally in the tree.
+//! * Path 2, semantic: an embedding comparison. Around 60 ms. Covers what
+//!   does not stand there literally — "open notes" against "Notizen", "make
+//!   the window smaller" against "Minimize".
 //!
-//! Die Reihenfolge ist keine Bequemlichkeit, sondern das Ergebnis einer
-//! Messung: Pfad 1 ist um drei Groessenordnungen billiger und bei woertlichen
-//! Treffern genauer, weil er keine Aehnlichkeit schaetzen muss. Deshalb
-//! zuerst Pfad 1, und Pfad 2 nur, wenn Pfad 1 nichts findet oder unsicher ist.
+//! The order is not a convenience but the result of a measurement: path 1
+//! is three orders of magnitude cheaper and more accurate on literal hits,
+//! because it does not have to estimate similarity. Therefore path 1 first,
+//! and path 2 only when path 1 finds nothing or is unsure.
 
 use rustdive_core::vector::{Confidence, Scored, Thresholds};
 use rustdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
 
 use crate::embed::{Embedder, Endpoint, Unavailable};
 
-/// Ein Kandidat mit Begruendung.
+/// A candidate with its reasoning.
 pub struct Candidate<'a> {
     pub node: &'a Node,
     pub score: i32,
@@ -31,7 +31,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
-        eprintln!("Verbindung zur App {pid} fehlgeschlagen");
+        eprintln!("Connection to app {pid} failed");
         return false;
     };
 
@@ -39,7 +39,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     let tree = match handle.capture() {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("Baum nicht lesbar: {e}");
+            eprintln!("Tree not readable: {e}");
             return false;
         }
     };
@@ -51,7 +51,7 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
     println!(
-        "{} · {} Knoten · {} Kandidaten · Capture {:.1} ms · Ranking {:.0} µs",
+        "{} · {} nodes · {} candidates · capture {:.1} ms · ranking {:.0} µs",
         short_app(&tree.app_id),
         tree.nodes.len(),
         tree.nodes.iter().filter(|n| n.is_target()).count(),
@@ -59,27 +59,27 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
         rank_us
     );
     if tree.degraded || tree.truncated {
-        println!("WARNUNG  Baum unvollstaendig — keine Grundlage fuer ein Makro");
+        println!("WARNING  tree incomplete — no basis for a macro");
     }
     println!();
 
-    // ---- Pfad 1
+    // ---- Path 1
     if ranked.is_empty() {
-        println!("Pfad 1   kein Kandidat mit woertlichem Signal");
+        println!("Path 1   no candidate with a literal signal");
     } else {
-        println!("Pfad 1   Heuristik, ohne Modell");
+        println!("Path 1   heuristic, without a model");
         for (i, c) in ranked.iter().enumerate() {
             print_candidate(i + 1, c);
         }
     }
 
-    // ---- Pfad 2
+    // ---- Path 2
     if semantic {
         println!();
         match semantic_scan(&tree.nodes, goal, top) {
             Ok(s) => {
                 println!(
-                    "Pfad 2   {} · {} Kandidaten · {:.1} ms · Dimension {}",
+                    "Path 2   {} · {} candidates · {:.1} ms · dimension {}",
                     s.model, s.pool_len, s.call_ms, s.dim
                 );
                 for (i, h) in s.hits.iter().enumerate() {
@@ -89,44 +89,44 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
                         i + 1,
                         h.score,
                         n.role_short(),
-                        if n.enabled { "" } else { "(deaktiviert)" },
+                        if n.enabled { "" } else { "(disabled)" },
                         truncate(&n.label, 42)
                     );
                     println!("        id {}", n.id.0);
                 }
                 println!(
-                    "Konfidenz Abstand {:.3} · {}",
+                    "Confidence gap {:.3} · {}",
                     s.confidence.margin,
                     if s.confidence.confident {
-                        "sicher"
+                        "sure"
                     } else {
-                        "zu knapp — Pfad 2 wuerde nicht handeln"
+                        "too close — path 2 would not act"
                     }
                 );
             }
             Err(e) => {
-                println!("Pfad 2   nicht verfuegbar: {e}");
-                println!("         Pfad 1 steht trotzdem.");
+                println!("Path 2   not available: {e}");
+                println!("         Path 1 still stands.");
             }
         }
     } else if ranked.is_empty() {
         println!();
-        println!("Hinweis  Mit --semantic entscheidet Pfad 2 (Embeddings, ~60 ms).");
+        println!("Hint     With --semantic, path 2 decides (embeddings, ~60 ms).");
     }
 
     println!();
     match ranked.first().map(|c| c.risk) {
         Some(r) if !r.needs_human() => {
             println!(
-                "Vorschlag: rustdive press --pid {pid} {} --confirm",
+                "Suggestion: rustdive press --pid {pid} {} --confirm",
                 ranked[0].node.id.0
             );
         }
         Some(_) => {
-            println!("Vorschlag: erst ansehen — das Gate will hier einen Menschen.");
+            println!("Suggestion: look first — the gate wants a human here.");
         }
         None if !semantic => {
-            println!("Vorschlag: rustdive plan --pid {pid} {goal:?} --semantic");
+            println!("Suggestion: rustdive plan --pid {pid} {goal:?} --semantic");
         }
         None => {}
     }
@@ -134,17 +134,17 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     true
 }
 
-// ------------------------------------------------------------------ Pfad 2
+// ------------------------------------------------------------------ Path 2
 
-/// Ein Knoten, den Pfad 2 bewerten darf.
+/// A node that path 2 may score.
 pub struct PoolEntry {
     /// Index in `SceneSnapshot::nodes`.
     pub node_index: usize,
-    /// Der Text, der eingebettet wird.
+    /// The text that gets embedded.
     pub text: String,
 }
 
-/// Ein Treffer von Pfad 2.
+/// A hit from path 2.
 pub struct Hit {
     pub node_index: usize,
     pub score: f32,
@@ -159,20 +159,20 @@ pub struct SemanticScan {
     pub pool_len: usize,
 }
 
-/// Entfernt Statusanhaengsel, die Apps an Beschriftungen haengen.
+/// Removes the status appendages that apps attach to labels.
 ///
-/// Finder schreibt "03_Finanzen, 2 Objekte" und "IMG_2857.PNG, Fehler". Der
-/// Zusatz ist fuer jede Zeile gleich oder fast gleich und traegt nichts zur
-/// Frage bei — er verwischt nur die Aehnlichkeit zwischen Kandidaten, die
-/// sich inhaltlich unterscheiden. Gemessen auf einem echten Finder-Schirm:
-/// 4 von 8 statt 5 von 8 ohne diese Bereinigung, zusammen mit dem Rollenpraefix.
+/// Finder writes "03_Finanzen, 2 Objekte" and "IMG_2857.PNG, Fehler". The
+/// addition is the same or nearly the same for every row and contributes
+/// nothing to the question — it only blurs the similarity between candidates
+/// that differ in content. Measured on a real Finder screen:
+/// 4 of 8 instead of 5 of 8 without this cleanup, together with the role prefix.
 ///
-/// Bewusst ohne regulaeren Ausdruck: das Projekt hat keine Fremd-Crates, und
-/// die Faelle sind wenige und benannt.
+/// Deliberately without a regular expression: the project has no foreign
+/// crates, and the cases are few and named.
 pub fn clean_label(label: &str) -> String {
     let mut current = label.trim().to_string();
 
-    // Mehrfach, weil "Macintosh HD, 494,4 GB, 81 GB frei" zwei Anhaengsel hat.
+    // Repeatedly, because "Macintosh HD, 494,4 GB, 81 GB frei" has two appendages.
     for _ in 0..3 {
         let Some((head, tail)) = current.rsplit_once(", ") else {
             break;
@@ -200,10 +200,10 @@ pub fn clean_label(label: &str) -> String {
     current
 }
 
-/// Der Text, der fuer einen Knoten eingebettet wird.
+/// The text that is embedded for a node.
 ///
-/// Rolle plus bereinigte Beschriftung. Die Rolle hilft, weil dieselbe
-/// Beschriftung auf einem Knopf und auf einem Bild etwas anderes bedeutet.
+/// Role plus cleaned label. The role helps, because the same
+/// label means something different on a button and on an image.
 pub fn embed_text(node: &Node) -> Option<String> {
     let raw = if !node.label.trim().is_empty() {
         node.label.trim()
@@ -228,13 +228,13 @@ pub fn embed_text(node: &Node) -> Option<String> {
     }
 }
 
-/// Waehlt, welche Knoten ueberhaupt an ein Modell gehen.
+/// Chooses which nodes go to a model at all.
 ///
-/// Die Einschraenkung ist keine Optimierung, sondern Teil der Genauigkeit:
-/// ein Kandidatenfeld aus hundert Menueeintraegen verwischt die Aehnlichkeit,
-/// weil viele Eintraege thematisch nah beieinander liegen. Was nicht
-/// drueckbar, nicht sichtbar oder ohne jeden Text ist, kann kein Ziel sein und
-/// macht die Frage nur schwerer.
+/// The restriction is not an optimization but part of the accuracy:
+/// a candidate field of a hundred menu entries blurs the similarity,
+/// because many entries are thematically close to each other. What cannot
+/// be pressed, is not visible or has no text at all cannot be a target and
+/// only makes the question harder.
 pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
     let mut out = Vec::new();
 
@@ -258,7 +258,7 @@ pub fn semantic_pool(nodes: &[Node], max: usize) -> Vec<PoolEntry> {
     out
 }
 
-/// Rangt die Knoten semantisch gegen das Ziel.
+/// Ranks the nodes semantically against the goal.
 pub fn semantic_scan(nodes: &[Node], goal: &str, top: usize) -> Result<SemanticScan, Unavailable> {
     semantic_scan_with(
         nodes,
@@ -276,13 +276,13 @@ pub fn semantic_scan_with(
     endpoint: Endpoint,
     thresholds: Thresholds,
 ) -> Result<SemanticScan, Unavailable> {
-    // Hoechstens 48 Kandidaten: das haelt den Aufruf unter einem Roundtrip
-    // von rund 60 ms und den Kontext klein genug, dass die Aehnlichkeit
-    // unterscheidet statt verwischt.
+    // At most 48 candidates: that keeps the call under one roundtrip
+    // of around 60 ms and the context small enough that the similarity
+    // distinguishes instead of blurs.
     let pool = semantic_pool(nodes, 48);
     if pool.is_empty() {
         return Err(Unavailable::BadReply(
-            "kein Kandidat mit Text im Baum".into(),
+            "no candidate with text in the tree".into(),
         ));
     }
 
@@ -312,9 +312,9 @@ pub fn semantic_scan_with(
     })
 }
 
-// ------------------------------------------------------------------ Pfad 1
+// ------------------------------------------------------------------ Path 1
 
-/// Rankt die Knoten gegen das Ziel. Kein Modell, keine Zufallszahlen.
+/// Ranks the nodes against the goal. No model, no random numbers.
 pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
     let tokens: Vec<String> = goal
         .to_lowercase()
@@ -324,8 +324,8 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         .collect();
 
     let mut out: Vec<Candidate> = Vec::new();
-    // Einmal fuer den ganzen Baum: ob ein Dialog offen ist und ob es ein Undo
-    // gibt, ist eine Eigenschaft des Schirms, nicht des einzelnen Knotens.
+    // Once for the whole tree: whether a dialog is open and whether there is
+    // an undo is a property of the screen, not of the individual node.
     let context = tree_context(nodes);
 
     for n in nodes {
@@ -339,7 +339,7 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         let label = n.label.to_lowercase();
         let ident = n.identifier.to_lowercase();
 
-        // Treffer im Label ist das staerkste Signal, das wir ohne Modell haben.
+        // A hit in the label is the strongest signal we have without a model.
         let mut label_hits = 0;
         for t in &tokens {
             if label.contains(t.as_str()) {
@@ -348,37 +348,37 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         }
         let ident_hits = tokens.iter().any(|t| ident.contains(t.as_str()));
 
-        // Ohne inhaltliches Signal wird nichts vorgeschlagen. Struktur allein
-        // (drueckbar, Zielrolle) reicht nicht: sonst ist jeder Knopf ein
-        // Kandidat und der Agent druecke den erstbesten. Laut scheitern ist
-        // besser als raten.
+        // Without a content signal nothing is suggested. Structure alone
+        // (pressable, target role) is not enough: otherwise every button is a
+        // candidate and the agent presses the first one. Failing loudly is
+        // better than guessing.
         if label_hits == 0 && !ident_hits {
             continue;
         }
 
         if label_hits > 0 {
             score += 40 * label_hits;
-            reasons.push("Label trifft");
+            reasons.push("label matches");
         }
         if ident_hits {
             score += 30;
-            reasons.push("Identifier trifft");
+            reasons.push("identifier matches");
         }
 
         if n.actions.iter().any(|a| a == "AXPress") {
             score += 15;
-            reasons.push("drueckbar");
+            reasons.push("pressable");
         }
         if n.focused {
             score += 20;
-            reasons.push("hat den Fokus");
+            reasons.push("has focus");
         }
         if matches!(
             n.role.as_str(),
             "AXButton" | "AXMenuItem" | "AXLink" | "AXDockItem" | "AXTextField" | "AXCheckBox"
         ) {
             score += 10;
-            reasons.push("Zielrolle");
+            reasons.push("target role");
         }
 
         let risk = classify(&risk_input(n, context));
@@ -405,7 +405,7 @@ fn print_candidate(i: usize, c: &Candidate) {
         "{i}. [{:>3}] {} {} {:?}",
         c.score,
         n.role_short(),
-        if n.enabled { "" } else { "(deaktiviert)" },
+        if n.enabled { "" } else { "(disabled)" },
         truncate(&n.label, 42)
     );
     println!(
@@ -418,7 +418,7 @@ fn print_candidate(i: usize, c: &Candidate) {
         c.risk.tag(),
         decide(c.risk).tag()
     );
-    println!("        warum: {}", c.reasons.join(", "));
+    println!("        why: {}", c.reasons.join(", "));
     println!("        id {}", n.id.0);
 }
 
@@ -489,10 +489,10 @@ mod tests {
     fn loeschknopf_bekommt_irreversibles_risiko() {
         let nodes = vec![
             node("AXButton", "Weiter", &["AXPress"], true),
-            node("AXButton", "Alle löschen", &["AXPress"], true),
+            node("AXButton", "Delete all", &["AXPress"], true),
         ];
-        let r = rank(&nodes, "löschen");
-        assert_eq!(r[0].node.label, "Alle löschen");
+        let r = rank(&nodes, "delete");
+        assert_eq!(r[0].node.label, "Delete all");
         assert_eq!(r[0].risk, Risk::Irreversible);
         assert!(r[0].risk.needs_human());
     }
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn echter_inhalt_bleibt_stehen() {
-        // Ein Komma ist kein Statusanhaengsel. "Rechnung, Maerz" muss bleiben.
+        // A comma is not a status suffix. "Rechnung, Maerz" has to stay.
         assert_eq!(clean_label("Rechnung, Maerz"), "Rechnung, Maerz");
         assert_eq!(clean_label("Schreibtisch"), "Schreibtisch");
         assert_eq!(
@@ -567,15 +567,15 @@ mod tests {
     #[test]
     fn pool_haelt_die_obergrenze_ein() {
         let nodes: Vec<Node> = (0..200)
-            .map(|i| node("AXButton", &format!("Knopf {i}"), &["AXPress"], true))
+            .map(|i| node("AXButton", &format!("Button {i}"), &["AXPress"], true))
             .collect();
         assert_eq!(semantic_pool(&nodes, 48).len(), 48);
     }
 
     #[test]
     fn pool_indices_zeigen_auf_den_ursprungsbaum() {
-        // Der Index muss auf `nodes` zeigen, nicht auf den gefilterten Haufen:
-        // sonst handelt der Agent auf dem falschen Knoten.
+        // The index has to point at `nodes`, not at the filtered pile:
+        // otherwise the agent acts on the wrong node.
         let mut unsichtbar = node("AXButton", "Weg", &["AXPress"], true);
         unsichtbar.bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
         let nodes = vec![unsichtbar, node("AXButton", "Ziel", &["AXPress"], true)];

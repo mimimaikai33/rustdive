@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Menueleiste: ein Spiegel auf den Dienst. Kein Knopf, keine Einstellung."
+description = "Menu bar: a mirror of the service. No button, no setting."
 
 [dependencies]
 rustdive.workspace = true

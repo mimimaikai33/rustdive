@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Signiert rustdive-Binaries mit einer STABILEN Identitaet.
+# Signs rustdive binaries with a STABLE identity.
 #
-# Warum das wichtig ist:
-# macOS bindet TCC-Grants (Bedienungshilfen, Bildschirmaufnahme) an das
-# "Designated Requirement" der Signatur. Bei Ad-hoc-Signatur (`codesign -s -`)
-# ist das der cdhash des Binaries — er aendert sich bei JEDEM Build, und der
-# Nutzer muss die Berechtigung jedes Mal neu erteilen. Mit einer echten
-# Zertifikatsidentitaet haengt das DR am Zertifikat und ueberlebt Rebuilds.
+# Why that matters:
+# macOS binds TCC grants (accessibility, screen recording) to the "designated
+# requirement" of the signature. With an ad-hoc signature (`codesign -s -`)
+# that is the cdhash of the binary - it changes with EVERY build, and the
+# user has to grant the permission again every time. With a real certificate
+# identity the DR hangs on the certificate and survives rebuilds.
 #
-# Reihenfolge der Praeferenz:
-#   1. Developer ID Application (falls im Keychain vorhanden)
-#   2. selbstsigniertes Zertifikat "rustdive-dev" (0 EUR, wird hier erzeugt)
-#   3. Ad-hoc (TCC-Grant bricht bei jedem Rebuild)
+# Order of preference:
+#   1. Developer ID Application (if present in the keychain)
+#   2. self-signed certificate "rustdive-dev" (0 EUR, created here)
+#   3. Ad-hoc (the TCC grant breaks on every rebuild)
 #
-# Notarisierung ist hier NICHT enthalten — die braucht ein Apple-Developer-
-# Konto und Netzwerk. Fuer lokale Entwicklung ist sie irrelevant: lokal
-# gebaute Binaries tragen kein Quarantine-Attribut.
+# Notarization is NOT part of this - it needs an Apple Developer account and
+# the network. For local development it is irrelevant: locally built binaries
+# carry no quarantine attribute.
 #
-# Aufruf:  ./scripts/dev-sign.sh target/release/rustdive
+# Usage:  ./scripts/dev-sign.sh target/release/rustdive
 
 set -euo pipefail
 
@@ -50,7 +50,7 @@ pick_identity() {
 }
 
 create_self_signed() {
-  echo "==> Kein Developer ID gefunden. Erzeuge selbstsigniertes Zertifikat 'rustdive-dev' (0 EUR)."
+  echo "==> No Developer ID found. Creating a self-signed certificate 'rustdive-dev' (0 EUR)."
   local tmp
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
@@ -69,8 +69,8 @@ create_self_signed() {
     -k "$HOME/Library/Keychains/login.keychain-db" \
     -P "" -T /usr/bin/codesign -A >/dev/null
 
-  echo "    Hinweis: Beim ersten Signieren fragt macOS einmalig nach Zugriff auf"
-  echo "    den Schluessel. 'Immer erlauben' waehlen — danach laeuft es still."
+  echo "    Note: on the first signing macOS asks once for access to the key."
+  echo "    Choose 'Always Allow' - after that it runs silently."
 }
 
 IDENTITY="$(pick_identity)"
@@ -79,20 +79,20 @@ if [ "$IDENTITY" = "-" ]; then
   IDENTITY="rustdive-dev"
 fi
 
-echo "==> Signiere $BIN"
-echo "    Identitaet: $IDENTITY"
+echo "==> Signing $BIN"
+echo "    Identity: $IDENTITY"
 codesign "${SIGN_ARGS[@]}" --sign "$IDENTITY" "$BIN"
 
 echo
-echo "==> Designated Requirement (daran haengt der TCC-Grant):"
+echo "==> Designated Requirement (the TCC grant hangs on this):"
 codesign -d --requirements - "$BIN" 2>&1 | sed 's/^/    /' | tail -3
 
 echo
-echo "==> Verifikation:"
+echo "==> Verification:"
 codesign --verify --strict --verbose=2 "$BIN" 2>&1 | sed 's/^/    /'
 
 cat <<'EOF'
 
-Wenn das DR oben auf ein Zertifikat verweist (nicht auf "cdhash"), ueberleben
-die TCC-Grants einen Rebuild. Genau dafuer ist dieses Skript da.
+If the DR above points at a certificate (not at a "cdhash"), the TCC grants
+survive a rebuild. That is exactly what this script is for.
 EOF

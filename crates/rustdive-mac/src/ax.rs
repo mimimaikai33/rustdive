@@ -1,20 +1,19 @@
-//! Accessibility-Tree lesen.
+//! Reading the Accessibility tree.
 //!
-//! Der AX-Baum ist der Primaerkanal von rustdive. Ein Knoten kostet das Modell
-//! rund 20 Tokens, ein Bildschirmframe rund 1200 — deshalb wird hier gelesen
-//! und nicht gestreamt.
+//! The AX tree is RustDive's primary channel. A node costs the model around 20
+//! tokens, a screen frame around 1200 — which is why this is read and not
+//! streamed.
 //!
-//! Alle Aufrufe sind C-FFI gegen ApplicationServices und CoreFoundation. Die
-//! Regeln, die hier gelten:
+//! Every call is C FFI against ApplicationServices and CoreFoundation. The
+//! rules that hold here:
 //!
-//! - Jeder zurueckgegebene `CFTypeRef` wird genau einmal freigegeben. Wer ein
-//!   Objekt ueber einen Scope hinaus traegt, retained es vorher.
-//! - Jeder Typ wird vor dem Cast geprueft, und die Laenge eines
-//!   Rueckgabe-Arrays wird gegen die Anfrage geprueft — sonst rutscht die
-//!   Rolle in den Slot der Position.
-//! - Es gibt einen Zeitdeckel pro Walk. Eine haengende App blockiert sonst
-//!   jeden Aufruf mehrere Sekunden, und der Agent stirbt an einer fremden
-//!   Anwendung.
+//! - Every returned `CFTypeRef` is released exactly once. Whoever carries an
+//!   object past a scope retains it first.
+//! - Every type is checked before the cast, and the length of a returned array
+//!   is checked against the request — otherwise the role slips into the slot of
+//!   the position.
+//! - There is a time cap per walk. A hanging app would otherwise block every
+//!   call for seconds, and the agent dies of a foreign application.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -35,26 +34,26 @@ const UTF8: CFStringEncoding = 0x0800_0100;
 const AX_VALUE_CGPOINT: u32 = 1;
 const AX_VALUE_CGSIZE: u32 = 2;
 
-/// Deckel fuer einen einzelnen Baum. Ein AX-Baum kann zyklisch oder riesig
-/// sein; ohne Grenze haengt der Prozess an einer einzigen App.
+/// Cap for a single tree. An AX tree can be cyclic or gigantic; without a limit
+/// the process hangs on a single app.
 const MAX_DEPTH: usize = 24;
 const MAX_NODES: usize = 3000;
 
-/// Zeitbudget pro XPC-Aufruf, in Sekunden. Der Systemstandard liegt bei
-/// mehreren Sekunden — eine App, die gerade nicht antwortet, wuerde damit
-/// jeden Snapshot unbrauchbar machen.
+/// Time budget per XPC call, in seconds. The system default is several seconds
+/// — an app that is not answering right now would make every snapshot useless
+/// with that.
 const MESSAGING_TIMEOUT: f32 = 0.25;
 
-/// Rollen, bei denen sich ein Blick auf die Aktionen nicht lohnt. Bewusst
-/// kurz: `AXGroup` und `AXImage` gehoeren **nicht** dazu — auf dem Finder
-/// sind 22 von 25 Knoten Bilder mit Klickaktion (die Schreibtischsymbole).
+/// Roles where a look at the actions is not worth it. Deliberately short:
+/// `AXGroup` and `AXImage` do **not** belong here — in the Finder 22 of 25
+/// nodes are images with a click action (the desktop icons).
 fn never_actionable(role: &str) -> bool {
     matches!(role, "AXStaticText" | "AXSeparator" | "AXUnknown")
 }
 
-/// Die Menueleiste einer App ist bei einem normalen Task nie das Ziel und
-/// dominiert den Baum (Notes: 368 von 413 Knoten). Sie wird uebersprungen,
-/// kostet also nichts — ausser man fragt ausdruecklich danach.
+/// An app's menu bar is never the target of a normal task and dominates the
+/// tree (Notes: 368 of 413 nodes). It is skipped, so it costs nothing — unless
+/// someone asks for it explicitly.
 fn skip_subtree(role: &str, include_menus: bool) -> bool {
     !include_menus && role == "AXMenuBar"
 }
@@ -147,20 +146,19 @@ unsafe extern "C" {
     fn proc_pidpath(pid: i32, buffer: *mut std::ffi::c_void, buffersize: u32) -> i32;
 }
 
-// ---------------------------------------------------------------- CF-Besitz
+// ------------------------------------------------------------- CF ownership
 
-/// Ein CFTypeRef, der beim Drop freigegeben wird.
+/// A CFTypeRef that is released on drop.
 pub struct Cf(CFTypeRef);
 
-// SAFETY: Ein CFTypeRef ist ein referenzgezaehlter, unveraenderlicher Handle.
-// Die Accessibility-Funktionen, die wir darauf aufrufen, sind laut Apples
-// Dokumentation von jedem Thread aus erlaubt; sie verlangen keinen
-// Hauptthread wie AppKit-Oberflaechenklassen. Der Dienst, der diese Handles
-// teilt, haelt sie hinter einem Mutex und laesst damit hoechstens einen
-// Thread gleichzeitig zugreifen. Ohne diese Zusicherung waere der Daemon
-// entweder einzeln blockierend (ein stiller Client legt ihn zwei Minuten
-// still) oder muesste bei jeder Anfrage neu verbinden — also genau den
-// Aufwand zahlen, den er vermeiden soll.
+// SAFETY: a CFTypeRef is a reference-counted, immutable handle. The
+// Accessibility functions we call on it are allowed from any thread according
+// to Apple's documentation; they do not demand the main thread like AppKit
+// interface classes do. The service that shares these handles keeps them
+// behind a mutex and thereby lets at most one thread access them at a time.
+// Without that assurance the daemon would either block one client at a time (a
+// silent client stalls it for two minutes) or would have to reconnect on every
+// request — that is, pay exactly the cost it is meant to avoid.
 unsafe impl Send for Cf {}
 
 impl Cf {
@@ -168,12 +166,12 @@ impl Cf {
         if p.is_null() { None } else { Some(Cf(p)) }
     }
 
-    /// Eine zweite Referenz auf dasselbe Objekt.
+    /// A second reference to the same object.
     ///
-    /// Fuer Griffe, die der Aufrufer halten darf, waehrend der Baum, aus dem
-    /// sie stammen, schon wieder weg ist.
+    /// For handles the caller may hold while the tree they came from is already
+    /// gone.
     pub(crate) fn retained(&self) -> Cf {
-        // SAFETY: self haelt eine Referenz; CFRetain erhoeht den Zaehler.
+        // SAFETY: self holds a reference; CFRetain raises the counter.
         unsafe { CFRetain(self.0) };
         Cf(self.0)
     }
@@ -187,12 +185,12 @@ impl Cf {
     }
 
     fn type_id(&self) -> CFTypeID {
-        // SAFETY: self.0 ist ein gueltiger, gehaltener CFTypeRef.
+        // SAFETY: self.0 is a valid, held CFTypeRef.
         unsafe { CFGetTypeID(self.0) }
     }
 
     fn as_string(&self) -> Option<String> {
-        // SAFETY: Typ wird vor dem Cast geprueft.
+        // SAFETY: the type is checked before the cast.
         unsafe {
             if CFGetTypeID(self.0) != CFStringGetTypeID() {
                 return None;
@@ -202,7 +200,7 @@ impl Cf {
     }
 
     fn as_bool(&self) -> Option<bool> {
-        // SAFETY: Typ wird vor dem Cast geprueft.
+        // SAFETY: the type is checked before the cast.
         unsafe {
             if CFGetTypeID(self.0) != CFBooleanGetTypeID() {
                 return None;
@@ -211,13 +209,13 @@ impl Cf {
         }
     }
 
-    /// Elemente werden retained und einzeln freigegeben. Pflicht, sobald sie
-    /// das Array ueberleben sollen: `CFArrayGetValueAtIndex` gibt unowned
-    /// Zeiger, und ein Array, das den Scope verlaesst, gibt seinen Inhalt mit
-    /// frei.
+    /// Elements are retained and released one by one. Mandatory as soon as they
+    /// are to outlive the array: `CFArrayGetValueAtIndex` hands out unowned
+    /// pointers, and an array that leaves the scope releases its contents with
+    /// it.
     fn as_array_owned(&self) -> Option<Vec<Cf>> {
-        // SAFETY: Typcheck vor dem Cast, je Element genau ein CFRetain und
-        // ueber `Cf` genau ein CFRelease.
+        // SAFETY: type check before the cast, exactly one CFRetain per element
+        // and exactly one CFRelease through `Cf`.
         unsafe {
             if CFGetTypeID(self.0) != CFArrayGetTypeID() {
                 return None;
@@ -245,14 +243,14 @@ impl Cf {
 
 impl Drop for Cf {
     fn drop(&mut self) {
-        // SAFETY: wir halten genau eine Referenz auf dieses Objekt.
+        // SAFETY: we hold exactly one reference to this object.
         unsafe { CFRelease(self.0) }
     }
 }
 
 pub(crate) unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
-    // SAFETY: s ist ein gueltiger CFString; die Puffergroesse wird aus der
-    // tatsaechlichen Laenge berechnet, nicht geraten.
+    // SAFETY: s is a valid CFString; the buffer size is computed from the
+    // actual length, not guessed.
     unsafe {
         let len = CFStringGetLength(s);
         if len <= 0 {
@@ -277,7 +275,7 @@ fn blank(n: usize) -> Vec<Option<Cf>> {
 }
 
 pub(crate) unsafe fn cfstring(name: &str) -> Option<Cf> {
-    // SAFETY: CString ist nullterminiert, der String wird kopiert.
+    // SAFETY: CString is null-terminated, the string is copied.
     unsafe {
         let c = std::ffi::CString::new(name).ok()?;
         Cf::create(CFStringCreateWithCString(
@@ -304,11 +302,11 @@ unsafe fn attr_string(element: AXUIElementRef, name: &str) -> Option<String> {
     unsafe { attr(element, name).and_then(|v| v.as_string()) }
 }
 
-/// Liest mehrere Attribute in EINEM XPC-Rundlauf.
+/// Reads several attributes in ONE XPC round trip.
 ///
-/// Jeder einzelne `AXUIElementCopyAttributeValue` ist ein Mach-Roundtrip zur
-/// anderen App. Bei sechs Attributen und 400 Knoten sind das 2400 Roundtrips
-/// statt 400 — auf einem Notes-Fenster gemessen 400 ms gegen 32 ms.
+/// Every single `AXUIElementCopyAttributeValue` is a Mach round trip to the
+/// other app. With six attributes and 400 nodes that is 2400 round trips
+/// instead of 400 — measured on a Notes window: 400 ms against 32 ms.
 unsafe fn attr_bulk(element: AXUIElementRef, names: &[&str]) -> Vec<Option<Cf>> {
     unsafe {
         let mut keys: Vec<CFTypeRef> = Vec::with_capacity(names.len());
@@ -324,8 +322,8 @@ unsafe fn attr_bulk(element: AXUIElementRef, names: &[&str]) -> Vec<Option<Cf>> 
             return blank(names.len());
         }
 
-        // Null-Callbacks heisst: das Array haelt seine Elemente nicht. Das ist
-        // hier richtig, weil `owned` sie fuer die Dauer des Aufrufs haelt.
+        // Null callbacks mean: the array does not hold its elements. That is
+        // right here, because `owned` holds them for the duration of the call.
         let arr = CFArrayCreate(
             std::ptr::null(),
             keys.as_ptr(),
@@ -348,9 +346,9 @@ unsafe fn attr_bulk(element: AXUIElementRef, names: &[&str]) -> Vec<Option<Cf>> 
             return blank(names.len());
         };
 
-        // Weniger Werte als Attribute: dann sind die Slots verschoben und
-        // eine Rolle stuende dort, wo eine Position erwartet wird. Lieber
-        // nichts liefern als falsche Typen.
+        // Fewer values than attributes: then the slots are shifted and a role
+        // would stand where a position is expected. Better to deliver nothing
+        // than wrong types.
         if items.len() != names.len() {
             return blank(names.len());
         }
@@ -425,7 +423,7 @@ unsafe fn axvalue_size(cf: &Cf) -> Option<(f64, f64)> {
 
 fn app_path(pid: Pid) -> String {
     let mut buf = vec![0u8; 4096];
-    // SAFETY: Puffer und Laenge passen zusammen.
+    // SAFETY: buffer and length fit together.
     let n = unsafe {
         proc_pidpath(
             pid,
@@ -440,7 +438,7 @@ fn app_path(pid: Pid) -> String {
     String::from_utf8_lossy(&buf[..end]).to_string()
 }
 
-// ---------------------------------------------------------------- Fensterliste
+// ------------------------------------------------------------- window list
 
 const KCG_WINDOW_LAYER: &str = "kCGWindowLayer";
 const KCG_WINDOW_OWNER_PID: &str = "kCGWindowOwnerPID";
@@ -449,12 +447,12 @@ const CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1;
 const CG_WINDOW_LIST_EXCLUDE_DESKTOP: u32 = 1 << 4;
 const CF_NUMBER_SINT32: i32 = 3;
 
-/// Die vorderste Anwendung, ermittelt ueber die Fensterliste.
+/// The frontmost application, determined through the window list.
 ///
-/// Der direkte Weg — `AXFocusedApplication` auf dem Systemwide-Element —
-/// meldet auf diesem System kAXErrorAttributeUnsupported. Die Fensterliste
-/// ist ohnehin der bessere Anker: sie ist von vorne nach hinten sortiert, und
-/// das erste normale Fenster (Layer 0) gehoert der App, die der Nutzer sieht.
+/// The direct way — `AXFocusedApplication` on the systemwide element — reports
+/// kAXErrorAttributeUnsupported on this system. The window list is the better
+/// anchor anyway: it is sorted from front to back, and the first normal window
+/// (layer 0) belongs to the app the user is looking at.
 unsafe fn frontmost_app() -> Option<(Pid, String)> {
     unsafe {
         let list = Cf::new(CGWindowListCopyWindowInfo(
@@ -516,10 +514,10 @@ unsafe fn dict_string(dict: &Cf, key: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------- Walk
+// ------------------------------------------------------------------- walk
 
-/// Wo die Zeit hingeht. Ohne diese Aufteilung optimiert man den Walk,
-/// obwohl die Fixkosten das Budget fressen.
+/// Where the time goes. Without this split one optimizes the walk while the
+/// fixed costs eat the budget.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timings {
     pub frontmost_ms: f64,
@@ -528,20 +526,20 @@ pub struct Timings {
     pub walk_ms: f64,
 }
 
-/// Ergebnis eines Walks.
+/// Result of a walk.
 pub struct AxTree {
     pub app_id: String,
     pub pid: Pid,
     pub nodes: Vec<Node>,
-    /// Wurde durch Tiefen- oder Knotendeckel abgeschnitten?
+    /// Was cut off by the depth or node cap?
     pub truncated: bool,
-    /// Ist waehrend des Walks ein Element gestorben oder hat nicht geantwortet?
-    /// Ein unvollstaendiger Baum darf nicht als vollstaendiger gelten — sonst
-    /// hashed man eine halbe Oberflaeche und meldet gruen.
+    /// Did an element die or fail to answer during the walk? An incomplete tree
+    /// must not count as complete — otherwise one hashes half an interface and
+    /// reports green.
     pub degraded: bool,
     pub depth_reached: usize,
     pub windows: usize,
-    /// Knoten ohne Rolle und ohne Flaeche: reine Logikknoten, kein Defekt.
+    /// Nodes without a role and without area: pure logic nodes, not a defect.
     pub blank: usize,
     pub timings: Timings,
 }
@@ -571,9 +569,9 @@ const A_FOCUSED: usize = 9;
 
 pub fn capture_tree(scale: Scale) -> Result<AxTree, SourceError> {
     let t0 = std::time::Instant::now();
-    // SAFETY: reine Abfrage der Fensterliste.
+    // SAFETY: a pure query of the window list.
     let (pid, _) = unsafe { frontmost_app() }
-        .ok_or_else(|| SourceError::Os("kein Fenster in der Vordergrundliste lesbar".into()))?;
+        .ok_or_else(|| SourceError::Os("no window readable in the front list".into()))?;
     let frontmost_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let mut tree = capture_tree_for_pid(pid, scale)?;
@@ -581,36 +579,35 @@ pub fn capture_tree(scale: Scale) -> Result<AxTree, SourceError> {
     Ok(tree)
 }
 
-/// Liest den Baum einer bestimmten Anwendung.
+/// Reads the tree of a particular application.
 ///
-/// Fuer Tests der einzige brauchbare Weg: ein Test, der die App in den
-/// Vordergrund holt, veraendert den Zustand, den er messen will.
+/// For tests this is the only usable way: a test that brings the app to the
+/// front changes the state it wants to measure.
 pub fn capture_tree_for_pid(pid: Pid, scale: Scale) -> Result<AxTree, SourceError> {
     capture_with_options(pid, scale, false)
 }
 
-/// Eine geoeffnete Verbindung zu einer Anwendung.
+/// An open connection to one application.
 ///
-/// Der Grund, warum rustdive ein Dienst sein muss und kein CLI: der erste
-/// AX-Aufruf an eine App baut eine Mach-Verbindung auf und kostet gemessen
-/// ~34 ms. Jeder weitere Aufruf im selben Prozess kostet 0,3 ms. Im CLI
-/// zahlt man den Aufbau bei jedem Start, im Daemon einmal pro App.
-/// Ein festgehaltener AX-Griff samt der Beschreibung, wen er meinte.
+/// The reason RustDive has to be a service and not a CLI: the first AX call to
+/// an app builds a Mach connection and costs around 34 ms measured. Every
+/// further call in the same process costs 0.3 ms. In the CLI one pays the setup
+/// on every start, in the daemon once per app.
+/// A held AX handle together with a description of whom it meant.
 ///
-/// Der Griff allein genuegt nicht: macOS vergibt die Kennung eines
-/// verschwundenen Elements neu, und derselbe Zeiger nennt danach ein anderes
-/// Element. Gemessen an einem Finder-Fenster mit 2157 Knoten: direkt nach dem
-/// Capture stimmten 697 von 697 Griffen mit ihrem Knoten ueberein, wenige
-/// hundert Millisekunden spaeter nannte der Griff zur Radio-Schaltflaeche ein
-/// `AXOutline`. Rolle und Beschriftung sind der billigste Beleg, dass der
-/// Griff noch denselben Knoten meint.
+/// The handle alone is not enough: macOS reuses the identifier of a vanished
+/// element, and the same pointer then names a different element. Measured on a
+/// Finder window with 2157 nodes: directly after the capture 697 of 697 handles
+/// matched their node, a few hundred milliseconds later the handle for the radio
+/// button named an `AXOutline`. Role and label are the cheapest proof that the
+/// handle still means the same node.
 struct Held {
     el: Cf,
     role: String,
     label: String,
 }
 
-/// Meint dieser Griff noch den Knoten mit dieser Rolle und Beschriftung?
+/// Does this handle still mean the node with this role and label?
 fn meint_noch(el: &Cf, role: &str, label: &str) -> bool {
     let jetzt_role = unsafe { attr_string(el.raw(), "AXRole") }.unwrap_or_default();
     if jetzt_role != role {
@@ -630,28 +627,27 @@ pub struct AppHandle {
     app: Cf,
     app_id: String,
     scale: Scale,
-    /// Die Elemente des letzten Walks, nach Node-ID.
+    /// The elements of the last walk, by node ID.
     ///
-    /// Sie hier zu halten ist der ganze Punkt: ein Druck, der den Knoten schon
-    /// kennt, findet ihn im Baum sonst ein zweites Mal — gemessen 85 ms bei
-    /// 124 Knoten, fuer einen Griff, den der erste Walk schon in der Hand
-    /// hatte.
+    /// Keeping them here is the whole point: a press that already knows the node
+    /// would otherwise find it in the tree a second time — 85 ms measured at 124
+    /// nodes, for a handle the first walk already had in hand.
     ///
-    /// Die Karte wird bei jedem Walk ersetzt, nicht ergaenzt: ein Element aus
-    /// einem alten Zustand zeigt auf etwas, das der Aufrufer nicht mehr meint.
-    /// Ein `RefCell`, weil `capture` mit `&self` arbeitet und die Aufrufer
-    /// einen geteilten Handle halten.
+    /// The map is replaced on every walk, not extended: an element from an old
+    /// state points at something the caller no longer means.
+    /// A `RefCell`, because `capture` works with `&self` and the callers hold a
+    /// shared handle.
     last_elements: RefCell<HashMap<u64, Held>>,
 }
 
 impl AppHandle {
-    /// Oeffnet die Verbindung. Das ist der teure Teil.
+    /// Opens the connection. This is the expensive part.
     pub fn attach(pid: Pid, scale: Scale) -> Result<Self, SourceError> {
-        // SAFETY: reine Konstruktion plus Timeout-Setzen.
+        // SAFETY: pure construction plus setting the timeout.
         unsafe {
             let app_id = app_path(pid);
             let app = Cf::new(AXUIElementCreateApplication(pid))
-                .ok_or_else(|| SourceError::Os("App-Element nicht erzeugbar".into()))?;
+                .ok_or_else(|| SourceError::Os("app element cannot be created".into()))?;
             AXUIElementSetMessagingTimeout(app.raw(), MESSAGING_TIMEOUT);
             Ok(AppHandle {
                 pid,
@@ -671,7 +667,7 @@ impl AppHandle {
         &self.app_id
     }
 
-    /// Liest den Baum ueber die bestehende Verbindung.
+    /// Reads the tree over the existing connection.
     pub fn capture(&self) -> Result<AxTree, SourceError> {
         self.capture_with_options(false)
     }
@@ -679,7 +675,7 @@ impl AppHandle {
     pub fn capture_with_options(&self, include_menus: bool) -> Result<AxTree, SourceError> {
         let mut timings = Timings::default();
         let mut elements = HashMap::new();
-        // SAFETY: das Handle haelt die App-Verbindung fuer seine Lebensdauer.
+        // SAFETY: the handle holds the app connection for its lifetime.
         let tree = unsafe {
             read_windows(
                 self,
@@ -691,8 +687,8 @@ impl AppHandle {
             )
         };
 
-        // Der letzte Walk ist der einzige, dessen Griffe gelten. Nach einem
-        // Fehlschlag bleibt nichts stehen: halbe Baeume sind keine Grundlage.
+        // The last walk is the only one whose handles count. After a failure
+        // nothing stays behind: half trees are no foundation.
         match tree {
             Ok(t) => {
                 *self.last_elements.borrow_mut() = elements;
@@ -706,7 +702,7 @@ impl AppHandle {
     }
 }
 
-/// Wie `capture_tree_for_pid`, aber mit Schaltern fuer Sonderfaelle.
+/// Like `capture_tree_for_pid`, but with switches for special cases.
 pub fn capture_with_options(
     pid: Pid,
     scale: Scale,
@@ -728,11 +724,11 @@ unsafe fn read_windows(
     let scale = handle.scale;
     let pid = handle.pid;
 
-    // SAFETY: alle Zeiger stammen aus ApplicationServices und werden ueber
-    // `Cf` genau einmal freigegeben oder sind retained.
+    // SAFETY: all pointers come from ApplicationServices and are either
+    // released exactly once through `Cf` or are retained.
     unsafe {
-        // Fenster sind der Scope: eine Node-ID gilt nur innerhalb eines
-        // Fensters, sonst kollidieren gleiche Buttons in zwei Fenstern.
+        // Windows are the scope: a node ID only counts within a window,
+        // otherwise the same buttons collide across two windows.
         let t_windows = std::time::Instant::now();
         let windows = attr(app.raw(), "AXWindows")
             .and_then(|v| v.as_array_owned())
@@ -740,8 +736,7 @@ unsafe fn read_windows(
         timings.windows_ms = t_windows.elapsed().as_secs_f64() * 1000.0;
         let windows_len = windows.len();
 
-        // Keine Fenster ist kein Defekt: das Dock und Menueleisten-Apps
-        // haben schlicht keine.
+        // No windows is no defect: the Dock and menu bar apps simply have none.
         let roots: Vec<(String, Cf)> = if windows.is_empty() {
             vec![(
                 "app".to_string(),
@@ -749,7 +744,7 @@ unsafe fn read_windows(
                     CFRetain(app.raw());
                     app.raw()
                 })
-                .expect("app ist retained"),
+                .expect("app is retained"),
             )]
         } else {
             windows
@@ -796,7 +791,7 @@ unsafe fn read_windows(
 
         if nodes.is_empty() {
             return Err(SourceError::Os(format!(
-                "{app_id} ({pid}) liefert keinen Baum; AXWindows={window_count}",
+                "{app_id} ({pid}) returns no tree; AXWindows={window_count}",
             )));
         }
 
@@ -805,8 +800,8 @@ unsafe fn read_windows(
             pid,
             nodes,
             truncated,
-            // Ein abgeschnittener Baum ist unvollstaendig. Knoten ohne Rolle
-            // und ohne Flaeche sind dagegen normal und werden nur gezaehlt.
+            // A cut-off tree is incomplete. Nodes without a role and without
+            // area, by contrast, are normal and are only counted.
             degraded: truncated,
             depth_reached,
             windows: window_count,
@@ -842,8 +837,7 @@ unsafe fn walk(
     }
     *depth_reached = (*depth_reached).max(depth);
 
-    // SAFETY: element kam aus einem gehaltenen Array oder ist die retained
-    // Wurzel.
+    // SAFETY: element came from a held array or is the retained root.
     unsafe {
         let vals = attr_bulk(element, &ATTRS);
 
@@ -880,8 +874,8 @@ unsafe fn walk(
         };
 
         if role.is_empty() && bounds.area() == 0.0 {
-            // Reiner Logikknoten. Nicht ausgeben, aber absteigen — sonst
-            // verliert man den Teilbaum darunter.
+            // A pure logic node. Not emitted, but descended into — otherwise
+            // the subtree below it is lost.
             *blank += 1;
         } else {
             let id = NodeId::derive(app_id, scope, &role, &label, path);
@@ -914,10 +908,10 @@ unsafe fn walk(
                     .unwrap_or(false),
             });
 
-            // Jedes Element, das eine Aktion traegt, wird mitgenommen — der
-            // Griff ist hier in der Hand, und ihn spaeter ueber die Node-ID
-            // wiederzufinden waere ein zweiter Walk (gemessen 85 ms bei 124
-            // Knoten). Ein CFRetain je Knoten kostet dagegen nichts.
+            // Every element that carries an action is taken along — the handle
+            // is in hand here, and finding it again later through the node ID
+            // would be a second walk (85 ms measured at 124 nodes). One CFRetain
+            // per node, by contrast, costs nothing.
             if actionable {
                 CFRetain(element);
                 if let Some(held) = Cf::new(element) {
@@ -936,8 +930,8 @@ unsafe fn walk(
                 }
             }
 
-            // Wenn ein Ziel gesucht ist: das Element zusaetzlich hier
-            // festhalten. `press_dry` und `element_for` brauchen nur eines.
+            // If a target is being searched for: hold this element here as
+            // well. `press_dry` and `element_for` only need one of them.
             if let Some(goal) = want
                 && found.is_none()
                 && id == goal
@@ -975,13 +969,13 @@ unsafe fn walk(
     }
 }
 
-/// Schaltet den vollen Accessibility-Baum einer Chromium/Electron-App ein.
+/// Turns on the full Accessibility tree of a Chromium/Electron app.
 ///
-/// Electron-Apps liefern ohne dieses Attribut nur eine Schale — bei Vibe
-/// gemessen: ein einziger Knoten, obwohl die App ein Fenster mit Inhalt zeigt.
-/// Das Attribut ist von aussen setzbar; die App muss nichts dafuer tun.
+/// Without this attribute Electron apps deliver only a shell — measured on
+/// Vibe: a single node although the app shows a window with content. The
+/// attribute can be set from outside; the app has to do nothing for it.
 pub fn enable_manual_accessibility(pid: Pid) -> bool {
-    // SAFETY: app ist retained, das Attribut ist ein bekannter Schalter.
+    // SAFETY: app is retained, the attribute is a known switch.
     unsafe {
         let Some(app) = Cf::new(AXUIElementCreateApplication(pid)) else {
             return false;
@@ -1000,46 +994,45 @@ unsafe fn set_true(element: AXUIElementRef, name: &str) -> bool {
     }
 }
 
-/// Die PID der vordersten Anwendung. Fuer Nachbedingungen, die nicht im
-/// Baum der Ziel-App sichtbar werden — ein Dock-Klick aendert den Fokus,
-/// nicht das Dock.
+/// The PID of the frontmost application. For postconditions that do not become
+/// visible in the tree of the target app — a Dock click changes the focus, not
+/// the Dock.
 pub fn frontmost_pid() -> Option<Pid> {
-    // SAFETY: reine Abfrage der Fensterliste.
+    // SAFETY: a pure query of the window list.
     unsafe { frontmost_app().map(|(pid, _)| pid) }
 }
 
-/// Nur fuer Diagnose: gibt es ueberhaupt eine AX-Verbindung?
+/// Diagnostics only: is there an AX connection at all?
 pub fn has_accessibility() -> bool {
-    // SAFETY: reine Statusabfrage ueber die Fensterliste, nicht ueber
-    // AXFocusedApplication (das auf diesem System nicht unterstuetzt wird).
+    // SAFETY: a pure status query through the window list, not through
+    // AXFocusedApplication (which is not supported on this system).
     unsafe { frontmost_app().is_some() }
 }
 
-/// Ergebnis eines Press-Versuchs.
+/// Result of a press attempt.
 pub struct PressOutcome {
     pub node: Option<Node>,
     pub nodes_seen: usize,
     pub action: String,
     pub performed: bool,
     pub elapsed_ms: f64,
-    /// Kontext des Baums, aus dem der Knoten stammt: offener Dialog, Undo.
+    /// Context of the tree the node came from: open dialog, undo.
     ///
-    /// Wird hier mitgeliefert, weil der Baum ohnehin gelesen wurde. Ihn im
-    /// Aufrufer zu raten war der Fehler, den `risk_input` jetzt unmoeglich
-    /// macht.
+    /// Delivered here because the tree was read anyway. Guessing it in the
+    /// caller was the mistake that `risk_input` now makes impossible.
     pub context: rustdive_core::TreeContext,
 }
 
 impl AppHandle {
-    /// Sucht den Knoten und entscheidet, welche Aktion passen wuerde — ohne
-    /// etwas auszufuehren. Grundlage fuer Vorschau und Gate.
+    /// Finds the node and decides which action would fit — without performing
+    /// anything. The basis for preview and gate.
     pub fn press_dry(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
         let t0 = std::time::Instant::now();
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
 
-        // SAFETY: das Handle haelt die Verbindung; `found` uebernimmt Besitz
-        // per CFRetain.
+        // SAFETY: the handle holds the connection; `found` takes ownership
+        // through CFRetain.
         let tree = unsafe {
             read_windows(
                 self,
@@ -1066,17 +1059,16 @@ impl AppHandle {
         })
     }
 
-    /// Das Element zu einer Node-ID.
+    /// The element for a node ID.
     ///
-    /// Wird fuer Anmeldungen am Element gebraucht: `AXObserver` meldet
-    /// element-eigene Ereignisse nur dem, der sich *an diesem Element*
-    /// angemeldet hat. Am Programm-Root angemeldet kommt
-    /// `AXSelectedChildrenChanged` nie an, und das sieht dann aus wie
-    /// "dieses Programm meldet nichts".
+    /// Needed for subscriptions at the element: `AXObserver` only reports
+    /// element-level events to whoever subscribed *at that element*. Subscribed
+    /// at the program root, `AXSelectedChildrenChanged` never arrives, and that
+    /// then looks like "this program reports nothing".
     pub fn element_for(&self, target: NodeId) -> Option<Cf> {
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
-        // SAFETY: wie in `press`; der Baum wird nur gelesen.
+        // SAFETY: as in `press`; the tree is only read.
         unsafe {
             read_windows(
                 self,
@@ -1091,13 +1083,13 @@ impl AppHandle {
         found
     }
 
-    /// Die erste Aktion, die das Element wirklich anbietet.
+    /// The first action the element really offers.
     ///
-    /// `AXPress` ist nicht ueberall vorhanden. Schreibtisch-Symbole bieten
-    /// `AXOpen` und `AXShowMenu`, Textfelder `AXConfirm`. Wer blind `AXPress`
-    /// sendet, bekommt einen Fehlercode — oder, schlimmer, ein Programm, das
-    /// den Aufruf mit Erfolg quittiert und nichts tut. Danach wartet man auf
-    /// eine Aenderung, die nie kommen kann, und haelt das fuer Latenz.
+    /// `AXPress` is not available everywhere. Desktop icons offer `AXOpen` and
+    /// `AXShowMenu`, text fields `AXConfirm`. Whoever sends `AXPress` blindly
+    /// gets an error code — or, worse, a program that acknowledges the call with
+    /// success and does nothing. Afterwards one waits for a change that can
+    /// never come and takes that for latency.
     pub fn usable_action(&self, element: &Cf, preference: &[&str]) -> Option<String> {
         let actions = unsafe { actions_of(element.raw()) };
         for wanted in preference {
@@ -1108,15 +1100,16 @@ impl AppHandle {
         None
     }
 
-    /// Fuehrt eine Aktion auf einem bereits aufgeloesten Element aus.
+    /// Performs an action on an element that is already resolved.
     ///
-    /// Der Unterschied zu `press` ist die Messung: `press` sucht das Element
-    /// erst im Baum und drueckt dann, und das Baumlesen dauert laenger als
-    /// alles andere. Wer damit die Latenz der Benachrichtigung misst, misst
-    /// sein eigenes Suchen mit und bekommt Zahlen, die um Faktor zwanzig zu
-    /// hoch sind. Hier ist nur die Aktion zwischen den Zeitmarken.
+    /// The difference from `press` is the measurement: `press` first searches
+    /// the element in the tree and then presses, and reading the tree takes
+    /// longer than everything else. Whoever measures the latency of the
+    /// notification with it measures their own search along with it and gets
+    /// numbers that are twenty times too high. Here only the action sits between
+    /// the time marks.
     pub fn perform(&self, element: &Cf, action: &str) -> bool {
-        // SAFETY: element ist retained, action ist eine bekannte Konstante.
+        // SAFETY: element is retained, action is a known constant.
         unsafe {
             match cfstring(action) {
                 Some(a) => AXUIElementPerformAction(element.raw(), a.raw()) == 0,
@@ -1125,35 +1118,34 @@ impl AppHandle {
         }
     }
 
-    /// Der Griff zu einem Knoten aus dem letzten Walk.
+    /// The handle for a node from the last walk.
     ///
-    /// Liest nur die Menueleiste: ihre Eintraege und deren Punkte.
+    /// Reads only the menu bar: its entries and their items.
     ///
-    /// Die Leiste haengt an der App, nicht an einem Fenster. Der normale Walk
-    /// beginnt bei den Fenstern und sieht sie deshalb nie — auch dann nicht,
-    /// wenn `include_menus` gesetzt ist. Sie immer mitzulesen ist keine
-    /// Option: sie bringt 116 (TextEdit) bis 176 (Finder) Punkte mit, die
-    /// fast nie das Ziel sind. Gemessen an einem Finder-Fenster mit 2157
-    /// Knoten: Capture ohne Menue 3093 ms, mit eingeschaltetem `include_menus`
-    /// 3020 ms — die Leiste kam dabei gar nicht mit, das Flag allein aendert
-    /// nichts.
+    /// The bar hangs on the app, not on a window. The normal walk starts at the
+    /// windows and therefore never sees it — not even when `include_menus` is
+    /// set. Reading it along every time is not an option: it brings 116
+    /// (TextEdit) to 176 (Finder) items that are almost never the target.
+    /// Measured on a Finder window with 2157 nodes: capture without the menu
+    /// 3093 ms, with `include_menus` switched on 3020 ms — the bar did not come
+    /// along at all, the flag alone changes nothing.
     ///
-    /// Deshalb dieser eigene, gezielte Zugriff: vier Attribute je Punkt statt
-    /// acht, und nur wenn jemand danach fragt. Ein reiner Titel-Scan ueber die
-    /// Leiste kostet warm 7 bis 10 ms.
+    /// Hence this separate, targeted access: four attributes per item instead of
+    /// eight, and only when someone asks for it. A pure title scan over the bar
+    /// costs 7 to 10 ms warm.
     ///
-    /// Untermenues (ein Punkt, der selbst ein Menue oeffnet) werden nicht
-    /// mitgelesen: ihre Punkte entstehen erst beim Aufklappen. Wer "Sortieren
-    /// nach Name" will, oeffnet erst "Sortieren nach" — das ist ein Schritt
-    /// wie jeder andere und keine Ausnahme im Leser.
+    /// Submenus (an item that itself opens a menu) are not read along: their
+    /// items only come into being when they are unfolded. Whoever wants "sort by
+    /// name" opens "sort by" first — that is a step like any other and no
+    /// exception in the reader.
     pub fn menu_nodes(&self) -> Result<Vec<Node>, SourceError> {
         let mut out = Vec::new();
-        // SAFETY: das Handle haelt die App-Verbindung; alle Zeiger stammen aus
-        // ApplicationServices und werden ueber `Cf` genau einmal freigegeben.
+        // SAFETY: the handle holds the app connection; all pointers come from
+        // ApplicationServices and are released exactly once through `Cf`.
         unsafe {
             let Some(bar) = attr(self.app.raw(), "AXMenuBar") else {
-                // Dock und Hintergrunddienste haben keine Menueleiste. Das ist
-                // kein Defekt und deshalb kein Fehler.
+                // The Dock and background services have no menu bar. That is no
+                // defect and therefore no error.
                 return Ok(out);
             };
 
@@ -1168,7 +1160,7 @@ impl AppHandle {
                         }
                         let label = attr_string(punkt.raw(), "AXTitle").unwrap_or_default();
                         if label.is_empty() {
-                            // Trenner und Unsichtbares: keine Ziele.
+                            // Separators and the invisible: no targets.
                             continue;
                         }
                         let enabled = attr(punkt.raw(), "AXEnabled")
@@ -1176,10 +1168,9 @@ impl AppHandle {
                             .unwrap_or(true);
                         let actions = actions_of(punkt.raw());
 
-                        // Der Pfad ist die Lage in der Leiste, nicht die
-                        // Beschriftung: zwei Menues duerfen denselben Punkt
-                        // heissen, und "Sichern" bleibt "Sichern", auch wenn
-                        // daneben "Sichern unter …" steht.
+                        // The path is the position in the bar, not the label:
+                        // two menus may name the same item, and "Save" stays
+                        // "Save" even when "Save as ..." stands next to it.
                         let id = NodeId::derive(
                             &self.app_id,
                             "menubar",
@@ -1209,8 +1200,8 @@ impl AppHandle {
                             label,
                             value: String::new(),
                             identifier: String::new(),
-                            // Ein Menuepunkt hat keine Flaeche auf dem Schirm,
-                            // die man zeigen koennte, solange das Menue zu ist.
+                            // A menu item has no area on screen that one could
+                            // point at while the menu is closed.
                             bounds: Rect::new(0.0, 0.0, 0.0, 0.0),
                             actions,
                             enabled,
@@ -1219,21 +1210,21 @@ impl AppHandle {
                     }
                 }
             }
-            // Die Griffe kommen dazu, sie ersetzen nichts: nach einem
-            // Menue-Zugriff muss der Knopf im Fenster weiter drueckbar sein.
+            // The handles are added, they replace nothing: after a menu action
+            // the button in the window must still be pressable.
             self.last_elements.borrow_mut().extend(elements);
         }
         Ok(out)
     }
 
-    /// Gibt einen eigenen Griff zurueck (retained), damit der Aufrufer ihn
-    /// halten kann, ohne den Baum zu halten.
+    /// Returns its own handle (retained) so the caller can hold it without
+    /// holding the tree.
     ///
-    /// Geprueft wird vor der Rueckgabe. Ein Griff, der nicht mehr denselben
-    /// Knoten meint, ist kein Griff, sondern eine Falle: der Aufrufer bekommt
-    /// `None` und liest den Baum neu, statt auf gut Glueck daneben zu druecken.
-    /// Der Eintrag fliegt dabei raus, damit die Pruefung nicht bei jedem
-    /// weiteren Zugriff dieselben zwei Attribute liest.
+    /// The check happens before the return. A handle that no longer means the
+    /// same node is not a handle but a trap: the caller gets `None` and reads
+    /// the tree again instead of pressing beside the target on a hunch. The
+    /// entry is dropped in the process, so the check does not read the same two
+    /// attributes on every further access.
     pub fn element(&self, target: NodeId) -> Option<Cf> {
         let mut map = self.last_elements.borrow_mut();
         let passt = {
@@ -1247,19 +1238,19 @@ impl AppHandle {
         map.get(&target.0).map(|h| h.el.retained())
     }
 
-    /// Fuehrt eine Aktion aus und meldet, warum sie nicht ging.
+    /// Performs an action and reports why it did not work.
     ///
-    /// `perform` beantwortet nur "ja oder nein". Hier ist der Code wichtig:
-    /// ein Element, das zwischen Aufloesung und Druck verschwunden ist,
-    /// antwortet mit `kAXErrorInvalidUIElement` — und das ist ein anderer
-    /// Befund als eine App, die die Aktion ablehnt.
+    /// `perform` only answers "yes or no". Here the code matters: an element
+    /// that vanished between resolution and press answers with
+    /// `kAXErrorInvalidUIElement` — and that is a different finding from an app
+    /// that refuses the action.
     fn perform_checked(&self, element: &Cf, action: &str) -> Result<(), SourceError> {
-        // SAFETY: element ist retained, action ist eine bekannte Konstante,
-        // und der CFString lebt bis zum Ende des Aufrufs.
+        // SAFETY: element is retained, action is a known constant, and the
+        // CFString lives until the end of the call.
         let code = unsafe {
             match cfstring(action) {
                 Some(a) => AXUIElementPerformAction(element.raw(), a.raw()),
-                None => return Err(SourceError::Os("Aktion nicht darstellbar".into())),
+                None => return Err(SourceError::Os("action cannot be represented".into())),
             }
         };
         if code == 0 {
@@ -1269,17 +1260,16 @@ impl AppHandle {
         }
     }
 
-    /// Drueckt einen Knoten, dessen Element schon vorliegt.
+    /// Presses a node whose element is already at hand.
     ///
-    /// Der Unterschied zu `press` ist die Suche: es gibt keine. Wer den Knoten
-    /// gerade aufgeloest hat, hat das Element aus demselben Walk — ein zweiter
-    /// waere 85 ms fuer nichts.
+    /// The difference from `press` is the search: there is none. Whoever just
+    /// resolved the node has the element from the same walk — a second one would
+    /// be 85 ms for nothing.
     ///
-    /// Das Element kann zwischen Aufloesung und Druck verschwinden (Fenster
-    /// zu, App beendet, Dialog bestaetigt). Dann kommt hier ein `Err` zurueck
-    /// und kein `performed: false`: der Unterschied zwischen "hat nicht
-    /// gewirkt" und "war nicht mehr da" ist der Unterschied zwischen einem
-    /// stillen No-Op und einem Befund.
+    /// The element can vanish between resolution and press (window closed, app
+    /// quit, dialog confirmed). Then an `Err` comes back here and not a
+    /// `performed: false`: the difference between "did not work" and "was no
+    /// longer there" is the difference between a silent no-op and a finding.
     pub fn press_resolved(
         &self,
         nodes: &[Node],
@@ -1288,21 +1278,20 @@ impl AppHandle {
     ) -> Result<PressOutcome, SourceError> {
         let t0 = std::time::Instant::now();
 
-        // Der Griff kommt von aussen, aus einem Baum, der schon ein paar
-        // Millisekunden alt ist. Meint er den Knoten noch nicht einmal der
-        // Rolle nach, wird nicht gedrueckt: ein Fehlschlag ist eine Auskunft,
-        // ein Druck auf ein fremdes Element ist ein Schaden.
+        // The handle comes from outside, from a tree that is a few milliseconds
+        // old. If it does not even mean the node by role, nothing is pressed: a
+        // failure is information, a press on a foreign element is damage.
         if !meint_noch(element, &node.role, &node.label) {
             return Err(perform_failure(-25202));
         }
 
-        // Ein deaktiviertes Element ist ein stiller No-Op: `AXPress` quittiert
-        // ihn mit Erfolg und tut nichts (gemessen an einem ausgegrauten
-        // Menuepunkt: Code 0 in 0,1 ms, keine Wirkung). Wer das als Erfolg
-        // nimmt, meldet eine Handlung, die nie stattgefunden hat.
+        // A disabled element is a silent no-op: `AXPress` acknowledges it with
+        // success and does nothing (measured on a grayed-out menu item: code 0 in
+        // 0.1 ms, no effect). Whoever takes that as success reports an action
+        // that never happened.
         if !node.enabled {
             return Err(SourceError::Os(format!(
-                "Element {:?} ist deaktiviert — erreichbar, aber nicht ausloesbar; nichts gedrueckt",
+                "element {:?} is disabled — reachable but not triggerable; nothing pressed",
                 node.label
             )));
         }
@@ -1332,21 +1321,21 @@ impl AppHandle {
         })
     }
 
-    /// Loest `AXPress` auf einem Knoten aus — ohne Maus, ohne Koordinaten.
+    /// Triggers `AXPress` on a node — without a mouse, without coordinates.
     ///
-    /// Das ist der Unterschied zwischen einem Klick und einer Absicht: eine
-    /// Koordinate kann um Faktor zwei danebenliegen (Retina) oder auf einem
-    /// inzwischen anderen Fenster landen. Eine Node-ID zeigt auf das Element.
-    /// Nebenbei funktioniert es auch im Hintergrundfenster.
+    /// That is the difference between a click and an intent: a coordinate can be
+    /// off by a factor of two (Retina) or land on a window that is different by
+    /// now. A node ID points at the element. Incidentally it also works in the
+    /// background window.
     pub fn press(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
-        // Der letzte Walk hat die Elemente behalten. Sie zu nehmen ist
-        // derselbe Druck ohne zweiten Baumlauf — bei 124 Knoten sind das die
-        // gemessenen 85 ms, fuer einen Griff, den der erste Walk schon hatte.
+        // The last walk kept the elements. Taking them is the same press without
+        // a second tree run — at 124 nodes those are the measured 85 ms, for a
+        // handle the first walk already had.
         //
-        // Bei einem Fehlschlag wird NICHT gewalkt und nachgedrueckt: ein
-        // zweiter Versuch auf einem toten Element waere ein Druck auf gut
-        // Glueck. Nur wenn der Griff fehlt oder das Element keine passende
-        // Aktion nennt, wird gelesen wie vorher.
+        // On a failure there is NO walk and second press: a second attempt on a
+        // dead element would be a press on a hunch. Only when the handle is
+        // missing or the element names no fitting action is the tree read as
+        // before.
         if let Some(element) = self.element(target)
             && let Some(action) = self.usable_action(&element, &["AXPress", "AXConfirm"])
         {
@@ -1369,7 +1358,7 @@ impl AppHandle {
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
 
-        // SAFETY: wie oben.
+        // SAFETY: as above.
         let tree = unsafe {
             read_windows(
                 self,
@@ -1408,7 +1397,7 @@ impl AppHandle {
             });
         }
 
-        // SAFETY: element ist retained, action ist eine bekannte Konstante.
+        // SAFETY: element is retained, action is a known constant.
         let performed = unsafe {
             match cfstring(action) {
                 Some(a) => AXUIElementPerformAction(element.raw(), a.raw()) == 0,
@@ -1427,12 +1416,10 @@ impl AppHandle {
     }
 }
 
-/// Welche Aktion ein Knoten anbietet, in der Reihenfolge, in der wir sie
-/// versuchen.
+/// Which action a node offers, in the order in which we try them.
 ///
-/// `AXConfirm` ist der zweite Griff: Textfelder und manche Dialoge bieten
-/// kein `AXPress` an, und wer nur danach fragt, bekommt eine Aktion, die es
-/// nicht gibt.
+/// `AXConfirm` is the second grip: text fields and some dialogs offer no
+/// `AXPress`, and whoever only asks for that gets an action that does not exist.
 fn pick_action(actions: &[String]) -> &'static str {
     if actions.iter().any(|a| a == "AXPress") {
         "AXPress"
@@ -1443,19 +1430,19 @@ fn pick_action(actions: &[String]) -> &'static str {
     }
 }
 
-/// Was ein fehlgeschlagenes `AXUIElementPerformAction` bedeutet.
+/// What a failed `AXUIElementPerformAction` means.
 ///
-/// Die Codes stehen in `AXError.h`; die drei, die im Betrieb vorkommen,
-/// bekommen einen Satz, der ohne Header lesbar ist. Alles andere behaelt
-/// seine Nummer — eine erfundene Erklaerung waere schlimmer als eine Zahl.
+/// The codes are in `AXError.h`; the three that occur in operation get a
+/// sentence that is readable without the header. Everything else keeps its
+/// number — an invented explanation would be worse than a number.
 fn perform_failure(code: i32) -> SourceError {
     let text = match code {
-        // -25202: das Element existiert nicht mehr. Der haeufigste Grund ist,
-        // dass es zwischen Aufloesung und Druck verschwunden ist.
-        -25202 => "Element ist zwischen Aufloesung und Druck verschwunden".to_string(),
-        -25206 => "das Element bietet diese Aktion nicht an".to_string(),
-        -25204 => "die App hat nicht rechtzeitig geantwortet".to_string(),
-        other => format!("AXUIElementPerformAction scheiterte mit {other}"),
+        // -25202: the element no longer exists. The most frequent reason is
+        // that it vanished between resolution and press.
+        -25202 => "element vanished between resolution and press".to_string(),
+        -25206 => "the element does not offer this action".to_string(),
+        -25204 => "the app did not answer in time".to_string(),
+        other => format!("AXUIElementPerformAction failed with {other}"),
     };
     SourceError::Os(text)
 }
@@ -1464,30 +1451,32 @@ fn perform_failure(code: i32) -> SourceError {
 mod tests {
     use super::*;
 
-    /// Der haeufigste Grund fuer einen Fehlschlag ist ein Element, das
-    /// zwischen Aufloesung und Druck verschwunden ist. Der Text muss das
-    /// sagen — der Nutzer liest ihn, und "scheiterte mit -25202" sagt ihm
-    /// nichts.
+    /// The most frequent reason for a failure is an element that vanished
+    /// between resolution and press. The text has to say that — the user reads
+    /// it, and "failed with -25202" says nothing to them.
     #[test]
-    fn verschwundenes_element_hat_einen_satz_und_keine_nummer() {
+    fn a_vanished_element_has_a_sentence_and_no_number() {
         let e = perform_failure(-25202);
         let text = e.to_string();
-        assert!(text.contains("verschwunden"), "{text}");
-        assert!(!text.contains("-25202"), "keine Nummer im Satz: {text}");
+        assert!(text.contains("vanished"), "{text}");
+        assert!(
+            !text.contains("-25202"),
+            "no number in the sentence: {text}"
+        );
     }
 
-    /// Unbekannte Codes behalten ihre Nummer: die ist die einzige Auskunft,
-    /// die man einem Fehlerbericht noch entnehmen kann.
+    /// Unknown codes keep their number: that is the only information one can
+    /// still take from an error report.
     #[test]
-    fn unbekannter_code_behaelt_die_nummer() {
+    fn an_unknown_code_keeps_its_number() {
         let e = perform_failure(-25299);
         assert!(e.to_string().contains("-25299"), "{e}");
     }
 
-    /// Die Reihenfolge ist eine Entscheidung, kein Zufall: `AXPress` ist der
-    /// Knopf, `AXConfirm` nur der Notnagel.
+    /// The order is a decision, not chance: `AXPress` is the button,
+    /// `AXConfirm` only the fallback.
     #[test]
-    fn press_geht_vor_confirm() {
+    fn press_comes_before_confirm() {
         let beide = vec!["AXConfirm".to_string(), "AXPress".to_string()];
         assert_eq!(pick_action(&beide), "AXPress");
 
@@ -1495,6 +1484,6 @@ mod tests {
         assert_eq!(pick_action(&nur_confirm), "AXConfirm");
 
         let nichts = vec!["AXShowMenu".to_string()];
-        assert_eq!(pick_action(&nichts), "", "sonst wird blind gedrueckt");
+        assert_eq!(pick_action(&nichts), "", "otherwise it presses blindly");
     }
 }

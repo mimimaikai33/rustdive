@@ -1,82 +1,93 @@
 # Release
 
-Eine Liste, die man von oben nach unten abarbeitet. Kein Marketing.
+A list you work top to bottom. No marketing.
 
-## Einmalig, mit Developer-Konto
+## One-time setup
 
-- [ ] Apple Developer Program, Developer-ID-Application-Zertifikat im
-      Schluesselbund. Ohne Zertifikat gibt es keine stabile Identitaet, ohne
-      Identitaet keine Freigaben, die ein Update ueberleben.
-- [ ] Notarisierungs-Profil im Schluesselbund anlegen. Zugangsdaten nie ins
-      Repo, auch nicht in eine `.env`:
+- [ ] A Developer ID Application certificate in the keychain. Without it there
+      is no stable identity, and without identity no grants that survive an
+      update. `scripts/package.sh` falls back to a local `rustdive-dev`
+      certificate — fine for your own machine, not for a release.
+- [ ] A notarization profile in the keychain. Never put credentials in the
+      repository, not even in a `.env`:
 
       xcrun notarytool store-credentials rustdive-notary \
-        --apple-id "du@example.com" --team-id "ABCDE12345" \
-        --password "app-spezifisches-passwort"
+        --apple-id "you@example.com" --team-id "ABCDE12345" \
+        --password "app-specific-password"
 
-- [x] `LICENSE` liegt bei (Apache-2.0, vollstaendiger Text). `Cargo.toml` und
-      `NOTICE` nennen dieselbe Lizenz.
-- [ ] Werkzeuge: Xcode mit `swiftc`, `hdiutil`, `ditto`, `shasum`.
+      This needs an **active** Apple Developer membership. Without one,
+      `notarytool` answers `403` with "A required agreement is missing or has
+      expired", and `scripts/release.sh` correctly declines to notarize.
+- [x] `LICENSE` is present (Apache-2.0, full text). `Cargo.toml` and `NOTICE`
+      name the same license.
+- [ ] Tools: Xcode with `swiftc`, plus `hdiutil`, `ditto`, `shasum`.
 
-## Vor dem Schnitt
+## Before cutting
 
-- [ ] `version` in `Cargo.toml` (`[workspace.package]`) erhoehen.
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo test --release`
-- [ ] Tag setzen. Das macht ein Mensch, nicht das Skript.
+- [ ] Raise `version` in `Cargo.toml` (`[workspace.package]`).
+- [ ] `bash scripts/check.sh` — fmt, clippy, the whole test suite.
+- [ ] Set the tag. A human does that, not a script.
 
-## Der Schnitt
+## Cutting
 
-    ./scripts/release.sh
+```
+./scripts/release.sh
+```
 
-Baut ueber `package.sh`, signiert innen nach aussen, erzeugt das `.dmg`,
-signiert es, notarisiert Bundle und Image, stempelt beide, legt das Zip neu und
-schreibt `dist/SHA256SUMS`. `~/Applications` bleibt dabei unberuehrt.
+Builds through `package.sh`, signs inside out, creates the `.dmg`, notarizes
+and staples *if* a profile exists, rebuilds the zip, bakes the version into
+`install.sh`, and writes `dist/SHA256SUMS`. `~/Applications` is left alone.
 
-Das Skript laedt nichts hoch und veroeffentlicht nichts.
+Without a notarization profile the artifacts carry `-unnotarized` in their
+names. That is deliberate: nobody should ship an unverified image believing it
+was checked.
 
-## Nach dem Schnitt, von Hand
+## Publishing
 
-- [ ] `dist/RustDive-<version>.dmg`, `dist/RustDive-<version>.zip` und
-      `dist/SHA256SUMS` an das Release haengen.
-- [ ] Das `.dmg` auf einem **fremden Konto** herunterladen, nicht aus dem
-      eigenen Verzeichnis oeffnen. Nur der Download traegt das
-      Quarantaene-Attribut, und nur dann fragt Gatekeeper wirklich.
-- [ ] `doctor` laufen lassen, eine echte Aufgabe ausfuehren.
-- [ ] Die vier Dialoge durchspielen: Bedienungshilfen, Bildschirmaufnahme,
-      Mikrofon, Spracherkennung. Jeder davon ist ein Punkt, an dem ein Fremder
-      aufhoert.
+```
+bash scripts/publish.sh            # creates or updates repo, topics and release
+bash scripts/publish.sh --dry-run  # everything except the network writes
+```
 
-## Was die Notarisierung nicht kann
+## After publishing, by hand
 
-Sie erlaubt das Starten. Sie erteilt keine Freigabe. Bedienungshilfen und
-Bildschirmaufnahme erteilt ausschliesslich der Mensch im Systemdialog, und
-kein Skript kann das vorwegnehmen. Wer das umgeht, hat kein Release, sondern
-einen Befund.
+- [ ] Download the `.dmg` on a **different account**, not by opening it from
+      your own directory. Only a download carries the quarantine attribute, and
+      only then does Gatekeeper actually ask.
+- [ ] Run `install.sh` from the release URL and confirm it verifies the
+      checksum and the signature before it installs.
+- [ ] Run `doctor`, then perform one real task.
+- [ ] Go through all four dialogs: Accessibility, Screen Recording, Microphone,
+      Speech Recognition. Each one is a place where a stranger gives up.
 
-## Was man nie aendert
+## What notarization cannot do
 
-`CFBundleIdentifier` und die Developer-ID. An beiden haengen die Freigaben des
-Systems. Ein Wechsel bedeutet: alle Nutzer erteilen alles neu. Steht auch als
-Kommentar in `packaging/Info.plist.in`.
+It permits launching. It does not grant permissions. Accessibility and Screen
+Recording are granted by a human in a system dialog, and no script can get ahead
+of that. Anyone who works around it does not have a release, they have a finding.
 
-## Was in der Info.plist steht und was nicht
+## What never changes
 
-Vier Bereiche, drei Schluessel, einer davon bewusst nicht:
+`CFBundleIdentifier` and the Developer ID. The system's grants hang on both.
+Changing either means every user re-grants everything. This is also written as a
+comment in `packaging/Info.plist.in`.
 
-| Bereich | Schluessel | Stand |
+## What is in the Info.plist, and what is not
+
+Four areas, three keys, one deliberately absent:
+
+| Area | Key | State |
 |---|---|---|
-| Mikrofon | `NSMicrophoneUsageDescription` | vorhanden |
-| Spracherkennung | `NSSpeechRecognitionUsageDescription` | vorhanden |
-| Bildschirmaufnahme | keiner | es gibt keinen; der Dialog kommt vom System |
-| Automatisierung | `NSAppleEventsUsageDescription` | fehlt bewusst, es werden keine Apple Events gesendet |
+| Microphone | `NSMicrophoneUsageDescription` | present |
+| Speech recognition | `NSSpeechRecognitionUsageDescription` | present |
+| Screen Recording | none | there is none; the dialog comes from the system |
+| Automation | `NSAppleEventsUsageDescription` | deliberately absent, no Apple Events are sent |
 
-Wer `NSScreenCaptureUsageDescription` ergaenzt, ergaenzt einen Schluessel, den
-es nicht gibt. Er wirkt nicht, sieht in einer Pruefung aber wie eine Zusage aus.
+Adding `NSScreenCaptureUsageDescription` adds a key that does not exist. It has
+no effect, but in a review it looks like a promise.
 
 ## Rollback
 
-Release zurueckziehen, nicht ueberschreiben: ein zweites Artefakt unter
-gleichem Namen ist fuer niemanden pruefbar. Ein neues Patch-Release mit
-erhoehter Version ist der einzige saubere Weg zurueck.
+Withdraw a release, do not overwrite it: a second artifact under the same name
+is verifiable for nobody. A new patch release with a raised version is the only
+clean way back.

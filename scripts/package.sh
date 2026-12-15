@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
-# Baut RustDive.app und legt es ab.
+# Builds RustDive.app and puts it in place.
 #
-# Das Bundle ist keine Verpackung fuer die Oberflaeche, sondern die
-# Voraussetzung fuer zwei Messungen, die ohne es nicht zu machen sind:
+# The bundle is not packaging for the UI, it is the precondition for two
+# measurements that cannot be made without it:
 #
-#   1. Apple Speech verlangt NS*UsageDescription aus der Info.plist. Ein
-#      Kommandozeilenprogramm wird beim ersten Mikrofonzugriff beendet.
-#   2. Die Bedienungshilfen-Freigabe haengt an der Signatur eines Programms.
-#      Aus dem Terminal heraus erbt RustDive das Recht des Terminals, und das
-#      ist ein anderes Programm — die Latenz der AX-Benachrichtigungen laesst
-#      sich so nicht messen.
+#   1. Apple Speech requires NS*UsageDescription from the Info.plist. A
+#      command line program is terminated on the first microphone access.
+#   2. The accessibility permission hangs on the signature of a program.
+#      From the terminal, RustDive inherits the terminal's grant, and that
+#      is a different program - the latency of AX notifications cannot be
+#      measured that way.
 #
-# Zwei Eigenheiten dieses Rechners sind gemessen und bestimmen den Ablauf:
+# Two peculiarities of this machine are measured and determine the sequence:
 #
-#   * Das Projektverzeichnis liegt unter einem File-Provider. Der setzt auf
-#     jedes Verzeichnis `com.apple.FinderInfo` und `com.apple.fileprovider`,
-#     auch wenn man sie entfernt. codesign bricht daran mit "resource fork,
-#     Finder information, or similar detritus not allowed" ab. Deshalb wird in
-#     einem temporaeren Verzeichnis gebaut und signiert.
-#   * Signiert wird von innen nach aussen. Andersherum bricht codesign ab, weil
-#     eine Signatur eine unveraenderte Umgebung voraussetzt.
+#   * The project directory sits under a file provider. It sets
+#     `com.apple.FinderInfo` and `com.apple.fileprovider` on every directory,
+#     even when you remove them. codesign aborts on it with "resource fork,
+#     Finder information, or similar detritus not allowed". That is why the
+#     build and the signing happen in a temporary directory.
+#   * Signing goes from the inside out. The other way round codesign aborts,
+#     because a signature requires an unchanged environment.
 
 set -euo pipefail
 
@@ -28,22 +28,23 @@ cd "$(dirname "$0")/.."
 VERSION="${VERSION:-$(awk -F'"' '/^version/{print $2; exit}' Cargo.toml)}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
 
-# Die Identitaet. Ohne Signatur gibt es keine stabilen Berechtigungen, und ohne
-# Berechtigungen ist das Bundle nutzlos. Deshalb wird hier NICHT auf Ad-hoc
-# ausgewichen — der cdhash aendert sich bei jedem Build, und die Freigaben
-# waeren nach jedem Bauen weg.
+# The identity. Without a signature there are no stable permissions, and
+# without permissions the bundle is useless. That is why this does NOT fall
+# back to ad-hoc - the cdhash changes with every build, and the grants would
+# be gone after every build.
 #
-# Ein Entwicklerkonto ist dafuer aber nicht noetig. Ein selbstsigniertes
-# Zertifikat ("rustdive-dev") bindet das Designated Requirement genauso an ein
-# Zertifikat statt an einen Hash. Es beglaubigt nichts gegenueber Apple — was
-# hier auch niemand braucht: TCC fragt nach der Identitaet, nicht nach dem
-# Siegel. Bis zum 1.2.2027 steht echter Developer ID davor; danach, und auf
-# jedem fremden Rechner von Anfang an, greift der lokale Weg.
+# A developer account is not needed for that, though. A self-signed
+# certificate ("rustdive-dev") ties the designated requirement to a
+# certificate instead of a hash in exactly the same way. It vouches for
+# nothing towards Apple - which nobody here needs: TCC asks for the identity,
+# not for the seal. Until 2027-02-01 a real Developer ID stands in front of
+# it; after that, and on any foreign machine from the start, the local route
+# applies.
 #
-# Ein veroeffentlichtes selbstsigniertes Zertifikat gibt es nicht: es entsteht
-# hier auf diesem Rechner und bleibt in diesem Schluesselbund. Wer es
-# mitliefert, liefert einen Schluessel mit, mit dem jeder ein Binary signieren
-# kann, das auf fremden Macs bestehende Freigaben erbt.
+# A published self-signed certificate does not exist: it is created here on
+# this machine and stays in this keychain. Whoever ships it ships a key with
+# it, and anyone can use that key to sign a binary that inherits existing
+# grants on foreign Macs.
 IDENTITY_KIND="entwickler"
 IDENTITY="${IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
   | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)}"
@@ -51,46 +52,79 @@ IDENTITY="${IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
 if [ -z "$IDENTITY" ]; then
   IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
     | sed -n 's/.*"\(rustdive-dev\)"/\1/p' | head -1)"
-  IDENTITY_KIND="lokal"
+  IDENTITY_KIND="local"
 fi
 
 echo "RustDive $VERSION"
-echo "Identitaet: ${IDENTITY:-noch keine}"
+echo "Identity: ${IDENTITY:-none yet}"
 
-echo "== bauen =="
+echo "== build =="
 cargo build --release --bin rustdive --bin rustdive-app
 
-# Erst hier, weil dev-sign.sh ein fertiges Binary zum Signieren erwartet und
-# beim Anlegen des Zertifikats genau das tut. Der Umweg ueber ein fremdes
-# Binary ist Absicht: die Zertifikatserzeugung soll an einer Stelle stehen,
-# nicht zweimal verschieden.
+# A universal binary, if the machine can make one. The Intel standard library
+# lives in the rustup toolchain, not in a Homebrew rustc, and cargo finds
+# `rustc` through PATH: with /opt/homebrew/bin first the Intel build dies with
+# E0463 "can't find crate for core", even when ~/.cargo/bin/cargo is the one
+# being called. Putting the rustup shims in front of PATH for this one command
+# fixes it at the root instead of guessing at RUSTC.
+#
+# A missing Intel target is not an error, it is a missing option: then the
+# bundle stays arm64-only and says so. Nothing here forces rustup.
+UNIVERSAL=0
+RUSTUP_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+if ! command -v rustup > /dev/null; then
+  echo "  universal skipped: no rustup, so no x86_64 standard library"
+  echo "  the bundle stays arm64 only, which is a working bundle"
+elif ! rustup target list --installed 2>/dev/null | grep -qx 'x86_64-apple-darwin'; then
+  echo "  universal skipped: x86_64 target not installed"
+  echo "  the bundle stays arm64 only, which is a working bundle"
+else
+  PATH="$RUSTUP_BIN:$PATH" cargo build --release --target x86_64-apple-darwin \
+    --bin rustdive --bin rustdive-app
+  UNIVERSAL=1
+fi
+
+# Only here, because dev-sign.sh expects a finished binary to sign and does
+# exactly that while creating the certificate. The detour through a foreign
+# binary is deliberate: certificate creation should live in one place, not
+# twice and differently.
 if [ -z "$IDENTITY" ]; then
-  echo "== zertifikat =="
-  echo "  Kein Developer ID im Schluesselbund. Lege ein lokales an."
+  echo "== certificate =="
+  echo "  No Developer ID in the keychain. Creating a local one."
   bash scripts/dev-sign.sh target/release/rustdive-app
-  IDENTITY_KIND="lokal"
+  IDENTITY_KIND="local"
   IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
     | sed -n 's/.*"\(rustdive-dev\)"/\1/p' | head -1)"
 fi
 
 if [ -z "$IDENTITY" ]; then
-  echo "Fehler: keine Signatur-Identitaet, auch keine selbstsignierte." >&2
-  echo "Ohne sie hat das Bundle keine Identitaet und damit keine Freigaben." >&2
+  echo "Error: no signing identity, not even a self-signed one." >&2
+  echo "Without it the bundle has no identity and therefore no grants." >&2
   exit 1
 fi
 
-# Der Sprachhelfer ist Swift und nicht Rust, und das ist eine bewusste Wahl:
-# SFSpeechRecognizer liefert ueber einen Delegate und braucht einen laufenden
-# Run-Loop. Das in Rust nachzubauen hiesse, den Run-Loop eines fremden
-# Frameworks im eigenen Thread zu pumpen — mehr Risiko als Nutzen fuer rund
-# hundert Zeilen. Er wird mit demselben Zertifikat signiert wie das Bundle und
-# liegt darin, damit ihm dessen Nutzungsbeschreibungen und Freigaben gelten.
+# The speech helper is Swift and not Rust, and that is a deliberate choice:
+# SFSpeechRecognizer delivers through a delegate and needs a running run loop.
+# Rebuilding that in Rust would mean pumping a foreign framework's run loop in
+# your own thread - more risk than gain for around a hundred lines. It is
+# signed with the same certificate as the bundle and sits inside it, so that
+# its usage descriptions and grants apply.
 mkdir -p target/speech
 if command -v swiftc > /dev/null; then
-  swiftc -O -o target/speech/rustdive-speech packaging/speech/rustdive-speech.swift
+  swiftc -O -o target/speech/rustdive-speech-arm64 packaging/speech/rustdive-speech.swift
+  SPEECH_BIN="target/speech/rustdive-speech-arm64"
+  # The same source, compiled for Intel and merged. A helper that stayed arm64
+  # would leave speech switched off on Intel without a word.
+  if [ "$UNIVERSAL" = "1" ]; then
+    swiftc -O -target x86_64-apple-macos13.0 \
+      -o target/speech/rustdive-speech-x86_64 packaging/speech/rustdive-speech.swift
+    lipo -create -output target/speech/rustdive-speech \
+      target/speech/rustdive-speech-arm64 target/speech/rustdive-speech-x86_64
+    SPEECH_BIN="target/speech/rustdive-speech"
+  fi
   SPEECH=1
 else
-  echo "  Hinweis: kein swiftc gefunden, Sprache bleibt draussen."
+  echo "  Note: no swiftc found, speech stays out."
   SPEECH=0
 fi
 
@@ -98,25 +132,39 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/rustdive.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 APP="$WORKDIR/RustDive.app"
 
-echo "== zusammenlegen =="
+echo "== assemble =="
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-# Das Hauptprogramm heisst im Bundle RustDive. Beim Bauen heisst es
-# rustdive-app, weil macOS das Dateisystem ohne Gross-/Kleinschreibung fuehrt
-# und `RustDive` mit `rustdive` im Zielverzeichnis kollidierte.
-install -m 755 target/release/rustdive-app "$APP/Contents/MacOS/RustDive"
-# Die Kommandozeile faehrt mit. Sie ist der Weg von aussen, und sie liegt im
-# Bundle, damit sie mit derselben Signatur und denselben Freigaben laeuft.
+# Place one binary in the bundle: the arm64 slice, merged with the Intel one
+# when there is one. The arm64 slice is installed first so that a failing lipo
+# cannot leave a hole in the bundle.
+platzieren() {
+  local ziel="$1" arm="$2" intel="$3"
+  install -m 755 "$arm" "$ziel"
+  if [ "$UNIVERSAL" = "1" ]; then
+    lipo -create -output "$ziel" "$arm" "$intel"
+    chmod 755 "$ziel"
+  fi
+}
+
+# The main program is called RustDive inside the bundle. While building it is
+# called rustdive-app, because macOS runs the file system case-insensitively
+# and `RustDive` collided with `rustdive` in the target directory.
+platzieren "$APP/Contents/MacOS/RustDive" target/release/rustdive-app \
+  target/x86_64-apple-darwin/release/rustdive-app
+# The command line comes along. It is the route from outside, and it sits in
+# the bundle so that it runs with the same signature and the same grants.
 #
-# Sie heisst hier `rustdive-cli` und nicht `rustdive`, und das ist kein
-# Schoenheitsfehler: macOS fuehrt das Dateisystem ohne Gross-/Kleinschreibung.
-# `rustdive` und `RustDive` sind im selben Verzeichnis dieselbe Datei — beim
-# ersten Bauversuch hat die Kommandozeile das Hauptprogramm ueberschrieben,
-# und das Bundle startete das falsche Programm. Der Name im Bundle ist
-# deshalb eindeutig; der Befehl heisst weiter `rustdive`.
-install -m 755 target/release/rustdive "$APP/Contents/MacOS/rustdive-cli"
+# It is called `rustdive-cli` here and not `rustdive`, and that is not a
+# blemish: macOS runs the file system case-insensitively. `rustdive` and
+# `RustDive` are the same file in the same directory - on the first build
+# attempt the command line overwrote the main program, and the bundle
+# launched the wrong program. That is why the name inside the bundle is
+# unambiguous; the command is still called `rustdive`.
+platzieren "$APP/Contents/MacOS/rustdive-cli" target/release/rustdive \
+  target/x86_64-apple-darwin/release/rustdive
 if [ "${SPEECH:-0}" = "1" ]; then
-  install -m 755 target/speech/rustdive-speech "$APP/Contents/MacOS/rustdive-speech"
+  install -m 755 "$SPEECH_BIN" "$APP/Contents/MacOS/rustdive-speech"
 fi
 
 sed "s/@@VERSION@@/$VERSION/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
@@ -126,24 +174,24 @@ xattr -cr "$APP" 2>/dev/null || true
 
 sign_one() {
   local path="$1" out
-  # Ein Zeitstempel kommt von Apple und beglaubigt, WANN signiert wurde. Fuer
-  # Developer ID ist er wichtig: nach Ablauf des Zertifikats bleibt die
-  # Signatur damit gueltig. Fuer ein selbstsigniertes Zertifikat ist er
-  # sinnlos — der Zeitstempel-Dienst stellt fuer eine unbekannte Kette keinen
-  # aus, und die Anfrage kostet nur Zeit. Deshalb nur im Entwicklerfall.
-  if [ "$IDENTITY_KIND" = "lokal" ]; then
+  # A timestamp comes from Apple and vouches for WHEN something was signed.
+  # For a Developer ID it matters: after the certificate expires the
+  # signature stays valid because of it. For a self-signed certificate it is
+  # pointless - the timestamp service issues none for an unknown chain, and
+  # the request only costs time. Hence only in the developer case.
+  if [ "$IDENTITY_KIND" = "local" ]; then
     codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$path"
     return 0
   fi
-  # Der Zeitstempel braucht Netz. Fehlt er, ist die Signatur weiter gueltig,
-  # sie verfaellt nur spaeter — deshalb Rueckfall statt Abbruch. Jeder andere
-  # Fehler bricht ab: ein stiller Fehlschlag beim Signieren faellt sonst erst
-  # beim Nutzer auf, als fehlende Freigabe.
+  # The timestamp needs the network. If it is missing the signature stays
+  # valid, it only expires later - hence a fallback instead of an abort. Any
+  # other error aborts: a silent signing failure otherwise only shows up at
+  # the user, as a missing grant.
   if out=$(codesign --force --options runtime --timestamp --sign "$IDENTITY" "$path" 2>&1); then
     return 0
   fi
   if printf '%s' "$out" | grep -qi "timestamp"; then
-    echo "  (kein Zeitstempel erreichbar, signiere ohne)"
+    echo "  (no timestamp reachable, signing without)"
     codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$path"
     return 0
   fi
@@ -151,41 +199,42 @@ sign_one() {
   return 1
 }
 
-echo "== signieren, innen nach aussen =="
+echo "== sign, inside out =="
 sign_one "$APP/Contents/MacOS/rustdive-cli"
 [ "${SPEECH:-0}" = "1" ] && sign_one "$APP/Contents/MacOS/rustdive-speech"
 sign_one "$APP"
 
-echo "== pruefen =="
-codesign --verify --deep --strict "$APP" && echo "  Signatur gueltig"
+echo "== verify =="
+codesign --verify --deep --strict "$APP" && echo "  signature valid"
 DETAIL="$(codesign -dv --verbose=4 "$APP" 2>&1)"
-echo "  Signatur:    $(printf '%s' "$DETAIL" | sed -n 's/^Authority=//p' | head -1)"
-echo "  Kennung:     $(printf '%s' "$DETAIL" | sed -n 's/^Identifier=//p')"
+echo "  Archs:       $(lipo -archs "$APP/Contents/MacOS/RustDive")"
+echo "  Signature:   $(printf '%s' "$DETAIL" | sed -n 's/^Authority=//p' | head -1)"
+echo "  Identifier:  $(printf '%s' "$DETAIL" | sed -n 's/^Identifier=//p')"
 echo "  Team:        $(printf '%s' "$DETAIL" | sed -n 's/^TeamIdentifier=//p')"
-echo "  Zeitstempel: $(printf '%s' "$DETAIL" | sed -n 's/^Timestamp=//p')"
-echo "  Laufzeit:    $(printf '%s' "$DETAIL" | grep -q 'flags=.*runtime' && echo gehaertet || echo 'nicht gehaertet')"
+echo "  Timestamp:   $(printf '%s' "$DETAIL" | sed -n 's/^Timestamp=//p')"
+echo "  Runtime:     $(printf '%s' "$DETAIL" | grep -q 'flags=.*runtime' && echo hardened || echo 'not hardened')"
 
-echo "== ablegen =="
-# Ein Programm gehoert nach ~/Applications: ohne Administratorrecht, sichtbar
-# im Finder, und der Weg, den jeder andere auf diesem Rechner auch geht.
+echo "== install =="
+# A program belongs in ~/Applications: no admin rights, visible in the
+# Finder, and the route everyone else on this machine takes too.
 mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_DIR/RustDive.app"
 ditto --norsrc --noextattr "$APP" "$INSTALL_DIR/RustDive.app"
 if codesign --verify --strict "$INSTALL_DIR/RustDive.app" 2>/dev/null; then
-  echo "  $INSTALL_DIR/RustDive.app geprueft"
+  echo "  $INSTALL_DIR/RustDive.app verified"
 else
-  echo "  Hinweis: Pruefung am Zielort gestoert, Signatur steckt in der Datei."
+  echo "  Note: verification at the destination was disturbed, the signature is in the file."
 fi
 
-# Und einmal als Archiv, weil ein Archiv die Signatur unbeschadet uebersteht
-# und weil das der Weg ist, den ein anderer Rechner nimmt.
+# And once as an archive, because an archive survives the copy with its
+# signature intact and because that is the route a different machine takes.
 #
-# Mit selbstsigniertem Zertifikat traegt das Archiv den Namen "lokal" und ist
-# nicht zum Weitergeben gedacht: die Signatur ist auf DIESEM Rechner
-# vertrauenswuerdig, auf einem fremden erbt sie nichts. Wer sie weitergibt,
-# verteilt ein Bundle, das bei jedem Empfaenger nach fremder Signatur aussieht.
+# With a self-signed certificate the archive carries the name "local" and is
+# not meant to be passed on: the signature is trusted on THIS machine, on a
+# foreign one it inherits nothing. Whoever passes it on hands out a bundle
+# that looks foreign-signed to every recipient.
 mkdir -p dist
-if [ "$IDENTITY_KIND" = "lokal" ]; then
+if [ "$IDENTITY_KIND" = "local" ]; then
   ZIP="dist/RustDive-$VERSION-lokal.zip"
 else
   ZIP="dist/RustDive-$VERSION.zip"
@@ -195,15 +244,20 @@ ditto -c -k --keepParent "$APP" "$ZIP" 2>/dev/null
 echo "  $ZIP"
 
 echo
-echo "Fertig."
-if [ "$IDENTITY_KIND" = "lokal" ]; then
-  echo "Signiert mit dem lokalen Zertifikat, nicht mit Developer ID."
-  echo "  Auf diesem Rechner genuegt das: die Freigaben halten ueber Rebuilds."
-  echo "  Zum Weitergeben ist dieses Bundle nicht gedacht."
+echo "Done."
+if [ "$IDENTITY_KIND" = "local" ]; then
+  echo "Signed with the local certificate, not with a Developer ID."
+  echo "  That is enough on this machine: the grants survive rebuilds."
+  echo "  This bundle is not meant to be passed on."
   echo
 fi
-echo "Starten:   open -a \"$INSTALL_DIR/RustDive.app\""
-echo "Pruefen:   \"$INSTALL_DIR/RustDive.app/Contents/MacOS/rustdive-cli\" doctor"
+if [ "$UNIVERSAL" = "0" ]; then
+  echo "Note: arm64 only. The bundle carries no Intel slice and will not"
+  echo "start on an Intel Mac."
+  echo
+fi
+echo "Start:     open -a \"$INSTALL_DIR/RustDive.app\""
+echo "Check:     \"$INSTALL_DIR/RustDive.app/Contents/MacOS/rustdive-cli\" doctor"
 echo
-echo "Beim ersten Start fragt macOS nach Bedienungshilfen. Das laesst sich"
-echo "nicht vorwegnehmen — die Freigabe erteilt nur der Mensch, im Dialog."
+echo "On first launch macOS asks for accessibility. That cannot be"
+echo "anticipated - only a human grants it, in the dialog."

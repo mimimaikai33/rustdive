@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Veroeffentlicht das Projekt auf einem GitHub-Konto — und zieht es um.
+# Publishes the project on a GitHub account - and moves it.
 #
-# Warum es dieses Skript gibt: der Repository-Name steht in sechs Dateien
-# (README, CHANGELOG, CONTRIBUTING, install.sh, Issue-Vorlage, diesem Skript).
-# Beim ersten Umzug habe ich sie von Hand gesucht. Beim zweiten haette ich eine
-# vergessen, und ein toter Link auf einer Startseite ist schlimmer als gar
-# keiner — er sieht aus wie ein Projekt, das nicht mehr gepflegt wird.
+# Why this script exists: the repository name stands in six files (README,
+# CHANGELOG, CONTRIBUTING, install.sh, the issue template, this script). On
+# the first move I looked them up by hand. On the second I would have
+# forgotten one, and a dead link on a landing page is worse than none at
+# all - it looks like a project that is no longer maintained.
 #
-# Die eine Quelle ist packaging/repository.txt. Alles andere wird daraus
-# abgeleitet.
+# The one source is packaging/repository.txt. Everything else is derived
+# from it.
 #
-# Aufruf:
-#   bash scripts/publish.sh                    # nimmt packaging/repository.txt
-#   bash scripts/publish.sh neuerName/rustdive # zieht um und veroeffentlicht
+# Usage:
+#   bash scripts/publish.sh                    # takes packaging/repository.txt
+#   bash scripts/publish.sh newName/rustdive   # moves and publishes
 #
-# Voraussetzung: `gh auth status` zeigt das Konto, das schreiben darf.
+# Prerequisite: `gh auth status` shows the account that may write.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,7 +23,7 @@ QUELLE="packaging/repository.txt"
 ALT="$(tr -d '[:space:]' < "$QUELLE")"
 NEU="${1:-$ALT}"
 
-# --dry-run: alles bis zum Push, damit man den Umzug vorher ansehen kann.
+# --dry-run: everything up to the push, so the move can be looked at first.
 TROCKEN=0
 if [ "${1:-}" = "--dry-run" ]; then
   TROCKEN=1
@@ -36,36 +36,36 @@ VERSION="$(awk -F'"' '/^version/{print $2; exit}' Cargo.toml)"
 TAG="v$VERSION"
 
 say() { printf '%s\n' "$*"; }
-die() { printf '\nFehler: %s\n' "$*" >&2; exit 1; }
+die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
 
 case "$NEU" in
   */*) ;;
-  *) die "Erwartet wird owner/repo, bekommen: $NEU" ;;
+  *) die "Expected owner/repo, got: $NEU" ;;
 esac
 
-[ "$ALT" = "$NEU" ] || say "Umzug: $ALT -> $NEU"
-[ "$TROCKEN" = "1" ] && say "(Trockenlauf: es wird nichts angelegt, gepusht oder hochgeladen)"
+[ "$ALT" = "$NEU" ] || say "Move: $ALT -> $NEU"
+[ "$TROCKEN" = "1" ] && say "(dry run: nothing is created, pushed or uploaded)"
 
-# ------------------------------------------------------------------ Konto
-command -v gh > /dev/null || die "gh fehlt (brew install gh)."
-gh auth status > /dev/null 2>&1 || die "gh ist nicht angemeldet. Erst: gh auth login"
+# ------------------------------------------------------------------ Account
+command -v gh > /dev/null || die "gh is missing (brew install gh)."
+gh auth status > /dev/null 2>&1 || die "gh is not logged in. First: gh auth login"
 
 KONTO="$(gh api user --jq .login)"
-say "Angemeldet als: $KONTO"
+say "Logged in as: $KONTO"
 
 OWNER="${NEU%%/*}"
 NAME="${NEU##*/}"
 if [ "$KONTO" != "$OWNER" ]; then
   if [ "$TROCKEN" = "1" ]; then
-    say "  (Trockenlauf: angemeldet ist '$KONTO', Ziel ist '$OWNER' — im Ernstfall ein Fehler)"
+    say "  (dry run: logged in as '$KONTO', target is '$OWNER' - an error in earnest)"
   else
-    die "Angemeldet ist '$KONTO', das Ziel verlangt '$OWNER'. Mit 'gh auth switch' wechseln."
+    die "Logged in as '$KONTO', the target demands '$OWNER'. Switch with 'gh auth switch'."
   fi
 fi
 
-# ------------------------------------------------------------ Ersetzungen
-# Alle Stellen, in denen der Name steht. sed mit | als Trenner, weil der Name
-# einen Schraegstrich enthaelt.
+# ------------------------------------------------------------ Replacements
+# Every place the name stands in. sed with | as the separator, because the
+# name contains a slash.
 ersetze() {
   local datei="$1"
   [ -f "$datei" ] || return 0
@@ -76,7 +76,7 @@ ersetze() {
 }
 
 if [ "$ALT" != "$NEU" ]; then
-  say "== Namen ersetzen"
+  say "== Replace names"
   for f in README.md CHANGELOG.md CONTRIBUTING.md scripts/install.sh \
            .github/ISSUE_TEMPLATE/config.yml scripts/publish.sh; do
     ersetze "$f"
@@ -84,57 +84,67 @@ if [ "$ALT" != "$NEU" ]; then
   printf '%s\n' "$NEU" > "$QUELLE"
 fi
 
-# --------------------------------------------------------------- Artefakte
+# --------------------------------------------------------------- Artifacts
 if [ ! -f "dist/install.sh" ] || [ ! -f "dist/SHA256SUMS" ]; then
-  say "== Bausteine fehlen, baue sie"
+  say "== Artifacts missing, building them"
   bash scripts/release.sh
 fi
 
-# Der Installer traegt den Namen eingebaut. Nach einem Umzug ist das alte
-# dist/install.sh falsch, auch wenn die Dateien sonst stimmen.
+# The installer has the name built in. After a move the old dist/install.sh
+# is wrong, even when the files otherwise match.
 if ! grep -q "$NEU" dist/install.sh 2>/dev/null; then
-  say "== Installer neu einsetzen"
+  say "== Re-substituting the installer"
   sed "s|^VERSION=\"\${RUSTDIVE_VERSION:-[^}]*}\"$|VERSION=\"\${RUSTDIVE_VERSION:-$VERSION}\"|" \
     scripts/install.sh > dist/install.sh
   chmod +x dist/install.sh
 fi
 
-for f in "dist/RustDive-$VERSION-unnotarized.zip" "dist/RustDive-$VERSION-unnotarized.dmg" \
-         dist/SHA256SUMS dist/install.sh; do
-  [ -f "$f" ] || die "Baustein fehlt: $f"
+# The artifact names are not guessed here: they come from SHA256SUMS, which is
+# the same list the installer uses. A notarized run names the files differently
+# from an unnotarized one, and a hardcoded "-unnotarized" would break the day
+# notarization starts working — which is exactly the day nobody is watching.
+ZIP_ASSET="$(awk '{print $2}' dist/SHA256SUMS | grep -E "^RustDive-$VERSION.*\.zip$" | head -1)"
+DMG_ASSET="$(awk '{print $2}' dist/SHA256SUMS | grep -E "^RustDive-$VERSION.*\.dmg$" | head -1)"
+[ -n "$ZIP_ASSET" ] || die "SHA256SUMS lists no zip for $VERSION"
+[ -n "$DMG_ASSET" ] || die "SHA256SUMS lists no dmg for $VERSION"
+say "  zip: $ZIP_ASSET"
+say "  dmg: $DMG_ASSET"
+
+for f in "dist/$ZIP_ASSET" "dist/$DMG_ASSET" dist/SHA256SUMS dist/install.sh; do
+  [ -f "$f" ] || die "Artifact missing: $f"
 done
 
-# ---------------------------------------------------------------- Pruefen
-say "== Vor dem Push"
-bash scripts/check.sh > /dev/null || die "Die Pruefungen sind rot. Nicht veroeffentlicht."
-say "  fmt, clippy und Tests gruen"
+# ------------------------------------------------------------------ Checks
+say "== Before the push"
+bash scripts/check.sh > /dev/null || die "The checks are red. Not published."
+say "  fmt, clippy and tests green"
 
 if [ -n "$(git status --porcelain)" ]; then
   say ""
-  say "  Achtung: der Arbeitsbaum ist nicht sauber. Das ist Absicht?"
+  say "  Note: the working tree is not clean. Is that on purpose?"
   git status --short | sed 's/^/    /'
 fi
 
-# ------------------------------------------------------------ Veroeffentlichen
+# ---------------------------------------------------------------- Publish
 if [ "$TROCKEN" = "1" ]; then
   say ""
-  say "Trockenlauf beendet. Ohne --dry-run waere jetzt passiert:"
+  say "Dry run over. Without --dry-run this would have happened:"
   say "  gh repo create $NEU --public --push"
-  say "  gh repo edit $NEU --add-topic ... (10 Themen)"
-  say "  gh release create $TAG mit vier Dateien"
+  say "  gh repo edit $NEU --add-topic ... (10 topics)"
+  say "  gh release create $TAG with four files"
   exit 0
 fi
 if gh repo view "$NEU" > /dev/null 2>&1; then
-  say "== Repo existiert, nur pushen"
+  say "== Repo exists, push only"
   git remote get-url origin > /dev/null 2>&1 || git remote add origin "https://github.com/$NEU.git"
   git push -u origin main
 else
-  say "== Repo anlegen"
+  say "== Create repo"
   gh repo create "$NEU" --public --source=. --remote=origin --push \
-    --description "Computer-Use auf dem eigenen Rechner: lokal, in Rust, ohne Konto, ohne Cloud, ohne API-Schluessel. macOS 13+, Apple Silicon. Apache-2.0."
+    --description "Computer use on your own machine: local, in Rust, no account, no cloud, no API keys. macOS 13+, Apple Silicon and Intel. Apache-2.0."
 fi
 
-say "== Themen"
+say "== Topics"
 gh repo edit "$NEU" \
   --add-topic rust --add-topic macos --add-topic computer-use \
   --add-topic accessibility --add-topic gui-automation --add-topic local-first \
@@ -143,10 +153,10 @@ gh repo edit "$NEU" \
 
 # ------------------------------------------------------------------ Release
 if gh release view "$TAG" --repo "$NEU" > /dev/null 2>&1; then
-  say "== Release $TAG existiert schon, lade die Dateien neu hoch"
+  say "== Release $TAG already exists, re-uploading the files"
   gh release upload "$TAG" --repo "$NEU" --clobber \
-    "dist/RustDive-$VERSION-unnotarized.zip" \
-    "dist/RustDive-$VERSION-unnotarized.dmg" \
+    "dist/$ZIP_ASSET" \
+    "dist/$DMG_ASSET" \
     dist/install.sh dist/SHA256SUMS
 else
   say "== Release $TAG"
@@ -155,15 +165,15 @@ else
         /^## \[0.0.1\]/ {f=1; next}
         /^\[0.0.1\]:/ {f=0}
         f' CHANGELOG.md) \
-    "dist/RustDive-$VERSION-unnotarized.zip" \
-    "dist/RustDive-$VERSION-unnotarized.dmg" \
+    "dist/$ZIP_ASSET" \
+    "dist/$DMG_ASSET" \
     dist/install.sh dist/SHA256SUMS
 fi
 
 say ""
-say "Fertig: https://github.com/$NEU/releases/tag/$TAG"
+say "Done: https://github.com/$NEU/releases/tag/$TAG"
 say ""
-say "Der Installer ist gegen dieses Release noch NICHT gelaufen. Nachpruefen:"
-say "  T=\$(mktemp -d) && cd \$T \\"
+say "The installer has NOT been run against this release yet. Verify:"
+say "  T=\$(mktemp -d) && cd \$T && \\"
 say "    && curl -fsSLO https://github.com/$NEU/releases/download/$TAG/install.sh \\"
 say "    && RUSTDIVE_DIR=\$T/apps sh install.sh"

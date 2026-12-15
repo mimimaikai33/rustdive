@@ -1,37 +1,34 @@
-//! Risiko-Klassifikation und Gate.
+//! Risk classification and gate.
 //!
-//! Nach HybridSpec-CUA (arXiv:2612.00870) liegen Review-Grenzen an
-//! **Irreversibilitaet**, nicht an Zustandsaenderung. Eine Checkbox umschalten
-//! aendert Zustand und ist trotzdem harmlos; einen Ordner loeschen ist es
-//! nicht. Wer nur lesend spekuliert, macht den schnellen Pfad fuer fast jede
-//! echte Aufgabe unbrauchbar.
+//! Following HybridSpec-CUA (arXiv:2612.00870), review limits sit at
+//! **irreversibility**, not at state change. Toggling a checkbox changes state
+//! and is still harmless; deleting a folder is not. Whoever speculates
+//! read-only makes the fast path unusable for almost every real task.
 //!
-//! Die Klassifikation laeuft **ohne Modellaufruf**, aus dem, was im
-//! Accessibility-Knoten ohnehin steht. Deshalb kostet sie nichts und kann vor
-//! jeder einzelnen Aktion laufen.
+//! The classification runs **without a model call**, from what already stands in
+//! the Accessibility node. That is why it costs nothing and can run before every
+//! single action.
 
 use serde::{Deserialize, Serialize};
 
 use crate::scene::Node;
 
-/// Wie teuer ein Fehler waere.
+/// How expensive a mistake would be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Risk {
-    /// Rueckgaengig zu machen, ohne Spuren: Fokus, Auswahl, Scrollen,
-    /// Hover, Tab-Wechsel.
+    /// To undo without a trace: focus, selection, scrolling, hover, switching
+    /// tabs.
     Reversible,
-    /// Aendert Zustand, ist aber korrigierbar: Text tippen, Checkbox,
-    /// Slider, Sortierung.
+    /// Changes state but is correctable: typing text, checkbox, slider, sorting.
     Compensable,
-    /// Nicht zurueckholbar: loeschen, senden, kaufen, ueberschreiben,
-    /// formatieren.
+    /// Cannot be brought back: delete, send, buy, overwrite, format.
     Irreversible,
-    /// Wir wissen es nicht. Wird nicht gedrueckt, sondern gefragt.
+    /// We do not know. Not pressed, but asked.
     Unknown,
 }
 
 impl Risk {
-    /// Fail-closed: alles ab `Irreversible` braucht einen Menschen.
+    /// Fail-closed: everything from `Irreversible` up needs a human.
     pub fn needs_human(self) -> bool {
         matches!(self, Risk::Irreversible | Risk::Unknown)
     }
@@ -46,21 +43,20 @@ impl Risk {
     }
 }
 
-/// Was das Gate entschieden hat.
+/// What the gate decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
-    /// Ausfuehren, ohne zu fragen.
+    /// Execute without asking.
     Allow,
-    /// Ausfuehren, aber Zwischenstand mitschreiben.
+    /// Execute, but record the intermediate state.
     AllowWithUndo,
-    /// Vorschau zeigen, auf Bestaetigung warten.
+    /// Show a preview, wait for confirmation.
     Preview,
-    /// Wir wissen es nicht. Kein Veto, sondern eine Frage an den Menschen.
+    /// We do not know. Not a veto, but a question to the human.
     ///
-    /// Der Unterschied zu `Preview` ist die Begruendung, nicht die Wirkung:
-    /// `Preview` heisst "das ist gefaehrlich", `Ask` heisst "das habe ich
-    /// nicht verstanden". Beides haelt die Aktion an; nur `Preview` laesst
-    /// sich durch Zustimmung nicht aufloesen.
+    /// The difference to `Preview` is the justification, not the effect:
+    /// `Preview` means "this is dangerous", `Ask` means "I did not understand
+    /// this". Both stop the action; only `Preview` can be resolved by agreeing.
     Ask,
 }
 
@@ -75,16 +71,16 @@ impl Decision {
     }
 }
 
-/// Alles, was zur Klassifikation gebraucht wird — aus dem Knoten, ohne Netz.
+/// Everything needed for the classification — from the node, without network.
 pub struct RiskInput<'a> {
     pub role: &'a str,
     pub subrole: &'a str,
     pub label: &'a str,
     pub value: &'a str,
     pub actions: &'a [String],
-    /// Ist ein modaler Dialog offen? Dann ist jede Bestaetigung verdaechtig.
+    /// Is a modal dialog open? Then every confirmation is suspect.
     pub dialog_open: bool,
-    /// Bietet die App ein Undo an?
+    /// Does the app offer an undo?
     pub undo_available: bool,
 }
 
@@ -101,35 +97,34 @@ impl RiskInput<'_> {
     }
 }
 
-// Woerter, nach denen eine Aktion nicht mehr spekulativ laufen darf.
-// Deutsch und Englisch, weil die Oberflaeche beides mischt.
+// Words after which an action may no longer run speculatively.
+// German and English, because the surfaces mix both.
 
-// ------------------------------------------------- Kontext aus dem Baum
+// ------------------------------------------------- Context from the tree
 
-/// Was ein Baum ueber den Kontext verraet.
+/// What a tree reveals about the context.
 ///
-/// Diese beiden Werte sind der Unterschied zwischen "das kann ich
-/// rueckgaengig machen" und "das ist weg". Sie waren zuerst an allen
-/// Aufrufstellen fest verdrahtet — `dialog_open: false, undo_available: true`
-/// — und damit immer gleich. Ein "Sind Sie sicher?"-Dialog wurde so nie
-/// erkannt, und "Speichern" galt immer als korrigierbar, auch wenn kein Undo
-/// angeboten wurde. Eine Risikoeinstufung, deren Eingaben konstant sind,
-/// stuft nichts ein.
+/// These two values are the difference between "I can undo that" and "that is
+/// gone". At first they were hard-wired at every call site — `dialog_open:
+/// false, undo_available: true` — and therefore always the same. An "Are you
+/// sure?" dialog was never recognized that way, and "Save" always counted as
+/// correctable, even when no undo was offered. A risk rating whose inputs are
+/// constant rates nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeContext {
-    /// Ist ein modaler Dialog offen?
+    /// Is a modal dialog open?
     pub dialog_open: bool,
-    /// Bietet die App erkennbar ein Undo an?
+    /// Does the app recognizably offer an undo?
     pub undo_available: bool,
 }
 
-/// Rollen, die einen Dialog markieren.
+/// Roles that mark a dialog.
 const DIALOG_ROLES: &[&str] = &["AXSheet", "AXDialog", "AXSystemDialog"];
 
-/// Unterrollen, die einen Dialog markieren.
+/// Subroles that mark a dialog.
 const DIALOG_SUBROLES: &[&str] = &["AXDialog", "AXSystemDialog", "AXSheet"];
 
-/// Woerter, die in der Beschriftung eines Dialogs vorkommen.
+/// Words that occur in the label of a dialog.
 const DIALOG_WORDS: &[&str] = &[
     "sind sie sicher",
     "are you sure",
@@ -142,14 +137,14 @@ const DIALOG_WORDS: &[&str] = &[
     "cannot be undone",
 ];
 
-/// Woerter, die auf ein Undo-Angebot hindeuten.
+/// Words that point at an undo offer.
 const UNDO_WORDS: &[&str] = &["undo", "rueckgaengig", "rückgängig", "widerrufen"];
 
-/// Leitet den Kontext aus dem Baum ab.
+/// Derives the context from the tree.
 ///
-/// Bewusst nur aus dem, was im Baum steht: eine Vermutung ueber Dialoge waere
-/// schlimmer als keine, weil sie das Gate in die eine oder andere Richtung
-/// verschiebt, ohne dass jemand es merkt.
+/// Deliberately only from what stands in the tree: a guess about dialogs would be
+/// worse than none, because it shifts the gate in one direction or the other
+/// without anybody noticing.
 pub fn tree_context(nodes: &[Node]) -> TreeContext {
     let mut dialog_open = false;
     let mut undo_available = false;
@@ -164,8 +159,8 @@ pub fn tree_context(nodes: &[Node]) -> TreeContext {
             dialog_open = true;
         }
 
-        // Ein Fenster, das "Sind Sie sicher" heisst, ist ein Dialog, auch wenn
-        // die Rolle AXWindow bleibt. Manche Apps bauen so etwas selbst.
+        // A window called "Are you sure" is a dialog, even if the role stays
+        // AXWindow. Some apps build such a thing themselves.
         if (n.role == "AXWindow" || n.role == "AXSheet")
             && contains_any(&n.label.to_lowercase(), DIALOG_WORDS)
         {
@@ -188,10 +183,10 @@ pub fn tree_context(nodes: &[Node]) -> TreeContext {
     }
 }
 
-/// Baut die Eingabe fuer `classify` aus einem Knoten und seinem Baum.
+/// Builds the input for `classify` from a node and its tree.
 ///
-/// Der einzige Weg, der nicht vergisst, den Kontext zu setzen: es gibt keine
-/// Variante dieser Funktion, die ohne Baum auskommt.
+/// The only path that does not forget to set the context: there is no variant of
+/// this function that gets by without a tree.
 pub fn risk_input<'a>(node: &'a Node, context: TreeContext) -> RiskInput<'a> {
     RiskInput {
         role: &node.role,
@@ -205,7 +200,7 @@ pub fn risk_input<'a>(node: &'a Node, context: TreeContext) -> RiskInput<'a> {
 }
 
 const IRREVERSIBLE: &[&str] = &[
-    // Englisch
+    // English
     "delete",
     "erase",
     "trash",
@@ -234,7 +229,7 @@ const IRREVERSIBLE: &[&str] = &[
     "log out",
     "quit",
     "close without saving",
-    // Deutsch
+    // German
     "löschen",
     "loeschen",
     "entfernen",
@@ -261,7 +256,7 @@ const IRREVERSIBLE: &[&str] = &[
     "ohne speichern",
 ];
 
-/// Woerter, die auf eine korrigierbare Aenderung hindeuten.
+/// Words that point at a correctable change.
 const COMPENSABLE: &[&str] = &[
     "save",
     "speichern",
@@ -286,7 +281,7 @@ const COMPENSABLE: &[&str] = &[
     "slider",
 ];
 
-/// Aktionen, die nie etwas anrichten.
+/// Actions that never do any damage.
 const HARMLESS_ACTIONS: &[&str] = &[
     "AXOpen",
     "AXPress",
@@ -298,14 +293,14 @@ const HARMLESS_ACTIONS: &[&str] = &[
     "AXRaise",
 ];
 
-/// Rollen, deren AXPress reine Navigation ist: Dock, Tabs, Menuepunkte,
-/// Links. Der Klick oeffnet etwas, er loescht nichts.
-/// Rollen, bei denen ein harmloser Aufruf nur die Ansicht aendert.
+/// Roles whose AXPress is pure navigation: dock, tabs, menu items, links. The
+/// click opens something, it deletes nothing.
+/// Roles where a harmless call only changes the view.
 ///
-/// `AXImage` und `AXRow` stehen hier, weil Finder und die Dateilisten ihre
-/// Eintraege so ausliefern. Ohne sie war jeder Ordner `unbekannt`, und der
-/// Agent fragte bei jedem Schritt — sicher, aber unbrauchbar. Ein Ordner
-/// oeffnen aendert keine Daten; es zeigt andere.
+/// `AXImage` and `AXRow` stand here because Finder and the file lists deliver
+/// their entries that way. Without them every folder was `unknown`, and the
+/// agent asked at every step — safe, but useless. Opening a folder changes no
+/// data; it shows different data.
 const NAVIGATION_ROLES: &[&str] = &[
     "AXDockItem",
     "AXTab",
@@ -323,21 +318,21 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-/// Klassifiziert eine Aktion aus dem Knoten heraus.
+/// Classifies an action out of the node.
 ///
-/// Reihenfolge ist Absicht: irreversible Marker gewinnen immer, danach
-/// Dialog-Kontext, dann korrigierbar, dann beschriftet-drueckbar, dann
-/// harmlos, sonst unbekannt.
+/// The order is deliberate: irreversible markers always win, then the dialog
+/// context, then compensable, then labeled-pressable, then harmless, otherwise
+/// unknown.
 pub fn classify(input: &RiskInput) -> Risk {
     let hay = input.haystack();
 
-    // 1. Ein eindeutiges Wort schlaegt alles andere.
+    // 1. An unambiguous word beats everything else.
     if contains_any(&hay, IRREVERSIBLE) {
         return Risk::Irreversible;
     }
 
-    // 2. Ein offener Dialog mit einem Bestaetigungsknopf ist verdaechtig,
-    //    auch wenn das Label harmlos klingt ("OK", "Weiter").
+    // 2. An open dialog with a confirmation button is suspect, even if the label
+    //    sounds harmless ("OK", "Continue").
     if input.dialog_open {
         let looks_like_default = input
             .actions
@@ -349,7 +344,7 @@ pub fn classify(input: &RiskInput) -> Risk {
         }
     }
 
-    // 3. Korrigierbare Aenderung: Undo vorhanden.
+    // 3. Correctable change: an undo is available.
     if contains_any(&hay, COMPENSABLE) {
         return if input.undo_available {
             Risk::Compensable
@@ -358,9 +353,9 @@ pub fn classify(input: &RiskInput) -> Risk {
         };
     }
 
-    // 4. Reine Navigation und Fokus. Kontext ist hier die Rolle, nicht das
-    //    Label: ein Ordner im Finder ist ein AXImage mit AXOpen, und ihn zu
-    //    oeffnen aendert keine Daten.
+    // 4. Pure navigation and focus. The context here is the role, not the label:
+    //    a folder in Finder is an AXImage with AXOpen, and opening it changes no
+    //    data.
     let only_harmless = !input.actions.is_empty()
         && input
             .actions
@@ -370,36 +365,35 @@ pub fn classify(input: &RiskInput) -> Risk {
         return Risk::Reversible;
     }
 
-    // 5. Ein beschrifteter, drueckbarer Knoten ohne Gefahrwort ist
-    //    korrigierbar. Das Label benennt die Wirkung — "Neues Dokument"
-    //    sagt, was passiert, und darin steht kein Gefahrwort.
+    // 5. A labeled, pressable node without a danger word is compensable. The
+    //    label names the effect — "New Document" says what happens, and no danger
+    //    word stands in it.
     //
-    //    Umgekehrt gilt: ein FEHLENDES Label ist kein Beweis fuer
-    //    Harmlosigkeit, sondern die Abwesenheit jeder Information. Genau
-    //    diese beiden Faelle waren vertauscht: beschriftet galt als
-    //    unbekannt, unbeschriftet als harmlos.
+    //    The reverse holds as well: a MISSING label is not proof of harmlessness
+    //    but the absence of any information. Exactly these two cases were
+    //    swapped: labeled counted as unknown, unlabeled as harmless.
     if only_harmless && !input.label.trim().is_empty() {
         return Risk::Compensable;
     }
 
-    // 6. Text in ein Feld schreiben ist korrigierbar.
+    // 6. Writing text into a field is correctable.
     if matches!(input.role, "AXTextField" | "AXTextArea" | "AXComboBox") {
         return Risk::Compensable;
     }
 
-    // 7. Nichts davon: wir wissen es nicht.
+    // 7. None of it: we do not know.
     Risk::Unknown
 }
 
-/// Die eigentliche Gate-Entscheidung.
+/// The actual gate decision.
 ///
-/// `Irreversible` bleibt ein Veto: eine Zustimmung hebt nicht auf, was
-/// sich nicht aufheben laesst. `Unknown` ist dagegen kein Veto mehr,
-/// sondern eine Frage — "das habe ich nicht verstanden" ist ein anderer
-/// Satz als "das ist gefaehrlich", und beide brauchen eine andere Antwort.
+/// `Irreversible` stays a veto: an agreement does not lift what cannot be lifted.
+/// `Unknown`, by contrast, is no longer a veto but a question — "I did not
+/// understand this" is a different sentence from "this is dangerous", and both
+/// need a different answer.
 ///
-/// `Ask` heisst trotzdem: nicht handeln, bis jemand geantwortet hat. Die
-/// Einstufung ist keine Erlaubnis.
+/// `Ask` still means: do not act until somebody has answered. The rating is not a
+/// permission.
 pub fn decide(risk: Risk) -> Decision {
     match risk {
         Risk::Reversible => Decision::Allow,
@@ -409,9 +403,8 @@ pub fn decide(risk: Risk) -> Decision {
     }
 }
 
-/// Eine Aktion ist nur dann spekulationsfaehig, wenn sie ohne Nachfrage
-/// laufen darf. Spekulation heisst: schon loslaufen, bevor der Mensch
-/// bestaetigt.
+/// An action is only speculative if it may run without asking. Speculation means:
+/// start already, before the human confirms.
 pub fn may_speculate(risk: Risk) -> bool {
     matches!(risk, Risk::Reversible | Risk::Compensable)
 }
@@ -437,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn loeschen_ist_irreversibel() {
+    fn deleting_is_irreversible() {
         let a = press();
         for label in ["Löschen", "Delete", "Move to Trash", "Papierkorb leeren"] {
             assert_eq!(
@@ -449,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn senden_ist_irreversibel() {
+    fn sending_is_irreversible() {
         let a = press();
         for label in ["Senden", "Send", "Publish", "Überweisen", "Kaufen"] {
             assert_eq!(
@@ -461,10 +454,10 @@ mod tests {
     }
 
     #[test]
-    fn unbeschriftete_flaeche_ist_unklar() {
-        // Ohne Label gibt es kein Signal fuer die Wirkung. Vorher galt
-        // genau das als harmlos — begruendet mit der Abwesenheit von
-        // Information, und das ist keine Begruendung.
+    fn an_unlabeled_area_is_unclear() {
+        // Without a label there is no signal for the effect. Previously exactly
+        // that counted as harmless — justified with the absence of information,
+        // and that is no justification.
         let a = vec!["AXPress".to_string(), "AXShowMenu".to_string()];
         let r = classify(&input("AXGroup", "", &a));
         assert_eq!(r, Risk::Unknown);
@@ -472,13 +465,13 @@ mod tests {
     }
 
     #[test]
-    fn nur_leerzeichen_zaehlt_wie_unbeschriftet() {
+    fn whitespace_only_counts_as_unlabeled() {
         let a = press();
         assert_eq!(classify(&input("AXButton", "   ", &a)), Risk::Unknown);
     }
 
     #[test]
-    fn dock_und_tabs_sind_navigation() {
+    fn dock_and_tabs_are_navigation() {
         let a = vec![
             "AXPress".to_string(),
             "AXShowMenu".to_string(),
@@ -496,13 +489,13 @@ mod tests {
     }
 
     #[test]
-    fn textfeld_ist_korrigierbar() {
+    fn a_text_field_is_compensable() {
         let a = Vec::new();
         assert_eq!(classify(&input("AXTextField", "", &a)), Risk::Compensable);
     }
 
     #[test]
-    fn dialog_mit_kurzem_label_ist_unklar() {
+    fn a_dialog_with_a_short_label_is_unclear() {
         let a = press();
         let mut i = input("AXButton", "OK", &a);
         i.dialog_open = true;
@@ -510,22 +503,22 @@ mod tests {
     }
 
     #[test]
-    fn dialog_verstaerkt_aber_ueberstimmt_nicht() {
-        // Ein offener Dialog macht ein harmlos klingendes Label verdaechtig.
+    fn a_dialog_strengthens_but_does_not_override() {
+        // An open dialog makes a harmless sounding label suspect.
         let a = press();
         let mut i = input("AXButton", "OK", &a);
         i.dialog_open = true;
         assert_eq!(classify(&i), Risk::Unknown);
 
-        // Aber ein eindeutig irreversibles Wort bleibt irreversibel — der
-        // Dialog darf es nicht zu "unbekannt" abschwaechen.
+        // But an unambiguously irreversible word stays irreversible — the dialog
+        // may not weaken it to "unknown".
         let mut j = input("AXButton", "Alle löschen", &a);
         j.dialog_open = true;
         assert_eq!(classify(&j), Risk::Irreversible);
     }
 
     #[test]
-    fn speichern_ohne_undo_ist_unklar() {
+    fn saving_without_undo_is_unclear() {
         let a = press();
         let mut i = input("AXButton", "Speichern", &a);
         i.undo_available = false;
@@ -535,11 +528,11 @@ mod tests {
     }
 
     #[test]
-    fn beschrifteter_knopf_ohne_gefahrwort_ist_korrigierbar() {
-        // Der haeufigste Fall der Welt: "Neues Dokument" in TextEdit. Die
-        // Wirkung steht im Label, sie ist rueckgaengig zu machen, und kein
-        // Gefahrwort trifft zu. Vorher war das `unbekannt` und damit ein
-        // Veto gegen den Alltag.
+    fn a_labeled_button_without_a_danger_word_is_compensable() {
+        // The most common case in the world: "New Document" in TextEdit. The
+        // effect stands in the label, it can be undone, and no danger word
+        // matches. Previously that was `unknown` and with it a veto against
+        // everyday work.
         let a = press();
         let r = classify(&input("AXButton", "Neues Dokument", &a));
         assert_eq!(r, Risk::Compensable);
@@ -548,11 +541,11 @@ mod tests {
     }
 
     #[test]
-    fn sichern_ist_dasselbe_wie_speichern() {
-        // "Sichern" ist die zweite Uebersetzung von "save" und stand nicht im
-        // Lexikon. Folge: der Menuepunkt wurde exakt gefunden, galt aber als
-        // unbekannt, und die Kette hielt an — nicht weil Sichern gefaehrlich
-        // ist, sondern weil das Wort fehlte.
+    fn backing_up_is_the_same_as_saving() {
+        // "Sichern" is the second translation of "save" and did not stand in the
+        // lexicon. Consequence: the menu item was found exactly, counted as
+        // unknown, and the chain stopped — not because backing up is dangerous,
+        // but because the word was missing.
         let a = press();
         let mut i = input("AXMenuItem", "Sichern", &a);
         i.undo_available = true;
@@ -562,19 +555,18 @@ mod tests {
     }
 
     #[test]
-    fn ohne_speichern_bleibt_irreversibel() {
-        // Die Gegenprobe zum Eintrag oben: das Gefahrwort steht vorn und
-        // gewinnt, auch wenn "speichern" darin vorkommt.
+    fn without_saving_stays_irreversible() {
+        // The counter-check to the entry above: the danger word stands in front
+        // and wins, even when "speichern" occurs in it.
         let a = press();
         let r = classify(&input("AXButton", "Schliessen ohne Speichern", &a));
         assert_eq!(r, Risk::Irreversible);
     }
 
     #[test]
-    fn gefahrwort_schlaegt_die_beschriftet_regel() {
-        // Die neue Regel steht hinter dem Lexikon und darf es nicht
-        // ueberstimmen: beschriftet, drueckbar, langes Label — und trotzdem
-        // irreversibel.
+    fn a_danger_word_beats_the_labeled_rule() {
+        // The new rule stands behind the lexicon and may not override it:
+        // labeled, pressable, long label — and still irreversible.
         let a = press();
         let r = classify(&input("AXButton", "Neues Dokument loeschen", &a));
         assert_eq!(r, Risk::Irreversible);
@@ -582,15 +574,15 @@ mod tests {
     }
 
     #[test]
-    fn gate_ist_fail_closed() {
-        // Irreversibel bleibt ein Veto. Unbekannt wird zur Frage: der
-        // Aufrufer muss sie stellen, bevor er handelt.
+    fn the_gate_is_fail_closed() {
+        // Irreversible stays a veto. Unknown becomes a question: the caller has
+        // to ask it before acting.
         assert_eq!(decide(Risk::Irreversible), Decision::Preview);
         assert_eq!(decide(Risk::Unknown), Decision::Ask);
         assert_ne!(decide(Risk::Unknown), Decision::Allow);
         assert_ne!(decide(Risk::Unknown), Decision::AllowWithUndo);
 
-        // Die Bedeutung der bestehenden Varianten bleibt unveraendert.
+        // The meaning of the existing variants stays unchanged.
         assert_eq!(decide(Risk::Reversible), Decision::Allow);
         assert_eq!(decide(Risk::Compensable), Decision::AllowWithUndo);
 
@@ -601,10 +593,10 @@ mod tests {
     }
 
     #[test]
-    fn ask_ist_eine_frage_und_keine_erlaubnis() {
-        // Eigene Kennung, damit sie im Log nicht mit "vorschau"
-        // zusammenfaellt: die Begruendung ist eine andere, und der Aufrufer
-        // muss anders darauf reagieren.
+    fn ask_is_a_question_and_not_a_permission() {
+        // A tag of its own, so it does not collide with "vorschau" in the log:
+        // the justification is a different one, and the caller has to react
+        // differently.
         assert_eq!(Decision::Ask.tag(), "frage");
         assert_ne!(Decision::Ask, Decision::Preview);
         assert_ne!(Decision::Ask, Decision::Allow);
@@ -639,9 +631,9 @@ mod navigation_tests {
     }
 
     #[test]
-    fn ein_ordner_oeffnen_ist_reversibel() {
-        // Der Fall, der den Agenten unbrauchbar machte: Finder liefert seine
-        // Eintraege als AXImage mit AXOpen und AXShowMenu.
+    fn opening_a_folder_is_reversible() {
+        // The case that made the agent unusable: Finder delivers its entries as
+        // AXImage with AXOpen and AXShowMenu.
         let ordner = mit(
             "AXImage",
             "03_Finanzen, 2 Objekte",
@@ -651,45 +643,43 @@ mod navigation_tests {
     }
 
     #[test]
-    fn ein_loeschbefehl_bleibt_irreversibel_auch_mit_axopen() {
-        // Das Lexikon kommt zuerst. Eine Erweiterung der harmlosen Aktionen
-        // darf eine Loeschung nicht mitreissen.
+    fn a_delete_command_stays_irreversible_even_with_axopen() {
+        // The lexicon comes first. An extension of the harmless actions may not
+        // drag a deletion along with it.
         let boese = mit("AXImage", "Alle löschen", &["AXOpen"]);
         assert_eq!(risiko(&boese), Risk::Irreversible);
         assert!(risiko(&boese).needs_human());
     }
 
     #[test]
-    fn eine_daten_aendernde_aktion_schlaegt_die_harmlos_pruefung() {
-        // AXOpen allein ist harmlos. Zusammen mit AXDelete nicht mehr — und
-        // zwar nicht, weil die Harmlos-Pruefung fehlschlaegt, sondern weil
-        // der Aktionsname selbst im Prueftext landet: "AXDelete" enthaelt
-        // "delete", und das Lexikon kommt zuerst. Besser als "unbekannt",
-        // weil es die richtigere Aussage ist.
+    fn a_data_changing_action_beats_the_harmless_check() {
+        // AXOpen alone is harmless. Together with AXDelete it is not — and not
+        // because the harmless check fails, but because the action name itself
+        // lands in the haystack: "AXDelete" contains "delete", and the lexicon
+        // comes first. Better than "unknown", because it is the truer statement.
         let gemischt = mit("AXImage", "Bericht", &["AXOpen", "AXDelete"]);
         assert_eq!(risiko(&gemischt), Risk::Irreversible);
     }
 
     #[test]
-    fn ein_knopf_ohne_navigationsrolle_ist_korrigierbar_aber_nicht_reversibel() {
-        // Die Ansichtsrollen-Regel gilt nur fuer Ansichtsrollen. Ein
-        // AXButton mit AXOpen ist kein Ordner, also nicht `Reversible`
-        // ("ohne Nachfrage") — aber als beschrifteter, drueckbarer Knoten
-        // ohne Gefahrwort `Compensable`.
+    fn a_button_without_a_navigation_role_is_compensable_but_not_reversible() {
+        // The view-role rule only applies to view roles. An AXButton with AXOpen
+        // is no folder, so not `Reversible` ("without asking") — but as a
+        // labeled, pressable node without a danger word it is `Compensable`.
         let knopf = mit("AXButton", "Bericht", &["AXOpen"]);
         assert_eq!(risiko(&knopf), Risk::Compensable);
         assert_ne!(risiko(&knopf), Risk::Reversible);
     }
 
     #[test]
-    fn ohne_aktion_ist_es_keine_navigation() {
+    fn without_an_action_it_is_no_navigation() {
         let stumm = mit("AXImage", "Bericht", &[]);
         assert_eq!(risiko(&stumm), Risk::Unknown);
     }
 }
 
 #[cfg(test)]
-mod kontext_tests {
+mod context_tests {
     use super::*;
     use crate::rect::Rect;
     use crate::scene::NodeId;
@@ -710,26 +700,26 @@ mod kontext_tests {
     }
 
     #[test]
-    fn ohne_dialog_und_ohne_undo_ist_der_kontext_leer() {
+    fn without_a_dialog_and_without_undo_the_context_is_empty() {
         let c = tree_context(&[node("AXButton", "Weiter", "")]);
         assert!(!c.dialog_open);
         assert!(!c.undo_available);
     }
 
     #[test]
-    fn ein_sheet_ist_ein_dialog() {
+    fn a_sheet_is_a_dialog() {
         let c = tree_context(&[node("AXSheet", "", "")]);
         assert!(c.dialog_open);
     }
 
     #[test]
-    fn unterrolle_verraet_den_dialog_auch() {
+    fn the_subrole_reveals_the_dialog_too() {
         let c = tree_context(&[node("AXWindow", "", "AXDialog")]);
         assert!(c.dialog_open);
     }
 
     #[test]
-    fn ein_fenster_mit_sicherheitsfrage_ist_ein_dialog() {
+    fn a_window_with_a_safety_question_is_a_dialog() {
         let c = tree_context(&[node("AXWindow", "Sind Sie sicher?", "")]);
         assert!(c.dialog_open);
         let c = tree_context(&[node("AXWindow", "Are you sure you want to delete?", "")]);
@@ -737,13 +727,13 @@ mod kontext_tests {
     }
 
     #[test]
-    fn ein_normaler_fenstertitel_ist_kein_dialog() {
+    fn a_normal_window_title_is_no_dialog() {
         let c = tree_context(&[node("AXWindow", "Dokumente", "")]);
         assert!(!c.dialog_open);
     }
 
     #[test]
-    fn ein_undo_knopf_zaehlt_als_undo() {
+    fn an_undo_button_counts_as_undo() {
         let c = tree_context(&[node("AXButton", "Rückgängig", "")]);
         assert!(c.undo_available);
         let c = tree_context(&[node("AXMenuItem", "Undo Typing", "")]);
@@ -753,30 +743,30 @@ mod kontext_tests {
     }
 
     #[test]
-    fn ein_deaktiviertes_undo_zaehlt_nicht() {
+    fn a_disabled_undo_does_not_count() {
         let mut n = node("AXMenuItem", "Rückgängig", "");
         n.enabled = false;
         assert!(!tree_context(&[n]).undo_available);
     }
 
     #[test]
-    fn ein_knopf_mit_undo_im_namen_ist_kein_undo_angebot() {
-        // "Undo-Einstellungen" waere ein Knopf, der etwas anderes tut.
-        // Genau hier ist die Grenze der Heuristik — sie ist bewusst grob und
-        // lieber zu vorsichtig als zu freigiebig.
+    fn a_button_with_undo_in_its_name_is_no_undo_offer() {
+        // "Undo settings" would be a button that does something else. This is
+        // exactly the limit of the heuristic — it is deliberately coarse and
+        // rather too careful than too generous.
         let c = tree_context(&[node("AXButton", "Undo-Einstellungen öffnen", "")]);
         assert!(
             c.undo_available,
-            "bewusst konservativ: lieber Undo annehmen"
+            "deliberately conservative: rather assume an undo"
         );
     }
 
     #[test]
-    fn im_dialog_wird_ein_kurzes_ok_verdaechtig() {
-        // Genau hier aendert der Dialog etwas, und nur hier: ein Knoten, der
-        // ohne Dialog als reine Navigation durchginge, wird im Dialog
-        // verdaechtig. Ein "OK" im Dock ist harmlos; ein "OK" in einem
-        // Sicherheitsdialog ist eine Bestaetigung.
+    fn in_a_dialog_a_short_ok_becomes_suspicious() {
+        // This is exactly where the dialog changes something, and only here: a
+        // node that would pass as pure navigation without a dialog becomes
+        // suspect inside one. An "OK" in the dock is harmless; an "OK" in a
+        // security dialog is a confirmation.
         let ok = node("AXDockItem", "OK", "");
 
         let ohne = tree_context(std::slice::from_ref(&ok));
@@ -787,18 +777,18 @@ mod kontext_tests {
     }
 
     #[test]
-    fn ohne_dialog_aendert_nichts_an_der_einstufung() {
-        // Gegenprobe: derselbe Knoten, derselbe Kontext, gleiches Ergebnis.
+    fn without_a_dialog_nothing_changes_about_the_rating() {
+        // Counter-check: the same node, the same context, the same result.
         let ok = node("AXDockItem", "OK", "");
         let c = tree_context(std::slice::from_ref(&ok));
         assert_eq!(classify(&risk_input(&ok, c)), classify(&risk_input(&ok, c)));
     }
 
     #[test]
-    fn die_dialogpruefung_wirkt_nur_auf_kurze_labels() {
-        // Grenze der Heuristik, offen benannt: ein langes Label faellt nicht
-        // in den Dialogzweig. "Sind Sie sicher, dass Sie fortfahren wollen"
-        // bleibt damit, was es ohne Dialog waere.
+    fn the_dialog_check_only_affects_short_labels() {
+        // Limit of the heuristic, named openly: a long label does not fall into
+        // the dialog branch. "Are you sure you want to continue" therefore stays
+        // what it would be without a dialog.
         let lang = node(
             "AXDockItem",
             "Sind Sie sicher, dass Sie fortfahren wollen",
@@ -809,14 +799,14 @@ mod kontext_tests {
         assert_eq!(
             classify(&risk_input(&lang, mit)),
             Risk::Reversible,
-            "lange Labels umgehen die Dialogpruefung — bekannte Grenze"
+            "long labels bypass the dialog check — a known limit"
         );
     }
 
     #[test]
-    fn speichern_ohne_undo_ist_unklar_statt_korrigierbar() {
-        // Vorher stand hier undo_available: true ohne Beleg. Jetzt zaehlt,
-        // was im Baum steht.
+    fn saving_without_undo_is_unclear_instead_of_compensable() {
+        // Previously undo_available: true stood here without evidence. Now what
+        // stands in the tree counts.
         let b = node("AXButton", "Speichern", "");
         let ohne = classify(&risk_input(&b, tree_context(std::slice::from_ref(&b))));
         let mit = classify(&risk_input(

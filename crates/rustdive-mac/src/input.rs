@@ -1,49 +1,46 @@
-//! Tastatur: Text und einzelne Tasten.
+//! Keyboard: text and single keys.
 //!
-//! Bis hierher konnte rustdive klicken und sonst nichts. Ohne Tippen gibt es
-//! kein "speichere unter", kein Umbenennen, kein Ausfuellen eines Dialogs —
-//! also keine Aufgabe, die den Namen verdient.
+//! Up to here RustDive could click and nothing else. Without typing there is no
+//! "save as", no rename, no filling in a dialog — that is, no task that
+//! deserves the name.
 //!
-//! Getippt wird mit `CGEvent`, nicht mit `AXUIElementSetAttributeValue`. Der
-//! Unterschied ist nicht der Weg, sondern das Ergebnis: SetAttributeValue
-//! schreibt den Wert in den Knoten, ohne dass die Anwendung davon erfaehrt.
-//! Das Feld zeigt den Text, aber sein Delegate hat nie `textDidChange`
-//! gesehen — Vorschlaege bleiben aus, "Speichern" bleibt grau, Undo hat
-//! nichts zu wiederholen. Electron-Anwendungen ignorieren den Aufruf
-//! vollstaendig, und wer darauf baut, wartet auf eine Aenderung, die nie
-//! kommt. Ein getipptes Zeichen ist dagegen ein Ereignis wie vom Menschen:
-//! die Anwendung hoert es, verarbeitet es und kann es zuruecknehmen.
+//! Typing goes through `CGEvent`, not through `AXUIElementSetAttributeValue`.
+//! The difference is not the route but the result: SetAttributeValue writes the
+//! value into the node without the application hearing about it. The field
+//! shows the text, but its delegate has never seen `textDidChange` —
+//! suggestions stay away, "Save" stays gray, Undo has nothing to undo.
+//! Electron applications ignore the call entirely, and whoever builds on it
+//! waits for a change that never comes. A typed character, by contrast, is an
+//! event as if from a human: the application hears it, processes it and can
+//! take it back.
 //!
-//! Getippt wird mit `CGEventKeyboardSetUnicodeString`, also mit dem Text im
-//! Ereignis und nicht mit einem Keycode aus einer Tabelle. Eine Keycode-Tabelle
-//! bildet physische Tasten ab; welches Zeichen dabei herauskommt, entscheidet
-//! die Belegung des Nutzers. Auf einem US-Layout gibt es keinen Umlaut als
-//! eigene Taste, und wer die Tabelle hart kodiert, tippt auf dem Rechner des
-//! Nachbarn etwas anderes, als er meint.
+//! Typing goes through `CGEventKeyboardSetUnicodeString`, so the text sits in
+//! the event and not in a keycode from a table. A keycode table maps physical
+//! keys; which character comes out is decided by the user's layout. On a US
+//! layout there is no umlaut as a key of its own, and whoever hard-codes the
+//! table types something else on the neighbor's machine than he means.
 //!
-//! Was hier bewusst nicht passiert: kein globaler Event-Tap, kein Mitlesen,
-//! kein Protokoll, keine Zwischenablage. Getippt wird ausschliesslich in das
-//! Element, das den Fokus hat — das ist der Unterschied zwischen einem
-//! Werkzeug und einem Keylogger.
+//! What deliberately does not happen here: no global event tap, no reading
+//! along, no log, no clipboard. Typing goes exclusively into the element that
+//! has the focus — that is the difference between a tool and a keylogger.
 
-/// Eine einzelne Taste, kein Text.
+/// A single key, not text.
 ///
-/// Der Unterschied ist nicht kosmetisch: im Kern traegt `Action::Key` eine
-/// Zeichenkette ("cmd+delete"), weil ein Modell so schreibt. Hier steht der
-/// Keycode, weil das Betriebssystem ihn will — und weil Return, Tab und Escape
-/// keine Zeichen sind: als Text getippt werden sie ein Zeilenumbruch im Feld
-/// oder gar nichts.
+/// The difference is not cosmetic: in the core `Action::Key` carries a string
+/// ("cmd+delete") because that is how a model writes it. Here stands the
+/// keycode, because the operating system wants it — and because Return, Tab and
+/// Escape are not characters: typed as text they become a line break in the
+/// field or nothing at all.
 ///
-/// Die Codes stehen in der Variante selbst und nicht in einer zweiten Tabelle
-/// daneben; zwei Tabellen fuer eine Wahrheit driften, sobald jemand eine Zeile
-/// nachzieht.
+/// The codes sit in the variant itself and not in a second table beside it; two
+/// tables for one truth drift apart as soon as someone updates a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Key {
     Return = 0x24,
     Tab = 0x30,
-    /// Die Taste, die auf einer Mac-Tastatur "delete" heisst. Nicht Forward
-    /// Delete (fn+delete, 0x75) — die braucht niemand, um ein Feld zu leeren.
+    /// The key that is called "delete" on a Mac keyboard. Not Forward Delete
+    /// (fn+delete, 0x75) — nobody needs that one to empty a field.
     Backspace = 0x33,
     Escape = 0x35,
     Left = 0x7B,
@@ -52,10 +49,10 @@ pub enum Key {
     Up = 0x7E,
 }
 
-/// Andere Schreibweisen, die Modelle und Kommandozeilen benutzen.
+/// Other spellings that models and command lines use.
 ///
-/// Bewusst wenige: jedes Alias ist eine zweite Schreibweise, die jemand
-/// falsch findet, und eine dritte, die dann auch noch fehlt.
+/// Deliberately few: every alias is a second spelling that someone finds
+/// wrong, and a third one that is then missing too.
 const ALIASES: &[(&str, Key)] = &[
     ("enter", Key::Return),
     ("esc", Key::Escape),
@@ -63,7 +60,7 @@ const ALIASES: &[(&str, Key)] = &[
 ];
 
 impl Key {
-    /// Alle Tasten, in der Reihenfolge der Aufzaehlung.
+    /// All keys, in the order of the declaration.
     pub const ALL: [Key; 8] = [
         Key::Return,
         Key::Tab,
@@ -75,10 +72,10 @@ impl Key {
         Key::Up,
     ];
 
-    /// Der Name, den ein Modell schreibt.
+    /// The name a model writes.
     ///
-    /// Ein `match` und keine Tabelle: wer eine Variante hinzufuegt, bekommt
-    /// hier einen Compilerfehler statt eines leeren Namens.
+    /// A `match` and not a table: whoever adds a variant gets a compiler error
+    /// here instead of an empty name.
     pub fn name(self) -> &'static str {
         match self {
             Key::Return => "return",
@@ -92,12 +89,12 @@ impl Key {
         }
     }
 
-    /// Der virtuelle Keycode, den `CGEventCreateKeyboardEvent` erwartet.
+    /// The virtual keycode that `CGEventCreateKeyboardEvent` expects.
     pub fn code(self) -> u16 {
         self as u16
     }
 
-    /// Name zu Taste. Gross und klein, mit und ohne Leerzeichen aussen.
+    /// Name to key. Upper and lower case, with and without outer spaces.
     pub fn from_name(name: &str) -> Option<Key> {
         let name = name.trim();
         if let Some(key) = Key::ALL
@@ -113,24 +110,24 @@ impl Key {
     }
 }
 
-/// Name zu Keycode — die einzige Stelle, an der aus einem Wort eine Taste wird.
+/// Name to keycode — the only place where a word becomes a key.
 ///
-/// Rein und ohne Rechner: kein Aufruf, kein Zustand, keine Freigabe. Wer das
-/// im Test prueft, prueft die Zuordnung und nicht das Betriebssystem.
+/// Pure and without a machine: no call, no state, no permission. Whoever tests
+/// this tests the mapping and not the operating system.
 pub fn keycode(name: &str) -> Option<u16> {
     Key::from_name(name).map(Key::code)
 }
 
-/// Teilt Text in Stuecke, die in ein Ereignis passen.
+/// Splits text into pieces that fit into one event.
 ///
-/// Der Unicode-Puffer eines `CGEvent` ist kurz (20 UTF-16-Einheiten); was
-/// darueber hinausgeht, wird ohne Fehler abgeschnitten. Also mehrere Ereignisse
-/// statt eines, von dem nur der Anfang ankommt. Geschnitten wird nur zwischen
-/// Zeichen: ein Schnitt mitten in einem Surrogatpaar macht aus einem Zeichen
-/// zwei kaputte.
+/// The Unicode buffer of a `CGEvent` is short (20 UTF-16 units); whatever goes
+/// beyond is cut off without an error. So several events instead of one of
+/// which only the beginning arrives. The cut is only ever between characters:
+/// a cut in the middle of a surrogate pair turns one character into two broken
+/// ones.
 fn chunks(text: &str, max_units: usize) -> Vec<&str> {
-    // Ein einzelnes Zeichen muss immer Platz haben, sonst dreht die Schleife
-    // ohne Fortschritt.
+    // A single character must always have room, otherwise the loop turns
+    // without progress.
     let max = max_units.max(2);
     let mut out = Vec::new();
     let mut start = 0;
@@ -151,19 +148,20 @@ fn chunks(text: &str, max_units: usize) -> Vec<&str> {
     out
 }
 
-/// Tippt `text` in das Element, das den Fokus hat.
+/// Types `text` into the element that has the focus.
 ///
-/// Gibt zurueck, ob die Ereignisse abgesetzt wurden. `false` heisst: beim Ziel
-/// ist nichts angekommen. `CGEventPost` meldet naemlich nichts — es quittiert
-/// auch dann, wenn die Bedienungshilfen-Freigabe fehlt und das Ereignis im
-/// Nichts landet. Deshalb steht die Freigabepruefung davor; sie ist die einzige
-/// Stelle, an der man den Unterschied vorher sehen kann.
+/// Returns whether the events were posted. `false` means: nothing arrived at
+/// the target. `CGEventPost` reports nothing, after all — it acknowledges even
+/// when the Accessibility permission is missing and the event lands in
+/// nowhere. That is why the permission check stands before it; it is the only
+/// place where the difference can be seen in advance.
 ///
-/// Pausen zwischen den Zeichen gibt es hier keine. Warten gehoert zum Aufrufer,
-/// der weiss, ob die Anwendung nachzieht; diese Funktion stellt nur zu.
+/// There are no pauses between the characters here. Waiting belongs to the
+/// caller, who knows whether the application is keeping up; this function only
+/// posts.
 ///
-/// Ein "\\n" im Text ist ein Zeilenumbruch im Text, kein Return. Wer einen
-/// Dialog abschicken will, drueckt `Key::Return`.
+/// A "\\n" in the text is a line break in the text, not a Return. Whoever wants
+/// to submit a dialog presses `Key::Return`.
 pub fn type_text(text: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -176,11 +174,11 @@ pub fn type_text(text: &str) -> bool {
     }
 }
 
-/// Drueckt eine einzelne Taste — runter und wieder hoch.
+/// Presses a single key — down and up again.
 ///
-/// Nur runter waere ein halber Anschlag: die Taste bliebe im System gedrueckt,
-/// und das naechste, was der Nutzer tippt, traefe eine Anwendung, die mit einem
-/// gehaltenen Escape nichts anfangen kann.
+/// Down alone would be half a keystroke: the key would stay pressed in the
+/// system, and the next thing the user types would reach an application that
+/// can do nothing with a held Escape.
 pub fn press_key(key: Key) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -198,16 +196,16 @@ mod sys {
     use super::chunks;
     use std::ffi::c_void;
 
-    /// Wie viele UTF-16-Einheiten hoechstens in ein Ereignis passen. Der
-    /// Puffer ist knapp; lieber ein Ereignis mehr als ein Zeichen weniger.
+    /// How many UTF-16 units fit into one event at most. The buffer is tight;
+    /// better one event more than one character less.
     const MAX_UNITS: usize = 20;
 
-    /// kCGHIDEventTap. Dorthin gehen Ereignisse, die wie von der Tastatur
-    /// kommen — also an das Fenster mit dem Fokus, nicht an eine Koordinate.
+    /// kCGHIDEventTap. Events that come as if from the keyboard go there — so
+    /// to the window with the focus, not to a coordinate.
     const HID_TAP: u32 = 0;
 
-    /// kCGEventSourceStateHIDSystemState. Die Quelle, die auch echte
-    /// Hardware-Ereignisse tragen.
+    /// kCGEventSourceStateHIDSystemState. The source that real hardware events
+    /// carry as well.
     const HID_STATE: i32 = 1;
 
     type CGEventRef = *mut c_void;
@@ -228,14 +226,14 @@ mod sys {
         fn CFRelease(cf: *const c_void);
     }
 
-    /// Setzt ein Tastenpaar ab. `text` nur beim Tippen, sonst `None`.
+    /// Posts a key pair. `text` only when typing, otherwise `None`.
     ///
-    /// Der Magic-Tag, an dem der Host spaeter eigene von menschlichen
-    /// Ereignissen trennt, fehlt hier bewusst: er gehoert an eine Stelle,
-    /// nicht an zwei.
+    /// The magic tag by which the host will later separate its own events from
+    /// human ones is deliberately missing here: it belongs in one place, not in
+    /// two.
     fn post_pair(source: CGEventSourceRef, key: u16, text: Option<&[u16]>) -> bool {
-        // SAFETY: beide Ereignisse werden erzeugt und nach dem Absetzen genau
-        // einmal freigegeben; `text` lebt fuer die Dauer des Aufrufs.
+        // SAFETY: both events are created and released exactly once after
+        // posting; `text` lives for the duration of the call.
         unsafe {
             let down = CGEventCreateKeyboardEvent(source, key, true);
             let up = CGEventCreateKeyboardEvent(source, key, false);
@@ -249,8 +247,8 @@ mod sys {
                 return false;
             }
             if let Some(units) = text {
-                // Beide Ereignisse tragen den Text: manche Anwendungen fuegen
-                // beim Runterdruecken ein, andere beim Loslassen.
+                // Both events carry the text: some applications insert on the
+                // press, others on the release.
                 CGEventKeyboardSetUnicodeString(down, units.len(), units.as_ptr());
                 CGEventKeyboardSetUnicodeString(up, units.len(), units.as_ptr());
             }
@@ -262,7 +260,7 @@ mod sys {
         }
     }
 
-    /// Die Freigabe, ohne die jedes Ereignis im Nichts landet.
+    /// The permission without which every event lands in nowhere.
     fn allowed() -> bool {
         crate::tcc_status().accessibility
     }
@@ -271,13 +269,13 @@ mod sys {
         if !allowed() {
             return false;
         }
-        // SAFETY: reine Ereigniserzeugung; die Quelle wird freigegeben.
+        // SAFETY: pure event creation; the source is released.
         unsafe {
             let source = CGEventSourceCreate(HID_STATE);
             if !source.is_null() {
-                // Der Systemstandard schluckt nach einem eigenen Ereignis
-                // eine Viertelsekunde lang echte Eingaben. Fuer Text egal,
-                // fuer "klicken, dann tippen" nicht.
+                // The system default swallows real input for a quarter of a
+                // second after one of our own events. Irrelevant for text, not
+                // for "click, then type".
                 CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
             }
             let ok = post_pair(source, key, None);
@@ -289,16 +287,15 @@ mod sys {
     }
 
     pub fn type_text(text: &str) -> bool {
-        // Leerer Text stellt nichts zu; das ist kein Erfolg.
+        // Empty text posts nothing; that is not a success.
         if text.is_empty() || !allowed() {
             return false;
         }
-        // Der Keycode ist beim Tippen ohne Bedeutung — der Unicode-Puffer
-        // traegt das Zeichen. 0 ist der Wert, den auch andere Werkzeuge
-        // nehmen.
+        // The keycode is meaningless when typing — the Unicode buffer carries
+        // the character. 0 is the value other tools use as well.
         let mut ok = true;
-        // SAFETY: die Quelle lebt ueber alle Stuecke und wird am Ende einmal
-        // freigegeben; jedes Stueck ist ein eigener, gueltiger Puffer.
+        // SAFETY: the source lives across all pieces and is released once at
+        // the end; every piece is its own valid buffer.
         unsafe {
             let source = CGEventSourceCreate(HID_STATE);
             if !source.is_null() {
@@ -324,9 +321,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keycodes_sind_die_des_systems() {
-        // Zahlen aus <HIToolbox/Events.h>, absichtlich als Literal: der Test
-        // soll die Aufzaehlung pruefen und nicht sich selbst.
+    fn keycodes_are_the_ones_of_the_system() {
+        // Numbers from <HIToolbox/Events.h>, deliberately as literals: the test
+        // should check the declaration and not itself.
         assert_eq!(keycode("return"), Some(0x24));
         assert_eq!(keycode("tab"), Some(0x30));
         assert_eq!(keycode("backspace"), Some(0x33));
@@ -338,65 +335,65 @@ mod tests {
     }
 
     #[test]
-    fn namen_und_codes_passen_zusammen() {
+    fn names_and_codes_belong_together() {
         for key in Key::ALL {
             assert_eq!(Key::from_name(key.name()), Some(key));
             assert_eq!(keycode(key.name()), Some(key.code()));
         }
-        // Kein Code doppelt: zwei Tasten mit demselben Code waeren eine Taste,
-        // die etwas anderes tut als ihr Name sagt.
+        // No code twice: two keys with the same code would be one key that does
+        // something other than its name says.
         for (i, a) in Key::ALL.iter().enumerate() {
             for b in &Key::ALL[i + 1..] {
-                assert_ne!(a.code(), b.code(), "{} und {}", a.name(), b.name());
+                assert_ne!(a.code(), b.code(), "{} and {}", a.name(), b.name());
             }
         }
     }
 
     #[test]
-    fn namen_kommen_auch_gross_und_mit_leerzeichen() {
+    fn names_also_work_uppercase_and_with_spaces() {
         assert_eq!(keycode("  Return "), Some(0x24));
         assert_eq!(keycode("ESC"), Some(0x35));
         assert_eq!(keycode("Tab"), Some(0x30));
     }
 
     #[test]
-    fn aliase_fuehren_auf_dieselbe_taste() {
+    fn aliases_lead_to_the_same_key() {
         assert_eq!(keycode("enter"), keycode("return"));
         assert_eq!(keycode("delete"), keycode("backspace"));
     }
 
     #[test]
-    fn unbekanntes_ist_keine_taste() {
+    fn unknown_input_is_no_key() {
         assert_eq!(keycode(""), None);
         assert_eq!(keycode("   "), None);
         assert_eq!(keycode("hyper"), None);
-        // Ein einzelnes Zeichen ist Text, keine Taste — sonst tippt jemand "a"
-        // und drueckt dabei die Taste A im fremden Fenster.
+        // A single character is text, not a key — otherwise someone types "a"
+        // and presses the A key in a foreign window while doing it.
         assert_eq!(keycode("a"), None);
     }
 
     #[test]
-    fn text_wird_an_zeichen_grenzen_geteilt() {
+    fn text_is_split_at_character_boundaries() {
         assert!(chunks("", 20).is_empty());
         assert_eq!(chunks("hallo", 20), vec!["hallo"]);
         assert_eq!(chunks("abcdef", 4), vec!["abcd", "ef"]);
     }
 
     #[test]
-    fn kein_zeichen_wird_zerrissen() {
-        // Ein Umlaut ist eine UTF-16-Einheit, ein Emoji zwei. Ein Schnitt
-        // mitten im Surrogatpaar macht aus einem Zeichen zwei kaputte.
-        let parts = chunks("aä😀b", 2);
-        assert_eq!(parts, vec!["aä", "😀", "b"]);
+    fn no_character_gets_torn_apart() {
+        // A non-ASCII letter is one UTF-16 unit, an emoji two. A cut in the middle
+        // of the surrogate pair turns one character into two broken ones.
+        let parts = chunks("aé😀b", 2);
+        assert_eq!(parts, vec!["aé", "😀", "b"]);
         for part in &parts {
             assert!(part.encode_utf16().count() <= 2);
         }
-        // Zusammengesetzt ist es wieder der Text, der getippt werden sollte.
-        assert_eq!(parts.concat(), "aä😀b");
+        // Put back together it is the text that was meant to be typed.
+        assert_eq!(parts.concat(), "aé😀b");
     }
 
     #[test]
-    fn deckel_kleiner_als_ein_zeichen_sprengt_nichts() {
+    fn a_cap_below_one_character_breaks_nothing() {
         let parts = chunks("😀😀", 1);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts.concat(), "😀😀");

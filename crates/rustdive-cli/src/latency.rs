@@ -1,38 +1,38 @@
-//! `rustdive latency` — wie spaet das System meldet, wenn sich etwas aendert.
+//! `rustdive latency` — how late the system reports when something changes.
 //!
-//! Diese Zahl entscheidet ueber die Architektur der Nachbedingung. Steht
-//! ueberall `sleep(180)`, weil man nicht weiss, wann die Oberflaeche
-//! nachgezogen hat, dann kostet jede Aktion 180 ms — und das ist der
-//! groesste Posten im ganzen Ablauf, groesser als das Lesen des Baums und
-//! groesser als die Entscheidung.
+//! This number decides the architecture of the postcondition. If
+//! `sleep(180)` stands everywhere because one does not know when the interface
+//! has caught up, then every action costs 180 ms — and that is the
+//! largest item in the whole run, larger than reading the tree and
+//! larger than the decision.
 //!
-//! Die Messung ist bewusst so gebaut, dass sie sich selbst nicht schmeichelt:
+//! The measurement is deliberately built so that it does not flatter itself:
 //!
-//!   * Die Uhr startet vor dem Druck, nicht danach. Was gemessen wird, ist der
-//!     Weg von "wir handeln" bis "das System meldet".
-//!   * Vor dem ersten Durchlauf wird gewartet, damit Rueckstaende aus der
-//!     Vergangenheit nicht als Latenz der ersten Aktion durchgehen.
-//!   * Es gibt eine Obergrenze. Meldet sich nichts, wird das gezaehlt und
-//!     nicht verschwiegen — eine Nachbedingung ohne Obergrenze haengt.
-//!   * Der Median steht neben dem Maximum. Ein einzelner schneller Lauf sagt
-//!     nichts; die Frage ist, was in neun von zehn Faellen gilt.
+//!   * The clock starts before the press, not after. What is measured is the
+//!     way from "we act" to "the system reports".
+//!   * Before the first pass it waits, so that leftovers from the
+//!     past do not pass as the latency of the first action.
+//!   * There is an upper bound. If nothing reports, that is counted and
+//!     not hushed up — a postcondition without an upper bound hangs.
+//!   * The median stands next to the maximum. A single fast run says
+//!     nothing; the question is what holds in nine of ten cases.
 
 use std::time::{Duration, Instant};
 
 use rustdive_core::NodeId;
 use rustdive_mac::notify::{ALL, Observer};
 
-/// Was ein Element ausloesen kann, in der Reihenfolge, in der es zaehlt.
+/// What an element can trigger, in the order in which it counts.
 ///
-/// `AXPress` zuerst, weil das der Knopf ist. `AXOpen` fuer Symbole, die sich
-/// oeffnen statt druecken. `AXConfirm` fuer Felder. Wer hier nur `AXPress`
-/// kennt, misst bei der Haelfte der Elemente nichts und nennt es Stille.
+/// `AXPress` first, because that is the button. `AXOpen` for symbols that
+/// open instead of press. `AXConfirm` for fields. Whoever knows only
+/// `AXPress` here measures nothing on half the elements and calls it silence.
 const ACTIONS: &[&str] = &["AXPress", "AXOpen", "AXConfirm"];
 
-/// Wie lange auf eine Meldung gewartet wird, bevor sie als ausgeblieben gilt.
+/// How long to wait for a report before it counts as missing.
 const BUDGET_MS: u64 = 400;
 
-/// Die Wartezeit, die dieser Befehl in Frage stellt.
+/// The wait that this command calls into question.
 const SLEEP_MS: f64 = 180.0;
 
 pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
@@ -41,15 +41,13 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         match raw.parse::<u64>() {
             Ok(id) => targets.push(NodeId(id)),
             Err(_) => {
-                eprintln!("Node-ID muss eine Zahl sein: {raw}");
+                eprintln!("The node ID must be a number: {raw}");
                 return false;
             }
         }
     }
     if targets.is_empty() {
-        eprintln!(
-            "Mindestens eine Node-ID. Beispiel: rustdive latency --pid 679 1285095612713491432"
-        );
+        eprintln!("At least one node ID. Example: rustdive latency --pid 679 1285095612713491432");
         return false;
     }
 
@@ -58,18 +56,18 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         .unwrap_or_default();
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
-        eprintln!("Verbindung zu Programm {pid} fehlgeschlagen.");
+        eprintln!("Connection to program {pid} failed.");
         return false;
     };
 
-    // Erst an den Elementen, dann am Programm — beides, nicht eins von beidem.
+    // First on the elements, then on the program — both, not one of them.
     let elements: Vec<_> = targets
         .iter()
         .filter_map(|t| handle.element_for(*t))
         .collect();
 
-    // Welche Aktion jedes Element anbietet, einmal ermittelt und nicht pro
-    // Durchlauf: die Abfrage ist selbst ein Rundlauf.
+    // Which action each element offers, determined once and not per
+    // pass: the query is itself a roundtrip.
     let actions: Vec<Option<String>> = elements
         .iter()
         .map(|e| handle.usable_action(e, ACTIONS))
@@ -80,40 +78,40 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         if a.is_none() {
             unsupported += 1;
             eprintln!(
-                "  Knoten {} bietet keine der Aktionen {:?} an — wird uebersprungen.",
+                "  Node {} offers none of the actions {:?} — skipped.",
                 targets.get(i).map(|t| t.0).unwrap_or(0),
                 ACTIONS
             );
         }
     }
     if unsupported == targets.len() {
-        eprintln!("Kein Element bietet eine passende Aktion an.");
-        eprintln!("Dann laesst sich hier nichts messen — das ist ein Befund ueber");
-        eprintln!("die Knoten, nicht ueber die Latenz.");
+        eprintln!("No element offers a suitable action.");
+        eprintln!("Then nothing can be measured here — that is a finding about");
+        eprintln!("the nodes, not about the latency.");
         return false;
     }
     let refs: Vec<&_> = elements.iter().collect();
     let Some(observer) =
         Observer::attach_at_many(pid, &refs, ALL).or_else(|| Observer::attach(pid, ALL))
     else {
-        eprintln!("Der Beobachter konnte sich nicht anmelden.");
-        eprintln!("Meistens fehlt das Bedienungshilfen-Recht fuer dieses Programm:");
+        eprintln!("The observer could not register.");
+        eprintln!("Mostly the accessibility grant is missing for this program:");
         eprintln!("    rustdive trust");
         return false;
     };
 
-    // Vorlauf. Alles, was vor der ersten Messung passiert ist, geht uns nichts
-    // an; ohne diese Pause zaehlt die erste Aktion einen Rueckstand mit, der
-    // beim Starten entstanden ist.
+    // Lead-in. Everything that happened before the first measurement is none
+    // of our business; without this pause the first action counts a backlog
+    // that arose during startup.
     observer.wait(Duration::from_millis(120));
     observer.clear();
 
     println!(
-        "Nachbedingung · Programm {pid} · {} Knoten, {runs} Durchlaeufe",
+        "Postcondition · program {pid} · {} nodes, {runs} passes",
         targets.len()
     );
     println!(
-        "Angehoert: {} von {} Elementen, {} Benachrichtigungen je Element",
+        "Belongs to: {} of {} elements, {} notifications per element",
         elements.len(),
         targets.len(),
         ALL.len()
@@ -126,11 +124,11 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
     let mut gone = 0usize;
 
     for i in 1..=runs {
-        // Vor der Handlung leeren, nicht danach — siehe `Observer::clear`.
-        // Ein anderer Knoten je Durchlauf: derselbe Knoten ein zweites Mal zu
-        // druecken aendert nichts, und dann meldet das System auch nichts.
-        // Nur Elemente mit einer echten Aktion, und im Wechsel — sonst
-        // drueckt man dasselbe Element zweimal und wundert sich ueber Stille.
+        // Clear before the action, not after — see `Observer::clear`.
+        // A different node per pass: pressing the same node a second time
+        // changes nothing, and then the system reports nothing either.
+        // Only elements with a real action, and alternating — otherwise
+        // one presses the same element twice and wonders about silence.
         let slot = (i - 1) % targets.len();
         let target = targets[slot];
         let Some(action) = actions[slot].as_deref() else {
@@ -144,18 +142,18 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         press_ms.push(t1.saturating_duration_since(t0).as_secs_f64() * 1000.0);
 
         if performed != Some(true) {
-            // Kein Abbruch. Dass ein Element nach einer Aktion nicht mehr
-            // existiert, ist das haeufigste Ergebnis ueberhaupt: die ID zeigt
-            // auf etwas, das es nicht mehr gibt. Wer hier abbricht, hoert
-            // nach dem ersten Erfolg auf zu messen.
+            // No abort. That an element no longer exists after an action is
+            // the most common result of all: the ID points
+            // at something that is no longer there. Whoever aborts here stops
+            // measuring after the first success.
             gone += 1;
-            // Zwei Ursachen, ein Ergebnis: das Element ist weg (die ID zeigt
-            // ins Leere) oder das Programm lehnt die Aktion ab. Beides heisst
-            // dasselbe fuer den Ablauf — neu lesen —, aber nicht dasselbe
-            // fuer den Fehler. Deshalb steht beides da.
+            // Two causes, one result: the element is gone (the ID points
+            // into nothing) or the program rejects the action. Both mean
+            // the same for the run — read again —, but not the same
+            // for the error. Therefore both are printed.
             println!(
-                "  {i:>2}. {action} auf Knoten {} nicht ausfuehrbar — Element weg \
-                 oder Aktion abgelehnt.",
+                "  {i:>2}. {action} on node {} not executable — element gone \
+                 or action rejected.",
                 target.0
             );
             continue;
@@ -168,23 +166,23 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
                 deltas.push(total);
                 println!("  {i:>2}. {total:>7.1} ms  {action} → {}", event.name);
                 println!(
-                    "      Baum + Druck: {:.1} ms, danach Warten: {after:.1} ms",
+                    "      tree + press: {:.1} ms, then waiting: {after:.1} ms",
                     t1.saturating_duration_since(t0).as_secs_f64() * 1000.0
                 );
             }
             None => {
                 missed += 1;
-                println!("  {i:>2}.     keine Meldung in {BUDGET_MS} ms");
+                println!("  {i:>2}.     no report within {BUDGET_MS} ms");
             }
         }
     }
 
     println!();
     if deltas.is_empty() {
-        println!("Keine einzige Meldung. Das ist ein Befund fuer sich:");
-        println!("entweder sendet dieses Programm zu diesem Knoten nichts, oder");
-        println!("der Beobachter hoert am falschen Element. Eine Nachbedingung");
-        println!("laesst sich darauf nicht bauen — hier bleibt es beim Warten.");
+        println!("Not a single report. That is a finding in itself:");
+        println!("either this program sends nothing to this node, or");
+        println!("the observer listens on the wrong element. A postcondition");
+        println!("cannot be built on that — here it stays with waiting.");
         return false;
     }
 
@@ -202,58 +200,55 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
     println!("  p90  {p90:>7.1} ms");
     println!("  max  {max:>7.1} ms");
     if missed > 0 {
-        println!("  {missed} von {runs} ohne Meldung — die Obergrenze bleibt noetig.");
+        println!("  {missed} of {runs} without a report — the upper bound stays necessary.");
     }
     if gone > 0 {
         println!(
-            "  {gone} von {runs} Aktionen nicht ausfuehrbar — die Node-ID \
-             ueberlebt die Handlung nicht."
+            "  {gone} of {runs} actions not executable — the node ID \
+             does not survive the action."
         );
     }
     println!();
 
-    // Das Urteil, in beide Richtungen. Ein Werkzeug, das nur die gute
-    // Nachricht kennt, ist beim Messen wertlos.
+    // The verdict, in both directions. A tool that knows only the good
+    // news is worthless when measuring.
     let missed_share = missed as f64 / runs as f64;
     if p90 <= SLEEP_MS && missed_share < 0.1 {
         let factor = SLEEP_MS / p90.max(0.1);
         println!(
-            "Gegen das heutige sleep({SLEEP_MS:.0}): {factor:.0}x kuerzer im p90 \
-             ({p90:.1} ms statt {SLEEP_MS:.0} ms)."
+            "Against today's sleep({SLEEP_MS:.0}): {factor:.0}x shorter at p90 \
+             ({p90:.1} ms instead of {SLEEP_MS:.0} ms)."
         );
-        println!(
-            "Auf eine Handlung gerechnet spart das {:.0} ms.",
-            SLEEP_MS - p90
-        );
+        println!("Per action that saves {:.0} ms.", SLEEP_MS - p90);
     } else {
         println!(
-            "Gegen das heutige sleep({SLEEP_MS:.0}): traegt nicht. Der p90 liegt \
-             bei {p90:.1} ms"
+            "Against today's sleep({SLEEP_MS:.0}): does not carry. The p90 lies \
+             at {p90:.1} ms"
         );
         if missed_share >= 0.1 {
             println!(
-                "und {:.0}% der Aenderungen melden sich gar nicht. Ein Warten auf \
-                 das Ereignis",
+                "and {:.0}% of the changes do not report at all. Waiting for \
+                 the event",
                 missed_share * 100.0
             );
             println!(
-                "waere hier kein Ersatz fuer die Wartezeit, sondern ein Risiko: es \
-                 haengt."
+                "would be no replacement for the wait here, but a risk: it \
+                 hangs."
             );
         } else {
-            println!("und damit ueber der Wartezeit, die es ersetzen soll.");
+            println!("and therefore above the wait it is supposed to replace.");
         }
         println!();
         println!(
-            "Was stattdessen auffaellt: der Druck selbst kostet {:.1} ms im \
-             Median, das Aufloesen des Knotens davor ein Vielfaches.",
+            "What stands out instead: the press itself costs {:.1} ms at the \
+             median, resolving the node before it a multiple.",
             {
                 let mut v = press_ms.clone();
                 v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 v.get(v.len() / 2).copied().unwrap_or(0.0)
             }
         );
-        println!("Der Hebel liegt also im Lesen des Baums, nicht im Warten.");
+        println!("So the lever lies in reading the tree, not in waiting.");
     }
 
     true

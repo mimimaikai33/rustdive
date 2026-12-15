@@ -1,33 +1,33 @@
-//! `rustdive models` — was fuer Pfad 2 und 3 zur Verfuegung steht.
+//! `rustdive models` — what is available for path 2 and 3.
 //!
-//! Der Befehl zeigt, woran man sonst raten muesste: welcher Dienst hoert,
-//! welches Einbettungsmodell gewaehlt wurde, welche Dimension es liefert und
-//! wie lange ein Aufruf dauert. Die Latenz wird gemessen, nicht behauptet.
+//! The command shows what one would otherwise have to guess: which service is
+//! listening, which embedding model was chosen, which dimension it returns and
+//! how long a call takes. The latency is measured, not claimed.
 
 use crate::embed::{Embedder, Endpoint, list_models, pick_model};
 
 pub fn run(cold: bool) -> bool {
     let ep = Endpoint::from_env();
-    println!("Endpunkt  {}", ep.label());
+    println!("Endpoint  {}", ep.label());
 
     let installed = match list_models(&ep) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("Nicht erreichbar: {e}");
+            eprintln!("Not reachable: {e}");
             eprintln!();
-            eprintln!("Pfad 1 (Heuristik) braucht kein Modell und funktioniert trotzdem.");
-            eprintln!("Fuer Pfad 2: einen Ollama-Dienst starten, oder RUSTDIVE_EMBED_URL setzen.");
+            eprintln!("Path 1 (heuristic) needs no model and works anyway.");
+            eprintln!("For path 2: start an Ollama service, or set RUSTDIVE_EMBED_URL.");
             return false;
         }
     };
 
     if installed.is_empty() {
-        eprintln!("Keine Modelle installiert.");
+        eprintln!("No models installed.");
         return false;
     }
 
     println!();
-    println!("Installiert");
+    println!("Installed");
     for (name, caps) in &installed {
         let mark = if pick_model(&installed, &ep.model).as_deref() == Some(name.as_str()) {
             "→"
@@ -39,7 +39,7 @@ pub fn run(cold: bool) -> bool {
 
     let Some(chosen) = pick_model(&installed, &ep.model) else {
         eprintln!();
-        eprintln!("Kein Einbettungsmodell dabei. Pfad 2 braucht eines.");
+        eprintln!("No embedding model among them. Path 2 needs one.");
         eprintln!("  ollama pull embeddinggemma:300m");
         return false;
     };
@@ -47,22 +47,22 @@ pub fn run(cold: bool) -> bool {
     let mut chosen_ep = ep.clone();
     chosen_ep.model = chosen.clone();
     println!();
-    println!("Gewaehlt  {chosen}");
+    println!("Chosen    {chosen}");
 
     let mut embedder = match Embedder::connect(chosen_ep) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("Verbindung fehlgeschlagen: {e}");
+            eprintln!("Connection failed: {e}");
             return false;
         }
     };
 
     let probe: Vec<String> = vec![
         "search for invoices".into(),
-        "Suche".into(),
-        "Ablage".into(),
-        "Speichern".into(),
-        "Abbrechen".into(),
+        "Search".into(),
+        "Files".into(),
+        "Save".into(),
+        "Cancel".into(),
     ];
 
     let mut runs = Vec::new();
@@ -75,7 +75,7 @@ pub fn run(cold: bool) -> bool {
                 last = Some(s);
             }
             Err(e) => {
-                eprintln!("Aufruf fehlgeschlagen: {e}");
+                eprintln!("Call failed: {e}");
                 return false;
             }
         }
@@ -84,7 +84,7 @@ pub fn run(cold: bool) -> bool {
     runs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     println!("Dimension {}", last.as_ref().map(|s| s.dim).unwrap_or(0));
     println!(
-        "Latenz    p50 {:.1} ms · min {:.1} · max {:.1} (n={})",
+        "Latency   p50 {:.1} ms · min {:.1} · max {:.1} (n={})",
         runs[runs.len() / 2],
         runs[0],
         runs[runs.len() - 1],
@@ -93,17 +93,17 @@ pub fn run(cold: bool) -> bool {
 
     if let Some(s) = last {
         println!();
-        println!("Probe     \"search for invoices\" gegen 4 Kandidaten");
+        println!("Probe     \"search for invoices\" against 4 candidates");
         for (r, name) in s.ranked.iter().zip(probe[1..].iter()) {
             println!("  {:.3}  {name}", r.score);
         }
         println!(
-            "Konfidenz Abstand {:.3} · {}",
+            "Confidence margin {:.3} · {}",
             s.confidence.margin,
             if s.confidence.confident {
-                "sicher"
+                "confident"
             } else {
-                "unsicher — Pfad 2 wuerde nicht handeln"
+                "unsure — path 2 would not act"
             }
         );
     }

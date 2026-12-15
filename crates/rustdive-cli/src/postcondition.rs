@@ -1,35 +1,35 @@
-//! Hat die Handlung gewirkt?
+//! Did the action take effect?
 //!
-//! Diese Frage stand vorher an zwei Stellen: im direkten Weg und im Dienst.
-//! Beide zaehlten dieselben vier Signale, und im Dienst stand ein Kommentar,
-//! der genau das Problem benannte — derselbe Klick war auf dem einen Weg
-//! gruen und auf dem anderen rot. Eine Nachbedingung, die vom Aufrufpfad
-//! abhaengt, ist keine Nachbedingung.
+//! This question used to sit in two places: the direct path and the service.
+//! Both counted the same four signals, and the service carried a comment
+//! that named the problem exactly — the same click was green on one path
+//! and red on the other. A postcondition that depends on the call path
+//! is not a postcondition.
 //!
-//! Deshalb hier eine Antwort fuer beide, und vier Signale statt einem:
+//! So here is one answer for both, and four signals instead of one:
 //!
-//!   * **Intent** — die Absicht hat sich geaendert: Rollen, Labels, Aktionen.
-//!     Das ist der belastbarste Hinweis, weil er nicht auf Pixel oder IDs
-//!     sieht.
-//!   * **exakt** — der Hash des ganzen Baums hat sich geaendert. Feiner, aber
-//!     auch empfindlicher: ein blinkender Zeitstempel genuegt.
-//!   * **Zielknoten weg** — das Element, auf das gedrueckt wurde, existiert
-//!     nicht mehr. Das haeufigste echte Zeichen einer Wirkung.
-//!   * **Fokus gewechselt** — eine andere App ist nach vorn gekommen. Ein
-//!     Klick, der das tut, hat gewirkt, auch wenn der Baum gleich bleibt.
+//!   * **Intent** — the intent changed: roles, labels, actions.
+//!     That is the most robust hint, because it does not look at pixels
+//!     or IDs.
+//!   * **exact** — the hash of the whole tree changed. Finer, but also
+//!     more sensitive: one blinking timestamp is enough.
+//!   * **target node gone** — the element that was pressed no longer
+//!     exists. The most common real sign of an effect.
+//!   * **focus changed** — another app came to the front. A click that
+//!     does that had an effect, even if the tree stays the same.
 //!
-//! Und ein Punkt, der hier *nicht* steht: es wird nicht auf eine
-//! Benachrichtigung gewartet. Sie kommt nicht verlaesslich, und wenn sie
-//! kommt, ist das Element oft schon fort. Der Vergleich zweier Baeume braucht
-//! weder Benachrichtigung noch eine Node-ID, die die Handlung ueberlebt.
+//! And one point that is *not* here: nothing waits for a
+//! notification. It does not arrive reliably, and when it does, the
+//! element is often already gone. Comparing two trees needs neither a
+//! notification nor a node ID that survives the action.
 //!
-//! Und ein zweiter Punkt, der beim Verketten dazukommt: die vier Signale
-//! beantworten "hat sich etwas bewegt", nicht "ist eingetreten, was erwartet
-//! war". Fuer einen Schritt genuegt das. Fuer eine Kette nicht — ein Klick,
-//! der das falsche Menue oeffnet, bewegt ebenfalls, und der naechste Schritt
-//! baut dann auf einem Zustand auf, den niemand wollte. Deshalb kann der
-//! Aufrufer eine `Expect` mitgeben. Ist eine gesetzt, entscheidet sie allein;
-//! die vier Signale bleiben trotzdem im `Verdict`, damit die Anzeige weiter
+//! And a second point that comes up when chaining: the four signals
+//! answer "did something move", not "did what was expected happen".
+//! For one step that is enough. For a chain it is not — a click that
+//! opens the wrong menu also moves, and the next step then builds on
+//! a state that nobody wanted. Therefore the caller can pass an `Expect`.
+//! If one is set, it decides alone; the four signals still stay in the
+//! `Verdict`, so the display keeps showing what was actually visible.
 //! zeigt, was tatsaechlich zu sehen war.
 
 use std::time::{Duration, Instant};
@@ -37,83 +37,80 @@ use std::time::{Duration, Instant};
 use rustdive_core::{Expect, NodeId, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 
-/// Wie lange zwischen zwei Zugriffen gewartet wird.
+/// How long to wait between two accesses.
 ///
-/// Nicht null: eine Schleife ohne Pause belastet den Rechner und sieht die
-/// Aenderung dadurch spaeter, nicht frueher. Nicht dreissig: dann waere die
-/// Nachbedingung wieder eine Wartezeit.
+/// Not zero: a loop without a pause loads the machine and therefore sees
+/// the change later, not earlier. Not thirty: then the postcondition
+/// would be a wait again.
 const PAUSE_MS: u64 = 8;
 
-/// Was nach der Handlung zu sehen war.
+/// What was visible after the action.
 #[derive(Debug, Clone, Copy)]
 pub struct Verdict {
     pub intent_changed: bool,
     pub exact_changed: bool,
     pub node_gone: bool,
     pub focus_changed: bool,
-    /// Ob die vorher gesetzte Erwartung eingetreten ist. `None` heisst: es
-    /// gab keine, und es entscheiden die Signale darueber.
+    /// Whether the expectation set beforehand took effect. `None` means:
+    /// there was none, and the signals decide.
     pub expect_met: Option<bool>,
-    /// Wie oft der Baum gelesen wurde, bis etwas zu sehen war.
+    /// How often the tree was read until something was visible.
     pub attempts: usize,
-    /// Zeit, die das Lesen selbst gekostet hat.
+    /// Time the reading itself cost.
     pub read_ms: f64,
-    /// Zeit, die zwischen den Zugriffen vergangen ist.
+    /// Time that passed between the accesses.
     pub waited_ms: f64,
 }
 
 impl Verdict {
-    /// Ob sich etwas geaendert hat.
+    /// Whether something changed.
     ///
-    /// Bewusst *nicht* `exact_changed` allein: der Hash des ganzen Baums
-    /// aendert sich auch, wenn ein Zeitstempel tickt oder eine Animation
-    /// laeuft. Gemessen an einem Lauf, in dem gar nichts gedrueckt wurde
-    /// (`gesendet false`), meldete der Hash trotzdem "geaendert" — ein Gruen
-    /// auf Rauschen. Bei einer Nachbedingung ist das der schlimmste Fehler,
-    /// weil er sich wie Erfolg anfuehlt.
+    /// Deliberately *not* `exact_changed` alone: the hash of the whole tree
+    /// also changes when a timestamp ticks or an animation runs. Measured
+    /// on a run in which nothing was pressed at all (`sent false`), the
+    /// hash still reported "changed" — green on noise. For a postcondition
+    /// that is the worst error, because it feels like success.
     ///
-    /// Gezaehlt werden deshalb nur die belastbaren Signale: `intent` sieht auf
-    /// Rollen, Labels und Aktionen, `node_gone` auf das Element, das gedrueckt
-    /// wurde, `focus_changed` auf die nach vorn gekommene App. Der Hash steht
-    /// in `moved()` und in der Anzeige, aber er entscheidet nicht.
+    /// So only the robust signals are counted: `intent` looks at roles,
+    /// labels and actions, `node_gone` at the element that was pressed,
+    /// `focus_changed` at the app that came to the front. The hash is in
+    /// `moved()` and in the display, but it does not decide.
     pub fn changed(&self) -> bool {
         self.intent_changed || self.node_gone || self.focus_changed
     }
 
-    /// Der feine Unterschied fuer die Anzeige: hat sich der Baum ueberhaupt
-    /// bewegt, egal ob belastbar?
+    /// The fine distinction for the display: did the tree move at all,
+    /// whether robust or not?
     pub fn moved(&self) -> bool {
         self.intent_changed || self.exact_changed || self.node_gone || self.focus_changed
     }
 
-    /// Das Urteil: gilt der Schritt als gewirkt?
+    /// The verdict: does the step count as having taken effect?
     ///
-    /// Gibt es eine Erwartung, entscheidet sie — sie wurde vorher gesetzt und
-    /// weiss, was dastehen soll. Ohne sie entscheidet das belastbarste
-    /// Signal, also das bisherige Verhalten.
+    /// If there is an expectation, it decides — it was set before and
+    /// knows what should be there. Without it, the most robust signal
+    /// decides, which is the previous behavior.
     ///
-    /// Bewusst eine eigene Methode und nicht `changed()` mit anderem Inhalt:
-    /// `changed` ist die Beobachtung, `ok` das Urteil. Wer beides in eine
-    /// Funktion legt, hat wieder zwei Definitionen von "gewirkt" — genau der
-    /// Zustand, aus dem `postcondition` entstanden ist.
+    /// Deliberately a separate method and not `changed()` with other content:
+    /// `changed` is the observation, `ok` the verdict. Whoever puts both
+    /// in one function has two definitions of "worked" again — exactly
+    /// the state that `postcondition` grew out of.
     pub fn ok(&self) -> bool {
         self.expect_met.unwrap_or_else(|| self.changed())
     }
 }
 
-/// Sieht nach, bis sich etwas gezeigt hat — hoechstens `budget_ms` lang.
+/// Watches until something has shown up — at most `budget_ms` long.
 ///
-/// Die Obergrenze ist kein Detail. Eine Nachbedingung ohne Grenze haengt bei
-/// einer App, die nicht reagiert, und ein Haenger ist schlimmer als jede
-/// Wartezeit, die er ersetzt. Im schlechtesten Fall kostet das hier genau so
-/// viel wie das fruehere `sleep(settle_ms)`; im gewoehnlichen Fall kostet es
-/// ein Baumlesen und eine Pause.
-///
-/// Ist `expect` gesetzt, entscheidet sie allein: nachgesehen wird, bis die
-/// Erwartung haelt oder das Budget abgelaufen ist. Ein Baum, der sich bewegt
-/// hat, beendet die Schleife dann nicht mehr — genau das ist der Unterschied
-/// zwischen "es hat sich etwas getan" und "das erwartete steht da". Ohne
-/// `expect` bleibt es beim bisherigen Verhalten.
+/// The upper bound is not a detail. A postcondition without a limit hangs
+/// on an app that does not react, and a hang is worse than any wait it
+/// replaces. In the worst case this costs exactly as much as the earlier
+/// `sleep(settle_ms)`; in the usual case it costs one tree read and a pause.
+/// If `expect` is set, it decides alone: it keeps looking until the
+/// expectation holds or the budget is used up. A tree that moved then no
+/// longer ends the loop — that is exactly the difference between "something
+/// happened" and "what was expected is there". Without `expect` it stays
+/// with the previous behavior.
 pub fn check(
     handle: &AppHandle,
     before: &SceneSnapshot,
@@ -179,8 +176,8 @@ mod tests {
         }
     }
 
-    /// Ein Urteil mit allen vier Signalen gesetzt — der Fall "der Baum hat
-    /// sich bewegt". Was daraus folgt, entscheidet die Erwartung.
+    /// A verdict with all four signals set — the case "the tree moved".
+    /// What follows from it is decided by the expectation.
     fn bewegt(expect: Option<bool>) -> Verdict {
         Verdict {
             intent_changed: true,
@@ -194,9 +191,9 @@ mod tests {
         }
     }
 
-    /// Der Fall, der beim Messen wirklich aufgetreten ist: nichts gedrueckt,
-    /// der Baum hat sich trotzdem bewegt (Zeitstempel, Animation). Das darf
-    /// nicht als Erfolg gelten.
+    /// The case that really occurred while measuring: nothing pressed,
+    /// the tree moved anyway (timestamp, animation). That must not count
+    /// as success.
     #[test]
     fn hash_allein_ist_kein_erfolg() {
         assert!(!only(true).changed());
@@ -220,22 +217,22 @@ mod tests {
         assert!(v.changed());
     }
 
-    /// Der Grund fuer den Umbau: ein bewegter Baum ist kein Erfolg, wenn die
-    /// Erwartung nicht eingetreten ist. Die Signale sehen alle vier "ja",
-    /// das Urteil ist trotzdem rot.
+    /// The reason for the rework: a moved tree is not a success when the
+    /// expectation did not take effect. All four signals say "yes",
+    /// the verdict is still red.
     #[test]
     fn erfuellte_erwartung_ist_das_urteil() {
         let v = bewegt(Some(false));
-        assert!(v.changed(), "die Signale stehen auf bewegt");
-        assert!(!v.ok(), "die Erwartung ist nicht eingetreten, also rot");
+        assert!(v.changed(), "the signals read moved");
+        assert!(!v.ok(), "the expectation did not take effect, so red");
 
         let v = bewegt(Some(true));
         assert!(v.ok());
     }
 
-    /// Eine erfuellte Erwartung ist auch dann gruen, wenn sich nichts bewegt
-    /// hat — etwa wenn der erwartete Zustand schon vorher stand. Das ist der
-    /// Unterschied zwischen Beobachtung und Urteil.
+    /// A fulfilled expectation is green even when nothing moved — for
+    /// instance when the expected state was already there. That is the
+    /// difference between observation and verdict.
     #[test]
     fn erfuellte_erwartung_ohne_bewegung_ist_gruen() {
         let mut v = only(false);
@@ -244,8 +241,8 @@ mod tests {
         assert!(v.ok());
     }
 
-    /// Ohne Erwartung bleibt alles wie vorher — das ist die Zusicherung an
-    /// die Aufrufer, die (noch) keine setzen.
+    /// Without an expectation everything stays as before — that is the
+    /// promise to callers that do not (yet) set one.
     #[test]
     fn ohne_erwartung_entscheiden_die_signale() {
         assert!(bewegt(None).ok());

@@ -1,53 +1,53 @@
-name: Fehler
-description: Etwas funktioniert nicht wie beschrieben
+name: Bug
+description: Something does not work as described
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Bitte keine Sicherheitsluecken hier melden — der Weg steht in SECURITY.md.
+        Please do not report security vulnerabilities here — the way to do that is in SECURITY.md.
 
-        Und bitte keine Logs mit Fensterinhalten: der Accessibility-Baum enthaelt
-        den Text deiner Programme.
+        And please do not attach logs that contain window contents: the accessibility
+        tree holds the text of your applications.
   - type: textarea
-    id: was
+    id: what
     attributes:
-      label: Was passiert
-      description: Was hast du getan, was ist statt dessen passiert?
+      label: What happens
+      description: What did you do, and what happened instead?
       placeholder: |
         rustdive task --pid 1234 "Sichern"
-        Erwartet: der Punkt wird gedrueckt. Bekommen: "unbekannt, gefragt".
+        Expected: the item gets pressed. Got: "unknown, asked".
     validations:
       required: true
   - type: textarea
-    id: erwartet
+    id: expected
     attributes:
-      label: Was haette passieren sollen
+      label: What should have happened
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Fassung
-      description: Ausgabe von `rustdive doctor`, erste Zeile
+      label: Version
+      description: First line of the output of `rustdive doctor`
       placeholder: rustdive 0.0.1
     validations:
       required: true
   - type: dropdown
-    id: wie
+    id: how
     attributes:
-      label: Wie laeuft es
+      label: How is it running
       options:
-        - install.sh (fertiges Bundle)
-        - selbst gebaut mit scripts/package.sh
-        - direkt mit cargo, ohne Bundle
+        - install.sh (prebuilt bundle)
+        - built it myself with scripts/package.sh
+        - cargo only, no bundle
     validations:
       required: true
   - type: input
     id: system
     attributes:
       label: System
-      description: Ausgabe von `sw_vers -productVersion` und `uname -m`
+      description: Output of `sw_vers -productVersion` and `uname -m`
       placeholder: 27.2.1 / arm64
     validations:
       required: true
@@ -55,5 +55,5 @@ body:
     id: doctor
     attributes:
       label: rustdive doctor
-      description: Die Ausgabe, ohne Pfade die du nicht zeigen willst
+      description: The output, without paths you do not want to show
       render: text

@@ -1,9 +1,9 @@
-//! `rustdive dump` — zeigt den Baum, den das Werkzeug sieht.
+//! `rustdive dump` — shows the tree the tool sees.
 //!
-//! Zwei Ausgaben mit unterschiedlichem Zweck: auf stdout eine Zeile pro Knoten
-//! (JSONL, damit `jq` und spaetere Replays es lesen koennen), auf stderr eine
-//! Zusammenfassung fuer den Menschen. Die Trennung ist Absicht — man soll die
-//! Ausgabe in eine Datei leiten koennen, ohne die Diagnose mitzuschleppen.
+//! Two outputs with different purposes: on stdout one line per node
+//! (JSONL, so `jq` and later replays can read it), on stderr a
+//! summary for the human. The split is deliberate — one should be able to
+//! pipe the output into a file without dragging the diagnosis along.
 
 use std::collections::HashMap;
 
@@ -13,8 +13,8 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    // Repeat im selben Prozess trennt Verbindungsaufbau von echter Arbeit.
-    // Ein Daemon zahlt den Aufbau einmal, ein CLI bei jedem Aufruf.
+    // Repeat in the same process separates connection setup from real work.
+    // A daemon pays the setup once, a CLI on every call.
     if repeat > 1 {
         let scale_for_loop = scale;
         let mut win = Vec::new();
@@ -33,11 +33,11 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
                     win.push(tree.timings.windows_ms);
                     walk.push(tree.timings.walk_ms);
                     if i == 0 {
-                        eprintln!("Knoten   {}", tree.nodes.len());
+                        eprintln!("Nodes    {}", tree.nodes.len());
                     }
                 }
                 Err(e) => {
-                    eprintln!("Lauf {i}: {e}");
+                    eprintln!("Run {i}: {e}");
                     return false;
                 }
             }
@@ -50,10 +50,10 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         let (k0, kp) = stats(walk);
         let (t0s, tp) = stats(total);
         eprintln!();
-        eprintln!("{repeat} Laeufe im selben Prozess");
-        eprintln!("  gesamt          erster {t0s:6.1} ms · median {tp:6.1} ms");
-        eprintln!("  davon windows   erster {w0:6.1} ms · median {wp:6.1} ms");
-        eprintln!("  davon walk      erster {k0:6.1} ms · median {kp:6.1} ms");
+        eprintln!("{repeat} runs in the same process");
+        eprintln!("  total           first {t0s:6.1} ms · median {tp:6.1} ms");
+        eprintln!("  of it windows   first {w0:6.1} ms · median {wp:6.1} ms");
+        eprintln!("  of it walk      first {k0:6.1} ms · median {kp:6.1} ms");
         return true;
     }
 
@@ -61,8 +61,8 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
     if let (true, Some(p)) = (a11y, pid) {
         let on = rustdive_mac::ax::enable_manual_accessibility(p);
         eprintln!(
-            "A11y     manueller Baum {}",
-            if on { "eingeschaltet" } else { "nicht setzbar" }
+            "A11y     manual tree {}",
+            if on { "enabled" } else { "not settable" }
         );
     }
 
@@ -73,15 +73,15 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
     let tree = match captured {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("AX-Baum nicht lesbar: {e}");
-            eprintln!("Hilfe: `rustdive doctor` zeigt, welche Berechtigung fehlt.");
+            eprintln!("AX tree not readable: {e}");
+            eprintln!("Help: `rustdive doctor` shows which permission is missing.");
             return false;
         }
     };
     let elapsed = started.elapsed();
 
-    // Der Hash wird aus denselben Knoten gebildet, die auch ausgegeben werden —
-    // sonst misst man etwas anderes, als man sieht.
+    // The hash is built from the same nodes that are printed —
+    // otherwise one measures something other than what one sees.
     let snapshot = SceneSnapshot::seal_with(
         Platform::MacOs,
         display,
@@ -109,7 +109,7 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
     }
     eprintln!("App      {} (pid {})", tree.app_id, tree.pid);
     eprintln!(
-        "Knoten   {} · Tiefe {} · {} Fenster · {} benannt · {} mit Aktionen · {} Ziele",
+        "Nodes    {} · depth {} · {} windows · {} named · {} with actions · {} targets",
         snapshot.nodes.len(),
         tree.depth_reached,
         tree.windows,
@@ -118,22 +118,22 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize) ->
         targets
     );
     if snapshot.degraded {
-        eprintln!("WARNUNG  Baum unvollstaendig — kein Makro auf dieser Grundlage");
+        eprintln!("WARNING  tree incomplete — no macro on this basis");
     }
     eprintln!(
-        "Hash     {} · Intent {}",
+        "Hash     {} · intent {}",
         snapshot.hash_short(),
         snapshot.intent_short()
     );
-    eprintln!("Dauer    {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+    eprintln!("Time     {:.2} ms", elapsed.as_secs_f64() * 1000.0);
     eprintln!(
-        "  davon  frontmost {:.1} · create {:.1} · windows {:.1} · walk {:.1}",
+        "  of it  frontmost {:.1} · create {:.1} · windows {:.1} · walk {:.1}",
         tree.timings.frontmost_ms,
         tree.timings.create_ms,
         tree.timings.windows_ms,
         tree.timings.walk_ms
     );
-    eprintln!("Rollen   {}", role_histogram(&snapshot.nodes));
+    eprintln!("Roles    {}", role_histogram(&snapshot.nodes));
 
     let printed: Vec<&Node> = match limit {
         Some(n) => snapshot.nodes.iter().take(n).collect(),

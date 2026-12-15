@@ -1,9 +1,9 @@
-//! Linux-Backend.
+//! Linux backend.
 //!
-//! Existiert ab jetzt, damit `cargo check --target aarch64-unknown-linux-gnu`
-//! in der CI laeuft und die DGX Spark nicht erst in Woche vier auffaellt.
-//! Implementiert bewusst noch nichts: ein leeres Crate, das kompiliert, ist
-//! ehrlicher als eine halbe AT-SPI-Anbindung.
+//! It exists from now on so that `cargo check --target aarch64-unknown-linux-gnu`
+//! runs in CI and the DGX Spark does not only show up in week four.
+//! Deliberately implements nothing yet: an empty crate that compiles is more
+//! honest than half an AT-SPI binding.
 
 use rustdive_core::{
     Action, ActionReceipt, InputSink, Platform, SceneSnapshot, SnapshotSource, SourceError,
@@ -14,7 +14,7 @@ pub struct LinuxSource;
 impl SnapshotSource for LinuxSource {
     fn snapshot(&self) -> Result<SceneSnapshot, SourceError> {
         Err(SourceError::Unsupported(
-            "AT-SPI2-Snapshot ist auf Linux noch nicht implementiert",
+            "AT-SPI2 snapshot is not implemented on Linux yet",
         ))
     }
 }
@@ -24,7 +24,7 @@ pub struct LinuxSink;
 impl InputSink for LinuxSink {
     fn perform(&self, _action: &Action) -> Result<ActionReceipt, SourceError> {
         Err(SourceError::Unsupported(
-            "Eingabe-Injektion ist auf Linux noch nicht implementiert (libei/Portal)",
+            "Input injection is not implemented on Linux yet (libei/Portal)",
         ))
     }
 

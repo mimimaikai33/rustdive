@@ -1,21 +1,21 @@
-//! Ein Cache fuer Einbettungen.
+//! A cache for embeddings.
 //!
-//! Der Grund ist gemessen: ein Aufruf mit 24 Kandidaten kostet rund 470 ms,
-//! einer mit dem Ziel allein rund 20 ms. Die Kandidaten sind aber zwischen
-//! zwei Schritten fast immer dieselben — es aendert sich das Ziel, nicht der
-//! Schirm. Ohne Cache zahlt man fuer jede Wiederholung denselben Preis fuer
-//! Texte, deren Vektor sich nicht aendern kann.
+//! The reason is measured: one call with 24 candidates costs around 470 ms,
+//! one with the goal alone around 20 ms. The candidates are almost always the
+//! same between two steps — what changes is the goal, not the screen. Without
+//! a cache every repetition pays the same price for texts whose vector cannot
+//! change.
 //!
-//! Was der Cache nicht ist: eine Abkuerzung fuer das Ziel. Das wechselt, und
-//! ein Treffer auf einen alten Zielvektor waere schlicht falsch. Gespeichert
-//! wird nur, was sich aus dem Text deterministisch ergibt.
+//! What the cache is not: a shortcut for the goal. That changes, and a hit on
+//! an old goal vector would simply be wrong. Only what follows deterministically
+//! from the text is stored.
 //!
-//! Format: eine Datei je Modell, damit Vektoren zweier Modelle nie gemischt
-//! werden — die Dimensionen waeren gleich und der Fehler waere still.
+//! Format: one file per model, so vectors of two models are never mixed — the
+//! dimensions would be equal and the error would be silent.
 //!
 //! ```text
 //! "FDEC" u8 version u32 count
-//! dann je Eintrag: key[16] dim u32 werte[dim] f32
+//! then per entry: key[16] dim u32 values[dim] f32
 //! ```
 
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 4] = b"FDEC";
 
-/// Zaehler fuer eindeutige Zwischendateinamen.
+/// Counter for unique temporary file names.
 static TMP_N: AtomicU64 = AtomicU64::new(0);
 const VERSION: u8 = 1;
 
@@ -38,12 +38,12 @@ pub struct EmbedCache {
 }
 
 impl EmbedCache {
-    /// Oeffnet den Cache eines Dienstes. Fehlt die Datei, ist er leer.
+    /// Opens the cache of a service. If the file is missing, it is empty.
     ///
-    /// `namespace` muss den Dienst enthalten, nicht nur den Modellnamen. Zwei
-    /// Server mit demselben Modellnamen — lokal und im Tailnet, womoeglich
-    /// anders quantisiert — liefern Vektoren gleicher Dimension, die sich
-    /// trotzdem nicht vergleichen lassen. Der Fehler waere still.
+    /// `namespace` has to contain the service, not just the model name. Two
+    /// servers with the same model name — local and in the tailnet, possibly
+    /// quantized differently — return vectors of equal dimension that still
+    /// cannot be compared. The error would be silent.
     pub fn open(namespace: &str) -> EmbedCache {
         let path = cache_path(namespace);
         let map = path
@@ -61,7 +61,7 @@ impl EmbedCache {
         }
     }
 
-    /// Ein Cache, der nichts speichert. Fuer Messungen ohne Vorwaermung.
+    /// A cache that stores nothing. For measurements without warm-up.
     pub fn disabled() -> EmbedCache {
         EmbedCache {
             path: PathBuf::new(),
@@ -113,11 +113,10 @@ impl EmbedCache {
         self.map.is_empty()
     }
 
-    /// Schreibt den Cache, wenn sich etwas geaendert hat.
+    /// Writes the cache if something changed.
     ///
-    /// Fehler werden verschluckt: ein nicht schreibbarer Cache ist ein
-    /// Grund fuer den naechsten langsameren Aufruf, kein Grund, den Agenten
-    /// scheitern zu lassen.
+    /// Errors are swallowed: a cache that cannot be written is a reason for the
+    /// next slower call, not a reason to make the agent fail.
     pub fn save(&mut self) {
         if !self.dirty || self.path.as_os_str().is_empty() {
             return;
@@ -139,17 +138,15 @@ impl EmbedCache {
             }
         }
 
-        // Ueber eine Zwischendatei, damit ein Abbruch mitten im Schreiben
-        // keinen halben Cache hinterlaesst, der beim naechsten Start als
-        // gueltig gelesen wird.
+        // Through a temporary file, so an abort in the middle of writing leaves
+        // no half cache that is read as valid on the next start.
         //
-        // Der Name muss eindeutig sein. Ein fester Name reicht nicht: zwei
-        // Prozesse, die denselben Cache zur selben Zeit speichern, oeffnen
-        // dieselbe Datei mit truncate und schreiben ab eigenen Offsets. Es
-        // entstehen Loecher, die als Eintraege gelesen werden, und alle
-        // folgenden Eintraege verschieben sich — Schluessel und Vektor
-        // gehoeren dann zu verschiedenen Texten. Genau der Fall, den ein
-        // Cache nie liefern darf: falsch statt leer.
+        // The name has to be unique. A fixed name is not enough: two processes
+        // that save the same cache at the same time open the same file with
+        // truncate and write from their own offsets. Holes appear, they are read
+        // as entries, and every following entry shifts — key and vector then
+        // belong to different texts. Exactly the case a cache must never
+        // deliver: wrong instead of empty.
         let tmp = self.path.with_extension(format!(
             "{}.{}.tmp",
             std::process::id(),
@@ -196,9 +193,9 @@ fn parse(raw: &[u8]) -> HashMap<[u8; 16], Vec<f32>> {
         let dim = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
         pos += 4;
 
-        // Alle Vektoren eines Modells haben dieselbe Dimension. Weicht einer
-        // ab, ist die Datei beschaedigt — dann ist ein leerer Cache besser als
-        // einer mit halb falschen Vektoren.
+        // All vectors of one model have the same dimension. If one deviates, the
+        // file is damaged — then an empty cache is better than one with half
+        // wrong vectors.
         if let Some(d) = expected_dim {
             if d != dim {
                 return HashMap::new();
@@ -232,29 +229,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schluessel_ist_stabil_und_unterscheidet() {
-        assert_eq!(EmbedCache::key("Notizen"), EmbedCache::key("Notizen"));
-        assert_ne!(EmbedCache::key("Notizen"), EmbedCache::key("notizen"));
+    fn key_is_stable_and_distinguishes() {
+        assert_eq!(EmbedCache::key("Notes"), EmbedCache::key("Notes"));
+        assert_ne!(EmbedCache::key("Notes"), EmbedCache::key("notes"));
         assert_ne!(EmbedCache::key("a"), EmbedCache::key("b"));
     }
 
     #[test]
-    fn abgelegter_vektor_kommt_zurueck() {
+    fn stored_vector_comes_back() {
         let mut c = EmbedCache::disabled();
-        assert!(c.get("Suche").is_none());
-        c.put("Suche", vec![0.1, 0.2, 0.3]);
-        assert_eq!(c.get("Suche"), Some(vec![0.1, 0.2, 0.3]));
+        assert!(c.get("Search").is_none());
+        c.put("Search", vec![0.1, 0.2, 0.3]);
+        assert_eq!(c.get("Search"), Some(vec![0.1, 0.2, 0.3]));
         assert_eq!(c.hits(), 1);
         assert_eq!(c.misses(), 1);
     }
 
     #[test]
-    fn schreiben_und_lesen_erhaelt_die_werte() {
+    fn write_and_read_preserve_the_values() {
         let mut c = EmbedCache::disabled();
-        c.put("eins", vec![1.5, -2.25, 0.0]);
-        c.put("zwei", vec![3.0, 4.0, 5.0]);
+        c.put("one", vec![1.5, -2.25, 0.0]);
+        c.put("two", vec![3.0, 4.0, 5.0]);
 
-        // Serialisierung wie in save(), hier direkt geprueft.
+        // Serialization as in save(), checked directly here.
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
@@ -269,20 +266,20 @@ mod tests {
 
         let back = parse(&out);
         assert_eq!(back.len(), 2);
-        assert_eq!(back[&EmbedCache::key("eins")], vec![1.5, -2.25, 0.0]);
-        assert_eq!(back[&EmbedCache::key("zwei")], vec![3.0, 4.0, 5.0]);
+        assert_eq!(back[&EmbedCache::key("one")], vec![1.5, -2.25, 0.0]);
+        assert_eq!(back[&EmbedCache::key("two")], vec![3.0, 4.0, 5.0]);
     }
 
     #[test]
-    fn fremde_datei_ergibt_leeren_cache() {
-        assert!(parse(b"nix").is_empty());
+    fn foreign_file_yields_empty_cache() {
+        assert!(parse(b"none").is_empty());
         assert!(parse(b"XXXXXXXXX").is_empty());
     }
 
     #[test]
-    fn abgeschnittene_datei_liefert_was_da_ist() {
+    fn truncated_file_returns_what_is_there() {
         let mut c = EmbedCache::disabled();
-        c.put("eins", vec![1.0, 2.0]);
+        c.put("one", vec![1.0, 2.0]);
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
@@ -295,12 +292,12 @@ mod tests {
             }
         }
         out.truncate(out.len() - 3);
-        // Der Eintrag ist unvollstaendig und wird uebersprungen, nicht geraten.
+        // The entry is incomplete and is skipped, not guessed.
         assert!(parse(&out).is_empty());
     }
 
     #[test]
-    fn uneinheitliche_dimension_verwirft_den_ganzen_cache() {
+    fn inconsistent_dimension_discards_the_whole_cache() {
         let mut c = EmbedCache::disabled();
         c.put("a", vec![1.0, 2.0]);
         c.put("b", vec![1.0, 2.0, 3.0]);
@@ -319,10 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn zwischendateinamen_sind_eindeutig() {
-        // Der Test prueft die Eigenschaft, auf die es ankommt: zwei Aufrufe
-        // duerfen nicht denselben Zwischennamen ergeben, sonst ueberschreiben
-        // sich zwei Prozesse gegenseitig mitten im Schreiben.
+    fn temporary_file_names_are_unique() {
+        // The test checks the property that matters: two calls must not yield
+        // the same temporary name, otherwise two processes overwrite each other
+        // in the middle of writing.
         let mut c = EmbedCache::disabled();
         c.path = std::env::temp_dir().join("rustdive-test-cache.bin");
         c.put("a", vec![1.0]);
@@ -336,8 +333,8 @@ mod tests {
     }
 
     #[test]
-    fn verschiedene_dienste_bekommen_verschiedene_dateien() {
-        // Derselbe Modellname auf zwei Rechnern darf sich nicht mischen.
+    fn different_services_get_different_files() {
+        // The same model name on two machines must not mix.
         let a = cache_path("127.0.0.1:11434|embeddinggemma:300m");
         let b = cache_path("100.105.13.60:8000|embeddinggemma:300m");
         if let (Some(a), Some(b)) = (a, b) {
@@ -346,9 +343,9 @@ mod tests {
     }
 
     #[test]
-    fn fehlende_home_variable_ergibt_keinen_pfad_und_keinen_absturz() {
-        // cache_path liest HOME; ohne HOME darf nichts panisch werden.
-        let p = cache_path("modell");
+    fn missing_home_variable_yields_no_path_and_no_panic() {
+        // cache_path reads HOME; without HOME nothing may panic.
+        let p = cache_path("model");
         assert!(p.is_none() || p.unwrap().to_string_lossy().contains("rustdive"));
     }
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "macOS-Backend: Display, TCC-Status und (spaeter) Capture und Injection"
+description = "macOS backend: display, TCC status and, later, capture and injection"
 
 [dependencies]
 rustdive-core.workspace = true

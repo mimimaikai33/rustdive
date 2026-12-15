@@ -1,47 +1,62 @@
-# Sicherheit
+# Security
 
-RustDive steuert einen Rechner. Ein Fehler hier ist kein Absturz, sondern eine
-Aktion, die niemand wollte. Deshalb steht dieser Abschnitt oben und nicht im
-Anhang.
+RustDive drives a machine. A bug here is not a crash, it is an action nobody
+wanted. That is why this file is near the top of the repository and not in an
+appendix.
 
-## Melden
+## Reporting
 
-Noch gibt es keinen oeffentlichen Kanal. Sobald das Repository oeffentlich ist,
-laeuft die Meldung ueber GitHub: Reiter *Security*, *Report a vulnerability*
-(privater Advisory). Bis dahin gilt: **nicht als Issue posten**, sondern den
-Eigentuemer direkt ansprechen.
+Use GitHub: the **Security** tab, **Report a vulnerability**. That opens a
+private advisory — private by default, and it stays private until a fix exists.
+Do not open a public issue for a vulnerability.
 
-Es gibt kein Bug-Bounty und kein SLA. Es gibt eine Zusage: eine Meldung wird
-bestaetigt, und ein Fehler, der Aktionen ohne Freigabe erlaubt, wird vor allem
-anderen behoben.
+There is no bug bounty and no SLA. There is one commitment: a report is
+acknowledged, and a bug that allows an action without consent is fixed before
+anything else.
 
-## Was als schwerwiegend gilt
+## What counts as serious
 
-- Eine Aktion wird ausgefuehrt, ohne dass der Mensch sie erteilt hat.
-- Das Policy-Gate laesst sich umgehen, aushebeln oder im Zweifel auf "erlaubt"
-  stellen. Es ist fail-closed gebaut; jede Abweichung davon ist ein Befund.
-- Eine synthetische Eingabe traegt die Markierung des Nutzers nicht, oder eine
-  Nutzereingabe wird als Agenteneingabe behandelt. Beides kehrt die Vorrangregel
-  um.
-- Das Journal laesst sich aendern, ohne dass die BLAKE3-Kette bricht.
-- Irgendetwas verlaesst den Rechner. Das Werkzeug hat kein Netz und keine
-  Telemetrie; ein ausgehender Datenstrom ist ein Einbruch, kein Feature.
-- Ein Programm laesst sich ohne Nutzerdialog Bedienungshilfen oder
-  Bildschirmaufnahme erteilen.
+- An action is executed without the human having granted it.
+- The gate can be bypassed, bent, or flipped to "allow" when in doubt. It is
+  built fail-closed; any deviation from that is a finding.
+- A synthetic input does not carry the agent tag, or a human input is treated as
+  agent input. Both invert the precedence rule.
+- The journal can be altered without breaking the BLAKE3 chain.
+- Something leaves the machine that the documentation does not name. At runtime
+  there is no network and no telemetry; the only outbound paths are the
+  embedding endpoint (local unless you point it elsewhere, see below) and the
+  timestamp request while signing a build.
+- A program can be granted Accessibility or Screen Recording without a user
+  dialog.
 
-## Was kein Sicherheitsbefund ist
+## Outbound traffic, precisely
 
-- Die Erkennung im Baum irrt sich, ein Knopf wird nicht gedrueckt, eine
-  Nachbedingung meldet falsch. Das sind Fehler, dafuer gibt es Issues.
-- Prompt-Injection ueber Bildschirminhalt. Bildschirminhalt ist Eingabe, nicht
-  Vertrauen; das ist eine Eigenschaft des Entwurfs, kein Einbruch. Ein Bericht
-  darueber ist trotzdem willkommen, weil er zeigt, wo das Gate zu grob ist.
+Nothing opens a connection at runtime unless you ask for it:
 
-## Unterstuetzte Staende
+- **Embedding endpoint.** `127.0.0.1:11434` by default. `RUSTDIVE_EMBED_URL`
+  can point it at another host — that is a deliberate feature for running the
+  model on your own machine across a tailnet. If you set it, element labels (the
+  visible text of your windows) are sent there. `rustdive status` names the
+  endpoint.
+- **Signing.** `codesign --timestamp` asks Apple's timestamp service while
+  *building* a release. Not at runtime.
 
-Nur der jeweils letzte Stand. Es gibt keine Wartungszweige, solange die Version
-mit 0 beginnt.
+## Prompt injection
 
-## Was dieses Dokument nicht leistet
+Text on screen can instruct a model. RustDive has no language model in the
+decision path for this reason among others, but when an external model is
+plugged in, injected instructions are the most likely attack, not a theoretical
+one.
 
-Es beschreibt keine Garantie. Es beschreibt, wonach gesucht wird.
+Prompt injection through window content is a welcome report when it can force an
+action without `--confirm`. It is a real finding, not a "won't fix".
+
+## What this project will not do
+
+- Ship a certificate that other people sign with. A published self-signed
+  certificate is a key that lets anyone sign a binary that inherits existing
+  grants on other machines.
+- Remove a quarantine attribute on the user's behalf. That is not verifying, it
+  is disabling the check.
+- Add telemetry, crash reporting, or a field that phones home. If that ever
+  changes, it changes here first, in this file, before it changes in the code.

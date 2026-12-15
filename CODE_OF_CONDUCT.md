@@ -1,44 +1,46 @@
-# Verhaltenskodex
+# Code of Conduct
 
-Kurz, weil ein langer Kodex nicht freundlicher macht.
+Short, because a long code does not make people kinder.
 
-## Worum es geht
+## What this is about
 
-Dieses Projekt wird von Menschen benutzt, die ihrem Rechner erlauben, in ihrem
-Namen zu klicken. Das verlangt Vertrauen, und Vertrauen verlangt, dass man
-miteinander reden kann, ohne sich zu rechtfertigen.
+This project is used by people who let their machine click on their behalf. That
+requires trust, and trust requires that people can talk to each other without
+having to justify themselves first.
 
-## Was gilt
+## The rules
 
-- **Kritik gilt der Sache.** „Dieser Test prüft eine Konstante und damit nichts"
-  ist eine gute Nachricht. „Das ist Anfängerwerk" ist keine.
-- **Wer neu ist, ist nicht dümmer.** Eine Frage, die zum dritten Mal gestellt
-  wird, ist ein Hinweis auf die Dokumentation, nicht auf den Menschen.
-- **Keine persönlichen Angriffe, keine Andeutungen, kein Spott.** Auch nicht
-  über andere Projekte — Freefall steht in unserer Dokumentation, weil wir
-  daraus gelernt haben, nicht damit man darauf zeigt.
-- **Deutsch oder Englisch, wie du willst.** Beides ist willkommen. Niemand wird
-  für Grammatik korrigiert.
+- **Criticism is about the work.** "This test asserts a constant and therefore
+  nothing" is good news. "This is amateur work" is not.
+- **Being new is not being stupid.** A question asked for the third time is a
+  signal about the documentation, not about the person.
+- **No personal attacks, no insinuation, no mockery.** Not about other projects
+  either — competitors are named here to explain a trade-off, not so that
+  anyone can point at them.
+- **Any language, as long as it is English in the repository.** In issues and
+  discussions, write in whatever language you are comfortable with; someone will
+  translate. In code, comments and documentation, English — so the next reader
+  is not locked out.
 
-## Was nicht gilt
+## What is not on offer
 
-Kein Paragraph, der dich zur Höflichkeit verpflichtet, während dich jemand
-beleidigt. Wenn jemand übergriffig wird, melde es. Die Meldung wird ernst
-genommen, und sie bleibt vertraulich.
+No paragraph that obliges you to be polite while someone is being abusive. If
+someone crosses a line, report it. The report is taken seriously and stays
+confidential.
 
-## Melden
+## Reporting
 
-Schreib an die im Profil hinterlegte Adresse des Maintainers, oder öffne ein
-Issue, wenn es ohne persönliche Details geht. Bei Fragen zu diesem Kodex gilt
-dasselbe.
+Use the **Security** tab, **Report a vulnerability** for anything you need to
+send privately — it is the only private channel this repository has, and it
+works for conduct reports too. For anything that fits in public, open an issue.
 
-## Durchsetzung
+## Enforcement
 
-Der Maintainer entscheidet. Möglich sind: ein Hinweis, das Löschen eines
-Kommentars, das Schließen eines Threads, in Wiederholungsfällen der Ausschluss.
-Die Begründung wird genannt, außer sie würde die meldende Person enttarnen.
+The maintainer decides. Possible outcomes: a note, deleting a comment, closing a
+thread, and in repeated cases a block. The reason is stated, unless stating it
+would identify the person who reported.
 
 ---
 
-Dieser Kodex orientiert sich am [Contributor Covenant](https://www.contributor-covenant.org),
-ist aber bewusst kürzer: die Regeln oben sind die, die hier tatsächlich gelten.
+This code is modelled on the [Contributor Covenant](https://www.contributor-covenant.org)
+but deliberately shorter: the rules above are the ones that actually apply here.

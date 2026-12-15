@@ -1,8 +1,8 @@
-//! macOS-Backend.
+//! macOS backend.
 //!
-//! Heute: Display-Geometrie, TCC-Status und der Accessibility-Tree. Alles per
-//! C-FFI gegen CoreGraphics und ApplicationServices — kein ObjC-Runtime,
-//! deshalb bleibt der Kern plattformfrei.
+//! Today: display geometry, TCC status and the Accessibility tree. All of it
+//! through C FFI against CoreGraphics and ApplicationServices — no ObjC
+//! runtime, which is why the core stays platform-free.
 
 use rustdive_core::{DisplayInfo, Platform, Scale, SceneSnapshot, SnapshotSource, SourceError};
 
@@ -14,7 +14,7 @@ pub mod proc;
 
 pub use imp::*;
 
-/// Liest den Zustand ueber den Accessibility-Tree.
+/// Reads the state through the Accessibility tree.
 pub struct MacSource {
     pub scale: Scale,
 }
@@ -24,7 +24,7 @@ impl MacSource {
         Self { scale }
     }
 
-    /// Nimmt die Skalierung vom Hauptdisplay, wenn keine gesetzt ist.
+    /// Takes the scale from the main display when none is set.
     pub fn detect() -> Self {
         let scale = display_info().map(|d| d.scale).unwrap_or_default();
         Self { scale }
@@ -45,18 +45,15 @@ impl SnapshotSource for MacSource {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Err(SourceError::Unsupported(
-                "AX-Snapshot gibt es nur auf macOS",
-            ))
+            Err(SourceError::Unsupported("AX snapshots exist only on macOS"))
         }
     }
 }
 
-/// Was der Nutzer rustdive erlaubt hat.
+/// What the user has allowed RustDive to do.
 ///
-/// Beide Rechte sind Pflicht. Bildschirmaufnahme brauchen wir fuer die
-/// Verifikation (hat der Klick gelandet?), Bedienungshilfen fuer den
-/// Accessibility-Tree und die Injektion.
+/// Both rights are mandatory. Screen Recording is needed for verification (did
+/// the click land?), Accessibility for the Accessibility tree and injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TccStatus {
     pub accessibility: bool,
@@ -71,10 +68,10 @@ impl TccStatus {
     pub fn missing(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if !self.screen_recording {
-            out.push("Bildschirmaufnahme");
+            out.push("Screen Recording");
         }
         if !self.accessibility {
-            out.push("Bedienungshilfen");
+            out.push("Accessibility");
         }
         out
     }
@@ -147,16 +144,16 @@ mod imp {
         static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
     }
 
-    /// Geometrie des Hauptdisplays.
+    /// Geometry of the main display.
     ///
-    /// `CGDisplayPixelsWide` liefert bei HiDPI-Modi die *Punkt*-Breite, nicht
-    /// die Pixelbreite — der Name fuehrt in die Irre. Die echte Pixelgroesse
-    /// steht nur im DisplayMode. Wer den Unterschied nicht macht, bekommt auf
-    /// einem Retina-Mac Faktor 1.0 statt 2.0 und klickt spaeter daneben.
+    /// `CGDisplayPixelsWide` returns the *point* width in HiDPI modes, not the
+    /// pixel width — the name leads you astray. The real pixel size is only in
+    /// the DisplayMode. Whoever does not make that distinction gets a factor of
+    /// 1.0 instead of 2.0 on a Retina Mac and clicks beside the target later.
     pub fn display_info() -> Option<DisplayInfo> {
-        // SAFETY: alle Aufrufe sind seit macOS 10.0 bzw. 10.15 vorhanden,
-        // bekommen einen gueltigen Display-Handle und fuellen nur
-        // Rueckgabewerte. `mode` wird nach Gebrauch freigegeben.
+        // SAFETY: all calls have existed since macOS 10.0 or 10.15, get a
+        // valid display handle and only fill return values. `mode` is released
+        // after use.
         unsafe {
             let id = CGMainDisplayID();
             let bounds = CGDisplayBounds(id);
@@ -186,36 +183,36 @@ mod imp {
         }
     }
 
-    /// Fragt das System nach der Bildschirmaufnahme und zeigt dabei den Dialog.
+    /// Asks the system for Screen Recording and shows the dialog while doing
+    /// it.
     ///
-    /// Dieselbe Unterscheidung wie bei den Bedienungshilfen: `Preflight`
-    /// antwortet nur, `Request` fragt. Ohne `Request` erscheint das Programm
-    /// nie in der Liste, und der Nutzer sucht vergeblich einen Eintrag, den
-    /// es nicht gibt.
+    /// The same distinction as with Accessibility: `Preflight` only answers,
+    /// `Request` asks. Without `Request` the program never appears in the list,
+    /// and the user searches in vain for an entry that does not exist.
     pub fn request_screen_capture() -> bool {
-        // SAFETY: reine Abfrage mit Dialog; kein Zeiger, kein Besitz.
+        // SAFETY: a pure query with a dialog; no pointer, no ownership.
         unsafe { CGRequestScreenCaptureAccess() != 0 }
     }
 
-    /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
-    /// Dialog.
+    /// Asks the system for the Accessibility permission and shows the dialog
+    /// while doing it.
     ///
-    /// Der Unterschied zu `tcc_status` ist der ganze Punkt: `AXIsProcessTrusted`
-    /// *antwortet* nur, es *fragt* nie. Ein Programm, das ausschliesslich das
-    /// aufruft, wartet auf eine Freigabe, die nie erfragt wurde — und der
-    /// Nutzer sieht nirgends, dass etwas fehlt. `AXIsProcessTrustedWithOptions`
-    /// mit `kAXTrustedCheckOptionPrompt` zeigt den Systemdialog, und der hat
-    /// den Knopf, der die richtige Seite der Systemeinstellungen oeffnet.
+    /// The difference from `tcc_status` is the whole point:
+    /// `AXIsProcessTrusted` only *answers*, it never *asks*. A program that
+    /// calls only that waits for a permission that was never requested — and
+    /// the user sees nowhere that something is missing.
+    /// `AXIsProcessTrustedWithOptions` with `kAXTrustedCheckOptionPrompt` shows
+    /// the system dialog, and that one has the button that opens the right page
+    /// of System Settings.
     ///
-    /// Gibt zurueck, ob das Recht im Augenblick des Aufrufs schon bestand.
-    /// `false` heisst hier nicht "abgelehnt", sondern "noch nicht erteilt" —
-    /// die Entscheidung faellt im Dialog, nicht in dieser Funktion.
+    /// Returns whether the right already existed at the moment of the call.
+    /// `false` here does not mean "denied" but "not granted yet" — the decision
+    /// is made in the dialog, not in this function.
     pub fn request_accessibility() -> bool {
-        // SAFETY: die Kennung `kAXTrustedCheckOptionPrompt` und
-        // `kCFBooleanTrue` sind gueltige, vom Framework exportierte Objekte.
-        // Das Woerterbuch wird mit einem Eintrag angelegt und nach Gebrauch
-        // freigegeben; `CFRelease` darauf ist die einzige Eigentuemerschaft,
-        // die entsteht.
+        // SAFETY: the identifier `kAXTrustedCheckOptionPrompt` and
+        // `kCFBooleanTrue` are valid objects exported by the framework. The
+        // dictionary is created with one entry and released after use;
+        // `CFRelease` on it is the only ownership that arises.
         unsafe {
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
@@ -237,7 +234,7 @@ mod imp {
     }
 
     pub fn tcc_status() -> TccStatus {
-        // SAFETY: beide Funktionen sind reine Statusabfragen ohne Seiteneffekt.
+        // SAFETY: both functions are pure status queries without a side effect.
         unsafe {
             TccStatus {
                 accessibility: AXIsProcessTrusted() != 0,
@@ -256,61 +253,16 @@ mod imp {
         None
     }
 
-    /// Fragt das System nach der Bildschirmaufnahme und zeigt dabei den Dialog.
-    ///
-    /// Dieselbe Unterscheidung wie bei den Bedienungshilfen: `Preflight`
-    /// antwortet nur, `Request` fragt. Ohne `Request` erscheint das Programm
-    /// nie in der Liste, und der Nutzer sucht vergeblich einen Eintrag, den
-    /// es nicht gibt.
-    pub fn request_screen_capture() -> bool {
-        // SAFETY: reine Abfrage mit Dialog; kein Zeiger, kein Besitz.
-        unsafe { CGRequestScreenCaptureAccess() != 0 }
-    }
-
-    /// Fragt das System nach der Bedienungshilfen-Freigabe und zeigt dabei den
-    /// Dialog.
-    ///
-    /// Der Unterschied zu `tcc_status` ist der ganze Punkt: `AXIsProcessTrusted`
-    /// *antwortet* nur, es *fragt* nie. Ein Programm, das ausschliesslich das
-    /// aufruft, wartet auf eine Freigabe, die nie erfragt wurde — und der
-    /// Nutzer sieht nirgends, dass etwas fehlt. `AXIsProcessTrustedWithOptions`
-    /// mit `kAXTrustedCheckOptionPrompt` zeigt den Systemdialog, und der hat
-    /// den Knopf, der die richtige Seite der Systemeinstellungen oeffnet.
-    ///
-    /// Gibt zurueck, ob das Recht im Augenblick des Aufrufs schon bestand.
-    /// `false` heisst hier nicht "abgelehnt", sondern "noch nicht erteilt" —
-    /// die Entscheidung faellt im Dialog, nicht in dieser Funktion.
-    pub fn request_accessibility() -> bool {
-        // SAFETY: die Kennung `kAXTrustedCheckOptionPrompt` und
-        // `kCFBooleanTrue` sind gueltige, vom Framework exportierte Objekte.
-        // Das Woerterbuch wird mit einem Eintrag angelegt und nach Gebrauch
-        // freigegeben; `CFRelease` darauf ist die einzige Eigentuemerschaft,
-        // die entsteht.
-        unsafe {
-            let keys = [kAXTrustedCheckOptionPrompt];
-            let values = [kCFBooleanTrue];
-            let options = CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                values.as_ptr(),
-                1,
-                &kCFTypeDictionaryKeyCallBacks as *const std::ffi::c_void,
-                &kCFTypeDictionaryValueCallBacks as *const std::ffi::c_void,
-            );
-            if options.is_null() {
-                return AXIsProcessTrusted() != 0;
-            }
-            let trusted = AXIsProcessTrustedWithOptions(options) != 0;
-            CFRelease(options);
-            trusted
-        }
-    }
-
+    // A second copy of both permission functions used to stand here, and it
+    // called CGRequestScreenCaptureAccess and AXIsProcessTrustedWithOptions —
+    // macOS symbols inside a module that only compiles where they do not
+    // exist. The module was never built on its target, so nobody noticed that
+    // it could not have compiled at all. The working pair is below.
     pub fn tcc_status() -> TccStatus {
         TccStatus::default()
     }
 
-    /// Auf Systemen ohne Bedienungshilfen gibt es nichts zu erfragen.
+    /// On systems without Accessibility there is nothing to ask for.
     pub fn request_accessibility() -> bool {
         true
     }

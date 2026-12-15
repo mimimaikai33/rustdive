@@ -1,32 +1,33 @@
-//! Szenen-Snapshot, Knoten-IDs und das versionierte Hash-Schema.
+//! Scene snapshot, node IDs and the versioned hash schema.
 //!
-//! Der Hash ist der Vertrag des ganzen Systems. Es gibt zwei, und sie
-//! beantworten verschiedene Fragen:
+//! The hash is the contract of the whole system. There are two, and they answer
+//! different questions:
 //!
-//! - `hash` — ist der Zustand *identisch*? Grundlage fuer `replay`.
-//! - `intent` — ist der *Bedienzustand* gleich, obwohl sich Pixel bewegt
-//!   haben? Grundlage fuer Pfad 0 (Makro). Ein Scroll verschiebt jede Zeile;
-//!   ein exakter Hash traefe dann nie, und der Makro-Cache waere wertlos.
+//! - `hash` — is the state *identical*? The basis for `replay`.
+//! - `intent` — is the *control state* the same, even though pixels moved? The
+//!   basis for path 0 (macro). A scroll shifts every row; an exact hash would
+//!   then never hit, and the macro cache would be worthless.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Platform;
 use crate::rect::{Rect, Scale};
 
-/// Schema-Version des Snapshots. Erhoehen, sobald sich etwas am Hash aendert.
+/// Schema version of the snapshot. Raise it as soon as anything about the hash
+/// changes.
 pub const SCHEMA_VERSION: u16 = 2;
 
-/// Rasterweite fuer den Intent-Hash, in physischen Pixeln. Ein Knoten, der
-/// sich innerhalb einer Rasterzelle verschiebt, gilt als unveraendert.
+/// Grid width for the intent hash, in physical pixels. A node that moves within
+/// one grid cell counts as unchanged.
 const INTENT_GRID: f64 = 64.0;
 
-/// Stabile Identitaet eines UI-Knotens.
+/// Stable identity of a UI node.
 ///
-/// Abgeleitet aus (Bundle, Fenster, Rolle, Label, Pfad). `path` ist der Weg
-/// ueber die Geschwisterindizes von der Wurzel — **kein** laufender Zaehler.
-/// Der Unterschied ist der zwischen einem Cache, der haelt, und einem, der
-/// still danebengreift: ein Tooltip, der vorne einfuegt, verschiebt bei einem
-/// Zaehler alle gleichnamigen Knoten, beim Pfad nur die Geschwister.
+/// Derived from (bundle, window, role, label, path). `path` is the way over the
+/// sibling indices from the root — **not** a running counter. The difference is
+/// the one between a cache that holds and one that quietly grabs next to the
+/// target: a tooltip that inserts at the front shifts every same-named node
+/// with a counter, and only the siblings with a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
 
@@ -56,7 +57,7 @@ impl NodeId {
     }
 }
 
-/// Ein Knoten des Accessibility-Trees.
+/// A node of the Accessibility tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
@@ -64,20 +65,20 @@ pub struct Node {
     pub subrole: String,
     pub label: String,
     pub value: String,
-    /// `AXIdentifier` — der einzige billige stabile Anker, den AppKit und
-    /// Chromium beide liefern.
+    /// `AXIdentifier` — the only cheap stable anchor that AppKit and Chromium
+    /// both deliver.
     pub identifier: String,
-    /// `bounds` in physischen Pixeln.
+    /// `bounds` in physical pixels.
     pub bounds: Rect,
     pub actions: Vec<String>,
-    /// `AXEnabled`. Ein deaktivierter Button ist ein stiller No-Op — ohne
-    /// dieses Feld merkt man es erst am ausbleibenden Effekt.
+    /// `AXEnabled`. A disabled button is a silent no-op — without this field
+    /// you only notice it by the effect that fails to appear.
     pub enabled: bool,
     pub focused: bool,
 }
 
 impl Node {
-    /// Kann man darauf klicken? Nicht jede Rolle mit Aktionen ist ein Ziel.
+    /// Can it be clicked? Not every role with actions is a target.
     pub fn is_target(&self) -> bool {
         self.enabled && !self.actions.is_empty() && self.bounds.area() > 0.0
     }
@@ -87,7 +88,7 @@ impl Node {
     }
 }
 
-/// Aufloesung und Skalierung des Displays, auf dem aufgenommen wurde.
+/// Resolution and scaling of the display the snapshot was taken on.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub physical_w: u32,
@@ -105,32 +106,31 @@ impl DisplayInfo {
     }
 }
 
-/// Ein vollstaendiger Zustand des Bildschirms zu einem Zeitpunkt.
+/// A complete state of the screen at one point in time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneSnapshot {
     pub platform: Platform,
     pub display: Option<DisplayInfo>,
-    /// Nach `NodeId` sortiert, damit die Reihenfolge nicht vom Tree-Walk
-    /// abhaengt und der Hash deterministisch bleibt.
+    /// Sorted by `NodeId`, so the order does not depend on the tree walk and the
+    /// hash stays deterministic.
     pub nodes: Vec<Node>,
-    /// Der Baum ist unvollstaendig: abgeschnitten, oder ein Element ist
-    /// waehrend des Walks gestorben. Ein degradierter Snapshot darf nie als
-    /// Grundlage fuer ein Makro dienen — sonst meldet der Hash gruen, obwohl
-    /// die halbe Oberflaeche fehlt.
+    /// The tree is incomplete: cut off, or an element died during the walk. A
+    /// degraded snapshot must never serve as the basis for a macro — otherwise
+    /// the hash reports green while half the interface is missing.
     pub degraded: bool,
     pub hash: [u8; 32],
     pub intent: [u8; 32],
 }
 
 impl SceneSnapshot {
-    /// Baut einen Snapshot und versiegelt ihn mit beiden Hashes.
+    /// Builds a snapshot and seals it with both hashes.
     pub fn seal(platform: Platform, display: Option<DisplayInfo>, nodes: Vec<Node>) -> Self {
         Self::seal_with(platform, display, nodes, false)
     }
 
-    /// Wie `seal`, aber mit bekanntem Erfassungszustand. `degraded = true`
-    /// geht in den exakten Hash ein, damit ein unvollstaendiger Baum niemals
-    /// mit einem vollstaendigen verwechselt wird.
+    /// Like `seal`, but with a known capture state. `degraded = true` goes into
+    /// the exact hash, so an incomplete tree is never confused with a complete
+    /// one.
     pub fn seal_with(
         platform: Platform,
         display: Option<DisplayInfo>,
@@ -167,14 +167,13 @@ impl SceneSnapshot {
         self.intent_hex()[..16].to_string()
     }
 
-    /// Alle Knoten, die eine Aktion tragen. Das ist die Menge, ueber die
-    /// Pfad 1 rankt.
+    /// All nodes that carry an action. That is the set path 1 ranks over.
     pub fn actionable(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| !n.actions.is_empty())
     }
 
-    /// Nur die Knoten, die als Klickziel taugen: aktiviert, mit Aktion,
-    /// mit Flaeche.
+    /// Only the nodes that work as a click target: enabled, with an action,
+    /// with an area.
     pub fn targets(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.is_target())
     }
@@ -218,9 +217,9 @@ fn exact_hash(
     *h.finalize().as_bytes()
 }
 
-/// Merkle ueber die Kette der Zielknoten: Rollen, Labels, Identifier und
-/// grob gerasterte Positionen. Absichtlich ohne `value` — ein blinkender
-/// Cursor oder eine laufende Uhr soll ein Makro nicht invalidieren.
+/// Merkle over the chain of target nodes: roles, labels, identifiers and
+/// coarsely gridded positions. Deliberately without `value` — a blinking cursor
+/// or a running clock should not invalidate a macro.
 fn intent_hash(platform: Platform, nodes: &[Node]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"snapshot.v");
@@ -248,11 +247,10 @@ fn write_node(h: &mut blake3::Hasher, n: &Node, coarse: bool) {
     h.update(&[n.enabled as u8, n.focused as u8]);
 
     if coarse {
-        // floor statt round: eine Zelle hat damit eine feste linke Kante,
-        // und ob ein Knoten in ihr liegt, ist aus der Position allein
-        // vorhersagbar. Mit round haengt es davon ab, auf welcher Seite der
-        // Knopf relativ zur halben Zelle sitzt — und ein Makro greift scheinbar
-        // zufaellig.
+        // floor instead of round: a cell therefore has a fixed left edge, and
+        // whether a node lies in it is predictable from the position alone.
+        // With round it depends on which side of the half cell the button sits
+        // on — and then a macro hits seemingly at random.
         let c = n.bounds.center();
         let gx = (c.x / INTENT_GRID).floor() as i64;
         let gy = (c.y / INTENT_GRID).floor() as i64;
@@ -291,19 +289,9 @@ mod tests {
     }
 
     #[test]
-    fn hash_ist_reihenfolge_unabhaengig() {
-        let a = node(
-            "button",
-            "Speichern",
-            &[1],
-            Rect::new(10.0, 20.0, 30.0, 40.0),
-        );
-        let b = node(
-            "button",
-            "Abbrechen",
-            &[2],
-            Rect::new(50.0, 60.0, 70.0, 80.0),
-        );
+    fn hash_is_order_independent() {
+        let a = node("button", "Save", &[1], Rect::new(10.0, 20.0, 30.0, 40.0));
+        let b = node("button", "Cancel", &[2], Rect::new(50.0, 60.0, 70.0, 80.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a.clone(), b.clone()]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b, a]);
         assert_eq!(s1.hash, s2.hash);
@@ -311,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_enthaelt_die_plattform() {
+    fn the_hash_contains_the_platform() {
         let n = node("button", "OK", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
         let mac = SceneSnapshot::seal(Platform::MacOs, None, vec![n.clone()]);
         let lin = SceneSnapshot::seal(Platform::Linux, None, vec![n]);
@@ -320,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn subpixel_zittern_aendert_keinen_hash() {
+    fn subpixel_jitter_changes_no_hash() {
         let a = node("button", "OK", &[0], Rect::new(10.2, 20.2, 30.0, 30.0));
         let b = node("button", "OK", &[0], Rect::new(10.4, 20.4, 30.0, 30.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
@@ -329,14 +317,9 @@ mod tests {
     }
 
     #[test]
-    fn label_aenderung_aendert_den_hash() {
-        let a = node("button", "Speichern", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
-        let b = node(
-            "button",
-            "Gespeichert",
-            &[0],
-            Rect::new(0.0, 0.0, 10.0, 10.0),
-        );
+    fn a_label_change_changes_the_hash() {
+        let a = node("button", "Save", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
+        let b = node("button", "Saved", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.hash, s2.hash);
@@ -344,81 +327,51 @@ mod tests {
     }
 
     #[test]
-    fn kleiner_scroll_haelt_den_intent_stabil() {
-        // 20 px Verschiebung innerhalb derselben Rasterzelle: der exakte Hash
-        // kippt, der Intent-Hash nicht.
-        // Zelle 4 sind y 256..320. Beide Mittelpunkte (272 und 287) liegen
-        // darin, also darf der Intent-Hash nicht kippen.
-        let a = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 260.0, 80.0, 24.0),
-        );
-        let b = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 275.0, 80.0, 24.0),
-        );
+    fn a_small_scroll_keeps_the_intent_stable() {
+        // A 20 px shift within the same grid cell: the exact hash flips, the
+        // intent hash does not.
+        // Cell 4 is y 256..320. Both centers (272 and 287) lie inside it, so the
+        // intent hash must not flip.
+        let a = node("button", "Next", &[0], Rect::new(100.0, 260.0, 80.0, 24.0));
+        let b = node("button", "Next", &[0], Rect::new(100.0, 275.0, 80.0, 24.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
-        assert_ne!(s1.hash, s2.hash, "exakter Hash muss die Bewegung sehen");
-        assert_eq!(s1.intent, s2.intent, "Intent-Hash darf sie ignorieren");
+        assert_ne!(s1.hash, s2.hash, "the exact hash has to see the movement");
+        assert_eq!(s1.intent, s2.intent, "the intent hash may ignore it");
     }
 
     #[test]
-    fn rastergrenze_kippt_den_intent_bewusst() {
-        // Ueber eine Zellgrenze hinweg greift das Makro nicht mehr. Das ist
-        // gewollt: ein Miss kostet einen Pfad-1-Schritt, nicht die Korrektheit.
-        let a = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 300.0, 80.0, 24.0),
-        );
-        let b = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 420.0, 80.0, 24.0),
-        );
+    fn the_grid_boundary_flips_the_intent_on_purpose() {
+        // Across a cell boundary the macro no longer holds. That is intended: a
+        // miss costs one path 1 step, not correctness.
+        let a = node("button", "Next", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
+        let b = node("button", "Next", &[0], Rect::new(100.0, 420.0, 80.0, 24.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.intent, s2.intent);
     }
 
     #[test]
-    fn grosser_sprung_kippt_den_intent() {
-        let a = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 300.0, 80.0, 24.0),
-        );
-        let b = node(
-            "button",
-            "Weiter",
-            &[0],
-            Rect::new(100.0, 700.0, 80.0, 24.0),
-        );
+    fn a_large_jump_flips_the_intent() {
+        let a = node("button", "Next", &[0], Rect::new(100.0, 300.0, 80.0, 24.0));
+        let b = node("button", "Next", &[0], Rect::new(100.0, 700.0, 80.0, 24.0));
         let s1 = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         let s2 = SceneSnapshot::seal(Platform::MacOs, None, vec![b]);
         assert_ne!(s1.intent, s2.intent);
     }
 
     #[test]
-    fn deaktivierter_knoten_ist_kein_ziel_und_zaehlt_nicht_im_intent() {
-        let mut a = node("button", "Senden", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
+    fn a_disabled_node_is_no_target_and_does_not_count_in_the_intent() {
+        let mut a = node("button", "Send", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
         a.enabled = false;
         let s = SceneSnapshot::seal(Platform::MacOs, None, vec![a]);
         assert_eq!(s.targets().count(), 0);
-        // Actions sind noch da, actionable bleibt also nicht leer.
+        // The actions are still there, so actionable does not stay empty.
         assert_eq!(s.actionable().count(), 1);
     }
 
     #[test]
-    fn pfad_statt_zaehler_haelt_ids_bei_einfuegung_stabil() {
+    fn path_instead_of_counter_keeps_ids_stable_on_insertion() {
         let before = NodeId::derive("app", "win", "button", "OK", &[2, 1]);
         let after = NodeId::derive("app", "win", "button", "OK", &[2, 1]);
         assert_eq!(before, after);
@@ -427,14 +380,14 @@ mod tests {
     }
 
     #[test]
-    fn fenster_scope_trennt_gleiche_knoten() {
+    fn the_window_scope_separates_equal_nodes() {
         let a = NodeId::derive("app", "win:1", "button", "OK", &[0]);
         let b = NodeId::derive("app", "win:2", "button", "OK", &[0]);
         assert_ne!(a, b);
     }
 
     #[test]
-    fn display_geht_in_den_hash_ein() {
+    fn the_display_goes_into_the_hash() {
         let n = node("button", "OK", &[0], Rect::new(0.0, 0.0, 10.0, 10.0));
         let a = SceneSnapshot::seal(Platform::MacOs, None, vec![n.clone()]);
         let b = SceneSnapshot::seal(

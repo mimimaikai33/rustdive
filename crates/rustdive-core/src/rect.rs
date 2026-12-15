@@ -1,14 +1,14 @@
-//! Koordinatenraum.
+//! Coordinate space.
 //!
-//! Regel: `Rect` haelt **immer** physische Pixel. Logische Punkte entstehen
-//! nur an den Raendern — beim Lesen aus der Accessibility-API (die Points
-//! liefert) und beim Injizieren von Events. Genau hier liegt die 2x-Falle:
-//! ein Retina-Mac meldet 3024x1964 Pixel, die AX-API redet aber von
-//! 1512x982 Punkten. Wer beides mischt, klickt um Faktor zwei daneben.
+//! Rule: `Rect` **always** holds physical pixels. Logical points only appear at
+//! the edges — when reading from the Accessibility API (which hands out points)
+//! and when injecting events. This is exactly where the 2x trap sits: a Retina
+//! Mac reports 3024x1964 pixels, but the AX API talks about 1512x982 points.
+//! Mix the two and every click lands off by a factor of two.
 
 use serde::{Deserialize, Serialize};
 
-/// Ein Punkt in physischen Pixeln, Ursprung oben links.
+/// A point in physical pixels, origin top left.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -21,8 +21,8 @@ impl Point {
     }
 }
 
-/// Pixel pro Punkt. 2.0 auf einem Retina-Display, 1.0 auf einem externen
-/// 1x-Monitor. Pro Display unterschiedlich — nie global zwischenspeichern.
+/// Pixels per point. 2.0 on a Retina display, 1.0 on an external 1x monitor.
+/// Differs per display — never cache it globally.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Scale {
     pub factor: f64,
@@ -46,7 +46,7 @@ impl Default for Scale {
     }
 }
 
-/// Rechteck in physischen Pixeln, Ursprung oben links.
+/// Rectangle in physical pixels, origin top left.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
@@ -60,7 +60,7 @@ impl Rect {
         Self { x, y, w, h }
     }
 
-    /// Physikalische Pixel -> logische Punkte.
+    /// Physical pixels -> logical points.
     pub fn to_logical(&self, scale: Scale) -> Rect {
         let f = scale.factor;
         Rect {
@@ -71,7 +71,7 @@ impl Rect {
         }
     }
 
-    /// Logische Punkte -> physikalische Pixel.
+    /// Logical points -> physical pixels.
     pub fn from_logical(&self, scale: Scale) -> Rect {
         let f = scale.factor;
         Rect {
@@ -90,8 +90,8 @@ impl Rect {
         (self.w.max(0.0)) * (self.h.max(0.0))
     }
 
-    /// Fuer den Hash: ganzzahlig gerundet, damit Subpixel-Rauschen der
-    /// Window-Server den Hash nicht bei jedem Frame aendert.
+    /// For the hash: rounded to whole numbers, so sub-pixel noise from the
+    /// window server does not change the hash on every frame.
     pub fn quantized(&self) -> [i64; 4] {
         [
             self.x.round() as i64,
@@ -107,7 +107,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retina_roundtrip_ist_verlustfrei() {
+    fn retina_roundtrip_is_lossless() {
         let physical = Rect::new(120.0, 64.0, 240.0, 48.0);
         let scale = Scale::new(2.0);
         let logical = physical.to_logical(scale);
@@ -116,19 +116,19 @@ mod tests {
     }
 
     #[test]
-    fn center_liegt_in_der_mitte() {
+    fn center_is_in_the_middle() {
         let r = Rect::new(100.0, 200.0, 40.0, 20.0);
         assert_eq!(r.center(), Point::new(120.0, 210.0));
     }
 
     #[test]
-    fn quantisierung_rundet_subpixel_weg() {
+    fn quantization_rounds_away_subpixels() {
         let r = Rect::new(10.4, 10.6, 100.2, 99.8);
         assert_eq!(r.quantized(), [10, 11, 100, 100]);
     }
 
     #[test]
-    fn scale_klemmt_null_weg() {
+    fn scale_clamps_zero_away() {
         assert_eq!(Scale::new(0.0).factor, 0.1);
     }
 }

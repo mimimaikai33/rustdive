@@ -1,0 +1,27 @@
+name: Idea
+description: A proposal, before anyone writes code
+labels: ["idea"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Which problem does this solve
+      description: The task, not the solution. If a number shows the problem, name it.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How it could work
+  - type: textarea
+    id: cost
+    attributes:
+      label: What it costs
+      description: New dependency? More memory? A slower path? Be honest, including when the answer is "nothing".
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Checked
+      options:
+        - label: It needs neither a screen stream nor a cloud
+        - label: Numbers in this proposal are measured, or marked as estimates

@@ -1,39 +1,39 @@
-//! Die kleinste Kette: mehrere Schritte, jeder mit einer eigenen Nachbedingung.
+//! The smallest chain: several steps, each with its own postcondition.
 //!
-//! Ein Akt plus eine Pruefung ist eine Demo. Drei Akte mit je einer eigenen
-//! Nachbedingung sind ein Werkzeug — zum ersten Mal haengt eine Entscheidung
-//! von der vorigen ab.
+//! One act plus one check is a demo. Three acts with one postcondition
+//! each are a tool — for the first time a decision depends on the
+//! previous one.
 //!
-//! Was hier bewusst nicht passiert:
+//! What deliberately does not happen here:
 //!
-//! * **Kein Zustand zwischen den Schritten ausser der Nummer.** Node-IDs
-//!   werden aus (Bundle, Fenster, Rolle, Label, Pfad) abgeleitet und
-//!   ueberleben eine Handlung nicht: ein Dialog oeffnet sich, ein Menue klappt
-//!   zu, und dieselbe Zahl zeigt danach auf etwas anderes oder auf nichts.
-//!   Jeder Schritt liest den Baum deshalb frisch. Das kostet rund 4 ms und ist
-//!   die einzige Variante, die nicht irgendwann auf einen toten Knoten klickt.
-//! * **Kein Replan und keine Wiederholung.** Nach dem ersten roten Schritt ist
-//!   Schluss, auch wenn der naechste harmlos waere. Ein Werkzeug, das nach
-//!   einem Misserfolg weitermacht, macht aus einem falschen Klick drei.
-//! * **Keine Nebenlaeufigkeit.** Die Schritte laufen nacheinander; sie
-//!   veraendern denselben Bildschirm, den der naechste wieder liest.
-//! * **Eine App je Kette.** Das Handle haengt an der PID aus der
-//!   Kommandozeile. Ein Schritt, der die App wechselt, ist ein zweiter Aufruf
-//!   und keine Fortsetzung — sonst liest Schritt 2 den Baum einer App, die
-//!   gar nicht mehr vorn ist.
+//! * **No state between steps except the number.** Node IDs
+//!   are derived from (bundle, window, role, label, path) and do not
+//!   survive an action: a dialog opens, a menu closes,
+//!   and the same number then points at something else or at nothing.
+//!   Every step therefore reads the tree fresh. That costs around 4 ms and
+//!   is the only variant that does not eventually click on a dead node.
+//! * **No replan and no retry.** After the first red step it is
+//!   over, even if the next one would be harmless. A tool that continues
+//!   after a failure turns one wrong click into three.
+//! * **No concurrency.** The steps run one after another; they
+//!   change the same screen that the next one reads again.
+//! * **One app per chain.** The handle hangs on the PID from the
+//!   command line. A step that switches the app is a second call
+//!   and no continuation — otherwise step 2 reads the tree of an app
+//!   that is no longer in front.
 //!
-//! Warum die Nachbedingung nicht neu erfunden wird: `postcondition::check` ist
-//! die eine Definition, und ein `Expect` darf mitgegeben werden. Heute gibt die
-//! Kette keins mit — sie kennt ein Ziel als Text, keinen Zielzustand. Der Haken
-//! dafuer steht in `Host::settle`: die Attrappe in den Tests liefert das Urteil,
-//! der echte Host ruft `check`.
+//! Why the postcondition is not reinvented: `postcondition::check` is
+//! the one definition, and an `Expect` may be passed. Today the
+//! chain passes none — it knows a goal as text, not a target state. The
+//! hook for that stands in `Host::settle`: the stub in the tests delivers
+//! the verdict, the real host calls `check`.
 //!
-//! Warum ein Trait und nicht direkt `AppHandle`: `run` und `serve` tragen ihre
-//! Orchestrierung noch selbst, und sie zusammenzulegen ist ein eigener Schritt.
-//! Bis dahin ist dieser Trait die Naht, an der die Kette ohne Rechner pruefbar
-//! ist — und genau die zwei Eigenschaften, auf die es ankommt ("haelt beim
-//! ersten roten Schritt", "haelt die Obergrenze"), lassen sich damit beweisen
-//! statt behaupten.
+//! Why a trait and not `AppHandle` directly: `run` and `serve` still carry
+//! their own orchestration, and merging them is a step of its own.
+//! Until then this trait is the seam at which the chain can be tested
+//! without a machine — and exactly the two properties that matter ("stops
+//! at the first red step", "keeps the upper bound") can be proven with it
+//! instead of asserted.
 
 use std::io::Write;
 use std::path::Path;
@@ -48,39 +48,39 @@ use rustdive_mac::ax::AppHandle;
 use crate::plan;
 use crate::postcondition::{self, Verdict};
 
-/// Mehr Schritte nimmt eine Kette nicht an.
+/// A chain does not accept more steps.
 ///
-/// Die Zahl ist keine Messung, sondern eine Notbremse: eine Kette, die sich
-/// selbst verlaengert, ist ein Fehler, kein Merkmal. Zwoelf Schritte decken
-/// jeden Ablauf, den dieses Werkzeug heute sinnvoll kann.
+/// The number is not a measurement but an emergency brake: a chain that
+/// extends itself is a bug, not a feature. Twelve steps cover
+/// every flow this tool can meaningfully do today.
 pub const MAX_STEPS: usize = 12;
 
-/// Was eine Handlung gemeldet hat.
+/// What an action reported.
 pub struct Press {
     pub action: String,
     pub performed: bool,
 }
 
-/// Alles, was die Kette von der Welt braucht.
+/// Everything the chain needs from the world.
 ///
-/// Vier Methoden, weil ein Schritt genau vier Dinge tut: sehen, pruefen,
-/// handeln, nachsehen. Mehr Schnittstelle waere eine Wette auf eine Zukunft,
-/// die noch niemand kennt.
+/// Four methods, because a step does exactly four things: see, decide,
+/// act, look. More interface would be a bet on a future
+/// that nobody knows yet.
 pub trait Host {
-    /// Liest den Baum und versiegelt ihn.
+    /// Reads the tree and seals it.
     fn capture(&mut self) -> Result<SceneSnapshot, String>;
 
-    /// Welche App ist vorn? Der Fokuswechsel ist eines der Signale.
+    /// Which app is in front? The focus change is one of the signals.
     fn front(&mut self) -> Option<i32>;
 
-    /// Drueckt einen Knoten.
+    /// Presses a node.
     fn press(&mut self, id: NodeId) -> Result<Press, String>;
 
-    /// Sieht nach, ob die Handlung gewirkt hat.
+    /// Looks whether the action took effect.
     ///
-    /// Die Signatur ist die von `postcondition::check` ohne das Handle — der
-    /// echte Host reicht nur durch. Damit gibt es eine Definition davon, was
-    /// "gewirkt" heisst, und die Kette kann trotzdem ohne Rechner laufen.
+    /// The signature is that of `postcondition::check` without the handle —
+    /// the real host only passes through. That way there is one definition
+    /// of what "worked" means, and the chain can still run without a machine.
     fn settle(
         &mut self,
         before: &SceneSnapshot,
@@ -90,32 +90,32 @@ pub trait Host {
         expect: Option<&Expect>,
     ) -> Result<Verdict, String>;
 
-    /// Die Menueleiste, gelesen nur wenn danach gefragt wird.
+    /// The menu bar, read only when asked for.
     ///
-    /// Getrennt von `capture`, weil sie an der App haengt und nicht am
-    /// Fenster: der Fenster-Walk sieht sie nie. Sie in jeden Capture zu
-    /// haengen waere der einfache Weg und der falsche — 116 bis 176 Punkte,
-    /// die fast nie das Ziel sind, in jedem Schritt. Die Vorgabe ist leer,
-    /// damit jede Attrappe ohne Menue auskommt und ein Host ohne Leiste
-    /// nichts erfindet.
+    /// Separate from `capture`, because it hangs on the app and not on the
+    /// window: the window walk never sees it. Hanging it into every capture
+    /// would be the easy way and the wrong one — 116 to 176 points that
+    /// are almost never the target, in every step. The default is empty,
+    /// so that every stub manages without a menu and a host without a bar
+    /// invents nothing.
     fn menus(&mut self) -> Vec<Node> {
         Vec::new()
     }
 }
 
-/// Der echte Host: eine geoeffnete Verbindung zur App.
+/// The real host: one opened connection to the app.
 pub struct MacHost {
     handle: AppHandle,
-    /// Der Baum des letzten Zugriffs.
+    /// The tree of the last access.
     ///
-    /// `press` nimmt daraus den Knoten und den Griff zum Element. Ohne ihn
-    /// muesste der Druck den Baum ein zweites Mal lesen, nur um denselben
-    /// Knoten wiederzufinden — und das ist der teuerste Teil der Handlung.
+    /// `press` takes the node and the handle to the element from it. Without
+    /// it the press would have to read the tree a second time just to find
+    /// the same node again — and that is the most expensive part of the action.
     tree: Option<rustdive_mac::ax::AxTree>,
-    /// Die Menuepunkte des letzten Menue-Zugriffs.
+    /// The menu items of the last menu access.
     ///
-    /// Sie stehen in keinem Fensterbaum, also muss `press` sie hier finden:
-    /// der Knoten kommt aus `menus`, der Griff aus dem Handle.
+    /// They stand in no window tree, so `press` has to find them here:
+    /// the node comes from `menus`, the handle from the handle.
     menus: Vec<Node>,
 }
 
@@ -134,10 +134,10 @@ impl MacHost {
 impl Host for MacHost {
     fn capture(&mut self) -> Result<SceneSnapshot, String> {
         let tree = self.handle.capture().map_err(|e| e.to_string())?;
-        // Die Knoten werden geklont, weil der Baum darueber hinaus gebraucht
-        // wird: er haelt die Griffe, mit denen der Druck ohne zweiten Walk
-        // auskommt. Ein Klon ueber 124 Knoten kostet Mikrosekunden, der
-        // zweite Walk 85 ms.
+        // The nodes are cloned because the tree is needed beyond this:
+        // it holds the handles with which the press manages without a second
+        // walk. A clone over 124 nodes costs microseconds, the
+        // second walk 85 ms.
         let snapshot = SceneSnapshot::seal_with(
             Platform::MacOs,
             rustdive_mac::display_info(),
@@ -149,9 +149,9 @@ impl Host for MacHost {
     }
 
     fn menus(&mut self) -> Vec<Node> {
-        // Ein Lesefehler ist hier kein Grund abzubrechen: ohne Leiste gibt es
-        // nichts zu finden, und der Aufrufer meldet das Ziel als nicht
-        // gefunden — dieselbe Auskunft wie "App ohne Menueleiste".
+        // A read error is no reason to abort here: without a bar there is
+        // nothing to find, and the caller reports the goal as not
+        // found — the same information as "app without a menu bar".
         let nodes = self.handle.menu_nodes().unwrap_or_default();
         self.menus = nodes.clone();
         nodes
@@ -162,23 +162,23 @@ impl Host for MacHost {
     }
 
     fn press(&mut self, id: NodeId) -> Result<Press, String> {
-        // Der Knoten steht im Baum des letzten Zugriffs, und der Griff dazu
-        // im Handle. Fehlt eines von beiden, ist das ein Fehlschlag und kein
-        // Grund, den Baum neu zu lesen: die Kette hat gerade erst gelesen.
+        // The node stands in the tree of the last access, and the handle to
+        // it in the handle. If one of the two is missing, that is a failure
+        // and no reason to read the tree again: the chain has just read it.
         let Some(tree) = self.tree.as_ref() else {
-            return Err("kein Baum gelesen — nichts gedrueckt".into());
+            return Err("no tree read — nothing pressed".into());
         };
-        // Fenster zuerst, dann Menue: ein Menuepunkt steht in keinem Fenster.
+        // Window first, then menu: a menu item stands in no window.
         let node = tree
             .nodes
             .iter()
             .find(|n| n.id == id)
             .or_else(|| self.menus.iter().find(|n| n.id == id));
         let Some(node) = node else {
-            return Err("Knoten nicht im Baum dieses Schritts — nichts gedrueckt".into());
+            return Err("node not in the tree of this step — nothing pressed".into());
         };
         let Some(element) = self.handle.element(id) else {
-            return Err("Element nicht mehr im Baum — nichts gedrueckt".into());
+            return Err("element no longer in the tree — nothing pressed".into());
         };
 
         let outcome = self
@@ -204,47 +204,47 @@ impl Host for MacHost {
     }
 }
 
-/// Was die Kette wissen muss, ohne dass es im Code steht.
+/// What the chain has to know without it standing in the code.
 pub struct Settings<'a> {
     pub confirm: bool,
-    /// Wie lange eine Nachbedingung hoechstens nachsehen darf.
+    /// How long a postcondition may look at most.
     pub budget_ms: u64,
-    /// Pfad 2 befragen, wenn Pfad 1 nichts findet. Im Test aus, weil er einen
-    /// lokalen Embedding-Dienst braucht und ein Test ohne Dienst nichts prueft.
+    /// Consult path 2 when path 1 finds nothing. Off in the test, because it
+    /// needs a local embedding service, and a test without one checks nothing.
     pub semantic: bool,
-    /// Wohin die Kette schreibt. Als Parameter, damit ein Test nicht ins
-    /// Journal des Benutzers schreibt.
+    /// Where the chain writes. As a parameter, so that a test does not
+    /// write into the user's journal.
     pub journal: &'a Path,
 }
 
-/// Warum die Kette zu Ende ist.
+/// Why the chain has ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// Alle Schritte gelaufen oder im Trockenlauf geplant.
+    /// All steps run or planned in a dry run.
     Kein,
-    /// Ein Schritt war rot. Ab hier wurde nichts mehr gedrueckt.
+    /// A step was red. From here nothing was pressed anymore.
     Rot,
-    /// Die Kette war von vornherein zu lang.
+    /// The chain was too long from the start.
     ZuVieleSchritte,
-    /// Das Journal liess sich nicht lesen oder nicht schreiben.
+    /// The journal could not be read or written.
     KeinJournal,
 }
 
-/// Das Ergebnis eines Schritts.
+/// The result of one step.
 pub struct Report {
     pub index: usize,
     pub goal: String,
     pub green: bool,
     pub dry: bool,
-    /// Kurzform fuer das Journal: gruen, trocken, ziel, gate, gesendet, rot.
+    /// Short form for the journal: green, dry, goal, gate, sent, red.
     pub reason: &'static str,
 }
 
-/// Was die Kette im Ganzen ergeben hat.
+/// What the chain yielded as a whole.
 pub struct Summary {
     pub reports: Vec<Report>,
     pub stop: Stop,
-    /// Bei `Stop::Rot` der Schritt, bei dem es aufgehoert hat (1-basiert).
+    /// For `Stop::Red` the step at which it stopped (1-based).
     pub stopped_at: Option<usize>,
     pub green: usize,
     pub dry: usize,
@@ -252,14 +252,14 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Gilt der Lauf als Erfolg? Trockenlauf zaehlt als Erfolg — es ist nichts
-    /// schiefgegangen, es ist nur nichts passiert.
+    /// Does the run count as success? A dry run counts as success — nothing
+    /// went wrong, only nothing happened.
     pub fn ok(&self) -> bool {
         self.stop == Stop::Kein
     }
 }
 
-/// `rustdive task --pid P ZIEL ZIEL ...` — der Einstieg von der Kommandozeile.
+/// `rustdive task --pid P GOAL GOAL ...` — the entry from the command line.
 pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
@@ -267,7 +267,7 @@ pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
     let mut host = match MacHost::attach(pid, scale) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("Verbindung zur App {pid} fehlgeschlagen: {e}");
+            eprintln!("Connection to app {pid} failed: {e}");
             return false;
         }
     };
@@ -283,7 +283,7 @@ pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
     run_chain(&mut host, goals, &settings).ok()
 }
 
-/// Fuehrt die Kette aus. Haelt beim ersten roten Schritt.
+/// Runs the chain. Stops at the first red step.
 pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> Summary {
     let t0 = Instant::now();
     let total = goals.len();
@@ -298,25 +298,25 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
     };
 
     if total == 0 {
-        println!("Keine Schritte angegeben.");
+        println!("No steps given.");
         return leer(Stop::Kein, t0);
     }
 
-    // Vor dem ersten Zugriff, nicht mittendrin: eine Kette, die bei Schritt 7
-    // merkt, dass sie zu lang war, hat sechs Aktionen zu viel getan.
+    // Before the first access, not in the middle: a chain that notices at
+    // step 7 that it was too long has done six actions too many.
     if total > MAX_STEPS {
-        println!("Kette abgelehnt: {total} Schritte, hoechstens {MAX_STEPS}. Nichts ausgefuehrt.");
+        println!("Chain rejected: {total} steps, at most {MAX_STEPS}. Nothing executed.");
         return leer(Stop::ZuVieleSchritte, t0);
     }
 
     let mut journal = match open_journal(settings.journal) {
         Ok(j) => j,
         Err(e) => {
-            // Fail-closed wie im Dienst: ohne pruefbaren Nachweis wird nicht
-            // gehandelt. Ein Lauf, den niemand belegen kann, ist ein Lauf, den
-            // man spaeter nicht von einem Unfall unterscheiden kann.
+            // Fail-closed as in the service: without verifiable proof nothing
+            // is done. A run nobody can attest is a run one cannot later
+            // distinguish from an accident.
             eprintln!("{e}");
-            eprintln!("Nichts ausgefuehrt. Pruefen mit: rustdive replay");
+            eprintln!("Nothing executed. Check with: rustdive replay");
             return leer(Stop::KeinJournal, t0);
         }
     };
@@ -329,21 +329,21 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
 
     for (i, goal) in goals.iter().enumerate() {
         let n = i + 1;
-        println!("Schritt {n}/{total}  {goal:?}");
+        println!("Step {n}/{total}  {goal:?}");
 
         let report = match one_step(host, &mut journal, settings, n, total, goal) {
             Ok(r) => r,
             Err(e) => {
-                // Auch ein Abbruch ohne Urteil gehoert ins Journal: sonst
-                // liest sich die Kette spaeter wie eine, die hier einfach
-                // aufgehoert hat, ohne dass jemand sagen kann, warum.
+                // An abort without a verdict also belongs in the journal: otherwise
+                // the chain later reads like one that simply stopped here,
+                // without anyone being able to say why.
                 let _ = record(
                     &mut journal,
                     settings.journal,
                     Kind::Decide,
-                    format!("schritt={n}/{total} abbruch={e}"),
+                    format!("step={n}/{total} abort={e}"),
                 );
-                println!("  Abbruch: {e}");
+                println!("  Abort: {e}");
                 stop = Stop::Rot;
                 stopped_at = Some(n);
                 break;
@@ -364,15 +364,15 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
             continue;
         }
 
-        // Der Abbruch gehoert ins Journal, sonst liest sich die Kette spaeter
-        // wie eine, die drei Schritte hatte und nicht vier.
+        // The abort belongs in the journal, otherwise the chain later reads
+        // like one that had three steps and not four.
         let _ = record(
             &mut journal,
             settings.journal,
             Kind::Decide,
-            format!("schritt={n}/{total} abbruch={reason}"),
+            format!("step={n}/{total} abort={reason}"),
         );
-        println!("  Kette haelt bei Schritt {n} von {total}.");
+        println!("  Chain stops at step {n} of {total}.");
         stop = Stop::Rot;
         stopped_at = Some(n);
         break;
@@ -391,11 +391,11 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
     }
 }
 
-/// Ein Schritt: sehen, entscheiden, handeln, nachsehen.
+/// One step: see, decide, act, look.
 ///
-/// `Err` heisst Infrastruktur kaputt (Baum nicht lesbar, Journal nicht
-/// schreibbar). Ein nicht gefundenes Ziel ist dagegen ein regulaeres rotes
-/// Ergebnis — es ist die Antwort, nicht der Ausfall.
+/// `Err` means infrastructure broken (tree not readable, journal not
+/// writable). A goal that is not found, in contrast, is a regular red
+/// result — it is the answer, not the outage.
 fn one_step(
     host: &mut dyn Host,
     journal: &mut Journal,
@@ -406,12 +406,12 @@ fn one_step(
 ) -> Result<Report, String> {
     let before = host
         .capture()
-        .map_err(|e| format!("Baum nicht lesbar: {e}"))?;
+        .map_err(|e| format!("Tree not readable: {e}"))?;
 
-    // Erst im Fenster, dann in der Menueleiste. Die Leiste kostet einen
-    // eigenen Zugriff (gemessen 7 bis 10 ms warm), deshalb erst dann, wenn der
-    // Fensterbaum nichts hergibt — und nicht in jedem Schritt.
-    // Nur im Menue-Zweig belegt; der Borrow von `choice` haengt daran.
+    // First in the window, then in the menu bar. The bar costs an
+    // access of its own (measured 7 to 10 ms warm), so only when the
+    // window tree yields nothing — and not in every step.
+    // Bound only in the menu branch; the borrow of `choice` hangs on it.
     let mut erweitert: Vec<Node>;
     let choice = match resolve(&before.nodes, goal, settings.semantic) {
         Ok(c) => c,
@@ -424,10 +424,10 @@ fn one_step(
                     goal: goal.to_string(),
                     green: false,
                     dry: false,
-                    reason: "ziel",
+                    reason: "goal",
                 });
             }
-            println!("  Menue    {} Punkte gelesen", menus.len());
+            println!("  Menu     {} items read", menus.len());
             erweitert = before.nodes.clone();
             erweitert.extend(menus);
             match resolve(&erweitert, goal, settings.semantic) {
@@ -439,7 +439,7 @@ fn one_step(
                         goal: goal.to_string(),
                         green: false,
                         dry: false,
-                        reason: "ziel",
+                        reason: "goal",
                     });
                 }
             }
@@ -447,25 +447,25 @@ fn one_step(
     };
 
     println!(
-        "  Ziel     {} {:?}",
+        "  Goal     {} {:?}",
         choice.node.role_short(),
         choice.node.label
     );
-    println!("  Quelle   {}", choice.source());
+    println!("  Source   {}", choice.source());
     println!(
-        "  Risiko   {} -> {}",
+        "  Risk     {} -> {}",
         choice.risk.tag(),
         choice.decision.tag()
     );
 
-    // Dasselbe Gate wie im Einzelakt, und beide Arten zu halten: `Preview`
-    // heisst, ich weiss was das ist und es ist zu gefaehrlich; `Ask` heisst,
-    // ich weiss es nicht. Nur `Preview` zu pruefen hiesse, die Kette drueckt
-    // genau das, was die Heuristik nicht versteht — ein Freibrief durch
-    // Auslassung. In der Kette ist beides ein Abbruch, kein Ueberspringen:
-    // der naechste Schritt baute auf einem Zustand auf, der nie erreicht wurde.
+    // The same gate as in the single act, and both ways of stopping:
+    // `Preview` means I know what this is and it is too dangerous; `Ask`
+    // means I do not know. Checking only `Preview` would mean the chain
+    // presses exactly what the heuristic does not understand — a license by
+    // omission. In the chain both are an abort, not a skip:
+    // the next step would build on a state that was never reached.
     if choice.decision == Decision::Preview || choice.decision == Decision::Ask {
-        println!("  Gate     haelt an: {}", choice.risk.tag());
+        println!("  Gate     stops: {}", choice.risk.tag());
         return Ok(Report {
             index: n,
             goal: goal.to_string(),
@@ -481,18 +481,18 @@ fn one_step(
             settings.journal,
             Kind::Decide,
             format!(
-                "schritt={n}/{total} ziel={goal:?} trockenlauf id={} risiko={}",
+                "step={n}/{total} goal={goal:?} dryrun id={} risk={}",
                 choice.node.id.0,
                 choice.risk.tag()
             ),
         )?;
-        println!("  Trockenlauf: nichts gedrueckt");
+        println!("  Dry run: nothing pressed");
         return Ok(Report {
             index: n,
             goal: goal.to_string(),
             green: true,
             dry: true,
-            reason: "trocken",
+            reason: "dry",
         });
     }
 
@@ -504,22 +504,19 @@ fn one_step(
         settings.journal,
         Kind::Act,
         format!(
-            "schritt={n}/{total} ziel={goal:?} id={} aktion={} gesendet={}",
+            "step={n}/{total} goal={goal:?} id={} action={} sent={}",
             choice.node.id.0, pressed.action, pressed.performed
         ),
     )?;
 
-    println!(
-        "  Aktion   {} · gesendet {}",
-        pressed.action, pressed.performed
-    );
+    println!("  Action   {} · sent {}", pressed.action, pressed.performed);
     if !pressed.performed {
         return Ok(Report {
             index: n,
             goal: goal.to_string(),
             green: false,
             dry: false,
-            reason: "gesendet",
+            reason: "sent",
         });
     }
 
@@ -536,7 +533,7 @@ fn one_step(
         settings.journal,
         Kind::Verify,
         format!(
-            "schritt={n}/{total} gruen={} zugriffe={} lesen={:.1}ms",
+            "step={n}/{total} green={} accesses={} read={:.1}ms",
             verdict.ok(),
             verdict.attempts,
             verdict.read_ms
@@ -544,8 +541,8 @@ fn one_step(
     )?;
 
     println!(
-        "  Pruefung {} · {} Zugriff(e) · {:.1} ms Lesen",
-        if verdict.ok() { "gruen" } else { "rot" },
+        "  Check {} · {} access(es) · {:.1} ms reading",
+        if verdict.ok() { "green" } else { "red" },
         verdict.attempts,
         verdict.read_ms
     );
@@ -555,15 +552,15 @@ fn one_step(
         goal: goal.to_string(),
         green: verdict.ok(),
         dry: false,
-        reason: if verdict.ok() { "gruen" } else { "rot" },
+        reason: if verdict.ok() { "green" } else { "red" },
     })
 }
 
-/// Wie das Ziel gefunden wurde.
+/// How the goal was found.
 ///
-/// Die Variante traegt die Zahlen, nicht den fertigen Satz: `run` zeigt die
-/// Begruendungen, die Kette nicht, und der Dienst reicht sie ueber JSON
-/// weiter. Der Satz entsteht beim Aufrufer, die Entscheidung entsteht hier.
+/// The variant carries the numbers, not the finished sentence: `run` shows
+/// the reasons, the chain does not, and the service passes them on as JSON.
+/// The sentence arises at the caller, the decision arises here.
 #[derive(Debug, Clone)]
 pub enum Found {
     Heuristic {
@@ -575,15 +572,15 @@ pub enum Found {
         margin: f32,
         call_ms: f64,
     },
-    /// Ein Menuepunkt, per Titel gefunden.
+    /// A menu item, found by title.
     Menu {
-        /// Erreichbar, aber nicht ausloesbar: ausgegraut.
+        /// Reachable, but not triggerable: greyed out.
         disabled: bool,
     },
 }
 
-/// Was aus einem Ziel im Baum geworden ist: ein Knoten, sein Risiko, das
-/// Urteil des Gates.
+/// What became of a goal in the tree: a node, its risk, the
+/// verdict of the gate.
 #[derive(Debug)]
 pub struct Choice<'a> {
     pub node: &'a Node,
@@ -593,56 +590,56 @@ pub struct Choice<'a> {
 }
 
 impl Choice<'_> {
-    /// Die Herkunft als eine Zeile.
+    /// The origin as one line.
     ///
-    /// Genau diese Zeile steht bei jedem Aufrufer unter "Quelle". Sie hier zu
-    /// bauen ist der Grund, warum sie ueberall gleich aussieht: vorher stand
-    /// sie dreimal im Code, mit drei Gelegenheiten auseinanderzulaufen.
+    /// Exactly this line stands under "Source" for every caller. Building
+    /// it here is the reason it looks the same everywhere: before, it stood
+    /// three times in the code, with three chances to drift apart.
     pub fn source(&self) -> String {
         match &self.how {
             Found::Heuristic { score, reasons } => {
-                format!("Pfad 1 · Score {score} · {}", reasons.join(", "))
+                format!("path 1 · score {score} · {}", reasons.join(", "))
             }
             Found::Semantic {
                 score,
                 margin,
                 call_ms,
-            } => format!("Pfad 2 · Embedding {score:.3} · Abstand {margin:.3} · {call_ms:.1} ms"),
+            } => format!("path 2 · embedding {score:.3} · margin {margin:.3} · {call_ms:.1} ms"),
             Found::Menu { disabled } => {
                 if *disabled {
-                    "Pfad 1 · Menueleiste · deaktiviert: erreichbar, nicht ausloesbar".to_string()
+                    "path 1 · menu bar · disabled: reachable, not triggerable".to_string()
                 } else {
-                    "Pfad 1 · Menueleiste · Titel genau".to_string()
+                    "path 1 · menu bar · title exact".to_string()
                 }
             }
         }
     }
 }
 
-/// Warum kein Knoten gewaehlt wurde.
+/// Why no node was chosen.
 #[derive(Debug)]
 pub enum Miss {
-    /// Pfad 2 wurde nicht befragt.
+    /// Path 2 was not asked.
     NotAsked,
-    /// Pfad 2 lief und lieferte nichts.
+    /// Path 2 ran and returned nothing.
     Nothing,
-    /// Pfad 2 fand etwas, aber der Abstand traegt keine Entscheidung.
+    /// Path 2 found something, but the margin carries no decision.
     Insecure {
         best: String,
         score: f32,
         margin: f32,
         hits: Vec<(String, f32)>,
     },
-    /// Pfad 2 war nicht erreichbar.
+    /// Path 2 was not reachable.
     Unavailable(String),
 }
 
 impl std::fmt::Display for Miss {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Miss::NotAsked => write!(f, "kein Ziel im Baum"),
-            Miss::Nothing => write!(f, "Pfad 2 lieferte keinen Kandidaten"),
-            Miss::Unavailable(e) => write!(f, "Pfad 2 nicht verfuegbar: {e}"),
+            Miss::NotAsked => write!(f, "no goal in the tree"),
+            Miss::Nothing => write!(f, "path 2 returned no candidate"),
+            Miss::Unavailable(e) => write!(f, "path 2 not available: {e}"),
             Miss::Insecure {
                 best,
                 score,
@@ -650,27 +647,27 @@ impl std::fmt::Display for Miss {
                 ..
             } => write!(
                 f,
-                "Pfad 2 fand {best:?} mit {score:.3}, Abstand nur {margin:.3} — zu knapp, ich handle nicht"
+                "path 2 found {best:?} with {score:.3}, margin only {margin:.3} — too close, I do not act"
             ),
         }
     }
 }
 
-/// Risiko und Gate-Urteil eines Knotens.
+/// Risk and gate verdict of a node.
 ///
-/// Die zweite Haelfte dessen, was vorher an drei Stellen stand: `classify` mit
-/// einem Kontext aus dem Baum, danach `decide`. Wer einen Knoten druecken will,
-/// fragt hier — und nicht die Heuristik nach.
+/// The second half of what previously stood in three places: `classify` with
+/// a context from the tree, then `decide`. Whoever wants to press a node
+/// asks here — and not the heuristic afterwards.
 pub fn assess(node: &Node, nodes: &[Node]) -> (Risk, Decision) {
     let risk = classify(&risk_input(node, tree_context(nodes)));
     (risk, decide(risk))
 }
 
-/// Der Titel eines Menuepunkts ohne Kuerzel.
+/// The title of a menu item without its shortcut.
 ///
-/// Menuepunkte tragen ihr Kuerzel oft im selben Feld: "Sichern  Cmd-S". Zwei
-/// Leerzeichen trennen Titel und Kuerzel, ein Tabulator auch. Alles danach ist
-/// Anzeige, nicht Name — und wer "Sichern" sagt, meint nicht "Sichern  Cmd-S".
+/// Menu items often carry their shortcut in the same field: "Save  Cmd-S".
+/// Two spaces separate title and shortcut, a tab as well. Everything after
+/// that is display, not name — and whoever says "Save" does not mean "Save  Cmd-S".
 fn menu_title(label: &str) -> &str {
     let ohne_tab = match label.find('\t') {
         Some(i) => &label[..i],
@@ -682,11 +679,11 @@ fn menu_title(label: &str) -> &str {
     }
 }
 
-/// Der Menuepunkt, dessen Titel genau das Ziel ist.
+/// The menu item whose title is exactly the goal.
 ///
-/// Ein aktiver exakter Treffer schlaegt einen ausgegrauten; ein ausgegrauter
-/// wird zurueckgegeben, wenn es keinen aktiven gibt, damit der Aufrufer ihn
-/// als "erreichbar, nicht ausloesbar" melden kann statt ihn zu ueberspringen.
+/// An active exact hit beats a greyed-out one; a greyed-out one
+/// is returned when there is no active one, so that the caller can report it
+/// as "reachable, not triggerable" instead of skipping it.
 fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
     let gesucht = menu_title(goal).to_lowercase();
     if gesucht.is_empty() {
@@ -710,26 +707,26 @@ fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
     ausgegraut
 }
 
-/// Pfad 1 zuerst, Pfad 2 nur wenn Pfad 1 nichts findet und sich sicher ist.
+/// Path 1 first, path 2 only when path 1 finds nothing and is sure.
 ///
-/// Das ist die einzige Stelle, an der ein Ziel zu einem Knoten wird. `run`, die
-/// Kette und der Dienst fragen hier; vorher stand die Regel dreimal im Code,
-/// und jede Kopie hatte ihre eigene Meinung dazu, wann ein Abstand reicht.
+/// This is the only place where a goal becomes a node. `run`, the
+/// chain and the service ask here; before, the rule stood three times in the
+/// code, and every copy had its own opinion about when a margin suffices.
 pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
-    // Menuepunkte zuerst, aber nur bei exakter Gleichheit. Ein Menue ist eine
-    // Liste von Befehlen, und "Sichern" neben "Sichern unter …" ist der Fall,
-    // an dem jede Aehnlichkeit daneben greift: ein Praefix ist ein anderer
-    // Befehl mit anderen Folgen. Deshalb entscheidet hier Gleichheit, nicht
-    // Naehe — und ein ausgegrauter Punkt gewinnt trotzdem gegen den Praefix,
-    // damit nicht "Sichern unter …" gedrueckt wird, weil "Sichern" grau ist.
+    // Menu items first, but only on exact equality. A menu is a
+    // list of commands, and "Save" next to "Save as ..." is the case
+    // where any similarity grabs the wrong one: a prefix is a different
+    // command with different consequences. So equality decides here, not
+    // closeness — and a greyed-out item still wins against the prefix,
+    // so that "Save as ..." is not pressed because "Save" is grey.
     if let Some(node) = exact_menu(nodes, goal) {
         let (risk, decision) = assess(node, nodes);
         return Ok(Choice {
             node,
             risk,
-            // Ein deaktivierter Punkt ist ein stiller No-Op: `AXPress` meldet
-            // Erfolg und tut nichts. Er wird gefunden und dann angehalten,
-            // nicht gedrueckt und als Erfolg gezaehlt.
+            // A disabled item is a silent no-op: `AXPress` reports
+            // success and does nothing. It is found and then stopped,
+            // not pressed and counted as success.
             decision: if node.enabled {
                 decision
             } else {
@@ -789,55 +786,53 @@ pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choi
     }
 }
 
-/// Der Grund in der Formulierung, die die Kette zeigt.
+/// The reason in the wording that the chain shows.
 ///
-/// Absichtlich nicht ueber `Display`: `run` sagt dieselbe Sache anders, und
-/// beide Texte standen vorher schon so in der Ausgabe. Geteilt ist die
-/// Entscheidung, nicht der Satz.
+/// Deliberately not via `Display`: `run` says the same thing differently,
+/// and both texts already stood that way in the output before. What is
+/// shared is the decision, not the sentence.
 fn miss_line(miss: &Miss, goal: &str) -> String {
     match miss {
-        Miss::NotAsked => format!("Ziel nicht gefunden: {goal:?}"),
-        Miss::Unavailable(e) => format!("Ziel nicht gefunden: {goal:?} ({e})"),
+        Miss::NotAsked => format!("Goal not found: {goal:?}"),
+        Miss::Unavailable(e) => format!("Goal not found: {goal:?} ({e})"),
         other => other.to_string(),
     }
 }
 
-/// Liest die Kette von Platte, oder beginnt eine leere.
+/// Reads the chain from disk, or starts an empty one.
 fn open_journal(path: &Path) -> Result<Journal, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Journal::from_jsonl(&text)
-            .map_err(|e| format!("Journal {} nicht lesbar: {e}", path.display())),
+            .map_err(|e| format!("Journal {} not readable: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::new()),
-        Err(e) => Err(format!("Journal {} nicht lesbar: {e}", path.display())),
+        Err(e) => Err(format!("Journal {} not readable: {e}", path.display())),
     }
 }
 
-/// Haengt einen Eintrag an die Kette und an die Datei.
+/// Appends an entry to the chain and to the file.
 ///
-/// Die Datei wird nur angehaengt, nie neu geschrieben: eine Datei, die bei
-/// jedem Schritt ersetzt wird, ist genau dann halb geschrieben, wenn der Strom
-/// ausgeht. Anders als im Dienst wird ein Fehler hier nicht verschluckt — die
-/// Kette haelt an, weil ein Schritt ohne Eintrag spaeter nicht zu belegen ist.
+/// The file is only appended to, never rewritten: a file that is replaced
+/// on every step is half written exactly when the power goes out. Unlike in
+/// the service, an error is not swallowed here — the chain stops, because a
+/// step without an entry cannot be attested later.
 ///
-/// Das ist der zweite Schreiber auf dieselbe Datei. `serve::record` und diese
-/// Funktion gehoeren zusammengelegt, sobald die beiden Orchestratoren
-/// zusammengelegt werden; heute sind sie durch den Dateinamen verbunden und
-/// nicht durch Code.
+/// This is the second writer on the same file. `serve::record` and this
+/// function belong together as soon as the two orchestrators are
+/// merged; today they are connected by the file name and not by code.
 fn record(journal: &mut Journal, path: &Path, kind: Kind, payload: String) -> Result<(), String> {
     let entry = journal
         .append(kind, payload)
-        .map_err(|b| format!("Journal verweigert den Eintrag: {b}"))?;
+        .map_err(|b| format!("Journal refused the entry: {b}"))?;
 
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|e| format!("Journal {} nicht schreibbar: {e}", path.display()))?;
+        .map_err(|e| format!("Journal {} not writable: {e}", path.display()))?;
 
-    let line =
-        serde_json::to_string(&entry).map_err(|e| format!("Eintrag nicht serialisierbar: {e}"))?;
+    let line = serde_json::to_string(&entry).map_err(|e| format!("entry not serializable: {e}"))?;
 
-    writeln!(file, "{line}").map_err(|e| format!("Eintrag nicht schreibbar: {e}"))
+    writeln!(file, "{line}").map_err(|e| format!("entry not writable: {e}"))
 }
 
 fn print_summary(
@@ -851,27 +846,27 @@ fn print_summary(
 ) {
     println!();
     let stand = match (dry, stop) {
-        (d, _) if d > 0 => format!("{d} von {total} geplant, nichts gedrueckt"),
-        (_, Stop::Rot) => format!("{green} von {total} gruen"),
-        (_, Stop::ZuVieleSchritte) => "nichts ausgefuehrt".to_string(),
-        (_, Stop::KeinJournal) => "nichts ausgefuehrt, Journal nicht verfuegbar".to_string(),
-        _ => format!("{green} von {total} gruen, vollstaendig"),
+        (d, _) if d > 0 => format!("{d} of {total} planned, nothing pressed"),
+        (_, Stop::Rot) => format!("{green} of {total} green"),
+        (_, Stop::ZuVieleSchritte) => "nothing executed".to_string(),
+        (_, Stop::KeinJournal) => "nothing executed, journal not available".to_string(),
+        _ => format!("{green} of {total} green, complete"),
     };
 
-    // Der Grund steht am letzten Bericht. Bricht die Kette vorher ab (Baum
-    // nicht lesbar), gibt es keinen — dann bleibt der Schritt ohne Klammer,
-    // statt ein Fragezeichen zu zeigen, das wie ein Fehler aussieht.
+    // The reason stands at the last report. If the chain aborts earlier (tree
+    // not readable), there is none — then the step stays without a bracket,
+    // instead of showing a question mark that looks like an error.
     let wo = match stopped_at {
         Some(n) => match reports.last() {
-            Some(r) => format!(" · gestoppt bei Schritt {n} ({})", r.reason),
-            None => format!(" · gestoppt bei Schritt {n}"),
+            Some(r) => format!(" · stopped at step {n} ({})", r.reason),
+            None => format!(" · stopped at step {n}"),
         },
         None => String::new(),
     };
 
-    println!("Kette   {stand}{wo} · {total_ms:.1} ms");
-    // Eine Zeile, die man spaeter wiedererkennt: das Journal ist die Quelle,
-    // diese Ausgabe ist die Zusammenfassung davon.
+    println!("Chain   {stand}{wo} · {total_ms:.1} ms");
+    // A line one recognizes later: the journal is the source,
+    // this output is the summary of it.
     println!("Journal {}", crate::serve::journal_path().display());
 }
 
@@ -921,9 +916,9 @@ mod tests {
         }
     }
 
-    /// Die Attrappe: derselbe Baum bei jedem Zugriff, ein vorgegebenes Urteil
-    /// je Schritt, und ein Protokoll der Druecke. Damit ist die Kette ohne
-    /// Rechner und ohne App pruefbar.
+    /// The stub: the same tree on every access, a given verdict
+    /// per step, and a log of the presses. That makes the chain testable
+    /// without a machine and without an app.
     struct Attrappe {
         nodes: Vec<Node>,
         urteil: Vec<bool>,
@@ -973,8 +968,8 @@ mod tests {
         }
     }
 
-    /// Ein eigenes Journal je Test: `cargo test` laeuft parallel, und zwei
-    /// Tests auf derselben Datei waeren ein Fehler, der wie ein Zufall aussieht.
+    /// A journal of its own per test: `cargo test` runs in parallel, and two
+    /// tests on the same file would be an error that looks like chance.
     fn journal(name: &str) -> PathBuf {
         let p =
             std::env::temp_dir().join(format!("rustdive-task-{}-{name}.jsonl", std::process::id()));
@@ -991,73 +986,67 @@ mod tests {
         }
     }
 
-    /// Die Kernforderung: nach dem ersten roten Schritt passiert nichts mehr.
-    /// Nachgewiesen an drei Stellen — der Zaehler der Druecke, die Laenge der
-    /// Berichte und die Abbruchzeile im Journal.
+    /// The core requirement: after the first red step nothing happens anymore.
+    /// Proven in three places — the press counter, the length of the
+    /// reports and the abort line in the journal.
     #[test]
     fn kette_haelt_beim_ersten_roten_schritt() {
-        let path = journal("rot");
-        let mut host = Attrappe::neu(vec![knopf("weiter")], vec![true, false, true]);
-        let goals = vec!["weiter".to_string(), "weiter".into(), "weiter".into()];
+        let path = journal("red");
+        let mut host = Attrappe::neu(vec![knopf("next")], vec![true, false, true]);
+        let goals = vec!["next".to_string(), "next".into(), "next".into()];
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
         assert_eq!(summary.stop, Stop::Rot);
         assert_eq!(summary.stopped_at, Some(2));
         assert_eq!(summary.green, 1);
-        assert_eq!(summary.reports.len(), 2, "Schritt 3 darf nicht mehr laufen");
-        assert_eq!(host.gedrueckt.len(), 2, "genau zwei Druecke, nicht drei");
+        assert_eq!(summary.reports.len(), 2, "step 3 must not run anymore");
+        assert_eq!(host.gedrueckt.len(), 2, "exactly two presses, not three");
 
-        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
+        let text = std::fs::read_to_string(&path).expect("journal must be there");
         assert!(
-            text.contains("schritt=2/3"),
-            "der Abbruch nennt den Schritt: {text}"
+            text.contains("step=2/3"),
+            "the abort names the step: {text}"
         );
-        assert!(text.contains("abbruch=rot"), "{text}");
-        assert!(
-            !text.contains("schritt=3/3"),
-            "Schritt 3 hat nie stattgefunden: {text}"
-        );
+        assert!(text.contains("abort=red"), "{text}");
+        assert!(!text.contains("step=3/3"), "step 3 never happened: {text}");
     }
 
-    /// Die Obergrenze greift vor dem ersten Zugriff, nicht mittendrin.
+    /// The upper bound takes effect before the first access, not in the middle.
     #[test]
     fn obergrenze_greift_vor_dem_ersten_schritt() {
         let path = journal("cap");
-        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
-        let goals: Vec<String> = (0..MAX_STEPS + 1).map(|_| "weiter".to_string()).collect();
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals: Vec<String> = (0..MAX_STEPS + 1).map(|_| "next".to_string()).collect();
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
         assert_eq!(summary.stop, Stop::ZuVieleSchritte);
         assert!(summary.reports.is_empty());
-        assert!(host.gedrueckt.is_empty(), "kein einziger Druck");
+        assert!(host.gedrueckt.is_empty(), "not a single press");
     }
 
-    /// Trockenlauf: jeder Schritt wird geplant, keiner gedrueckt.
+    /// Dry run: every step is planned, none is pressed.
     #[test]
     fn trockenlauf_plant_alles_und_drueckt_nichts() {
-        let path = journal("trocken");
-        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
-        let goals: Vec<String> = vec!["weiter".into(), "weiter".into(), "weiter".into()];
+        let path = journal("dry");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals: Vec<String> = vec!["next".into(), "next".into(), "next".into()];
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, false));
 
         assert!(summary.ok());
         assert_eq!(summary.dry, 3);
         assert_eq!(summary.reports.len(), 3);
-        assert!(
-            host.gedrueckt.is_empty(),
-            "im Trockenlauf wird nichts gedrueckt"
-        );
+        assert!(host.gedrueckt.is_empty(), "nothing is pressed in a dry run");
     }
 
-    /// Ein Ziel, das niemand findet, ist rot — und haelt die Kette an.
+    /// A goal nobody finds is red — and stops the chain.
     #[test]
     fn nicht_gefundenes_ziel_ist_rot() {
-        let path = journal("ziel");
-        let mut host = Attrappe::neu(vec![knopf("weiter")], Vec::new());
-        let goals = vec!["gibtsnicht".to_string(), "weiter".into()];
+        let path = journal("goal");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals = vec!["doesnotexist".to_string(), "next".into()];
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
@@ -1067,19 +1056,19 @@ mod tests {
         assert!(host.gedrueckt.is_empty());
     }
 
-    /// Die gemeinsame Aufloesung muss denselben Knoten liefern wie vorher die
-    /// Kopie in `run` — und dieselbe Zeile unter "Quelle". Der Text ist der
-    /// Teil, den der Nutzer sieht; wenn er sich aendert, hat der Umbau etwas
-    /// veraendert, was niemand wollte.
+    /// The shared resolution must yield the same node as the copy in `run`
+    /// did before — and the same line under "Source". The text is the
+    /// part the user sees; if it changes, the rework changed something
+    /// nobody wanted.
     #[test]
     fn gemeinsame_aufloesung_zeigt_denselben_text_wie_vorher() {
-        let nodes = vec![knopf("Weiter"), knopf("Weiter zurueck"), knopf("Zurueck")];
-        let choice = resolve(&nodes, "weiter zurueck", false).expect("muss finden");
+        let nodes = vec![knopf("Next"), knopf("Next back"), knopf("Back")];
+        let choice = resolve(&nodes, "next back", false).expect("must find");
 
-        // So hat `run` die Zeile gebaut, bevor sie hierher wanderte.
-        let alt = plan::rank(&nodes, "weiter zurueck");
+        // This is how `run` built the line before it moved here.
+        let alt = plan::rank(&nodes, "next back");
         let erwartet = format!(
-            "Pfad 1 · Score {} · {}",
+            "path 1 · score {} · {}",
             alt[0].score,
             alt[0].reasons.join(", ")
         );
@@ -1090,29 +1079,29 @@ mod tests {
         assert_eq!(choice.decision, decide(alt[0].risk));
     }
 
-    /// Das Urteil des Gates gehoert zur Aufloesung, nicht zum Aufrufer: sonst
-    /// muesste jeder Aufrufer `decide` noch einmal rufen und koennte es
-    /// vergessen.
+    /// The gate verdict belongs to the resolution, not to the caller: otherwise
+    /// every caller would have to call `decide` again and could
+    /// forget it.
     #[test]
     fn aufloesung_traegt_das_gate_urteil_mit() {
-        let nodes = vec![knopf("Alles loeschen")];
-        let choice = resolve(&nodes, "loeschen", false).expect("muss finden");
+        let nodes = vec![knopf("Delete all")];
+        let choice = resolve(&nodes, "delete", false).expect("must find");
         assert_eq!(choice.risk, Risk::Irreversible);
         assert_eq!(choice.decision, Decision::Preview);
     }
 
-    /// Ein Ziel ohne Treffer ist keine Ausnahme, sondern ein `Miss` — die
-    /// Aufrufer formulieren daraus ihren Satz.
-    /// Ein Griff, der zwischen Aufloesung und Druck verschwindet, ist ein
-    /// Fehlschlag und kein stilles Nichtstun: die Kette haelt bei Schritt 1,
-    /// und `settle` wird gar nicht erst gefragt. Wer nicht gedrueckt hat, hat
-    /// auch nichts nachzusehen — ein Blick auf einen unveraenderten Baum
-    /// wuerde nur bestaetigen, dass nichts passiert ist.
+    /// A goal without a hit is not an exception but a `Miss` — the
+    /// callers form their sentence from it.
+    /// A handle that disappears between resolution and press is a
+    /// failure and not a silent no-op: the chain stops at step 1,
+    /// and `settle` is not asked at all. Whoever did not press has
+    /// nothing to look at either — a look at an unchanged tree
+    /// would only confirm that nothing happened.
     struct Verschwunden;
 
     impl Host for Verschwunden {
         fn capture(&mut self) -> Result<SceneSnapshot, String> {
-            Ok(snapshot(vec![knopf("weiter")]))
+            Ok(snapshot(vec![knopf("next")]))
         }
 
         fn front(&mut self) -> Option<i32> {
@@ -1120,7 +1109,10 @@ mod tests {
         }
 
         fn press(&mut self, _id: NodeId) -> Result<Press, String> {
-            Err("Element ist zwischen Aufloesung und Druck verschwunden".into())
+            // The sentence `rustdive_mac` produces for AX error -25202. The fake
+            // has to fail like the real host, otherwise the test proves a chain
+            // nobody runs.
+            Err("element vanished between resolution and press".into())
         }
 
         fn settle(
@@ -1131,38 +1123,32 @@ mod tests {
             _budget_ms: u64,
             _expect: Option<&Expect>,
         ) -> Result<Verdict, String> {
-            unreachable!("ohne Druck gibt es nichts nachzusehen")
+            unreachable!("without a press there is nothing to look at")
         }
     }
 
     #[test]
     fn verschwundenes_element_bricht_die_kette_ab_ohne_nachzusehen() {
-        let path = journal("weg");
+        let path = journal("gone");
         let mut host = Verschwunden;
-        let goals = vec!["weiter".to_string(), "weiter".into()];
+        let goals = vec!["next".to_string(), "next".into()];
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
         assert_eq!(summary.stop, Stop::Rot);
-        assert_eq!(summary.stopped_at, Some(1), "Abbruch beim ersten Schritt");
-        assert!(summary.reports.is_empty(), "kein Bericht ohne Druck");
+        assert_eq!(summary.stopped_at, Some(1), "abort at the first step");
+        assert!(summary.reports.is_empty(), "no report without a press");
 
-        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
+        let text = std::fs::read_to_string(&path).expect("journal must be there");
         assert!(
-            text.contains("abbruch="),
-            "der Abbruch steht im Journal: {text}"
+            text.contains("abort="),
+            "the abort stands in the journal: {text}"
         );
-        assert!(
-            text.contains("verschwunden"),
-            "und zwar mit dem Grund: {text}"
-        );
-        assert!(
-            !text.contains("gesendet="),
-            "es wurde nichts gesendet: {text}"
-        );
+        assert!(text.contains("vanished"), "and with the reason: {text}");
+        assert!(!text.contains("sent="), "nothing was sent: {text}");
     }
 
-    /// Ein Menuepunkt, wie ihn die Leiste liefert: Rolle, Titel, aktiviert.
+    /// A menu item as the bar delivers it: role, title, enabled.
     fn menue(label: &str, enabled: bool) -> Node {
         let mut n = knopf(label);
         n.role = "AXMenuItem".into();
@@ -1171,47 +1157,47 @@ mod tests {
         n
     }
 
-    /// Die Falle, an der jede Aehnlichkeit daneben greift: "Sichern" darf
-    /// nicht "Sichern unter …" treffen. Ein Praefix ist ein anderer Befehl.
+    /// The trap where any similarity grabs the wrong one: "Save" must
+    /// not hit "Save as ...". A prefix is a different command.
     #[test]
     fn menue_titel_genau_vor_praefix() {
-        let nodes = vec![menue("Sichern unter …", true), menue("Sichern", true)];
-        let choice = resolve(&nodes, "Sichern", false).expect("Sichern muss sich finden");
-        assert_eq!(choice.node.label, "Sichern");
+        let nodes = vec![menue("Save as ...", true), menue("Save", true)];
+        let choice = resolve(&nodes, "Save", false).expect("Save must find itself");
+        assert_eq!(choice.node.label, "Save");
         assert!(
             matches!(choice.how, Found::Menu { disabled: false }),
-            "aus der Leiste, nicht aus dem Fenster"
+            "from the bar, not from the window"
         );
     }
 
-    /// Das Kuerzel steht oft im selben Feld. Es ist Anzeige, nicht Name.
+    /// The shortcut often stands in the same field. It is display, not name.
     #[test]
     fn menue_titel_haelt_ein_kuerzel_aus() {
-        let nodes = vec![menue("Sichern  Cmd-S", true)];
-        let choice = resolve(&nodes, "Sichern", false).expect("Sichern trotz Kuerzel");
-        assert_eq!(choice.node.label, "Sichern  Cmd-S");
+        let nodes = vec![menue("Save  Cmd-S", true)];
+        let choice = resolve(&nodes, "Save", false).expect("Save despite the shortcut");
+        assert_eq!(choice.node.label, "Save  Cmd-S");
     }
 
-    /// Ein ausgegrauter Punkt ist erreichbar, aber nicht ausloesbar. Er wird
-    /// gefunden und angehalten — und er gewinnt gegen den Praefix, damit nicht
-    /// "Sichern unter …" gedrueckt wird, weil "Sichern" grau ist.
+    /// A greyed-out item is reachable, but not triggerable. It is
+    /// found and stopped — and it wins against the prefix, so that
+    /// "Save as ..." is not pressed because "Save" is grey.
     #[test]
     fn ausgegrauter_menuepunkt_wird_angehalten_statt_gedrueckt() {
-        let nodes = vec![menue("Sichern unter …", true), menue("Sichern", false)];
-        let choice = resolve(&nodes, "Sichern", false).expect("gefunden, nur nicht ausloesbar");
-        assert_eq!(choice.node.label, "Sichern");
+        let nodes = vec![menue("Save as ...", true), menue("Save", false)];
+        let choice = resolve(&nodes, "Save", false).expect("found, only not triggerable");
+        assert_eq!(choice.node.label, "Save");
         assert!(
             choice.decision == Decision::Ask,
-            "ein stiller No-Op ist kein Durchwinken"
+            "a silent no-op is not a pass"
         );
         assert!(
-            choice.source().contains("deaktiviert"),
-            "die Quelle sagt, warum: {}",
+            choice.source().contains("disabled"),
+            "the source says why: {}",
             choice.source()
         );
     }
 
-    /// Ein Host, in dessen Fenster es das Ziel nicht gibt — nur in der Leiste.
+    /// A host in whose window the goal does not exist — only in the bar.
     struct NurMenue {
         punkte: Vec<Node>,
         gedrueckt: usize,
@@ -1250,36 +1236,33 @@ mod tests {
         }
     }
 
-    /// Die Kette findet den Punkt in der Leiste und haelt beim Gate an: kein
-    /// Druck, kein Nachsehen, und der Abbruch steht im Journal.
+    /// The chain finds the item in the bar and stops at the gate: no
+    /// press, no look, and the abort stands in the journal.
     #[test]
     fn kette_haelt_bei_einem_ausgegrauten_menuepunkt() {
-        let path = journal("menue");
+        let path = journal("menu");
         let mut host = NurMenue {
-            punkte: vec![menue("Sichern", false), menue("Sichern unter …", true)],
+            punkte: vec![menue("Save", false), menue("Save as ...", true)],
             gedrueckt: 0,
         };
-        let goals = vec!["Sichern".to_string()];
+        let goals = vec!["Save".to_string()];
 
         let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
 
-        assert_eq!(
-            host.gedrueckt, 0,
-            "ein ausgegrauter Punkt wird nicht gedrueckt"
-        );
+        assert_eq!(host.gedrueckt, 0, "a greyed-out item is not pressed");
         assert_eq!(summary.stop, Stop::Rot);
         assert_eq!(summary.stopped_at, Some(1));
         assert_eq!(summary.reports.len(), 1);
         assert_eq!(summary.reports[0].reason, "gate");
 
-        let text = std::fs::read_to_string(&path).expect("Journal muss da sein");
-        assert!(text.contains("abbruch=gate"), "{text}");
+        let text = std::fs::read_to_string(&path).expect("journal must be there");
+        assert!(text.contains("abort=gate"), "{text}");
     }
 
     #[test]
     fn aufloesung_ohne_treffer_ist_ein_miss() {
-        let nodes = vec![knopf("Weiter")];
-        let miss = resolve(&nodes, "gibtsnicht", false).expect_err("darf nichts finden");
+        let nodes = vec![knopf("Next")];
+        let miss = resolve(&nodes, "doesnotexist", false).expect_err("must find nothing");
         assert!(matches!(miss, Miss::NotAsked));
     }
 }

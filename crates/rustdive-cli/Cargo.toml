@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Computer-Use lokal. Kein Account, kein Netz, kein Key."
+description = "Computer use, local. No account, no network, no key."
 
 [lib]
 name = "rustdive"

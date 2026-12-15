@@ -6,8 +6,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    # Der Kern hat 26 Crates und das ist Absicht. Ein Sammel-PR ist einfacher zu
-    # beurteilen als fuenf, und jeder einzelne davon muss durch dieselben Tests.
+    # The core has 26 crates and that is on purpose. One grouped pull request is
+    # easier to judge than five, and every one of them has to pass the same
+    # tests before it can land.
     groups:
       cargo:
         patterns: ["*"]

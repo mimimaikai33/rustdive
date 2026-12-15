@@ -1,31 +1,28 @@
-//! Was nach einem Schritt zu sehen sein muss.
+//! What has to be visible after a step.
 //!
-//! Der Unterschied zu `postcondition` ist der zwischen einer Behauptung und
-//! einer Beobachtung. Dort wird gemessen, ob sich etwas bewegt hat — fuer
-//! einen Einzelakt genuegt das. Verkettet man Schritte, ist es zu wenig: ein
-//! Klick, der das falsche Menue oeffnet, bewegt den Baum ebenfalls, und der
-//! naechste Schritt baut dann auf einem Zustand auf, den niemand wollte. Der
-//! erste falsche Schritt vergiftet alle folgenden, und weil er "bewegt" war,
-//! meldet ihn auch noch jeder Bericht als Erfolg.
+//! The difference to `postcondition` is the one between a claim and an
+//! observation. There you measure whether something moved — that is enough for
+//! a single act. Chain steps together and it is too little: a click that opens
+//! the wrong menu also moves the tree, and the next step then builds on a state
+//! nobody wanted. The first wrong step poisons every following one, and because
+//! it "moved", every report still lists it as a success.
 //!
-//! Ein `Expect` sagt **vorher**, was hinterher dastehen soll. Er wird gesetzt,
-//! bevor gehandelt wird, und danach gegen den neuen Baum geprueft. Damit ist
-//! eine Kette von Schritten pruefbar, ohne dass irgendwo ein Modell beteiligt
-//! waere — die Pruefung ist ein Blick in Daten, die ohnehin schon gelesen
-//! wurden.
+//! An `Expect` says **beforehand** what should stand there afterwards. It is
+//! set before acting, and checked against the new tree afterwards. That makes a
+//! chain of steps checkable without any model being involved — the check is a
+//! look into data that has already been read anyway.
 //!
-//! Was ein `Expect` nicht ist: ein Beweis, dass die Handlung richtig war. Er
-//! sagt nur, ob der Zustand der erwartete ist. Ein falscher Schritt, der
-//! zufaellig genau diesen Zustand herstellt, besteht ihn. Das ist die Grenze
-//! und der Grund, warum daneben die Rohsignale aus `postcondition` weiter
-//! mitgeschrieben werden.
+//! What an `Expect` is not: a proof that the action was right. It only says
+//! whether the state is the expected one. A wrong step that happens to produce
+//! exactly this state passes it. That is the limit, and the reason why the raw
+//! signals from `postcondition` keep being recorded alongside.
 //!
-//! Die Typen standen vorher als `Guard` in `rustdive-policy`, in einem Crate,
-//! der nirgends eingebunden war. Ein Praedikat ohne Aufrufer ist keine
-//! Faehigkeit, sondern eine Absicht — es gehoert dorthin, wo es geprueft wird.
-//! Aus `Guard` wird deshalb `Expect`, aus `Context` `ExpectContext`; Letzteres
-//! nur, weil `TreeContext` in `gate` bereits etwas anderes bedeutet und zwei
-//! Typen namens `Context` im selben Crate eine Falle waeren.
+//! These types used to live as `Guard` in `rustdive-policy`, in a crate that
+//! was wired in nowhere. A predicate without a caller is not a capability but
+//! an intention — it belongs where it gets checked. `Guard` therefore becomes
+//! `Expect`, and `Context` becomes `ExpectContext`; the latter only because
+//! `TreeContext` in `gate` already means something else, and two types called
+//! `Context` in the same crate would be a trap.
 
 use std::collections::HashMap;
 
@@ -33,32 +30,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene::{NodeId, SceneSnapshot};
 
-/// Eine Bedingung an einen Zustand, die im Baum selbst geprueft wird.
+/// A condition on a state, checked in the tree itself.
 ///
-/// Alle Varianten sind bewusst billig: Hash-Vergleich, Mengen-Test,
-/// Zaehler-Bereich. Nichts davon braucht einen Modellaufruf, eine
-/// Node-ID-Suche ueber die AX-API oder eine Allokation mehr als die zwei
-/// Karten, die `ExpectContext::build` ohnehin anlegt.
+/// All variants are deliberately cheap: hash comparison, set test, counter
+/// range. None of them needs a model call, a node ID lookup through the AX API,
+/// or an allocation beyond the two maps that `ExpectContext::build` creates
+/// anyway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Expect {
-    /// Der Zustand ist exakt derselbe wie beim Aufnehmen.
+    /// The state is exactly the same as when it was captured.
     ExactHash([u8; 32]),
-    /// Der *Bedienzustand* ist derselbe, obwohl sich Pixel bewegt haben.
-    /// Das ist die Erwartung, die einen Scroll ueberlebt.
+    /// The *control state* is the same, even though pixels moved. That is the
+    /// expectation that survives a scroll.
     IntentHash([u8; 32]),
-    /// Ein bestimmter Knoten ist da (z. B. "der Dialog ist offen").
+    /// A given node is there (e.g. "the dialog is open").
     NodePresent(NodeId),
-    /// Ein bestimmter Knoten ist weg (z. B. "der Dialog ist geschlossen").
+    /// A given node is gone (e.g. "the dialog is closed").
     NodeAbsent(NodeId),
-    /// Die Anzahl Knoten einer Rolle liegt im Bereich. Fuer "3 Ergebnisse
-    /// statt 0" oder "Tabellenzahl hat sich geaendert".
+    /// The number of nodes of a role lies in the range. For "3 results instead
+    /// of 0", or "the table count has changed".
     RoleCount { role: String, min: u16, max: u16 },
-    /// Eine Rolle hat den Fokus. Die billigste Erwartung fuer Tastatureingaben.
+    /// A role has the focus. The cheapest expectation for keyboard input.
     FocusedRole(String),
 }
 
-/// Vorberechneter Blick auf einen Snapshot. Wird EINMAL pro Zustand gebaut
-/// und dann von allen Erwartungen geteilt.
+/// A precomputed view of a snapshot. Built ONCE per state and then shared by all
+/// expectations.
 pub struct ExpectContext<'a> {
     exact: [u8; 32],
     intent: [u8; 32],
@@ -92,7 +89,7 @@ impl<'a> ExpectContext<'a> {
 }
 
 impl Expect {
-    /// Haelt die Bedingung gegen einen vorbereiteten Kontext?
+    /// Does the condition hold against a prepared context?
     pub fn holds(&self, ctx: &ExpectContext<'_>) -> bool {
         match self {
             Expect::ExactHash(h) => &ctx.exact == h,
@@ -107,11 +104,11 @@ impl Expect {
         }
     }
 
-    /// Haelt die Bedingung gegen einen ganzen Snapshot?
+    /// Does the condition hold against a whole snapshot?
     ///
-    /// Baut den Kontext selbst. Fuer eine einzelne Erwartung ist das die
-    /// bequeme Form; wer mehrere prueft, baut den Kontext einmal und ruft
-    /// `holds` — sonst entstehen je Bedingung zwei Karten ueber den Baum.
+    /// Builds the context itself. For a single expectation this is the
+    /// convenient form; whoever checks several builds the context once and
+    /// calls `holds` — otherwise every condition builds two maps over the tree.
     pub fn holds_snapshot(&self, snapshot: &SceneSnapshot) -> bool {
         self.holds(&ExpectContext::build(snapshot))
     }
@@ -150,31 +147,31 @@ mod tests {
     }
 
     #[test]
-    fn exakte_erwartung_greift_nur_bei_gleichem_zustand() {
-        let s = snapshot(vec![node("AXButton", "Weiter", &[0], 10.0, false)]);
+    fn exact_expectation_only_holds_for_the_same_state() {
+        let s = snapshot(vec![node("AXButton", "Next", &[0], 10.0, false)]);
         let expect = Expect::ExactHash(s.hash);
         assert!(expect.holds_snapshot(&s));
 
-        let other = snapshot(vec![node("AXButton", "Zurueck", &[0], 10.0, false)]);
+        let other = snapshot(vec![node("AXButton", "Back", &[0], 10.0, false)]);
         assert!(!expect.holds_snapshot(&other));
     }
 
     #[test]
-    fn intent_erwartung_ueberlebt_einen_scroll() {
-        let before = snapshot(vec![node("AXButton", "Weiter", &[0], 100.0, false)]);
-        let after = snapshot(vec![node("AXButton", "Weiter", &[0], 120.0, false)]);
-        assert_ne!(before.hash, after.hash, "exakter Hash muss kippen");
+    fn intent_expectation_survives_a_scroll() {
+        let before = snapshot(vec![node("AXButton", "Next", &[0], 100.0, false)]);
+        let after = snapshot(vec![node("AXButton", "Next", &[0], 120.0, false)]);
+        assert_ne!(before.hash, after.hash, "the exact hash has to flip");
 
         let expect = Expect::IntentHash(before.intent);
         assert!(
             expect.holds_snapshot(&after),
-            "Intent-Erwartung muss einen Scroll ueberleben"
+            "the intent expectation has to survive a scroll"
         );
     }
 
     #[test]
-    fn node_present_und_absent() {
-        let n = node("AXButton", "Loeschen", &[0], 10.0, false);
+    fn node_present_and_absent() {
+        let n = node("AXButton", "Delete", &[0], 10.0, false);
         let s = snapshot(vec![n.clone()]);
 
         assert!(Expect::NodePresent(n.id).holds_snapshot(&s));
@@ -186,11 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn role_count_und_fokus() {
+    fn role_count_and_focus() {
         let s = snapshot(vec![
             node("AXTextField", "", &[0], 10.0, true),
             node("AXButton", "OK", &[1], 10.0, false),
-            node("AXButton", "Abbrechen", &[2], 10.0, false),
+            node("AXButton", "Cancel", &[2], 10.0, false),
         ]);
 
         let zwei = Expect::RoleCount {
@@ -210,25 +207,25 @@ mod tests {
         assert!(!Expect::FocusedRole("AXButton".into()).holds_snapshot(&s));
     }
 
-    /// Der Fall, um den es beim Umbau geht: der Baum hat sich bewegt, die
-    /// Erwartung ist trotzdem nicht eingetreten. Genau hier haette die alte
-    /// Nachbedingung gruen gemeldet.
+    /// The case the rebuild is about: the tree moved, the expectation still did
+    /// not come true. This is exactly where the old postcondition reported
+    /// green.
     #[test]
-    fn bewegter_baum_ist_keine_erfuellte_erwartung() {
-        let weiter = node("AXButton", "Weiter", &[0], 10.0, false);
+    fn a_moved_tree_is_not_a_met_expectation() {
+        let weiter = node("AXButton", "Next", &[0], 10.0, false);
         let before = snapshot(vec![weiter.clone()]);
-        // Ein Knoten kommt dazu: der Bedienzustand ist ein anderer, der
-        // gedrueckte Knopf ist es nicht.
+        // A node is added: the control state is a different one, the pressed
+        // button is not.
         let after = snapshot(vec![
             weiter.clone(),
-            node("AXButton", "Neu", &[1], 10.0, false),
+            node("AXButton", "New", &[1], 10.0, false),
         ]);
-        assert_ne!(before.intent, after.intent, "der Baum hat sich bewegt");
+        assert_ne!(before.intent, after.intent, "the tree has moved");
 
         let erwartet = Expect::NodeAbsent(weiter.id);
         assert!(
             !erwartet.holds_snapshot(&after),
-            "der Knoten ist noch da, die Erwartung darf nicht halten"
+            "the node is still there, the expectation must not hold"
         );
     }
 }

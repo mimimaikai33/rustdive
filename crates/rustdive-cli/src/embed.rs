@@ -1,24 +1,23 @@
-//! Pfad 2: semantisches Ranken ueber Embeddings.
+//! Path 2: semantic ranking over embeddings.
 //!
-//! Die Messung, die diesen Pfad gegen die naheliegende Alternative gesetzt hat:
+//! The measurement that put this path against the obvious alternative:
 //!
-//! | Ansatz                                   | Treffer | Latenz |
+//! | Approach                                 | Hits    | Latency |
 //! |------------------------------------------|---------|---------|
-//! | Generierung qwen3:1.7b (lokal)           | 6-7/10  | 118 ms  |
-//! | Generierung Qwen4-35B-A3B (Spark)        |   9/10  | 328 ms  |
-//! | Embeddings embeddinggemma:300m (lokal)   |  10/10  |  60 ms  |
+//! | Generation qwen3:1.7b (local)            | 6-7/10  | 118 ms  |
+//! | Generation Qwen4-35B-A3B (Spark)         |   9/10  | 328 ms  |
+//! | Embeddings embeddinggemma:300m (local)   |  10/10  |  60 ms  |
 //!
-//! Der Grund ist die Aufgabenart. "Welcher Knoten passt zu diesem Ziel" ist
-//! eine Frage des Vergleichens, nicht des Formulierens. Ein Generierungsmodell
-//! muss erst ein Token nach dem anderen erzeugen und dabei den ganzen Baum im
-//! Kontext halten; ein Embedding-Modell vergleicht alle Kandidaten in einem
-//! Vorwaertslauf. Deshalb ist der kleinere Ansatz gleichzeitig schneller und
-//! richtiger — und er liefert nebenbei einen Abstand, der sich als
-//! Konfidenzmasz lesen laesst.
+//! The reason is the kind of task. "Which node matches this goal" is a
+//! question of comparing, not of phrasing. A generation model has to produce
+//! one token after another and hold the whole tree in context; an embedding
+//! model compares all candidates in one forward pass. That is why the smaller
+//! approach is both faster and more correct — and it also yields a margin
+//! that can be read as a confidence measure.
 //!
-//! Was hier bewusst nicht passiert: ein Modell entscheiden lassen. Der Aufruf
-//! liefert eine Rangfolge und einen Abstand; ob gehandelt wird, entscheidet
-//! `vector::assess` und danach das Gate.
+//! What deliberately does not happen here: letting a model decide. The call
+//! returns a ranking and a margin; whether anything is acted on is decided by
+//! `vector::assess` and then by the gate.
 
 use std::time::Duration;
 
@@ -27,7 +26,7 @@ use rustdive_core::vector::{Confidence, Scored, Thresholds, assess, rank};
 use crate::cache::EmbedCache;
 use crate::net::Conn;
 
-/// Wo die Einbettung herkommt.
+/// Where the embedding comes from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Endpoint {
     pub host: String,
@@ -36,7 +35,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Vorgabe: der lokale Ollama-Dienst.
+    /// Default: the local Ollama service.
     pub fn local() -> Self {
         Endpoint {
             host: "127.0.0.1".into(),
@@ -45,11 +44,11 @@ impl Endpoint {
         }
     }
 
-    /// Liest `RUSTDIVE_EMBED_URL` (`host:port`) und `RUSTDIVE_EMBED_MODEL`.
+    /// Reads `RUSTDIVE_EMBED_URL` (`host:port`) and `RUSTDIVE_EMBED_MODEL`.
     ///
-    /// Damit laesst sich die Spark ueber das Tailnet einhaengen, ohne dass
-    /// irgendwo eine Adresse fest verdrahtet ist — und ohne dass im Quelltext
-    /// steht, wem welcher Rechner gehoert.
+    /// That lets the Spark be attached over the tailnet without an address
+    /// being hardwired anywhere — and without the source saying who owns which
+    /// machine.
     pub fn from_env() -> Self {
         let mut ep = Endpoint::local();
 
@@ -81,13 +80,13 @@ impl Endpoint {
         format!("{}:{} · {}", self.host, self.port, self.model)
     }
 
-    /// Liegt der Endpunkt auf diesem Rechner?
+    /// Is the endpoint on this machine?
     ///
-    /// Nur dann darf vorgewaermt werden. Ein Warmlauf gegen die Spark waere
-    /// Netzverkehr, den niemand angefordert hat: er belegt dort Speicher und
-    /// Rechenzeit fuer ein Ziel, das noch gar nicht in Sicht ist. Die Vorgabe
-    /// ist lokal; `RUSTDIVE_EMBED_URL` kann sie auf einen anderen Rechner
-    /// zeigen, und dann ist Aufwaermen nicht unsere Entscheidung.
+    /// Only then may it be warmed up. A warm-up against the Spark would be
+    /// network traffic nobody asked for: it uses memory and compute there for a
+    /// goal that is not even in sight yet. The default is local;
+    /// `RUSTDIVE_EMBED_URL` can point it at another machine, and then warming
+    /// up is not our decision.
     pub fn is_local(&self) -> bool {
         matches!(
             self.host.as_str(),
@@ -96,17 +95,17 @@ impl Endpoint {
     }
 }
 
-/// Der Text, mit dem der Warmlauf das Modell anstoesst.
+/// The text with which the warm-up nudges the model.
 ///
-/// Bewusst kein echter Kandidat: der Warmlauf soll nichts ueber die Welt
-/// lernen, sondern nur Gewichte in den Speicher bringen.
+/// Deliberately not a real candidate: the warm-up is not meant to learn
+/// anything about the world, only to bring weights into memory.
 const WARM_TEXT: &str = "rustdive";
 
-/// Warum Pfad 2 nicht zur Verfuegung steht.
+/// Why path 2 is not available.
 ///
-/// Wird als Text angezeigt und nie verschluckt: "kein Modell" ist ein anderer
-/// Zustand als "Modell sagt nichts" und beides ist ein anderer Zustand als
-/// "kein Kandidat". Wer die drei verwechselt, sucht an der falschen Stelle.
+/// Shown as text and never swallowed: "no model" is a different state than
+/// "the model says nothing", and both are a different state than "no
+/// candidate". Whoever confuses the three looks in the wrong place.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Unavailable {
     NoConnection(String),
@@ -117,9 +116,9 @@ pub enum Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unavailable::NoConnection(m) => write!(f, "keine Verbindung: {m}"),
-            Unavailable::NoModel(m) => write!(f, "kein Embedding-Modell: {m}"),
-            Unavailable::BadReply(m) => write!(f, "unbrauchbare Antwort: {m}"),
+            Unavailable::NoConnection(m) => write!(f, "no connection: {m}"),
+            Unavailable::NoModel(m) => write!(f, "no embedding model: {m}"),
+            Unavailable::BadReply(m) => write!(f, "unusable reply: {m}"),
         }
     }
 }
@@ -128,13 +127,13 @@ impl std::fmt::Display for Unavailable {
 pub struct Semantic {
     pub ranked: Vec<Scored>,
     pub confidence: Confidence,
-    /// Millisekunden fuer den Modellaufruf, ohne Baumlesen.
+    /// Milliseconds for the model call, without reading the tree.
     pub call_ms: f64,
     pub dim: usize,
     pub candidates: usize,
 }
 
-/// Haelt die Verbindung und das Modell.
+/// Holds the connection and the model.
 pub struct Embedder {
     conn: Conn,
     pub endpoint: Endpoint,
@@ -148,9 +147,9 @@ impl Embedder {
         let cache = if std::env::var("RUSTDIVE_NO_CACHE").is_ok() {
             EmbedCache::disabled()
         } else {
-            // Der Name enthaelt den Dienst, nicht nur das Modell: derselbe
-            // Modellname auf einem anderen Rechner liefert Vektoren gleicher
-            // Dimension, die sich nicht vergleichen lassen.
+            // The name contains the service, not just the model: the same model
+            // name on another machine returns vectors of equal dimension that
+            // cannot be compared.
             EmbedCache::open(&format!(
                 "{}:{}|{}",
                 endpoint.host, endpoint.port, endpoint.model
@@ -163,22 +162,22 @@ impl Embedder {
         })
     }
 
-    /// Wie oft der Cache getroffen hat, seit der Prozess laeuft.
+    /// How often the cache has hit since the process started.
     pub fn cache_stats(&self) -> (usize, usize) {
         (self.cache.hits(), self.cache.misses())
     }
 
-    /// Laedt das Modell, ohne etwas in den Cache zu schreiben.
+    /// Loads the model without writing anything into the cache.
     ///
-    /// Der Grund ist gemessen: derselbe Aufruf mit 25 Kandidaten kostet kalt
-    /// 798,5 ms und warm 179,9 ms. Die 618,6 ms dazwischen sind Laden, nicht
-    /// Rechnen — und beim Abnehmen lagen sie mitten im kritischen Pfad, weil
-    /// der Dienst das Modell erst beim ersten Ziel angefasst hat.
+    /// The reason is measured: the same call with 25 candidates costs 798.5 ms
+    /// cold and 179.9 ms warm. The 618.6 ms in between are loading, not
+    /// computing — and during the measurement they sat right in the critical
+    /// path, because the service only touched the model at the first goal.
     ///
-    /// Bewusst nicht ueber `embed`: waerme man ueber den normalen Weg, legte
-    /// der Warmlauf einen Satz in den Cache, nach dem niemand gesucht hat.
-    /// Er waere bei jedem Start ein Fehlgriff weniger in der Statistik und
-    /// eine Zeile mehr in einer Datei, die nur echte Kandidaten enthalten soll.
+    /// Deliberately not via `embed`: warming up the normal way would put a
+    /// sentence into the cache that nobody searched for. It would be one miss
+    /// fewer in the statistics on every start and one line more in a file that
+    /// should only contain real candidates.
     pub fn warm(&mut self) -> Result<usize, Unavailable> {
         let probe = [WARM_TEXT.to_string()];
         let vectors = self.embed_uncached(&probe)?;
@@ -186,18 +185,18 @@ impl Embedder {
         let dim = vectors.first().map(|v| v.len()).unwrap_or(0);
         if dim == 0 {
             return Err(Unavailable::BadReply(
-                "Warmlauf lieferte einen Vektor der Laenge 0".into(),
+                "warm-up returned a vector of length 0".into(),
             ));
         }
         Ok(dim)
     }
 
-    /// Bettet mehrere Texte ein, unter Nutzung des Caches.
+    /// Embeds several texts, using the cache.
     ///
-    /// Nur Texte, die noch nie gesehen wurden, gehen ans Modell. Das ist der
-    /// Unterschied zwischen 470 ms fuer einen ganzen Schirm und rund 20 ms
-    /// fuer das Ziel allein: die Kandidatenbeschriftungen eines Fensters
-    /// aendern sich zwischen zwei Schritten nicht, das Ziel schon.
+    /// Only texts that have never been seen go to the model. That is the
+    /// difference between 470 ms for a whole screen and around 20 ms for the
+    /// goal alone: the candidate labels of a window do not change between two
+    /// steps, the goal does.
     pub fn embed(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -224,7 +223,7 @@ impl Embedder {
         let fresh = self.embed_uncached(&want)?;
         if fresh.len() != want.len() {
             return Err(Unavailable::BadReply(format!(
-                "{} Vektoren fuer {} fehlende Texte",
+                "{} vectors for {} missing texts",
                 fresh.len(),
                 want.len()
             )));
@@ -239,13 +238,13 @@ impl Embedder {
         Ok(slots.into_iter().flatten().collect())
     }
 
-    /// Die tatsaechlichen Modellaufrufe, ohne Cache.
+    /// The actual model calls, without cache.
     fn embed_uncached(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Ollama nativ. Antwortet mit {"embeddings": [[...]]}.
+        // Ollama native. Replies with {"embeddings": [[...]]}.
         let native = serde_json::json!({ "model": self.endpoint.model, "input": texts });
         let body =
             serde_json::to_string(&native).map_err(|e| Unavailable::BadReply(e.to_string()))?;
@@ -260,7 +259,7 @@ impl Embedder {
                         return Ok(out);
                     }
                     return Err(Unavailable::BadReply(format!(
-                        "{} Vektoren fuer {} Texte",
+                        "{} vectors for {} texts",
                         out.len(),
                         texts.len()
                     )));
@@ -268,11 +267,11 @@ impl Embedder {
                 Err(Unavailable::BadReply(trunc(&raw, 120).to_string()))
             }
             Err(e) if e.contains("HTTP 404") => {
-                // Aelterer Ollama-Dienst: /api/embeddings nimmt einen Text.
+                // Older Ollama service: /api/embeddings takes one text.
                 self.embed_legacy(texts)
             }
             Err(e) if e.contains("HTTP 4") => {
-                // Vielleicht ein llama.cpp-Server: OpenAI-Form probieren.
+                // Maybe a llama.cpp server: try the OpenAI shape.
                 self.embed_openai(texts)
                     .map_err(|_| Unavailable::NoModel(e))
             }
@@ -280,7 +279,7 @@ impl Embedder {
         }
     }
 
-    /// Aeltere Ollama-Schnittstelle, ein Text je Aufruf.
+    /// Older Ollama interface, one text per call.
     fn embed_legacy(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         let mut out = Vec::with_capacity(texts.len());
         for t in texts {
@@ -294,13 +293,13 @@ impl Embedder {
             let arr = v
                 .get("embedding")
                 .and_then(|e| e.as_array())
-                .ok_or_else(|| Unavailable::BadReply("kein Feld embedding".into()))?;
+                .ok_or_else(|| Unavailable::BadReply("no embedding field".into()))?;
             out.push(parse_vector(arr)?);
         }
         Ok(out)
     }
 
-    /// OpenAI-Form, wie sie ein llama.cpp-Server mit `--embeddings` liefert.
+    /// The OpenAI shape as a llama.cpp server with `--embeddings` returns it.
     fn embed_openai(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         let body = serde_json::json!({ "model": self.endpoint.model, "input": texts }).to_string();
         let raw = self
@@ -312,23 +311,23 @@ impl Embedder {
         let data = v
             .get("data")
             .and_then(|d| d.as_array())
-            .ok_or_else(|| Unavailable::BadReply("kein Feld data".into()))?;
+            .ok_or_else(|| Unavailable::BadReply("no data field".into()))?;
         let mut out = Vec::with_capacity(data.len());
         for item in data {
             let arr = item
                 .get("embedding")
                 .and_then(|e| e.as_array())
-                .ok_or_else(|| Unavailable::BadReply("kein Feld embedding".into()))?;
+                .ok_or_else(|| Unavailable::BadReply("no embedding field".into()))?;
             out.push(parse_vector(arr)?);
         }
         Ok(out)
     }
 
-    /// Rangt die Kandidaten gegen das Ziel.
+    /// Ranks the candidates against the goal.
     ///
-    /// `candidates` sind die Texte, die den Knoten beschreiben, in der
-    /// Reihenfolge, in der der Aufrufer sie spaeter adressiert. Der Index im
-    /// Ergebnis zeigt auf diese Reihenfolge.
+    /// `candidates` are the texts that describe the nodes, in the order in
+    /// which the caller addresses them later. The index in the result points at
+    /// that order.
     pub fn rank_against(
         &mut self,
         goal: &str,
@@ -336,10 +335,10 @@ impl Embedder {
         thresholds: Thresholds,
     ) -> Result<Semantic, Unavailable> {
         if candidates.is_empty() {
-            return Err(Unavailable::BadReply("keine Kandidaten".into()));
+            return Err(Unavailable::BadReply("no candidates".into()));
         }
 
-        // Ziel an Position 0, damit ein einziger Aufruf alles abdeckt.
+        // Goal at position 0, so a single call covers everything.
         let mut texts = Vec::with_capacity(candidates.len() + 1);
         texts.push(goal.to_string());
         texts.extend(candidates.iter().cloned());
@@ -350,22 +349,22 @@ impl Embedder {
 
         if vectors.len() != texts.len() {
             return Err(Unavailable::BadReply(format!(
-                "{} Vektoren fuer {} Texte",
+                "{} vectors for {} texts",
                 vectors.len(),
                 texts.len()
             )));
         }
 
-        // Alle Vektoren muessen dieselbe Dimension haben. Sonst liefert
-        // `cosine` fuer den abweichenden Kandidaten still 0.0, er kann nie
-        // gewinnen, und der falsche Vektor wandert in den Cache.
+        // All vectors must have the same dimension. Otherwise `cosine` silently
+        // returns 0.0 for the deviating candidate, it can never win, and the
+        // wrong vector travels into the cache.
         let dim = vectors[0].len();
         if dim == 0 {
-            return Err(Unavailable::BadReply("Vektor der Laenge 0".into()));
+            return Err(Unavailable::BadReply("vector of length 0".into()));
         }
         if let Some(i) = vectors.iter().position(|v| v.len() != dim) {
             return Err(Unavailable::BadReply(format!(
-                "Vektor {i} hat {} Dimensionen statt {dim}",
+                "vector {i} has {} dimensions instead of {dim}",
                 vectors[i].len()
             )));
         }
@@ -390,7 +389,7 @@ fn parse_vector(arr: &[serde_json::Value]) -> Result<Vec<f32>, Unavailable> {
     for v in arr {
         let f = v
             .as_f64()
-            .ok_or_else(|| Unavailable::BadReply("Vektor enthaelt keine Zahl".into()))?;
+            .ok_or_else(|| Unavailable::BadReply("vector contains no number".into()))?;
         out.push(f as f32);
     }
     Ok(out)
@@ -401,7 +400,7 @@ fn parse_matrix(arr: &[serde_json::Value]) -> Result<Vec<Vec<f32>>, Unavailable>
     for row in arr {
         let inner = row
             .as_array()
-            .ok_or_else(|| Unavailable::BadReply("Vektor ist keine Liste".into()))?;
+            .ok_or_else(|| Unavailable::BadReply("vector is not a list".into()))?;
         out.push(parse_vector(inner)?);
     }
     Ok(out)
@@ -416,12 +415,12 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
-/// Sucht ein Einbettungsmodell unter den installierten.
+/// Looks for an embedding model among the installed ones.
 ///
-/// Reihenfolge: der ausdruecklich gesetzte Name, dann alles, was im Namen
-/// `embed` traegt, dann Ollamas Faehigkeitsfeld. Ein Generierungsmodell als
-/// Einbettung zu verwenden liefert Vektoren, die formal stimmen und
-/// inhaltlich nichts taugen — deshalb wird hier nicht geraten.
+/// Order: the explicitly set name, then anything with `embed` in its name,
+/// then Ollama's capability field. Using a generation model as an embedding
+/// returns vectors that are formally correct and useless in content — so
+/// nothing is guessed here.
 pub fn pick_model(installed: &[(String, Vec<String>)], wanted: &str) -> Option<String> {
     if let Some((name, _)) = installed.iter().find(|(n, _)| n == wanted) {
         return Some(name.clone());
@@ -438,7 +437,7 @@ pub fn pick_model(installed: &[(String, Vec<String>)], wanted: &str) -> Option<S
         .map(|(n, _)| n.clone())
 }
 
-/// Fragt die installierten Modelle ab, ohne die Verbindung zu halten.
+/// Asks for the installed models without holding the connection.
 pub fn list_models(endpoint: &Endpoint) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut conn = Conn::connect(&endpoint.host, endpoint.port, Duration::from_secs(3))?;
     let raw = conn.get("/api/tags")?;
@@ -446,7 +445,7 @@ pub fn list_models(endpoint: &Endpoint) -> Result<Vec<(String, Vec<String>)>, St
     let models = v
         .get("models")
         .and_then(|m| m.as_array())
-        .ok_or_else(|| "kein Feld models".to_string())?;
+        .ok_or_else(|| "no models field".to_string())?;
 
     let mut out = Vec::new();
     for m in models {
@@ -483,9 +482,9 @@ mod tests {
         assert!(ep.is_local());
     }
 
-    /// Ein Warmlauf gegen einen anderen Rechner waere Netzverkehr ohne
-    /// Auftrag. Die Vorgabe darf ihn nicht zulassen, und ein eingehängter
-    /// Endpunkt darf ihn nicht stillschweigend erlauben.
+    /// A warm-up against another machine would be network traffic without an
+    /// order. The default must not allow it, and an attached endpoint must not
+    /// allow it silently.
     #[test]
     fn nur_dieser_rechner_wird_gewaermt() {
         assert!(Endpoint::local().is_local());
@@ -499,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn modellwahl_bevorzugt_den_namen() {
+    fn model_choice_prefers_the_name() {
         let installed = vec![
             ("qwen3:1.7b".to_string(), vec!["completion".to_string()]),
             (
@@ -514,33 +513,33 @@ mod tests {
     }
 
     #[test]
-    fn modellwahl_findet_embedding_im_namen() {
+    fn model_choice_finds_embedding_in_the_name() {
         let installed = vec![
             ("qwen3:1.7b".to_string(), vec!["completion".to_string()]),
             ("nomic-embed-text:latest".to_string(), vec![]),
         ];
         assert_eq!(
-            pick_model(&installed, "gibtsnicht").as_deref(),
+            pick_model(&installed, "doesnotexist").as_deref(),
             Some("nomic-embed-text:latest")
         );
     }
 
     #[test]
-    fn modellwahl_nimmt_kein_generierungsmodell() {
-        // Ohne Einbettungsmodell wird nichts gewaehlt. Ein Generierungsmodell
-        // liefert zwar Zahlen, aber keine brauchbaren Aehnlichkeiten.
+    fn model_choice_takes_no_generation_model() {
+        // Without an embedding model nothing is chosen. A generation model does
+        // return numbers, but no usable similarities.
         let installed = vec![("qwen3:1.7b".to_string(), vec!["completion".to_string()])];
-        assert_eq!(pick_model(&installed, "fehlt"), None);
+        assert_eq!(pick_model(&installed, "missing"), None);
     }
 
     #[test]
-    fn vektor_mit_text_wird_abgelehnt() {
-        let arr = vec![serde_json::json!(1.0), serde_json::json!("zwei")];
+    fn vector_with_text_is_rejected() {
+        let arr = vec![serde_json::json!(1.0), serde_json::json!("two")];
         assert!(parse_vector(&arr).is_err());
     }
 
     #[test]
-    fn vektor_wird_gelesen() {
+    fn vector_is_read() {
         let arr = vec![serde_json::json!(0.5), serde_json::json!(-0.25)];
         assert_eq!(parse_vector(&arr).unwrap(), vec![0.5, -0.25]);
     }

@@ -1,9 +1,9 @@
-//! `rustdive watch` — der Kern des Dienstes.
+//! `rustdive watch` — the core of the service.
 //!
-//! Der Unterschied zu `dump` ist nicht die Ausgabe, sondern die Verbindung:
-//! `AppHandle::attach` einmal, dann viele Captures. Genau das ist der Grund,
-//! warum rustdive ein Dienst sein muss und kein Kommandozeilenaufruf — der
-//! Mach-Kanal zur App kostet beim ersten Aufruf ~34 ms und danach 0,3 ms.
+//! The difference to `dump` is not the output but the connection:
+//! `AppHandle::attach` once, then many captures. That is exactly why
+//! rustdive has to be a service and not a command-line call — the
+//! Mach channel to the app costs ~34 ms on the first call, 0.3 ms after.
 
 use rustdive_core::{Platform, SceneSnapshot, SnapshotSource};
 use rustdive_mac::MacSource;
@@ -38,12 +38,12 @@ pub fn run(pid: Option<i32>, seconds: f64) -> bool {
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
-    // Der Daemon-Pfad: eine Verbindung, viele Messungen.
+    // The daemon path: one connection, many measurements.
     let handle = match pid {
         Some(p) => match rustdive_mac::ax::AppHandle::attach(p, scale) {
             Ok(h) => Some(h),
             Err(e) => {
-                eprintln!("Verbindung fehlgeschlagen: {e}");
+                eprintln!("Connection failed: {e}");
                 return false;
             }
         },
@@ -102,22 +102,22 @@ pub fn run(pid: Option<i32>, seconds: f64) -> bool {
     }
 
     let mode = if handle.is_some() {
-        "eine Verbindung"
+        "one connection"
     } else {
-        "je Aufruf neu"
+        "fresh per call"
     };
-    println!("watch · {seconds:.0} s · {mode} · {captures} Captures · {failures} Fehlschlaege");
+    println!("watch · {seconds:.0} s · {mode} · {captures} captures · {failures} failures");
     println!(
-        "  Latenz    p50 {:.1} ms · p95 {:.1} ms · p99 {:.1} ms",
+        "  Latency   p50 {:.1} ms · p95 {:.1} ms · p99 {:.1} ms",
         latency.pct(0.50),
         latency.pct(0.95),
         latency.pct(0.99)
     );
-    println!("  Knoten    p50 {:.0}", nodes.pct(0.50));
+    println!("  Nodes     p50 {:.0}", nodes.pct(0.50));
     if captures > 1 {
         let denom = (captures - 1) as f64;
         println!(
-            "  Wechsel   exakt {:.1} % · Intent {:.1} %  (Anteil der Captures mit anderem Zustand)",
+            "  Change    exact {:.1} % · intent {:.1} %  (share of captures with a different state)",
             hash_changes as f64 / denom * 100.0,
             intent_changes as f64 / denom * 100.0
         );

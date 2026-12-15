@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Dieselben drei Pruefungen, die die CI macht — nur hier.
+# The same three checks CI runs - only here.
 #
-# Warum das Skript existiert: die GitHub-CI ist eingerichtet, bekommt auf
-# diesem Konto aber keinen Runner. Ein Job ohne Runner meldet nach fuenf
-# Sekunden "failure", ohne dass ein Schritt gelaufen ist, und sieht aus wie ein
-# roter Test. Bis das geklaert ist, ist das hier die Wahrheit: wer pusht, laeuft
-# diese drei Befehle, und "gruen" heisst, dass sie gruen sind.
+# Why the script exists: GitHub CI is set up, but gets no runner on this
+# account. A job without a runner reports "failure" after five seconds,
+# without a single step having run, and looks like a red test. Until that is
+# settled, this is the truth: whoever pushes runs these three commands,
+# and "green" means they are green.
 #
-# Aufruf:  bash scripts/check.sh
+# Usage:  bash scripts/check.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,13 +16,13 @@ schritt() { printf '\n== %s\n' "$1"; }
 
 schritt "fmt"
 cargo fmt --all --check
-echo "  sauber"
+echo "  clean"
 
 schritt "clippy"
 cargo clippy --all-targets -- -D warnings
-echo "  sauber"
+echo "  clean"
 
 schritt "tests"
-cargo test --workspace 2>&1 | grep -E "^test result" | awk -F'[ ;]' '{s+=$4} END {print "  "s" Tests gruen"}'
+cargo test --workspace 2>&1 | grep -E "^test result" | awk -F'[ ;]' '{s+=$4} END {print "  "s" tests green"}'
 
-schritt "fertig"
+schritt "done"

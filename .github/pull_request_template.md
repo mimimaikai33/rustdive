@@ -1,18 +1,17 @@
-## Was
+## What
 
-<!-- Ein Satz. Was ist danach anders als vorher? -->
+<!-- One sentence. What is different afterwards? -->
 
-## Warum
+## Why
 
-<!-- Das Problem, nicht die Loesung. Wenn es eine Zahl gibt: welche, und wo gemessen? -->
+<!-- The problem, not the solution. If there is a number, which one, and where was it measured? -->
 
-## Geprueft
+## Checked
 
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo test --workspace`
-- [ ] Wenn eine Zahl behauptet wird: vorher und nachher gemessen, nicht geschaetzt
+- [ ] `bash scripts/check.sh`
+- [ ] If a number is claimed: measured before and after, not estimated
+- [ ] `CHANGELOG.md` updated if the change is user-visible
 
-## Grenzen
+## Limits
 
-<!-- Was deckt die Aenderung NICHT ab? Was bleibt offen? Lieber hier nennen als im Review finden. -->
+<!-- What does this change NOT cover? What stays open? Better here than found in review. -->

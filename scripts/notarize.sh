@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# Notarisiert Artefakte und stempelt das Ticket hinein.
+# Notarizes artifacts and staples the ticket into them.
 #
-# Drei Dinge, die dieses Skript nicht dem Zufall ueberlaesst:
+# Three things this script does not leave to chance:
 #
-#   1. notarytool nimmt kein .app an. Es nimmt .zip, .dmg und .pkg. Ein Bundle
-#      wird deshalb fuer die Einreichung gepackt und danach verworfen. Das
-#      Ticket haengt am Bundle, nicht am Zip.
-#   2. Gestempelt wird erst nach der Annahme, und zwar am .app UND am .dmg.
-#      Ohne Ticket oeffnet Gatekeeper das Bundle nur mit Netz; der Nutzer sieht
-#      dann einen Dialog, der nach Schadsoftware klingt.
-#   3. spctl ist die Gegenprobe aus Sicht des Systems. Eine Signatur, die
-#      codesign fuer gueltig haelt, kann Gatekeeper trotzdem ablehnen.
+#   1. notarytool does not accept a .app. It accepts .zip, .dmg and .pkg. A
+#      bundle is therefore packed for submission and discarded afterwards.
+#      The ticket hangs on the bundle, not on the zip.
+#   2. Stapling happens only after acceptance, and on the .app AND on the
+#      .dmg. Without a ticket Gatekeeper only opens the bundle with the
+#      network; the user then sees a dialog that sounds like malware.
+#   3. spctl is the counter-check from the system's point of view. A
+#      signature that codesign considers valid can still be rejected by
+#      Gatekeeper.
 #
-# Es gibt keinen stillen Rueckfall auf "unnotarisiert ausliefern". Ein
-# Artefakt ohne Ticket ist kein Release, sondern ein Testballon.
+# There is no silent fallback to "ship it un-notarized". An artifact without
+# a ticket is not a release, it is a test balloon.
 #
-# Zugangsdaten liegen im Schluesselbund, niemals im Repo. Einmalig:
+# Credentials live in the keychain, never in the repo. Once:
 #
 #   xcrun notarytool store-credentials rustdive-notary \
-#     --apple-id "du@example.com" --team-id "ABCDE12345" \
-#     --password "app-spezifisches-passwort"
+#     --apple-id "you@example.com" --team-id "ABCDE12345" \
+#     --password "app-specific-password"
 #
-# Aufruf:  ./scripts/notarize.sh dist/RustDive.app dist/RustDive-0.0.1.dmg
+# Usage:  ./scripts/notarize.sh dist/RustDive.app dist/RustDive-0.0.1.dmg
 
 set -euo pipefail
 
@@ -41,58 +42,58 @@ aufraeumen() {
 trap aufraeumen EXIT
 
 fehler() {
-  printf 'Fehler: %s\n' "$*" >&2
+  printf 'Error: %s\n' "$*" >&2
   exit 1
 }
 
 if [ "$#" -eq 0 ]; then
   cat >&2 <<'EOF'
-usage: scripts/notarize.sh <pfad> [<pfad> ...]
+usage: scripts/notarize.sh <path> [<path> ...]
 
-  Erlaubt sind .app, .dmg und .pkg. Ein .app wird intern gepackt, weil
-  notarytool kein Bundle annimmt.
+  Allowed are .app, .dmg and .pkg. A .app is packed internally, because
+  notarytool does not accept a bundle.
 
-  Zugangsdaten einmalig in den Schluesselbund legen (nie ins Repo):
+  Put the credentials in the keychain once (never into the repo):
     xcrun notarytool store-credentials rustdive-notary \
-      --apple-id "du@example.com" --team-id "ABCDE12345" \
-      --password "app-spezifisches-passwort"
+      --apple-id "you@example.com" --team-id "ABCDE12345" \
+      --password "app-specific-password"
 EOF
   exit 64
 fi
 
-# Vorpruefung. notarytool lehnt ohne diese vier Eigenschaften ab, und zwar
-# erst nach dem Hochladen. Das ist die schlechteste Stelle zum Scheitern.
+# Pre-check. notarytool rejects without these four properties, and it does so
+# only after the upload. That is the worst place to fail.
 pruefe_signatur() {
   local pfad="$1" detail
 
-  [ -e "$pfad" ] || fehler "nicht gefunden: $pfad"
+  [ -e "$pfad" ] || fehler "not found: $pfad"
 
   case "$pfad" in
     *.app | *.dmg | *.pkg) ;;
-    *) fehler "unbekannter Typ: $pfad (nur .app, .dmg, .pkg)" ;;
+    *) fehler "unknown type: $pfad (only .app, .dmg, .pkg)" ;;
   esac
 
   detail="$(codesign -dv --verbose=4 "$pfad" 2>&1 || true)"
 
   if printf '%s' "$detail" | grep -q 'Signature=adhoc'; then
-    fehler "$pfad ist ad-hoc signiert. Ad-hoc haengt an keinem Aussteller und laesst sich deshalb nicht notarisieren."
+    fehler "$pfad is ad-hoc signed. Ad-hoc hangs on no issuer and therefore cannot be notarized."
   fi
 
   if ! printf '%s' "$detail" | grep -q '^Authority=Developer ID'; then
-    fehler "$pfad haengt an keiner Developer-ID-Kette (gefunden: $(printf '%s' "$detail" | grep '^Authority=' | head -1 | sed 's/^Authority=//' || echo 'nichts'))"
+    fehler "$pfad hangs on no Developer ID chain (found: $(printf '%s' "$detail" | grep '^Authority=' | head -1 | sed 's/^Authority=//' || echo 'nothing'))"
   fi
 
   if ! printf '%s' "$detail" | grep -q 'flags=.*runtime'; then
-    fehler "$pfad hat keine gehaertete Laufzeit. Signiere mit --options runtime, sonst lehnt notarytool ab."
+    fehler "$pfad has no hardened runtime. Sign with --options runtime, otherwise notarytool rejects it."
   fi
 
   if ! printf '%s' "$detail" | grep -q '^Timestamp='; then
-    fehler "$pfad hat keinen sicheren Zeitstempel. Signiere mit --timestamp, sonst verfaellt die Signatur und die Einreichung wird abgelehnt."
+    fehler "$pfad has no secure timestamp. Sign with --timestamp, otherwise the signature expires and the submission is rejected."
   fi
 }
 
-# Ein Feld aus der JSON-Ausgabe von notarytool. Die Ausgabe ist eingerueckt,
-# Schluessel und Wert stehen aber in derselben Zeile.
+# One field from notarytool's JSON output. The output is indented, but key and
+# value sit on the same line.
 feld() {
   local json="$1" name="$2"
   printf '%s' "$json" \
@@ -110,21 +111,21 @@ einreichen() {
     ditto -c -k --keepParent "$pfad" "$ziel"
   fi
 
-  echo "== einreichen: $pfad"
+  echo "== submit: $pfad"
 
   set +e
   aus="$(xcrun notarytool submit "$ziel" --keychain-profile "$PROFILE" --wait --output-format json 2>&1)"
   rc=$?
   set -e
 
-  # Der haeufigste Fehlschlag ist nicht die Notarisierung, sondern ein fehlendes
-  # oder altes Profil. Dafuer gibt es eine eigene Meldung, sonst sucht der
-  # naechste Mensch im falschen Log.
+  # The most common failure is not the notarization but a missing or stale
+  # profile. That gets its own message, otherwise the next human searches in
+  # the wrong log.
   if printf '%s' "$aus" | grep -qi 'No Keychain password item\|No credentials\|401'; then
     printf '%s\n' "$aus" >&2
-    fehler "Profil '$PROFILE' fehlt oder passt nicht. Einmalig anlegen:
+    fehler "profile '$PROFILE' is missing or does not fit. Create it once:
   xcrun notarytool store-credentials $PROFILE --apple-id \"...\" --team-id \"...\" --password \"...\"
-Das Passwort ist ein app-spezifisches Passwort, nicht das Apple-ID-Passwort."
+The password is an app-specific password, not the Apple ID password."
   fi
 
   id="$(feld "$aus" id)"
@@ -132,35 +133,35 @@ Das Passwort ist ein app-spezifisches Passwort, nicht das Apple-ID-Passwort."
 
   if [ -z "$status" ]; then
     printf '%s\n' "$aus" >&2
-    fehler "keine Antwort von notarytool (Rueckgabewert $rc)."
+    fehler "no answer from notarytool (exit code $rc)."
   fi
 
   if [ "$status" != "Accepted" ]; then
     printf '%s\n' "$aus" >&2
     [ -n "$id" ] && xcrun notarytool log "$id" --keychain-profile "$PROFILE" >&2 || true
-    fehler "$pfad nicht angenommen (Status: $status)."
+    fehler "$pfad not accepted (status: $status)."
   fi
 
   if [ "$rc" -ne 0 ]; then
-    fehler "notarytool meldet Accepted, endet aber mit Rueckgabewert $rc. Nicht weiter."
+    fehler "notarytool reports Accepted but exits with code $rc. Stopping here."
   fi
 
-  echo "  angenommen ${id:+($id)}"
+  echo "  accepted ${id:+($id)}"
 }
 
 stempeln() {
   local pfad="$1" aus
 
-  echo "== stempeln: $pfad"
+  echo "== staple: $pfad"
   if ! aus="$(xcrun stapler staple "$pfad" 2>&1)"; then
     printf '%s\n' "$aus" | sed 's/^/  /' >&2
-    fehler "$pfad konnte nicht gestempelt werden."
+    fehler "$pfad could not be stapled."
   fi
   printf '%s\n' "$aus" | sed 's/^/  /'
 
   if ! aus="$(xcrun stapler validate "$pfad" 2>&1)"; then
     printf '%s\n' "$aus" | sed 's/^/  /' >&2
-    fehler "$pfad hat nach dem Stempeln kein gueltiges Ticket."
+    fehler "$pfad has no valid ticket after stapling."
   fi
 }
 
@@ -172,15 +173,15 @@ gatekeeper() {
     *) typ="install" ;;
   esac
 
-  echo "== Gegenprobe: Gatekeeper ($typ)"
+  echo "== counter-check: Gatekeeper ($typ)"
 
   if aus="$(spctl -a -vvv -t "$typ" "$pfad" 2>&1)"; then
     printf '%s\n' "$aus" | sed 's/^/  /'
     return 0
   fi
 
-  # Ein .dmg wird von aelteren Systemen nicht ueber '-t install' bewertet,
-  # sondern ueber den Primaer-Signatur-Kontext. Beides ist dieselbe Frage.
+  # A .dmg is not assessed by older systems via '-t install' but via the
+  # primary signature context. Both are the same question.
   if [ "$typ" = "install" ]; then
     if aus="$(spctl -a -vvv -t open --context context:primary-signature "$pfad" 2>&1)"; then
       printf '%s\n' "$aus" | sed 's/^/  /'
@@ -189,7 +190,7 @@ gatekeeper() {
   fi
 
   printf '%s\n' "$aus" | sed 's/^/  /' >&2
-  fehler "Gatekeeper lehnt $pfad ab."
+  fehler "Gatekeeper rejects $pfad."
 }
 
 for artefakt in "$@"; do
@@ -200,6 +201,6 @@ for artefakt in "$@"; do
   echo
 done
 
-echo "Fertig. Alle Artefakte sind notarisiert, gestempelt und von Gatekeeper"
-echo "akzeptiert. Das ersetzt keine Freigabe: Bedienungshilfen und"
-echo "Bildschirmaufnahme erteilt weiterhin nur der Mensch, im Dialog."
+echo "Done. All artifacts are notarized, stapled and accepted by Gatekeeper."
+echo "That replaces no grant: accessibility and screen recording are still"
+echo "granted only by a human, in the dialog."

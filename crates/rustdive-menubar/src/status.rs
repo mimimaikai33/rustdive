@@ -1,63 +1,63 @@
-//! Was in der Menueleiste steht — als reine Funktion auf den Zahlen.
+//! What the menu bar says — as a pure function on the numbers.
 //!
-//! Hier gibt es kein AppKit und keinen Socket. Der Grund ist nicht Ordnung,
-//! sondern Pruefbarkeit: die Frage "steht der richtige Zustand da" laesst sich
-//! ohne Fenster beantworten, die Frage "sieht es richtig aus" nicht.
+//! There is no AppKit and no socket here. The reason is not tidiness but
+//! testability: the question "is the right state on screen" can be answered
+//! without a window, the question "does it look right" cannot.
 //!
-//! Zwei Entscheidungen praegen diese Datei:
+//! Two decisions shape this file:
 //!
-//! **Das Symbol traegt keine Zahl.** Ein Text-Statusitem aendert bei jedem Poll
-//! seine Breite, und alles rechts davon springt — die Uhr, jedes andere Symbol.
-//! Eine Anzeige, die den Bildschirm des Nutzers bewegt, wird abgeschaltet, egal
-//! wie genau sie ist. Zahlen stehen im aufgeklappten Menue.
+//! **The symbol carries no number.** A text status item changes its width on
+//! every poll, and everything to its right jumps — the clock, every other
+//! symbol. A display that moves the user's screen gets switched off, no
+//! matter how accurate it is. Numbers live in the opened menu.
 //!
-//! **Jeder Zustand hat eine eigene Form.** Bei 16 px im Augenwinkel ist ein
-//! anderer Text kein Unterschied. Wer "aus", "startet" und "keine Antwort" mit
-//! demselben Punkt zeigt, zeigt in Wahrheit einen Zustand.
+//! **Every state has a shape of its own.** At 16 px in the corner of the eye a
+//! different text is not a difference. Whoever shows "off", "starting" and
+//! "no answer" with the same dot is really showing one state.
 
 use serde_json::Value;
 
-/// Ein Menuepunkt. Der Trenner ist keine leere Zeile: er hat eine eigene
-/// Darstellung, und eine Zeile mit Deep-Link ist eine Aktion, kein Text.
+/// A menu item. The separator is not an empty line: it has a representation of
+/// its own, and a line with a deep link is an action, not text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Zeile {
     Text(String),
     Trenner,
-    /// Ein fehlender Zugriff. Waehlbar, weil er etwas oeffnet — deshalb ist er
-    /// keine Textzeile.
+    /// A missing permission. Selectable because it opens something — that is
+    /// why it is not a text line.
     Freigabe {
         name: &'static str,
         url: &'static str,
     },
-    /// Anhalten oder Weiter. Das Wort kommt von hier, nicht aus dem Renderer.
+    /// Pause or resume. The word comes from here, not from the renderer.
     Stop(String),
     Beenden,
 }
 
-/// Die Zustaende, die das Symbol kennt.
+/// The states the symbol knows.
 ///
-/// Die Reihenfolge ist die der Pruefung, nicht die der Wichtigkeit.
+/// The order is the order of the check, not of importance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// Kein Socket, kein Dienst.
+    /// No socket, no service.
     KeinDienst,
-    /// Noch keine Antwort, aber auch noch kein Fehlschlag.
+    /// No answer yet, but no failure either.
     Startet,
-    /// Antwortet, alles in Ordnung, nichts zu tun.
+    /// Answers, everything fine, nothing to do.
     Bereit,
-    /// Antwortet und hat seit dem letzten Takt einen Zugriff gemacht.
+    /// Answers and has made a capture since the last tick.
     Laeuft,
-    /// Antwortet, aber es fehlt eine Freigabe. Wartet auf den Menschen.
+    /// Answers, but a permission is missing. Waiting for the human.
     Wartet,
-    /// Der Nutzer hat angehalten, oder der Dienst antwortet nicht mehr.
+    /// The user paused it, or the service no longer answers.
     Angehalten,
-    /// Bildschirmaufnahme soll erteilt sein, der Dienst sieht sie aber nicht:
-    /// der haeufigste Fall ist ein Prozess, der vor der Freigabe gestartet ist.
+    /// Screen recording is supposed to be granted but the service does not see
+    /// it: the most common case is a process started before the permission.
     Neustart,
 }
 
 impl Form {
-    /// SF-Symbolname. `nil` heisst: dieses macOS kennt den Namen nicht.
+    /// SF Symbol name. `nil` means: this macOS does not know the name.
     pub fn symbol(self) -> &'static str {
         match self {
             Form::KeinDienst => "circle.slash",
@@ -66,102 +66,101 @@ impl Form {
             Form::Laeuft => "circle.inset.filled",
             Form::Wartet => "pause.circle",
             Form::Angehalten => "exclamationmark.circle",
-            // Sieben Zustaende, sechs Namen aus der Vorgabe. Der siebte ist
-            // kein Fehler, sondern ein Neustart — und bekommt deshalb den
-            // Pfeil im Kreis statt eines zweiten Ausrufezeichens.
+            // Seven states, six names from the brief. The seventh is not a
+            // failure but a restart — so it gets the arrow in a circle instead
+            // of a second exclamation mark.
             Form::Neustart => "arrow.clockwise.circle",
         }
     }
 
-    /// Das Zustandswort im Menue.
+    /// The state word in the menu.
     pub fn wort(self) -> &'static str {
         match self {
-            Form::KeinDienst => "kein Dienst",
-            Form::Startet => "startet",
-            Form::Bereit => "bereit",
-            Form::Laeuft => "laeuft",
-            Form::Wartet => "wartet auf dich",
-            Form::Angehalten => "angehalten",
-            Form::Neustart => "Freigabe erteilt? Neustart noetig",
+            Form::KeinDienst => "no service",
+            Form::Startet => "starting",
+            Form::Bereit => "ready",
+            Form::Laeuft => "running",
+            Form::Wartet => "waiting for you",
+            Form::Angehalten => "paused",
+            Form::Neustart => "Permission granted? Restart needed",
         }
     }
 
-    /// Der Titel, wenn das System das Symbol nicht kennt.
+    /// The title when the system does not know the symbol.
     ///
-    /// Er wird im Quadrat beschnitten und ist damit eine Verschlechterung, keine
-    /// Loesung. Aber ein leeres Quadrat ist die Behauptung "nichts", und das ist
-    /// bei einem Zustand, den es gibt, falsch.
+    /// It is truncated inside the square and therefore a degradation, not a
+    /// solution. But an empty square is the claim "nothing", and that is wrong
+    /// for a state that exists.
     pub fn ersatz(self) -> &'static str {
         match self {
-            Form::KeinDienst => "aus",
+            Form::KeinDienst => "off",
             Form::Startet => "…",
             Form::Bereit => "ok",
-            Form::Laeuft => "an",
-            Form::Wartet => "du",
+            Form::Laeuft => "on",
+            Form::Wartet => "you",
             Form::Angehalten => "!",
-            Form::Neustart => "neu",
+            Form::Neustart => "new",
         }
     }
 
-    /// Der Satz, der den Zustand erklaert.
+    /// The sentence that explains the state.
     ///
-    /// Zwei Zustaende brauchen mehr als ein Symbol: "wartet" und "Neustart"
-    /// sagen nicht, worauf gewartet wird oder was neu zu starten ist. Bei einem
-    /// Sechzehn-Punkt-Symbol ist ein Tooltip die einzige Erklaerung, die man
-    /// ohne Klick bekommt — und dieselbe Zeile ist die Beschriftung, die
-    /// VoiceOver vorliest. Ohne sie liest es "Schaltflaeche".
+    /// Two states need more than a symbol: "waiting" and "restart" do not say
+    /// what is being waited for or what to restart. At a sixteen-point symbol a
+    /// tooltip is the only explanation available without a click — and the same
+    /// line is the label VoiceOver reads out. Without it it reads "button".
     ///
-    /// Immer ein ganzer Satz, immer mit demselben Anfang: so ist in einem
-    /// Protokoll auf einen Blick zu sehen, wer spricht.
+    /// Always a whole sentence, always with the same opening: that way a log
+    /// shows at a glance who is speaking.
     pub fn hinweis(self) -> &'static str {
         match self {
-            Form::KeinDienst => "RustDive · kein Dienst — starten mit: rustdive serve",
-            Form::Startet => "RustDive · startet den Dienst",
-            Form::Bereit => "RustDive · bereit, nichts zu tun",
-            Form::Laeuft => "RustDive · arbeitet gerade",
-            Form::Wartet => "RustDive · wartet auf dich: eine Freigabe fehlt",
-            Form::Angehalten => "RustDive · angehalten",
-            Form::Neustart => "RustDive · Freigabe erteilt, Neustart des Dienstes noetig",
+            Form::KeinDienst => "RustDive · no service — start it with: rustdive serve",
+            Form::Startet => "RustDive · starting the service",
+            Form::Bereit => "RustDive · ready, nothing to do",
+            Form::Laeuft => "RustDive · working on something",
+            Form::Wartet => "RustDive · waiting for you: a permission is missing",
+            Form::Angehalten => "RustDive · paused, the menu bar stops updating",
+            Form::Neustart => "RustDive · permission granted, the service needs a restart",
         }
     }
 }
 
-/// Die Freigaben, die der Dienst meldet, mit ihrem Ort in den Einstellungen.
+/// The permissions the service reports, with their place in the settings.
 pub const FREIGABEN: [(&str, &str, &str); 2] = [
     (
         "accessibility",
-        "Bedienungshilfen",
+        "Accessibility",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     ),
     (
         "screen_recording",
-        "Bildschirmaufnahme",
+        "Screen Recording",
         "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     ),
 ];
 
-/// Der Zustand des Dienstes, so wie ihn die Menueleiste braucht.
+/// The state of the service as the menu bar needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Blick {
     pub erreichbar: bool,
     pub rundreise_ms: f64,
     pub ping: Option<Value>,
     pub freigabe: Option<Value>,
-    /// Wo der Socket liegt — damit "kein Dienst" eine Adresse hat.
+    /// Where the socket is — so that "no service" has an address.
     pub ort: String,
-    /// Kam jemals eine Antwort? Unterscheidet "startet" von "kein Dienst".
+    /// Did an answer ever arrive? Distinguishes "starting" from "no service".
     pub erste_antwort: bool,
-    /// Vom Nutzer angehalten.
+    /// Paused by the user.
     pub angehalten: bool,
-    /// Der Dienst hat seit dem letzten Takt einen Zugriff gemacht.
+    /// The service has made a capture since the last tick.
     pub laeuft: bool,
-    /// Wir haben den Nutzer wegen der Bildschirmaufnahme in die Einstellungen
-    /// geschickt. Erst danach ist "Neustart" eine begruendete Vermutung.
+    /// We sent the user to the settings because of screen recording. Only
+    /// after that is "restart" a reasoned guess.
     pub gebeten: bool,
 }
 
 impl Blick {
-    /// Die fehlenden Freigaben, in der Reihenfolge der Liste oben.
+    /// The missing permissions, in the order of the list above.
     pub fn fehlend(&self) -> Vec<(&'static str, &'static str)> {
         let Some(f) = &self.freigabe else {
             return Vec::new();
@@ -173,7 +172,7 @@ impl Blick {
             .collect()
     }
 
-    /// Hat der Dienst die Bildschirmaufnahme verneint?
+    /// Did the service say no to screen recording?
     fn bildschirm_nein(&self) -> bool {
         self.freigabe
             .as_ref()
@@ -183,15 +182,15 @@ impl Blick {
     }
 }
 
-/// Welcher Zustand gilt.
+/// Which state applies.
 pub fn form(b: &Blick) -> Form {
     if b.angehalten {
         return Form::Angehalten;
     }
     if !b.erreichbar {
-        // Ein Dienst, der noch nie geantwortet hat, ist nicht weg — er startet.
-        // Das ist der Unterschied, der beim ersten Blick ueber das Symbol
-        // entscheidet, ob der Nutzer es gleich wieder loescht.
+        // A service that has never answered is not gone — it is starting.
+        // That is the difference that decides at first glance whether the user
+        // deletes this thing again right away.
         return if b.erste_antwort {
             Form::KeinDienst
         } else {
@@ -222,22 +221,21 @@ fn zahl(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// Das aufgeklappte Menue, von oben nach unten.
+/// The opened menu, from top to bottom.
 ///
-/// Die Vorderkante ist der Zustand, nicht das Beenden. Ein Menue, dessen
-/// wichtigster Punkt "Beenden" ist, sagt dem Nutzer, was er mit dem Werkzeug
-/// tun kann: weggehen.
+/// The front edge is the state, not quitting. A menu whose most important item
+/// is "Quit" tells the user what they can do with the tool: leave.
 pub fn menue(b: &Blick) -> Vec<Zeile> {
     let f = form(b);
     let mut zeilen = vec![Zeile::Text(f.wort().to_string())];
 
-    // Fehlende Freigaben stehen oben, weil sie der Grund sind, warum nichts
-    // passiert. Der Zaehler nennt nur, was der Dienst wirklich meldet: heute
-    // zwei Freigaben, nicht vier. Eine 4 waere eine Zahl, die niemand misst.
+    // Missing permissions sit on top because they are the reason nothing
+    // happens. The counter names only what the service really reports: two
+    // permissions today, not four. A 4 would be a number nobody measures.
     let fehlend = b.fehlend();
     if !fehlend.is_empty() {
         zeilen.push(Zeile::Text(format!(
-            "Freigaben {} von {} fehlt",
+            "{} of {} permissions missing",
             fehlend.len(),
             FREIGABEN.len()
         )));
@@ -249,7 +247,7 @@ pub fn menue(b: &Blick) -> Vec<Zeile> {
     if !b.erreichbar {
         zeilen.push(Zeile::Trenner);
         zeilen.push(Zeile::Text(b.ort.clone()));
-        zeilen.push(Zeile::Text("Starten: rustdive serve".into()));
+        zeilen.push(Zeile::Text("Start it with: rustdive serve".into()));
         zeilen.push(Zeile::Trenner);
         zeilen.push(stop_zeile(b));
         zeilen.push(Zeile::Trenner);
@@ -261,40 +259,41 @@ pub fn menue(b: &Blick) -> Vec<Zeile> {
         zeilen.push(Zeile::Trenner);
         let version = p.get("version").and_then(Value::as_str).unwrap_or("?");
         zeilen.push(Zeile::Text(format!(
-            "Rundreise {:.1} ms · Version {version}",
+            "Round trip {:.1} ms · Version {version}",
             b.rundreise_ms
         )));
         zeilen.push(Zeile::Text(format!(
-            "{} Apps · {} Zugriffe",
+            "{} apps · {} captures",
             zahl(p, "apps"),
             zahl(p, "captures")
         )));
 
-        // Pfad 2 ist ein Zustand, keine Erfolgsmeldung: "waermt noch" ist
-        // etwas anderes als "warm" und beides etwas anderes als "kein Modell".
+        // Path 2 is a state, not a success message: "still warming" is
+        // something else than "warm" and both are something else than "no
+        // model".
         let warm = p.get("warm").and_then(Value::as_str).unwrap_or("");
         let modell = p.get("model").and_then(Value::as_str);
         match (modell, warm.is_empty()) {
-            (Some(m), true) => zeilen.push(Zeile::Text(format!("Pfad 2 waermt · {m}"))),
-            (Some(m), false) => zeilen.push(Zeile::Text(format!("Pfad 2 {warm} · {m}"))),
-            (None, _) => zeilen.push(Zeile::Text("Pfad 2 kein Modell geladen".into())),
+            (Some(m), true) => zeilen.push(Zeile::Text(format!("Path 2 warming · {m}"))),
+            (Some(m), false) => zeilen.push(Zeile::Text(format!("Path 2 {warm} · {m}"))),
+            (None, _) => zeilen.push(Zeile::Text("Path 2 no model loaded".into())),
         }
 
         if let Some(c) = p.get("cache") {
             zeilen.push(Zeile::Text(format!(
-                "Cache {} Treffer · {} Fehlgriffe",
+                "Cache {} hits · {} misses",
                 zahl(c, "hits"),
                 zahl(c, "misses")
             )));
         }
 
-        // Der Journalkopf steht erst im `ping`, wenn der Dienst ihn liefert.
-        // Bis dahin wird hier nichts erfunden — eine Zeile, die immer "0"
-        // sagt, ist schlimmer als keine Zeile.
+        // The journal head only appears in `ping` once the service delivers
+        // it. Until then nothing is invented here — a line that always says
+        // "0" is worse than no line.
         if let Some(j) = p.get("journal") {
             let kopf = j.get("head").and_then(Value::as_str).unwrap_or("?");
             zeilen.push(Zeile::Text(format!(
-                "Journal {kopf} · {} Eintraege",
+                "Journal {kopf} · {} entries",
                 zahl(j, "entries")
             )));
         }
@@ -307,23 +306,22 @@ pub fn menue(b: &Blick) -> Vec<Zeile> {
     zeilen
 }
 
-/// Der Stop-Punkt heisst anders, wenn schon angehalten ist. Ein Punkt, der
-/// "Anhalten" sagt und weiterlaeuft, ist ein Fehler, den man erst bemerkt,
-/// wenn man ihn braucht.
+/// The pause item reads differently once it is paused. An item that says
+/// "Pause" and keeps running is a mistake you only notice when you need it.
 fn stop_zeile(b: &Blick) -> Zeile {
-    Zeile::Stop(if b.angehalten { "Weiter" } else { "Anhalten" }.to_string())
+    Zeile::Stop(if b.angehalten { "Resume" } else { "Pause" }.to_string())
 }
 
-/// Die Menuezeilen als Text, fuer Tests. Trenner werden zu `None`, Aktionen
-/// zu ihrem Wortlaut.
+/// The menu lines as text, for tests. Separators become `None`, actions their
+/// wording.
 #[cfg(test)]
 fn flach(z: &[Zeile]) -> Vec<Option<String>> {
     z.iter()
         .map(|x| match x {
             Zeile::Text(s) => Some(s.clone()),
-            Zeile::Freigabe { name, .. } => Some(format!("{name} erteilen …")),
+            Zeile::Freigabe { name, .. } => Some(format!("Grant {name}…")),
             Zeile::Stop(t) => Some(t.clone()),
-            Zeile::Beenden => Some("Beenden".to_string()),
+            Zeile::Beenden => Some("Quit".to_string()),
             Zeile::Trenner => None,
         })
         .collect()
@@ -361,9 +359,9 @@ mod tests {
     }
 
     #[test]
-    fn titel_traegt_keine_zahl_mehr() {
-        // Das ist der ganze Punkt der Aenderung: kein Text, der die Breite
-        // aendert. Was das Symbol zeigt, ist ein Bild, kein Messwert.
+    fn title_carries_no_number() {
+        // That is the whole point of the change: no text that changes the
+        // width. What the symbol shows is an image, not a reading.
         for f in [Form::Bereit, Form::Laeuft, Form::Wartet, Form::Neustart] {
             assert!(!f.symbol().is_empty());
             assert!(f.ersatz().chars().count() <= 4);
@@ -371,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn jeder_zustand_hat_eine_eigene_form() {
+    fn every_state_has_a_shape_of_its_own() {
         let alle = [
             Form::KeinDienst,
             Form::Startet,
@@ -390,13 +388,13 @@ mod tests {
         woerter.dedup();
         ersatz.sort();
         ersatz.dedup();
-        assert_eq!(symbole.len(), 7, "zwei Zustaende teilen ein Symbol");
-        assert_eq!(woerter.len(), 7, "zwei Zustaende teilen ein Wort");
-        assert_eq!(ersatz.len(), 7, "zwei Zustaende teilen einen Ersatztext");
+        assert_eq!(symbole.len(), 7, "two states share a symbol");
+        assert_eq!(woerter.len(), 7, "two states share a word");
+        assert_eq!(ersatz.len(), 7, "two states share a fallback text");
     }
 
     #[test]
-    fn startet_ist_nicht_kein_dienst() {
+    fn starting_is_not_no_service() {
         let mut b = laeuft();
         b.erreichbar = false;
         b.ping = None;
@@ -411,26 +409,27 @@ mod tests {
     }
 
     #[test]
-    fn fehlende_freigabe_ist_wartet_auf_dich() {
+    fn missing_permission_waits_for_you() {
         let mut b = laeuft();
         b.freigabe = Some(json!({"accessibility": true, "screen_recording": false}));
         assert_eq!(form(&b), Form::Wartet);
     }
 
     #[test]
-    fn nach_der_bitte_ist_es_ein_neustart_und_kein_nein() {
-        // Der Fall, der den Nutzer zum ersten Mal pruefen laesst, ob er dem
-        // Ding trauen kann: er hat die Freigabe erteilt, der Dienst sieht sie
-        // nicht, weil er davor gestartet ist. "aus" waere hier eine Luege.
+    fn after_being_asked_it_is_a_restart_and_not_a_no() {
+        // The case that makes the user check for the first time whether they
+        // can trust this thing: they granted the permission, the service does
+        // not see it because it started before that. "off" would be a lie
+        // here.
         let mut b = laeuft();
         b.freigabe = Some(json!({"accessibility": true, "screen_recording": false}));
         b.gebeten = true;
         assert_eq!(form(&b), Form::Neustart);
-        assert!(form(&b).wort().contains("Neustart"));
+        assert!(form(&b).wort().contains("Restart"));
     }
 
     #[test]
-    fn ohne_bitte_bleibt_es_wartet() {
+    fn without_the_ask_it_stays_waiting() {
         let mut b = laeuft();
         b.freigabe = Some(json!({"accessibility": true, "screen_recording": false}));
         b.gebeten = false;
@@ -438,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn zugriff_seit_dem_letzten_takt_heisst_laeuft() {
+    fn a_capture_since_the_last_tick_means_running() {
         let mut b = laeuft();
         assert_eq!(form(&b), Form::Bereit);
         b.laeuft = true;
@@ -446,32 +445,32 @@ mod tests {
     }
 
     #[test]
-    fn menue_beginnt_mit_dem_zustandswort() {
+    fn menu_starts_with_the_state_word() {
         let f = flach(&menue(&laeuft()));
-        assert_eq!(f.first(), Some(&Some("bereit".to_string())));
+        assert_eq!(f.first(), Some(&Some("ready".to_string())));
     }
 
     #[test]
-    fn fehlende_freigaben_stehen_oben_und_zaehlen_ehrlich() {
+    fn missing_permissions_sit_on_top_and_count_honestly() {
         let mut b = laeuft();
         b.freigabe = Some(json!({"accessibility": false, "screen_recording": false}));
         let f = flach(&menue(&b));
-        assert!(hat(&f, "Freigaben 2 von 2 fehlt"));
-        assert!(hat(&f, "Bedienungshilfen erteilen …"));
-        assert!(hat(&f, "Bildschirmaufnahme erteilen …"));
-        // Vor den Werten, nicht dahinter.
+        assert!(hat(&f, "2 of 2 permissions missing"));
+        assert!(hat(&f, "Grant Accessibility…"));
+        assert!(hat(&f, "Grant Screen Recording…"));
+        // Before the values, not after them.
         let i = f
             .iter()
-            .position(|z| z.as_deref() == Some("Freigaben 2 von 2 fehlt"));
+            .position(|z| z.as_deref() == Some("2 of 2 permissions missing"));
         let j = f
             .iter()
-            .position(|z| z.as_deref().unwrap_or("").starts_with("Rundreise"));
+            .position(|z| z.as_deref().unwrap_or("").starts_with("Round trip"));
         assert!(i < j);
     }
 
     #[test]
-    fn stop_steht_vor_beenden() {
-        // Beenden als Vorderkante sagt dem Nutzer, was er tun kann: weggehen.
+    fn pause_comes_before_quit() {
+        // Quit as the front edge tells the user what they can do: leave.
         let z = menue(&laeuft());
         let stop = z.iter().position(|x| matches!(x, Zeile::Stop(_))).unwrap();
         let ende = z.iter().position(|x| *x == Zeile::Beenden).unwrap();
@@ -480,30 +479,30 @@ mod tests {
     }
 
     #[test]
-    fn menue_ohne_dienst_nennt_den_weg_zurueck() {
+    fn menu_without_service_names_the_way_back() {
         let mut b = laeuft();
         b.erreichbar = false;
         b.ping = None;
         b.freigabe = None;
         let f = flach(&menue(&b));
-        assert!(hat(&f, "kein Dienst"));
+        assert!(hat(&f, "no service"));
         assert!(hat(&f, "/var/folders/xy/rustdive.sock"));
-        assert!(hat(&f, "Starten: rustdive serve"));
+        assert!(hat(&f, "Start it with: rustdive serve"));
     }
 
     #[test]
-    fn waermen_ist_kein_warm() {
+    fn warming_is_not_warm() {
         let mut b = laeuft();
         if let Some(p) = b.ping.as_mut() {
             p["warm"] = json!("");
         }
         let f = flach(&menue(&b));
-        assert!(hat(&f, "Pfad 2 waermt · embeddinggemma:300m"));
-        assert!(!hat(&f, "Pfad 2  · embeddinggemma:300m"));
+        assert!(hat(&f, "Path 2 warming · embeddinggemma:300m"));
+        assert!(!hat(&f, "Path 2  · embeddinggemma:300m"));
     }
 
     #[test]
-    fn journal_erscheint_nur_wenn_der_dienst_ihn_liefert() {
+    fn journal_only_shows_up_when_the_service_reports_it() {
         let ohne = flach(&menue(&laeuft()));
         assert!(
             !ohne
@@ -516,16 +515,16 @@ mod tests {
             p["journal"] = json!({"head": "8f3a1c", "entries": 41});
         }
         let mit = flach(&menue(&b));
-        assert!(hat(&mit, "Journal 8f3a1c · 41 Eintraege"));
+        assert!(hat(&mit, "Journal 8f3a1c · 41 entries"));
     }
 
     #[test]
-    fn jeder_zustand_erklaert_sich_selbst() {
-        // Ohne diesen Satz liest VoiceOver bei einem Sechzehn-Punkt-Symbol nur
-        // "Schaltflaeche", und ein Mensch ohne Klick gar nichts. Der Test haelt
-        // fest, dass keiner der sieben Zustaende ohne Erklaerung bleibt und
-        // dass alle mit demselben Wort anfangen — sonst ist im Protokoll nicht
-        // zu erkennen, wer spricht.
+    fn every_state_explains_itself() {
+        // Without this sentence VoiceOver reads only "button" at a
+        // sixteen-point symbol, and a human without a click reads nothing at
+        // all. The test pins down that none of the seven states stays without
+        // an explanation and that they all start with the same word —
+        // otherwise a log does not show who is speaking.
         let alle = [
             Form::KeinDienst,
             Form::Startet,
@@ -537,14 +536,13 @@ mod tests {
         ];
         for f in alle {
             let h = f.hinweis();
-            assert!(h.starts_with("RustDive · "), "Anfang fehlt: {h}");
-            assert!(h.len() > 20, "zu knapp fuer eine Erklaerung: {h}");
+            assert!(h.starts_with("RustDive · "), "opening missing: {h}");
+            assert!(h.len() > 20, "too short for an explanation: {h}");
         }
-        // Die beiden Handlungszustaende muessen sagen, was zu tun ist.
-        assert!(Form::Wartet.hinweis().contains("Freigabe"));
-        assert!(Form::Neustart.hinweis().contains("Neustart"));
-        // Und sie muessen sich voneinander unterscheiden, sonst ist einer
-        // ueberfluessig.
+        // The two action states have to say what to do.
+        assert!(Form::Wartet.hinweis().contains("permission"));
+        assert!(Form::Neustart.hinweis().contains("restart"));
+        // And they have to differ from each other, otherwise one is redundant.
         assert_ne!(Form::Wartet.hinweis(), Form::Neustart.hinweis());
     }
 }

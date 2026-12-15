@@ -1,44 +1,44 @@
-//! `rustdive bench` — eine Zahl, die man zitieren kann.
+//! `rustdive bench` — a number one can quote.
 //!
-//! Der Unterschied zu `run` ist nicht die Ausgabe, sondern die Beweisfuehrung.
-//! `run` sagt, ob eine Handlung gewirkt hat. `bench` sagt, wie lange jeder
-//! Abschnitt gedauert hat, wie oft das Ergebnis belastbar war — und ob
-//! dieselbe Nachbedingung auch dann gruen meldet, wenn gar nichts passiert
-//! ist.
+//! The difference to `run` is not the output but the proof.
+//! `run` says whether an action took effect. `bench` says how long each
+//! section took, how often the result was robust — and whether
+//! the same postcondition reports green even when nothing at all has
+//! happened.
 //!
-//! Der letzte Punkt ist der Kern. Die Nachbedingung sieht vier Signale, und
-//! drei davon loest der Alltag allein aus: ein Dialog schliesst sich, ein
-//! Zeitstempel tickt, der Nutzer tippt daneben. Ein Messlauf, der das nicht
-//! von einer Wirkung unterscheidet, misst die Aufmerksamkeit des Beobachters
-//! und nennt es Geschwindigkeit. Deshalb zwei Betriebsarten mit demselben
-//! Code:
+//! The last point is the core. The postcondition sees four signals, and
+//! everyday life triggers three of them on its own: a dialog closes, a
+//! timestamp ticks, the user types somewhere else. A measurement run that
+//! does not distinguish that from an effect measures the attention of the
+//! observer and calls it speed. Therefore two modes with the same
+//! code:
 //!
-//!   * **handelnd** (Vorgabe): sehen, ranken, entscheiden, druecken,
-//!     nachsehen.
-//!   * **Kontrolle** (`--no-act`): dasselbe ohne den Druck. Was hier gruen
-//!     wird, ist per Definition falsch — und dann ist nicht das System
-//!     kaputt, sondern die Messung.
+//!   * **acting** (default): see, rank, decide, press,
+//!     look.
+//!   * **control** (`--no-act`): the same without the press. What turns green
+//!     here is wrong by definition — and then it is not the system that is
+//!     broken, but the measurement.
 //!
-//! Und eine Regel, die den Zustand der App schuetzt: ohne `--repeat` wird
-//! hoechstens einmal gedrueckt. Fuenf Laeufe auf "Neues Dokument" sind fuenf
-//! Dokumente; ein Messwerkzeug, das den Zustand veraendert, misst beim
-//! zweiten Mal etwas anderes.
+//! And a rule that protects the state of the app: without `--repeat` it
+//! presses at most once. Five runs on "New Document" are five
+//! documents; a measuring tool that changes state measures something
+//! different the second time.
 //!
-//! Was hier bewusst *nicht* passiert:
+//! What deliberately does *not* happen here:
 //!
-//! * **Kein Dienst.** `run` geht zuerst ueber den Dienst, weil er die
-//!   Verbindung warm haelt und 3 bis 8 ms spart. Wer durch ihn hindurch
-//!   misst, sieht seine Zahlen und nicht die des Wegs darunter. Gemessen wird
-//!   deshalb der direkte Weg — der Dienst ist eine Abkuerzung, keine
-//!   Voraussetzung, und seine Wirkung ist eine eigene Messung.
-//! * **Kein Journal.** Ein Messlauf ist kein Akt des Nutzers. Was gedrueckt
-//!   wurde, steht in der Ausgabe; die Kette in `task` fuehrt weiterhin Buch.
-//! * **Kein Netz.** Keine Cloud, keine Datei nach aussen; die Zahl entsteht
-//!   auf diesem Rechner und bleibt hier.
+//! * **No service.** `run` goes through the service first, because it keeps
+//!   the connection warm and saves 3 to 8 ms. Whoever measures through it
+//!   sees its numbers and not those of the path underneath. So the
+//!   measurement is the direct path — the service is a shortcut, not a
+//!   requirement, and its effect is a measurement of its own.
+//! * **No journal.** A measurement run is not an act of the user. What was
+//!   pressed stands in the output; the chain in `task` keeps its own record.
+//! * **No network.** No cloud, no file outward; the number arises
+//!   on this machine and stays here.
 //!
-//! Ein Aufwaermlauf geht der Messung voraus und wird nicht gezaehlt: der erste
-//! Zugriff auf eine App legt Verbindung und Attribut-Caches an. Wer ihn
-//! mitzaehlt, misst den Kaltstart und nennt es Latenz.
+//! A warm-up run precedes the measurement and is not counted: the first
+//! access to an app builds the connection and the attribute caches. Whoever
+//! counts it measures the cold start and calls it latency.
 
 use std::time::Instant;
 
@@ -49,13 +49,13 @@ use crate::plan;
 use crate::postcondition;
 use crate::task;
 
-/// Wie ein Lauf geendet hat.
+/// How a run ended.
 ///
-/// Die Namen sind die Zaehlkategorien der Ausgabe und stehen dort woertlich.
-/// `Timeout` heisst nicht "der Rechner war langsam", sondern "in der
-/// Nachbedingung war bis zum Ablauf der Frist nichts Belastbares zu sehen".
-/// Alle Kategorien ausser `Gruen` gehoeren in den Nenner: eine Quote, die nur
-/// die geglueckten Laeufe kennt, ist keine Quote.
+/// The names are the counting categories of the output and stand there literally.
+/// `Timeout` does not mean "the machine was slow", but "in the
+/// postcondition nothing robust was visible until the deadline expired".
+/// All categories except `Green` belong in the denominator: a rate that
+/// knows only the successful runs is not a rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ende {
     Gruen,
@@ -65,10 +65,10 @@ enum Ende {
     Abgelehnt,
 }
 
-/// Die Zaehler eines Messlaufs.
+/// The counters of one measurement run.
 ///
-/// Eine Struktur und kein Feld je Zaehler: die Summe ist die Bezugsgroesse
-/// jeder Quote, und sie soll nicht an drei Stellen addiert werden.
+/// A struct and not one field per counter: the sum is the reference for
+/// every rate, and it should not be added up in three places.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Ausgaenge {
     gruen: usize,
@@ -89,23 +89,23 @@ impl Ausgaenge {
         }
     }
 
-    /// Alle Laeufe, auch die ohne belastbares Signal.
+    /// All runs, including those without a robust signal.
     fn summe(&self) -> usize {
         self.gruen + self.timeout + self.gate + self.kein_ziel + self.abgelehnt
     }
 }
 
-/// Median, p50, p90, p95 und Maximum einer Stichprobe.
+/// Median, p50, p90, p95 and maximum of a sample.
 ///
-/// Median und p50 stehen beide in der Ausgabe, und sie sind nicht dasselbe:
-/// der Median mittelt bei gerader Anzahl die beiden mittleren Werte, p50
-/// nimmt den gerundeten Index. Bei ungerader Anzahl fallen sie zusammen. Zwei
-/// Zahlen, weil zwei Fragen dahinterstehen — "was ist typisch" und "was steht
-/// an der 50-Prozent-Marke".
+/// Median and p50 both stand in the output, and they are not the same:
+/// the median averages the two middle values for an even count, p50
+/// takes the rounded index. For an odd count they coincide. Two
+/// numbers, because two questions stand behind them — "what is typical"
+/// and "what stands at the 50 percent mark".
 ///
-/// Die Perzentile rechnen wie in `latency`: sortieren, Index runden, klemmen.
-/// Eine zweite Definition im selben Werkzeug waere eine zweite Zahl, die
-/// niemand mit der ersten vergleichen kann.
+/// The percentiles compute as in `latency`: sort, round the index, clamp.
+/// A second definition in the same tool would be a second number that
+/// nobody can compare with the first.
 #[derive(Debug, Clone, Copy)]
 struct Stats {
     n: usize,
@@ -143,12 +143,12 @@ impl Stats {
     }
 }
 
-/// Eine Zeile der Tabelle.
+/// One row of the table.
 ///
-/// Die Einheit ist ueberall Millisekunden; nur die Nachkommastellen richten
-/// sich nach der Groesse der Stichprobe. Eine Ranker-Zeile mit 0.042 ms als
-/// "0.0" auszugeben hiesse, den Ranker als Null zu melden — und genau dieser
-/// Wert ist der Punkt, an dem die Architektur steht oder faellt.
+/// The unit is milliseconds everywhere; only the decimals follow
+/// the size of the sample. To print a ranker row with 0.042 ms as
+/// "0.0" would mean reporting the ranker as zero — and exactly that
+/// value is the point on which the architecture stands or falls.
 fn zeile(name: &str, s: &Stats) {
     let stellen = if s.max < 1.0 { 3 } else { 1 };
     let f = |v: f64| format!("{:>9.prec$}", v, prec = stellen);
@@ -164,11 +164,11 @@ fn zeile(name: &str, s: &Stats) {
     );
 }
 
-/// Anteil als Prozent, ohne Division durch null.
+/// Share as percent, without division by zero.
 ///
-/// Ein Lauf ohne Laeufe ist keine Quote von 0 Prozent, sondern keine Quote.
-/// Die Funktion liefert trotzdem 0.0 und nicht NaN: eine Zahl mit "nan" in
-/// der Ausgabe sieht wie ein Messfehler aus, den man wegdiskutieren kann.
+/// A run without runs is not a rate of 0 percent but no rate.
+/// The function still returns 0.0 and not NaN: a number with "nan" in
+/// the output looks like a measurement error one can argue away.
 fn anteil(teil: usize, ganz: usize) -> f64 {
     if ganz == 0 {
         return 0.0;
@@ -176,34 +176,34 @@ fn anteil(teil: usize, ganz: usize) -> f64 {
     teil as f64 / ganz as f64 * 100.0
 }
 
-/// Ist die Messung ungueltig?
+/// Is the measurement invalid?
 ///
-/// Jedes Gruen ohne eigene Handlung ist eines. Zwei Wege dahin: die Kontrolle
-/// (`--no-act`) meldet gewirkt, oder das System hat einen Druck abgelehnt und
-/// die Nachbedingung meldet trotzdem gewirkt. Beides heisst dasselbe — das
-/// Signal entsteht ohne uns —, und beides macht jede Zahl dieses Laufs
-/// wertlos, nicht nur die eine.
+/// Every green without an action of our own is one. Two ways there: the
+/// control (`--no-act`) reports an effect, or the system rejected a press
+/// and the postcondition still reports an effect. Both mean the same — the
+/// signal arises without us —, and both make every number of this run
+/// worthless, not just that one.
 fn messung_kaputt(ohne_aktion_gruen: usize, abgelehnt_gruen: usize) -> bool {
     ohne_aktion_gruen > 0 || abgelehnt_gruen > 0
 }
 
-/// Der Aufgaben-Hash: was gemessen wurde, nicht wie oft.
+/// The task hash: what was measured, not how often.
 ///
-/// Er deckt Ziel, App und den Anfangszustand des ersten Laufs — also die
-/// Aufgabe, an der die Zahl haengt. Er deckt bewusst *nicht* `--runs` und
-/// nicht `--no-act`: sonst waere die Kontrolle eine andere Aufgabe als der
-/// gemessene Lauf, und der Vergleich zwischen beiden, auf dem die ganze
-/// Beweisfuehrung steht, waere nicht mehr derselbe.
+/// It covers goal, app and the initial state of the first run — that is, the
+/// task on which the number hangs. It deliberately does *not* cover `--runs`
+/// and not `--no-act`: otherwise the control would be a different task than
+/// the measured run, and the comparison between the two, on which the whole
+/// proof stands, would no longer be the same one.
 ///
-/// Genommen wird der Intent-Hash und nicht der exakte. Gemessen: drei Laeufe
-/// auf einem unveraenderten Fenster mit 124 Knoten ergaben zwei verschiedene
-/// exakte Hashes und einen konstanten Intent — der exakte Hash traegt Werte
-/// wie Aenderungsdaten und wandert ohne Handlung. Eine Kennung, die sich
-/// zwischen zwei gleichen Laeufen aendert, kennzeichnet nichts.
+/// It takes the intent hash and not the exact one. Measured: three runs
+/// on an unchanged window with 124 nodes yielded two different
+/// exact hashes and a constant intent — the exact hash carries values
+/// like modification dates and wanders without an action. An identifier that
+/// changes between two equal runs identifies nothing.
 ///
-/// Bei `--repeat` beschreibt der Hash den Zustand vor dem ersten Druck. Jeder
-/// weitere Lauf beginnt in einem veraenderten Zustand und ist damit eine
-/// andere Aufgabe — das steht in der Ausgabe, nicht in dieser Zahl.
+/// With `--repeat` the hash describes the state before the first press. Every
+/// further run begins in a changed state and is therefore a
+/// different task — that stands in the output, not in this number.
 fn aufgaben_hash(app_id: &str, goal: &str, start: &[u8; 32]) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"rustdive-bench/1\n");
@@ -217,11 +217,11 @@ fn aufgaben_hash(app_id: &str, goal: &str, start: &[u8; 32]) -> String {
     h.finalize().to_hex().to_string()[..16].to_string()
 }
 
-/// `rustdive bench --pid P ZIEL [--runs N] [--repeat] [--no-act] [--confirm]`.
+/// `rustdive bench --pid P GOAL [--runs N] [--repeat] [--no-act] [--confirm]`.
 ///
-/// `settle_ms` ist die Obergrenze der Nachbedingung — dieselbe Zahl, die auch
-/// `run` benutzt. Sie ist Teil des Messaufbaus und steht deshalb in jeder
-/// Ausgabe.
+/// `settle_ms` is the upper bound of the postcondition — the same number
+/// that `run` uses. It is part of the measurement setup and therefore
+/// stands in every output.
 pub fn run(
     pid: i32,
     goal: &str,
@@ -233,26 +233,26 @@ pub fn run(
 ) -> bool {
     if runs == 0 {
         eprintln!(
-            "Aufruf: rustdive bench --pid N ZIEL [--runs N] [--repeat] [--no-act] [--confirm]"
+            "Usage: rustdive bench --pid N GOAL [--runs N] [--repeat] [--no-act] [--confirm]"
         );
         return false;
     }
 
-    // Die Zustandsregel. Ein zweiter Druck ist eine zweite Handlung, und die
-    // soll niemand bekommen, weil er eine Stichprobe wollte.
+    // The state rule. A second press is a second action, and
+    // nobody should get that because they wanted a sample.
     if runs > 1 && !repeat && !no_act {
-        eprintln!("{runs} Laeufe mit Handlung sind {runs} Klicks.");
-        eprintln!("Ohne --repeat wird hoechstens einmal gedrueckt. Fuer eine");
-        eprintln!("Stichprobe ohne Zustandsaenderung: --no-act.");
+        eprintln!("{runs} runs with an action are {runs} clicks.");
+        eprintln!("Without --repeat it presses at most once. For a");
+        eprintln!("sample without a state change: --no-act.");
         return false;
     }
 
-    // Ohne --confirm passiert nichts — wie bei `run`. Dann kann die
-    // Nachbedingung aber kein einziges Gruen liefern, und eine 0, die wie ein
-    // Befund aussieht, ist schlimmer als eine abgelehnte Messung.
+    // Without --confirm nothing happens — as with `run`. But then the
+    // postcondition cannot deliver a single green, and a 0 that looks
+    // like a finding is worse than a rejected measurement.
     if !no_act && !confirm {
-        eprintln!("Ohne --confirm wird nicht gedrueckt, und ohne Druck kann die");
-        eprintln!("Nachbedingung nichts bestaetigen. Zum Messen ohne Handlung:");
+        eprintln!("Without --confirm it does not press, and without a press the");
+        eprintln!("postcondition cannot confirm anything. To measure without action:");
         eprintln!("    rustdive bench --pid {pid} {goal:?} --no-act");
         return false;
     }
@@ -261,31 +261,31 @@ pub fn run(
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
     let Ok(handle) = AppHandle::attach(pid, scale) else {
-        eprintln!("Verbindung zur App {pid} fehlgeschlagen");
+        eprintln!("Connection to app {pid} failed");
         return false;
     };
     let app_id = handle.app_id().to_string();
 
-    // Aufwaermlauf. Er veraendert nichts — er liest. Was er anlegt, sind
-    // Verbindung und Caches, und die gehoeren nicht in die erste Stichprobe.
+    // Warm-up run. It changes nothing — it reads. What it builds is
+    // connection and caches, and those do not belong in the first sample.
     if let Err(e) = handle.capture() {
-        eprintln!("Baum nicht lesbar: {e}");
+        eprintln!("Tree not readable: {e}");
         return false;
     }
 
-    println!("Messung   Programm {pid} ({app_id})");
-    println!("Aufgabe   {goal:?}");
+    println!("Measure   program {pid} ({app_id})");
+    println!("Goal      {goal:?}");
     let wieviele = if runs == 1 {
-        "1 Lauf".to_string()
+        "1 run".to_string()
     } else {
-        format!("{runs} Laeufe")
+        format!("{runs} runs")
     };
     let art = match (no_act, repeat) {
-        (true, _) => "Kontrolle ohne Aktion",
-        (false, true) => "handelnd mit --repeat",
-        (false, false) => "handelnd",
+        (true, _) => "control without action",
+        (false, true) => "acting with --repeat",
+        (false, false) => "acting",
     };
-    println!("Modus     {art} · {wieviele} · Nachbedingung bis {settle_ms} ms");
+    println!("Mode      {art} · {wieviele} · postcondition up to {settle_ms} ms");
     println!();
 
     let mut see: Vec<f64> = Vec::new();
@@ -303,12 +303,12 @@ pub fn run(
     for i in 1..=runs {
         let t_all = Instant::now();
 
-        // ---- 1. Sehen
+        // ---- 1. See
         let t_see = Instant::now();
         let tree = match handle.capture() {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("Baum nicht lesbar: {e}");
+                eprintln!("Tree not readable: {e}");
                 return false;
             }
         };
@@ -318,32 +318,32 @@ pub fn run(
         if luecke {
             unvollstaendig += 1;
         }
-        // Geklont wie in `run`: die Stufe "Sehen" endet mit dem Baumlesen,
-        // das Versiegeln gehoert zum Gesamtweg. Wer hier klont, misst einen
-        // anderen Pfad als den, den das Werkzeug geht.
+        // Cloned as in `run`: the "See" stage ends with reading the tree,
+        // sealing belongs to the whole path. Whoever clones here measures a
+        // different path than the one the tool takes.
         let snap = SceneSnapshot::seal_with(Platform::MacOs, display, tree.nodes.clone(), luecke);
         if start.is_none() {
             start = Some(snap.intent);
         }
 
-        // ---- 2. Ranken
+        // ---- 2. Rank
         //
-        // Pfad 1 allein, damit die Stufe zeigt, was der Ranker kostet, und
-        // nicht, was die ganze Entscheidung kostet. `resolve` ruft ihn gleich
-        // noch einmal; die Doppelarbeit liegt im Mikrosekundenbereich und
-        // steht in "Entscheiden" mit drin.
+        // Path 1 alone, so that the stage shows what the ranker costs, and
+        // not what the whole decision costs. `resolve` calls it again
+        // right away; the double work lies in the microsecond range and
+        // is included in "Decide".
         //
-        // `black_box`: ohne diese Wand darf der Optimierer einen Aufruf
-        // entfernen, dessen Ergebnis niemand liest. Die Wand kostet ein
-        // bisschen — der Wert ist damit eine obere Grenze und keine
-        // gefaellige Zahl. Die Stufe war vorher schneller als die
-        // Entscheidung, die sie enthaelt; das war der Hinweis.
+        // `black_box`: without this wall the optimizer may remove a call
+        // whose result nobody reads. The wall costs a little — the value
+        // is therefore an upper bound and not a flattering number. The
+        // stage was previously faster than the decision it contains; that
+        // was the hint.
         let t_rank = Instant::now();
         let kandidaten = std::hint::black_box(plan::rank(&snap.nodes, goal));
         rank.push(t_rank.elapsed().as_secs_f64() * 1000.0);
         drop(kandidaten);
 
-        // ---- 3. Entscheiden
+        // ---- 3. Decide
         let t_decide = Instant::now();
         let resolved = task::resolve(&snap.nodes, goal, true);
         decide.push(t_decide.elapsed().as_secs_f64() * 1000.0);
@@ -353,7 +353,7 @@ pub fn run(
             Err(miss) => {
                 aus.zaehle(Ende::KeinZiel);
                 gesamt.push(t_all.elapsed().as_secs_f64() * 1000.0);
-                println!("  {i:>2}. kein Ziel — {miss}");
+                println!("  {i:>2}. no goal — {miss}");
                 continue;
             }
         };
@@ -362,7 +362,7 @@ pub fn run(
             aus.zaehle(Ende::Gate);
             gesamt.push(t_all.elapsed().as_secs_f64() * 1000.0);
             println!(
-                "  {i:>2}. Gate — {}({}) auf {:?}",
+                "  {i:>2}. gate — {}({}) on {:?}",
                 choice.risk.tag(),
                 choice.decision.tag(),
                 choice.node.label
@@ -370,10 +370,10 @@ pub fn run(
             continue;
         }
 
-        // ---- 4. Handeln
+        // ---- 4. Act
         //
-        // `front_before` steht vor der Handlung, nicht danach: der Fokus vor
-        // dem Druck ist die Vergleichsgroesse der Nachbedingung.
+        // `front_before` stands before the action, not after: the focus
+        // before the press is the reference for the postcondition.
         let front_before = rustdive_mac::ax::frontmost_pid();
         let mut ende = Ende::Gruen;
         if !no_act {
@@ -386,21 +386,21 @@ pub fn run(
                     }
                 }
                 Err(e) => {
-                    // Nicht abbrechen: ein abgelehnter Druck ist ein Datum,
-                    // und ein Messlauf, der beim ersten Fehler aussteigt,
-                    // verschweigt genau die Faelle, wegen derer man misst.
+                    // Do not abort: a rejected press is a datum,
+                    // and a measurement run that exits on the first error
+                    // hushes up exactly the cases one measures for.
                     act.push(t_act.elapsed().as_secs_f64() * 1000.0);
-                    eprintln!("  {i:>2}. Aktion fehlgeschlagen: {e}");
+                    eprintln!("  {i:>2}. action failed: {e}");
                     ende = Ende::Abgelehnt;
                 }
             }
         }
 
-        // ---- 5. Nachbedingung
+        // ---- 5. Postcondition
         //
-        // Sie laeuft auch in der Kontrolle und auch nach einem abgelehnten
-        // Druck. Genau darum geht es: was meldet dasselbe Urteil, wenn nichts
-        // geschehen ist?
+        // It runs in the control too, and also after a rejected
+        // press. That is exactly the point: what does the same verdict
+        // report when nothing happened?
         let t_check = Instant::now();
         let verdict = match postcondition::check(
             &handle,
@@ -415,7 +415,7 @@ pub fn run(
                 check.push(t_check.elapsed().as_secs_f64() * 1000.0);
                 aus.zaehle(Ende::Timeout);
                 gesamt.push(t_all.elapsed().as_secs_f64() * 1000.0);
-                println!("  {i:>2}. Nachbedingung nicht messbar: {e}");
+                println!("  {i:>2}. postcondition not measurable: {e}");
                 continue;
             }
         };
@@ -436,21 +436,25 @@ pub fn run(
             gesamt_gruen.push(total_ms);
         }
 
-        // Nur was auffaellt, bekommt eine Zeile. Eine Stichprobe, die jeden
-        // Erfolg ausdruckt, verdeckt den einen Ausreisser, auf den es ankommt.
+        // Only what stands out gets a line. A sample that prints every
+        // success hides the one outlier that matters.
         if !gruen {
             println!(
-                "  {i:>2}. rot — Intent {} · Zielknoten {} · Fokus {} · {:.0} ms Lesen in {} Zugriff(en)",
+                "  {i:>2}. red — intent {} · target node {} · focus {} · {:.0} ms reading in {} access(es)",
                 if verdict.intent_changed {
-                    "geaendert"
+                    "changed"
                 } else {
-                    "gleich"
+                    "same"
                 },
-                if verdict.node_gone { "weg" } else { "noch da" },
-                if verdict.focus_changed {
-                    "gewechselt"
+                if verdict.node_gone {
+                    "gone"
                 } else {
-                    "gleich"
+                    "still there"
+                },
+                if verdict.focus_changed {
+                    "changed"
+                } else {
+                    "same"
                 },
                 verdict.read_ms,
                 verdict.attempts
@@ -458,48 +462,48 @@ pub fn run(
         }
     }
 
-    // ---- Bericht
+    // ---- Report
     println!();
     println!(
         "{:<14} {:>4} {:>9} {:>9} {:>9} {:>9} {:>9}",
-        "Stufe", "n", "Median", "p50", "p90", "p95", "max"
+        "Stage", "n", "Median", "p50", "p90", "p95", "max"
     );
     let stufen: [(&str, &Vec<f64>); 7] = [
-        ("Sehen", &see),
-        ("Ranken", &rank),
-        ("Entscheiden", &decide),
-        ("Aktion", &act),
-        ("Nachbedingung", &check),
-        ("Gesamt", &gesamt),
-        ("Gesamt gruen", &gesamt_gruen),
+        ("See", &see),
+        ("Rank", &rank),
+        ("Decide", &decide),
+        ("Action", &act),
+        ("Postcondition", &check),
+        ("Total", &gesamt),
+        ("Total green", &gesamt_gruen),
     ];
     for (name, v) in stufen {
         if let Some(s) = Stats::of(v.clone()) {
             zeile(name, &s);
         }
     }
-    println!("  alle Zahlen in ms · Perzentile: sortierter Index, wie `latency`");
+    println!("  all numbers in ms · percentiles: sorted index, as in `latency`");
     if act.is_empty() {
-        println!("  ohne Aktion: es gibt keine Stufe \"Aktion\" — das ist der Punkt");
+        println!("  without action: there is no \"Action\" stage — that is the point");
     } else {
-        println!("  \"Aktion\" ist `press`: Knoten im Baum suchen und druecken. Die");
-        println!("  Suche steckt darin, weil `run` sie an derselben Stelle bezahlt.");
+        println!("  \"Action\" is `press`: find the node in the tree and press. The");
+        println!("  search is part of it, because `run` pays for it in the same place.");
     }
 
     println!();
     println!(
-        "Ausgaenge  gruen {} · Timeout {} · Gate {} · kein Ziel {} · nicht angenommen {}",
+        "Outcomes  green {} · timeout {} · gate {} · no goal {} · not accepted {}",
         aus.gruen, aus.timeout, aus.gate, aus.kein_ziel, aus.abgelehnt
     );
     if no_act {
         println!(
-            "Kontrolle   {} von {} ohne Handlung gruen — erwartet sind 0",
+            "Control    {} of {} green without action — expected is 0",
             aus.gruen,
             aus.summe()
         );
     }
 
-    // ---- Die Zeile zum Zitieren
+    // ---- The line to quote
     let n = aus.summe();
     let hash = start
         .as_ref()
@@ -511,8 +515,8 @@ pub fn run(
     };
     println!();
     println!(
-        "Zitat      n={n} · Median {med:.1} ms · p95 {p95:.1} ms · gruen {}/{} ({:.1}%) · \
-         Timeout {}/{} ({:.1}%) · Aufgabe {hash}",
+        "Quote      n={n} · median {med:.1} ms · p95 {p95:.1} ms · green {}/{} ({:.1}%) · \
+         timeout {}/{} ({:.1}%) · task {hash}",
         aus.gruen,
         n,
         anteil(aus.gruen, n),
@@ -521,66 +525,66 @@ pub fn run(
         anteil(aus.timeout, n)
     );
 
-    // ---- Was die Zahl traegt, und was nicht
+    // ---- What the number carries, and what it does not
     println!();
-    println!("Die Zahl gilt fuer diesen Rechner, diesen Baum und diesen Augenblick.");
-    println!("Sie traegt keinen Vergleich mit einem anderen Programm: dafuer muesste");
-    println!("dasselbe Ziel auf demselben Schirm von beiden gemessen werden.");
+    println!("The number holds for this machine, this tree and this moment.");
+    println!("It carries no comparison with another program: for that the");
+    println!("same goal would have to be measured on the same screen by both.");
 
     if unvollstaendig > 0 {
         println!();
-        println!("!! {unvollstaendig} von {n} Baeumen waren unvollstaendig. Ein Hash ueber");
-        println!("   eine halbe Oberflaeche meldet gruen, ohne sie gesehen zu haben.");
+        println!("!! {unvollstaendig} of {n} trees were incomplete. A hash over");
+        println!("   half an interface reports green without having seen it.");
     }
 
-    // ---- Das Urteil, in beide Richtungen
+    // ---- The verdict, in both directions
     if messung_kaputt(if no_act { aus.gruen } else { 0 }, abgelehnt_gruen) {
         println!();
-        println!("!! KONTROLLE GRUEN — DIE MESSUNG IST KAPUTT, NICHT DAS SYSTEM.");
+        println!("!! CONTROL GREEN — THE MEASUREMENT IS BROKEN, NOT THE SYSTEM.");
         if no_act {
             println!(
-                "   {} von {n} Laeufen ohne Handlung meldeten \"gewirkt\".",
+                "   {} of {n} runs without action reported an effect.",
                 aus.gruen
             );
         }
         if abgelehnt_gruen > 0 {
             println!(
-                "   {abgelehnt_gruen} Laeufe meldeten \"gewirkt\", nachdem der Druck \
-                 abgelehnt wurde."
+                "   {abgelehnt_gruen} runs reported an effect after the press \
+                 was rejected."
             );
         }
-        println!("   Damit ist jedes Gruen dieses Laufs wertlos: das Signal entsteht");
-        println!("   ohne Handlung. Erst die Nachbedingung reparieren, dann messen.");
+        println!("   That makes every green of this run worthless: the signal arises");
+        println!("   without an action. Fix the postcondition first, then measure.");
         return false;
     }
 
-    // Ein Urteil ueber die Kontrolle setzt voraus, dass die Kontrolle
-    // ueberhaupt bis zur Nachbedingung kam. Sonst waere "haelt" die Aussage
-    // ueber einen Lauf, der nichts geprueft hat.
+    // A verdict on the control presupposes that the control
+    // even got as far as the postcondition. Otherwise "holds" would be the
+    // statement about a run that checked nothing.
     if aus.gruen == 0 && aus.timeout == 0 {
         println!();
-        println!("Nichts gemessen: kein Lauf kam bis zur Nachbedingung.");
+        println!("Nothing measured: no run got as far as the postcondition.");
         if aus.gate > 0 {
             println!(
-                "Das Gate hat {} Laeufe angehalten — das ist ein Befund ueber",
+                "The gate stopped {} runs — that is a finding about",
                 aus.gate
             );
-            println!("das Gate, nicht ueber die Latenz.");
+            println!("the gate, not about the latency.");
         }
         if aus.kein_ziel > 0 {
             println!(
-                "{} Laeufe fanden kein Ziel — das ist ein Befund ueber den",
+                "{} runs found no goal — that is a finding about the",
                 aus.kein_ziel
             );
-            println!("Ranker, nicht ueber die Latenz.");
+            println!("ranker, not about the latency.");
         }
         return false;
     }
 
     if no_act {
         println!();
-        println!("Kontrolle haelt: {wieviele} ohne Handlung, kein falsches Gruen.");
-        println!("Erst damit ist ein handelnder Lauf eine Messung und kein Zufall.");
+        println!("Control holds: {wieviele} without action, no false green.");
+        println!("Only then is an acting run a measurement and not chance.");
         return true;
     }
 
@@ -591,12 +595,12 @@ pub fn run(
 mod tests {
     use super::{Ausgaenge, Ende, Stats, anteil, messung_kaputt};
 
-    /// Der Grund, warum beide Spalten dastehen: bei gerader Anzahl ist der
-    /// Median ein Mittel und p50 ein Index. Wer nur eine Zahl druckt, hat
-    /// stillschweigend eine Definition gewaehlt.
+    /// The reason both columns stand there: for an even count the
+    /// median is an average and p50 an index. Whoever prints only one number
+    /// has silently chosen a definition.
     #[test]
     fn median_und_p50_sind_bei_gerader_zahl_verschieden() {
-        let s = Stats::of(vec![1.0, 2.0, 3.0, 4.0]).expect("vier Werte");
+        let s = Stats::of(vec![1.0, 2.0, 3.0, 4.0]).expect("four values");
         assert_eq!(s.n, 4);
         assert_eq!(s.median, 2.5);
         assert_eq!(s.p50, 3.0);
@@ -604,14 +608,14 @@ mod tests {
 
     #[test]
     fn bei_ungerader_zahl_fallen_sie_zusammen() {
-        let s = Stats::of(vec![4.0, 1.0, 3.0, 2.0, 5.0]).expect("fuenf Werte");
+        let s = Stats::of(vec![4.0, 1.0, 3.0, 2.0, 5.0]).expect("five values");
         assert_eq!(s.median, 3.0);
         assert_eq!(s.p50, 3.0);
         assert_eq!(s.max, 5.0);
     }
 
-    /// Eine leere Stichprobe ist keine Stichprobe. Sie still als 0.0 zu
-    /// melden waere die schlimmste Form von "misst sich selbst schoen".
+    /// An empty sample is no sample. To silently report it as 0.0
+    /// would be the worst form of "flattering itself".
     #[test]
     fn leere_stichprobe_hat_keine_zahl() {
         assert!(Stats::of(Vec::new()).is_none());
@@ -619,14 +623,14 @@ mod tests {
 
     #[test]
     fn ein_wert_ist_jedes_perzentil() {
-        let s = Stats::of(vec![7.0]).expect("ein Wert");
+        let s = Stats::of(vec![7.0]).expect("one value");
         assert_eq!(s.n, 1);
         assert_eq!(s.median, 7.0);
         assert_eq!(s.p95, 7.0);
         assert_eq!(s.max, 7.0);
     }
 
-    /// Die Kontrolle ist bestanden, wenn nichts gruen wurde — und nur dann.
+    /// The control has passed when nothing turned green — and only then.
     #[test]
     fn jedes_gruen_ohne_handlung_macht_die_messung_kaputt() {
         assert!(!messung_kaputt(0, 0));
@@ -635,8 +639,8 @@ mod tests {
         assert!(messung_kaputt(2, 3));
     }
 
-    /// Timeouts gehoeren in den Nenner. Eine Quote ueber die geglueckten
-    /// Laeufe allein ist keine Quote.
+    /// Timeouts belong in the denominator. A rate over the successful
+    /// runs alone is not a rate.
     #[test]
     fn ausgaenge_zaehlen_auch_die_ohne_signal() {
         let mut a = Ausgaenge::default();
@@ -654,25 +658,25 @@ mod tests {
         assert_eq!(anteil(0, 0), 0.0);
     }
 
-    /// Derselbe Aufgabenhash fuer dieselbe Aufgabe, ein anderer fuer ein
-    /// anderes Ziel — sonst waere der Hash eine Verzierung.
+    /// The same task hash for the same task, a different one for a
+    /// different goal — otherwise the hash would be decoration.
     #[test]
     fn aufgaben_hash_haengt_am_ziel_und_am_anfangszustand() {
         let h = super::aufgaben_hash;
         let a = [1u8; 32];
         let b = [2u8; 32];
         assert_eq!(
-            h("com.apple.TextEdit", "Neu", &a),
-            h("com.apple.TextEdit", "Neu", &a)
+            h("com.apple.TextEdit", "New", &a),
+            h("com.apple.TextEdit", "New", &a)
         );
         assert_ne!(
-            h("com.apple.TextEdit", "Neu", &a),
-            h("com.apple.TextEdit", "Oeffnen", &a)
+            h("com.apple.TextEdit", "New", &a),
+            h("com.apple.TextEdit", "Open", &a)
         );
         assert_ne!(
-            h("com.apple.TextEdit", "Neu", &a),
-            h("com.apple.TextEdit", "Neu", &b)
+            h("com.apple.TextEdit", "New", &a),
+            h("com.apple.TextEdit", "New", &b)
         );
-        assert_eq!(h("com.apple.TextEdit", "Neu", &a).len(), 16);
+        assert_eq!(h("com.apple.TextEdit", "New", &a).len(), 16);
     }
 }

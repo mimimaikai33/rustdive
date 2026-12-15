@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Sicherheitsluecke melden
-    url: https://github.com/bemlerlabs/rustdive/blob/main/SECURITY.md
-    about: Bitte nicht als Issue. Der Weg steht hier.
+  - name: Report a security vulnerability
+    url: https://github.com/mimimaikai33/rustdive/blob/main/SECURITY.md
+    about: Please not as an issue. The way to do that is here.

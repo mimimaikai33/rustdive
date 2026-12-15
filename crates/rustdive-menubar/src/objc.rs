@@ -1,59 +1,59 @@
-//! AppKit ueber die Objective-C-Laufzeit, ohne Fremd-Crate.
+//! AppKit through the Objective-C runtime, without a foreign crate.
 //!
-//! Das Projekt hat kein Fremd-Crate, und ein Binding-Crate waere der teuerste
-//! Einkauf fuer vier Objekte. Die Laufzeit ist eine C-Bibliothek: Klassen und
-//! Selektoren sind Zeiger, jeder Aufruf geht durch `objc_msgSend`. Es gibt
-//! genau diesen einen Einstiegspunkt und damit ein Problem, das `ax.rs` nicht
-//! hat: **die Signatur muss an der Aufrufstelle stehen.** Auf arm64 liegen
-//! Gleitkommazahlen in anderen Registern als Ganzzahlen; ein falsch
-//! deklarierter `objc_msgSend` scheitert nicht, er liefert Unsinn.
+//! The project has no foreign crate, and a binding crate would be the most
+//! expensive purchase for four objects. The runtime is a C library: classes
+//! and selectors are pointers, every call goes through `objc_msgSend`. There
+//! is exactly this one entry point and therefore a problem `ax.rs` does not
+//! have: **the signature has to stand at the call site.** On arm64 floating
+//! point goes in different registers than integers; a wrongly declared
+//! `objc_msgSend` does not fail, it returns nonsense.
 //!
-//! Drei Dinge, die hier bewusst so stehen:
+//! Three things deliberately stay the way they are here:
 //!
-//! **Feste Breite.** Ein Text im Statusitem aendert bei jedem Poll die Breite,
-//! und alles rechts davon springt. Deshalb `squareLength` und ein Bild.
+//! **Fixed width.** Text in a status item changes width on every poll, and
+//! everything to its right jumps. Hence `squareLength` and an image.
 //!
-//! **Eine zur Laufzeit erzeugte Klasse.** Ein Menuepunkt mit Wirkung braucht ein
-//! Ziel, und ein Ziel braucht eine Methode — die kann nur eine Klasse haben.
-//! Zwei Methoden reichen: eine oeffnet eine URL, eine setzt ein Flag.
+//! **A class created at runtime.** A menu item with an effect needs a target,
+//! and a target needs a method — only a class can have one. Two methods are
+//! enough: one opens a URL, one sets a flag.
 //!
-//! **Alles ist `enabled`.** Was nicht waehlbar ist, zeichnet macOS grau, und
-//! grau heisst im System "geht nicht". Ein Menue voller Zustandszeilen saehe
-//! dann kaputt aus, obwohl es genau das sagt, was es sagen soll.
+//! **Everything is `enabled`.** What is not selectable is drawn grey by macOS,
+//! and grey means "does not work" in the system. A menu full of state lines
+//! would then look broken although it says exactly what it is meant to say.
 
 use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::status::{Form, Zeile};
 
-/// Ein Objekt der Objective-C-Laufzeit.
+/// An object of the Objective-C runtime.
 pub type Id = *const c_void;
-/// Ein Selektor.
+/// A selector.
 pub type Sel = *const c_void;
 
-/// kCFStringEncodingUTF8, wie in `ax.rs`. NSString und CFString sind
-/// toll-free bridged, deshalb reicht CoreFoundation fuer beide.
+/// kCFStringEncodingUTF8, as in `ax.rs`. NSString and CFString are toll-free
+/// bridged, so CoreFoundation is enough for both.
 const UTF8: u32 = 0x0800_0100;
 
-/// NSApplicationActivationPolicyAccessory: kein Dock-Symbol, kein Fenster,
-/// aber ein Menueleisten-Eintrag.
+/// NSApplicationActivationPolicyAccessory: no Dock icon, no window, but a
+/// menu bar entry.
 const ACCESSORY: i64 = 1;
 
-/// NSStatusItem.squareLength. Feste Breite, damit rechts nichts springt.
+/// NSStatusItem.squareLength. Fixed width so nothing to the right jumps.
 const QUADRAT: f64 = -2.0;
 
-/// Wurde "Anhalten" gedrueckt? Wird im Menuehandler gesetzt und im Takt
-/// abgeholt. Ein Atomar statt einer Sperre: der Handler laeuft im Hauptfaden,
-/// aber ein Flag ist billiger zu lesen als zu sperren.
+/// Was "Pause" pressed? Set in the menu handler and picked up by the tick. An
+/// atomic instead of a lock: the handler runs on the main thread, but a flag
+/// is cheaper to read than to lock.
 static STOP: AtomicBool = AtomicBool::new(false);
 
-/// Wurde der Nutzer wegen der Bildschirmaufnahme in die Einstellungen
-/// geschickt? Erst danach ist "Neustart" eine begruendete Vermutung.
+/// Was the user sent to the settings because of screen recording? Only after
+/// that is "restart" a reasoned guess.
 static GEBETEN: AtomicBool = AtomicBool::new(false);
 
-/// Die URL des Bildschirmaufnahme-Punkts. Zeigergleichheit statt
-/// Zeichenkettenvergleich: die Nummer wird beim Bauen gesetzt und im Handler
-/// nur verglichen.
+/// The URL of the screen recording item. Pointer equality instead of string
+/// comparison: the number is set while building and only compared in the
+/// handler.
 static BILDSCHIRM_URL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 #[link(name = "objc")]
@@ -76,15 +76,15 @@ unsafe extern "C" {
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
-    /// Der Modus, in dem ein Menueleisten-Programm auf Ereignisse wartet.
+    /// The mode in which a menu bar program waits for events.
     static NSDefaultRunLoopMode: Id;
 }
 
-/// Ein Aufruf von `objc_msgSend` mit fester Signatur.
+/// A call of `objc_msgSend` with a fixed signature.
 ///
 /// # Safety
-/// Der Aufrufer muss einen Zeiger auf ein lebendes Objekt uebergeben, dessen
-/// Klasse den Selektor kennt, und die Argumente muessen zu den Typen passen.
+/// The caller must pass a pointer to a live object whose class knows the
+/// selector, and the arguments must match the types.
 macro_rules! msg {
     ($name:ident, ($($a:ident : $t:ty),*) -> $r:ty) => {
         unsafe fn $name(obj: Id, selektor: &str $(, $a: $t)*) -> $r {
@@ -121,7 +121,7 @@ unsafe fn sel(name: &str) -> Sel {
     unsafe { sel_registerName(c.as_ptr()) }
 }
 
-/// Eine Zeichenkette, die sich beim Verlassen des Blocks selbst freigibt.
+/// A string that releases itself when the block is left.
 pub struct Text(Id);
 
 impl Drop for Text {
@@ -139,12 +139,12 @@ fn text(s: &str) -> Text {
     Text(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
 }
 
-/// Der Handler fuer die Freigabe-Zeilen.
+/// The handler for the permission lines.
 ///
 /// # Safety
-/// Wird von AppKit mit (self, _cmd, sender) aufgerufen.
+/// Called by AppKit with (self, _cmd, sender).
 unsafe extern "C" fn oeffne(_selbst: Id, _cmd: Sel, sender: Id) {
-    // SAFETY: sender ist der Menuepunkt, den AppKit uebergibt.
+    // SAFETY: sender is the menu item AppKit hands over.
     unsafe {
         let url = s_id(sender, "representedObject");
         if url.is_null() {
@@ -159,15 +159,15 @@ unsafe extern "C" fn oeffne(_selbst: Id, _cmd: Sel, sender: Id) {
     }
 }
 
-/// Der Handler fuer "Anhalten". Setzt nur ein Flag; die Arbeit macht der Takt,
-/// weil ein Menuehandler nichts blockieren darf.
+/// The handler for "Pause". Sets a flag only; the tick does the work, because
+/// a menu handler must not block.
 unsafe extern "C" fn stoppe(_selbst: Id, _cmd: Sel, _sender: Id) {
     STOP.store(true, Ordering::Release);
 }
 
-/// Die Zielklasse. Wird einmal erzeugt und fuer den Rest des Prozesses
-/// behalten: ein zweites `objc_registerClassPair` mit demselben Namen ist ein
-/// Fehler, deshalb die Abfrage davor.
+/// The target class. Created once and kept for the rest of the process: a
+/// second `objc_registerClassPair` with the same name is an error, hence the
+/// lookup before it.
 unsafe fn zielklasse() -> Id {
     unsafe {
         let vorhanden = klasse("RustDiveZiel");
@@ -178,8 +178,8 @@ unsafe fn zielklasse() -> Id {
         if k.is_null() {
             return std::ptr::null();
         }
-        // "v@:@" — void, self, _cmd, ein id-Argument. Ohne diesen String
-        // weiss die Laufzeit nicht, wie sie den Aufruf weitergeben soll.
+        // "v@:@" — void, self, _cmd, one id argument. Without this string the
+        // runtime does not know how to pass the call on.
         class_addMethod(
             k,
             sel("oeffne:"),
@@ -197,33 +197,33 @@ unsafe fn zielklasse() -> Id {
     }
 }
 
-/// Wurde "Anhalten" gedrueckt? Holt das Flag ab und loescht es.
+/// Was "Pause" pressed? Takes the flag and clears it.
 pub fn nimm_stop() -> bool {
     STOP.swap(false, Ordering::AcqRel)
 }
 
-/// Wurde der Nutzer wegen der Bildschirmaufnahme weggeschickt?
+/// Was the user sent away because of screen recording?
 pub fn nimm_gebeten() -> bool {
     GEBETEN.swap(false, Ordering::AcqRel)
 }
 
-/// Die Menueleiste.
+/// The menu bar.
 pub struct Menubar {
     app: Id,
     knopf: Id,
     menue: Id,
     ziel: Id,
-    /// Zuletzt gesetztes Bild oder, im Ersatzfall, dessen Text.
+    /// Last image set, or in the fallback case its text.
     form: Option<Form>,
-    /// Die zuletzt gebauten Zeilen, als Vergleichswert.
+    /// The lines built last, as a comparison value.
     zeilen: Vec<String>,
 }
 
 impl Menubar {
-    /// Baut das Symbol. Muss auf dem Hauptfaden laufen.
+    /// Builds the symbol. Has to run on the main thread.
     ///
     /// # Safety
-    /// Nur aus `main` heraus aufrufen, bevor Ereignisse verarbeitet werden.
+    /// Call only from `main`, before any event is processed.
     pub unsafe fn neu() -> Menubar {
         let app = unsafe { s_id(klasse("NSApplication"), "sharedApplication") };
         unsafe { s_bool_i64(app, "setActivationPolicy:", ACCESSORY) };
@@ -231,15 +231,16 @@ impl Menubar {
 
         let leiste = unsafe { s_id(klasse("NSStatusBar"), "systemStatusBar") };
         let eintrag = unsafe { s_id_f64(leiste, "statusItemWithLength:", QUADRAT) };
-        // +statusItemWithLength: liefert ein autoreleased Objekt. Der Eintrag
-        // lebt so lange wie der Prozess, also wird er hier festgehalten.
+        // +statusItemWithLength: returns an autoreleased object. The entry
+        // lives as long as the process, so it is held here.
         let eintrag = unsafe { s_id(eintrag, "retain") };
         let knopf = unsafe { s_id(eintrag, "button") };
 
         let titel = text("RustDive");
         let menue = unsafe { s_id_id(s_id(klasse("NSMenu"), "alloc"), "initWithTitle:", titel.0) };
-        // Ohne das entscheidet AppKit selbst, ob ein Punkt waehlbar ist, und
-        // schaltet alles ohne Ziel auf grau. Genau das soll hier nicht passieren.
+        // Without this AppKit decides by itself whether an item is
+        // selectable, and turns everything without a target grey. Exactly
+        // that must not happen here.
         unsafe { s_void_bool(menue, "setAutoenablesItems:", false) };
         unsafe { s_void_id(eintrag, "setMenu:", menue) };
 
@@ -262,22 +263,21 @@ impl Menubar {
         }
     }
 
-    /// Setzt das Symbol fuer einen Zustand.
+    /// Sets the symbol for a state.
     ///
-    /// Ein Bild, kein Text: die Breite bleibt. Kennt das System den Namen
-    /// nicht, bleibt der Titel — beschnitten und schlechter lesbar, aber nicht
-    /// leer.
+    /// An image, not text: the width stays. If the system does not know the
+    /// name, the title stays — truncated and harder to read, but not empty.
     ///
     /// # Safety
-    /// Nur auf dem Hauptfaden.
+    /// Main thread only.
     pub unsafe fn form(&mut self, form: Form) {
         if self.form == Some(form) {
             return;
         }
         let name = text(form.symbol());
-        // Die Beschreibung geht an das Bild, nicht ans Nichts. Sie ist der
-        // Text, den VoiceOver fuer das Symbol liest, bevor es die Schaltflaeche
-        // beschreibt — ohne sie steht dort nur der Name des Symbols.
+        // The description goes to the image, not to nothing. It is the text
+        // VoiceOver reads for the symbol before it describes the button —
+        // without it only the symbol's name is there.
         let beschreibung = text(form.hinweis());
         let bild = unsafe {
             s_id_id_id(
@@ -290,34 +290,34 @@ impl Menubar {
 
         let leer = text("");
         if !bild.is_null() {
-            // Template: das System faerbt das Symbol, damit es im hellen und im
-            // dunklen Modus und im hervorgehobenen Zustand stimmt. Eine eigene
-            // Farbe waere der naechste Fehler.
+            // Template: the system tints the symbol so it is right in light
+            // and dark mode and in the highlighted state. A color of our own
+            // would be the next mistake.
             unsafe { s_void_bool(bild, "setTemplate:", true) };
             unsafe { s_void_id(self.knopf, "setImage:", bild) };
             unsafe { s_void_id(self.knopf, "setTitle:", leer.0) };
         } else {
-            // Ersatzfall. `squareLength` beschneidet den Text; das ist eine
-            // Verschlechterung, keine Loesung — aber ein leeres Quadrat waere
-            // die Behauptung, es gaebe keinen Zustand.
+            // Fallback. `squareLength` truncates the text; that is a
+            // degradation, not a solution — but an empty square would claim
+            // there is no state at all.
             unsafe { s_void_id(self.knopf, "setImage:", std::ptr::null()) };
             let t = text(form.ersatz());
             unsafe { s_void_id(self.knopf, "setTitle:", t.0) };
         }
 
-        // Tooltip und Beschriftung, beide aus demselben Satz. Zwei Texte
-        // koennten auseinanderlaufen; einer kann es nicht.
+        // Tooltip and label, both from the same sentence. Two texts could
+        // drift apart; one cannot.
         unsafe { s_void_id(self.knopf, "setToolTip:", beschreibung.0) };
         unsafe { s_void_id(self.knopf, "setAccessibilityLabel:", beschreibung.0) };
 
         self.form = Some(form);
     }
 
-    /// Baut das Menue neu, wenn sich der Inhalt geaendert hat.
+    /// Rebuilds the menu when the content has changed.
     ///
     /// # Safety
-    /// Nur auf dem Hauptfaden und nicht waehrend das Menue offen ist. Letzteres
-    /// haelt von selbst, weil ein offenes Menue in der Ereignisschleife haengt.
+    /// Main thread only, and not while the menu is open. The latter holds by
+    /// itself, because an open menu is stuck in the event loop.
     pub unsafe fn zeilen(&mut self, zeilen: &[Zeile]) {
         let schluessel: Vec<String> = zeilen
             .iter()
@@ -336,17 +336,17 @@ impl Menubar {
         unsafe { s_void(self.menue, "removeAllItems") };
         BILDSCHIRM_URL.store(std::ptr::null_mut(), Ordering::Relaxed);
 
-        // Die leere Tastenkuerzel-Zeichenkette, einmal fuer den ganzen Aufbau.
-        // Sie darf nicht `nil` sein: `NSMenuItem` prueft das und wirft eine
-        // Ausnahme, und eine Ausnahme aus Objective-C durch einen Rust-Rahmen
-        // beendet den Prozess mit "Rust cannot catch foreign exceptions" --
-        // ohne Absturzbericht und ohne Zeile, an der man es sieht.
+        // The empty key equivalent string, once for the whole build. It must
+        // not be `nil`: `NSMenuItem` checks that and throws, and an exception
+        // out of Objective-C through a Rust frame ends the process with
+        // "Rust cannot catch foreign exceptions" -- with no crash report and
+        // no line where you would see it.
         let leer = text("");
 
         for z in zeilen {
             let (eintrag, unser) = match z {
-                // +separatorItem ist autoreleased: der Pool gibt ihn frei,
-                // das Menue haelt ihn. Hier darf nicht freigegeben werden.
+                // +separatorItem is autoreleased: the pool releases it, the
+                // menu holds it. It must not be released here.
                 Zeile::Trenner => (
                     unsafe { s_id(klasse("NSMenuItem"), "separatorItem") },
                     false,
@@ -359,10 +359,11 @@ impl Menubar {
                                 s_id(klasse("NSMenuItem"), "alloc"),
                                 "initWithTitle:action:keyEquivalent:",
                                 titel.0,
-                                // Kein Ziel und keine Aktion: das ist ein Wert,
-                                // kein Knopf. `enabled` bleibt trotzdem an,
-                                // damit er nicht grau wird — grau hiesse, dass
-                                // etwas nicht geht, und das waere hier falsch.
+                                // No target and no action: this is a value,
+                                // not a button. `enabled` stays on anyway so
+                                // it does not turn grey — grey would mean
+                                // something does not work, and that would be
+                                // wrong here.
                                 std::ptr::null(),
                                 leer.0,
                             )
@@ -371,7 +372,7 @@ impl Menubar {
                     )
                 }
                 Zeile::Freigabe { name, url } => {
-                    let titel = text(&format!("{name} erteilen …"));
+                    let titel = text(&format!("Grant {name}…"));
                     let u = text(url);
                     let eintrag = unsafe {
                         s_id_id_sel_id(
@@ -410,11 +411,11 @@ impl Menubar {
                     }
                     (eintrag, true)
                 }
-                // Der letzte Punkt. Explizites Ziel statt Responder-Kette: die
-                // Kette endet hier ohnehin bei NSApp, aber sie zu befragen
-                // kostet einen Validierungslauf fuer jeden Punkt.
+                // The last item. An explicit target instead of the responder
+                // chain: the chain ends at NSApp here anyway, but asking it
+                // costs one validation pass per item.
                 Zeile::Beenden => {
-                    let titel = text("Beenden");
+                    let titel = text("Quit");
                     let eintrag = unsafe {
                         s_id_id_sel_id(
                             s_id(klasse("NSMenuItem"), "alloc"),
@@ -432,8 +433,8 @@ impl Menubar {
             };
 
             if !eintrag.is_null() {
-                // Zustandszeilen ausdruecklich einschalten. Ohne
-                // `setAutoenablesItems:NO` wuerde AppKit sie grau zeichnen.
+                // Switch state lines on explicitly. Without
+                // `setAutoenablesItems:NO` AppKit would draw them grey.
                 unsafe { s_void_bool(eintrag, "setEnabled:", true) };
                 unsafe { s_void_id(self.menue, "addItem:", eintrag) };
                 if unser {
@@ -445,19 +446,19 @@ impl Menubar {
         self.zeilen = schluessel;
     }
 
-    /// Wartet bis zu `sekunden` auf ein Ereignis und verarbeitet es.
+    /// Waits up to `sekunden` for an event and processes it.
     ///
-    /// Ein handgefuehrter Umlauf statt `[app run]`: so gibt es kein Timerobjekt
-    /// und keine Block-ABI. Waehrend ein Menue offen ist, blockiert der Aufruf
-    /// in der Menueverfolgung — richtig so, denn ein Menue, das sich unter dem
-    /// Zeiger neu aufbaut, ist unbenutzbar.
+    /// A hand-driven loop instead of `[app run]`: that way there is no timer
+    /// object and no block ABI. While a menu is open the call blocks in menu
+    /// tracking — as it should, because a menu that rebuilds under the
+    /// pointer is unusable.
     ///
     /// # Safety
-    /// Nur auf dem Hauptfaden.
+    /// Main thread only.
     pub unsafe fn takt(&self, sekunden: f64) {
         let pool = unsafe { objc_autoreleasePoolPush() };
         let bis = unsafe { s_id_f64(klasse("NSDate"), "dateWithTimeIntervalSinceNow:", sekunden) };
-        // NSEventMaskAny ist NSUIntegerMax.
+        // NSEventMaskAny is NSUIntegerMax.
         let ereignis = unsafe {
             s_ereignis(
                 self.app,

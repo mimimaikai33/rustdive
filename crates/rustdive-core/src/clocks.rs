@@ -1,82 +1,78 @@
-//! Sechs Uhren je Aktion, als Dauern — und das Urteil, das daraus eine Sperre macht.
+//! Six clocks per action, as durations — and the verdict that turns them into a lock.
 //!
-//! Freefall misst sechs Phasen je Aktion (`src/freefall/clock.py`) und druckt sie
-//! als Tabelle (`freefall replay`, `brain/loop.py::timing_table`). Das ist die
-//! halbe Kette: es zeigt, wie lange etwas gedauert hat, und entscheidet nichts.
-//! Ein Lauf gilt hier erst als fertig, wenn er (a) die aufgezeichnete Wirkung
-//! reproduziert und (b) nicht langsamer ist. Dieses Modul liefert (b): Dauern,
-//! Anteile, eine Zeile JSONL je Aktion und ein benanntes Urteil gegen ein
-//! vorher deklariertes Budget.
+//! Freefall measures six phases per action (`src/freefall/clock.py`) and prints
+//! them as a table (`freefall replay`, `brain/loop.py::timing_table`). That is
+//! half the chain: it shows how long something took and decides nothing. A run
+//! only counts as finished here once it (a) reproduces the recorded effect and
+//! (b) is not slower. This module delivers (b): durations, shares, one JSONL line
+//! per action and a named verdict against a budget declared beforehand.
 //!
-//! Vier Entscheidungen, die den Rest erklaeren:
+//! Four decisions that explain the rest:
 //!
-//! 1. **Dauern, keine Zeitstempel.** Freefall speichert Marks (Sekunden seit
-//!    Sitzungsstart) und rechnet daraus. Wir speichern die Differenz in
-//!    Mikrosekunden: sie ist ohne die Uhr des Erzeugers addierbar und ueberlebt
-//!    dessen Prozessende. Eine Zahl, die man nur mit dem Nullpunkt ihres
-//!    Erzeugers lesen kann, ist keine Messung, sondern ein Verweis.
-//! 2. **Ein Budget wird nicht geraten, sondern deklariert.** [`Budget`] hat
-//!    bewusst kein `Default`. Das Budget kommt aus dem Pfad, den der Lauf
-//!    *vorher* angemeldet hat, nicht aus dem Pfad, den hinterher die Messung
-//!    zeigt — sonst waere jede Ueberschreitung im Nachhinein wegerklaert
-//!    ("das war ja der VLM-Pfad").
-//! 3. **`sum_us` ist nicht die TTFA.** Freefall definiert seine Gesamtzeit als
-//!    `frame_t -> dispatched_t`; `app_response` und `feedback` liegen dahinter
-//!    und zaehlen dort nicht hinein. [`Clocks::to_dispatch_us`] bildet genau
-//!    dieses Praefix ab, damit zwei Tabellen ueberhaupt vergleichbar sind.
-//!    Eine Stelle weicht ab und muss beim Vergleich bekannt sein: Freefalls
-//!    `inference` endet beim ersten Token, ihre Zeile `line` laeuft bis zum
-//!    Ende des Kommandos und steckt in keinem ihrer sechs Werte. Unser
-//!    `inference_us` umfasst die ganze Modellstufe (erste Antwort bis
-//!    Kommandozeile fertig), also `inference + line` dort. Wer die Spalten
-//!    nebeneinander legt, muss diese zwei addieren — sonst sieht unser Wert
-//!    groesser aus als er ist.
-//! 4. **Eine Phase gehoert nicht uns.** `app_response_us` ist die Zeit, die
-//!    eine fremde App zum Zeichnen braucht. Ihr Budget ist absichtlich weit und
-//!    wird berichtet, nicht optimiert. Ein enges Budget auf einer Groesse, die
-//!    man nicht beeinflussen kann, erzeugt Fehlalarme, und ein Gate, das oft
-//!    falsch anschlaegt, wird abgeschaltet — dann ist es weg.
+//! 1. **Durations, no timestamps.** Freefall stores marks (seconds since session
+//!    start) and computes from them. We store the difference in microseconds: it
+//!    can be added without the generator's clock and survives the end of its
+//!    process. A number that can only be read with its generator's zero point is
+//!    not a measurement but a reference.
+//! 2. **A budget is not guessed, it is declared.** [`Budget`] deliberately has no
+//!    `Default`. The budget comes from the path the run registered *beforehand*,
+//!    not from the path the measurement shows afterwards — otherwise every
+//!    overrun would be explained away in hindsight ("that was the VLM path").
+//! 3. **`sum_us` is not the TTFA.** Freefall defines its total time as
+//!    `frame_t -> dispatched_t`; `app_response` and `feedback` lie behind that
+//!    and do not count there. [`Clocks::to_dispatch_us`] maps exactly this
+//!    prefix, so that two tables are comparable at all. One place deviates and
+//!    has to be known when comparing: Freefall's `inference` ends at the first
+//!    token, their `line` row runs to the end of the command and sits in none of
+//!    their six values. Our `inference_us` covers the whole model stage (first
+//!    answer to command line finished), so `inference + line` there. Whoever lays
+//!    the columns side by side has to add these two — otherwise our value looks
+//!    larger than it is.
+//! 4. **One phase is not ours.** `app_response_us` is the time a foreign app
+//!    needs to draw. Its budget is deliberately wide and is reported, not
+//!    optimized. A tight budget on a quantity one cannot influence produces false
+//!    alarms, and a gate that fires wrongly often gets switched off — and then it
+//!    is gone.
 //!
-//! Zwei Gates, zwei Aufgaben, nicht verwechseln: die drei `Budget`-Konstanten
-//! fangen einen **Pfadwechsel** (der Tiny-Pfad ist heimlich der VLM-Pfad
-//! geworden). [`Budget::from_records`] faengt eine **Verschlechterung** gegen
-//! den aufgezeichneten Lauf. Ein Budget, das genau auf der Obergrenze des
-//! eigenen Pfades sitzt, kann von Natur aus nicht anspringen — das ist kein
-//! Fehler, sondern der Unterschied zwischen Plausibilitaets- und Regressionsgate.
+//! Two gates, two jobs, do not confuse them: the three `Budget` constants catch a
+//! **path change** (the tiny path has secretly become the VLM path).
+//! [`Budget::from_records`] catches a **regression** against the recorded run. A
+//! budget that sits exactly on the upper bound of its own path cannot fire by
+//! nature — that is not a bug but the difference between a plausibility gate and
+//! a regression gate.
 //!
-//! Die JSONL-Zeile wird handgeschrieben statt ueber `serde` abgeleitet: sie
-//! entsteht im heissen Pfad (eine je Aktion), und eine Ableitung waere die
-//! einzige Stelle, an der ein Feldname unbemerkt wandern kann. Die
-//! Feldreihenfolge ist fest, damit `diff` zweier Laeufe zeilenweise lesbar
-//! bleibt; `diff` ist der Schritt zwischen `record` und `gate`. `serde_json`
-//! prueft im Test gegen, dass die Zeile gueltiges JSON ist — dieselbe Rolle,
-//! die in Freefall das JSON Schema in `protocol/` fuer jede Implementierung
-//! spielt.
+//! The JSONL line is written by hand instead of derived via `serde`: it is
+//! produced on the hot path (one per action), and a derivation would be the only
+//! place where a field name could wander unnoticed. The field order is fixed so
+//! that `diff` of two runs stays readable line by line; `diff` is the step
+//! between `record` and `gate`. `serde_json` checks in the test that the line is
+//! valid JSON — the same role that the JSON Schema in `protocol/` plays in
+//! Freefall for every implementation.
 
 use std::fmt::Write as _;
 
 use crate::gate::Decision;
 
-/// Die sechs Phasen einer Aktion, in der Reihenfolge des Ablaufs.
+/// The six phases of an action, in the order they happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Phase {
-    /// Neuesten Zustand lesen (bei uns: AX-Knoten, kein Bild).
+    /// Read the latest state (for us: AX nodes, no image).
     Observation,
-    /// Anfrage auf den Weg bringen. Im Prozess, also nahe null.
+    /// Get the request on its way. In process, so close to zero.
     Transport,
-    /// Modellstufe: erste Antwort bis Kommandozeile fertig. Ohne Modellaufruf
-    /// nur die Entscheidungszeit des Gates.
+    /// Model stage: first answer to command line finished. Without a model call,
+    /// only the decision time of the gate.
     Inference,
-    /// Ereignis posten, inklusive Gate und Risikoentscheidung.
+    /// Post the event, including the gate and the risk decision.
     Dispatch,
-    /// Die fremde App hat sichtbar reagiert.
+    /// The foreign app has reacted visibly.
     AppResponse,
-    /// Neuer Zustand gelesen, Nachbedingung geprueft.
+    /// New state read, postcondition checked.
     Feedback,
 }
 
 impl Phase {
-    /// Alle sechs, in Ablaufreihenfolge.
+    /// All six, in the order of the flow.
     pub const ALL: [Phase; 6] = [
         Phase::Observation,
         Phase::Transport,
@@ -97,10 +93,10 @@ impl Phase {
         }
     }
 
-    /// Der Name, unter dem ein Befund gemeldet wird. Stabil, ASCII, greppbar.
+    /// The name under which a finding is reported. Stable, ASCII, greppable.
     ///
-    /// Ein Befund ohne Namen ist ein stiller Wert; deshalb steht dieser Name
-    /// sowohl im Urteil als auch in der JSONL-Zeile.
+    /// A finding without a name is a silent value; that is why this name stands
+    /// both in the verdict and in the JSONL line.
     pub const fn name(self) -> &'static str {
         match self {
             Phase::Observation => "beobachtung",
@@ -112,9 +108,9 @@ impl Phase {
         }
     }
 
-    /// Kurzform fuer die Tabelle. Dieselben Kuerzel wie in Freefalls `replay`
-    /// (obs, net, inf, disp, app, fb), damit zwei Tabellen nebeneinander lesbar
-    /// sind, ohne dass jemand eine Spalte umdenken muss.
+    /// Short form for the table. The same abbreviations as in Freefall's `replay`
+    /// (obs, net, inf, disp, app, fb), so that two tables are readable side by
+    /// side without anybody having to rethink a column.
     pub const fn short(self) -> &'static str {
         match self {
             Phase::Observation => "obs",
@@ -127,11 +123,10 @@ impl Phase {
     }
 }
 
-/// Die sechs Dauern einer Aktion, in Mikrosekunden.
+/// The six durations of one action, in microseconds.
 ///
-/// `u64` und nicht `u64`-Sekunden, weil die Phasen, um die es hier geht,
-/// zwischen 200 us und 1 s liegen; in Millisekunden waere der Makro-Pfad
-/// durchgehend 0.
+/// `u64` and not seconds, because the phases in question lie between 200 us and
+/// 1 s; in milliseconds the macro path would be 0 throughout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Clocks {
     pub observation_us: u64,
@@ -143,8 +138,8 @@ pub struct Clocks {
 }
 
 impl Clocks {
-    /// Alle sechs auf null. Ein vollstaendig nulliger Satz ist ein gueltiger
-    /// Satz: er entsteht, wenn eine Aktion im Trockenlauf nichts angefasst hat.
+    /// All six at zero. A fully zeroed set is a valid set: it arises when an
+    /// action touched nothing in a dry run.
     pub const ZERO: Clocks = Clocks {
         observation_us: 0,
         transport_us: 0,
@@ -165,11 +160,11 @@ impl Clocks {
         }
     }
 
-    /// Die ganze Schleife: Beobachtung bis Rueckmeldung.
+    /// The whole loop: observation to feedback.
     ///
-    /// Nicht die Zahl, gegen die ein Fremdsystem verglichen wird — dafuer ist
-    /// [`Clocks::to_dispatch_us`] da. Diese Summe beantwortet die andere
-    /// Frage: wie viel Zeit der Durchlauf insgesamt gebunden hat.
+    /// Not the number a foreign system is compared against — that is what
+    /// [`Clocks::to_dispatch_us`] is for. This sum answers the other question:
+    /// how much time the run bound in total.
     pub const fn sum_us(&self) -> u64 {
         self.observation_us
             + self.transport_us
@@ -179,21 +174,20 @@ impl Clocks {
             + self.feedback_us
     }
 
-    /// Das Praefix, das als Reaktionszeit zaehlt: bis das Ereignis beim System
-    /// ist. Entspricht Freefalls `total` (`frame_t -> dispatched_t`).
+    /// The prefix that counts as response time: until the event is with the
+    /// system. Corresponds to Freefall's `total` (`frame_t -> dispatched_t`).
     ///
-    /// `app_response` und `feedback` fehlen hier absichtlich: sie messen, ob
-    /// die Wirkung eingetreten ist, nicht wie schnell reagiert wurde. Wer sie
-    /// mitzaehlt, vergleicht eine andere Groesse und nennt sie gleich.
+    /// `app_response` and `feedback` are missing here on purpose: they measure
+    /// whether the effect occurred, not how fast the reaction was. Whoever counts
+    /// them measures a different quantity and gives it the same name.
     pub const fn to_dispatch_us(&self) -> u64 {
         self.observation_us + self.transport_us + self.inference_us + self.dispatch_us
     }
 
-    /// Anteil einer Phase in Prozent, als Fliesskomma.
+    /// Share of a phase in percent, as floating point.
     ///
-    /// Ein leerer Satz ergibt 0.0 und nicht `NaN`: die Summe ist dann null,
-    /// und eine Division durch null ist hier kein Sonderfall, den man dem
-    /// Aufrufer ueberlaesst.
+    /// An empty set gives 0.0 and not `NaN`: the sum is zero then, and a division
+    /// by zero is not a special case to be left to the caller here.
     pub fn share(&self, phase: Phase) -> f64 {
         let total = self.sum_us();
         if total == 0 {
@@ -202,12 +196,12 @@ impl Clocks {
         self.get(phase) as f64 * 100.0 / total as f64
     }
 
-    /// Anteile als ganze Prozent, die **exakt** auf 100 summieren.
+    /// Shares as whole percent that add up to 100 **exactly**.
     ///
-    /// Gerundete Anteile, die 101 ergeben, sind kein Schoenheitsfehler: sie
-    /// sind der Beweis, dass die Anzeige nicht die Messung ist. Hier wird
-    /// deshalb mit dem Restverfahren verteilt (groesste Reste zuerst, bei
-    /// Gleichstand niedrigerer Index), rein ganzzahlig, ohne Fliesskomma.
+    /// Rounded shares that come to 101 are not a cosmetic flaw: they are proof
+    /// that the display is not the measurement. So the distribution here uses the
+    /// remainder method (largest remainders first, lower index on a tie), purely
+    /// in integers, without floating point.
     pub fn shares_whole(&self) -> [u8; 6] {
         let total = self.sum_us();
         let mut out = [0u8; 6];
@@ -231,16 +225,16 @@ impl Clocks {
         out
     }
 
-    /// Urteil gegen ein deklariertes Budget. Eine Ueberschreitung ist ein
-    /// Befund mit Namen, kein stiller Wert.
+    /// Verdict against a declared budget. An overrun is a finding with a name,
+    /// not a silent value.
     pub fn verdict(&self, budget: &Budget) -> Verdict {
         let mut findings = Vec::new();
         for phase in Phase::ALL {
             let actual_us = self.get(phase);
             let budget_us = budget.get(phase);
-            // Gleichstand ist im Budget. Ein Budget ist eine Grenze, keine
-            // Zielmarke; wer `>=` schreibt, meldet jede Messung als Befund,
-            // die genau die Grenze trifft, und das ist Willkuer.
+            // A tie is within budget. A budget is a limit, not a target; whoever
+            // writes `>=` reports every measurement that hits the limit exactly,
+            // and that is arbitrary.
             if actual_us > budget_us {
                 findings.push(Finding {
                     phase,
@@ -253,11 +247,10 @@ impl Clocks {
     }
 }
 
-/// Ein deklariertes Budget je Phase, in Mikrosekunden.
+/// A declared budget per phase, in microseconds.
 ///
-/// Kein `Default` mit Absicht: ein Budget, das man nicht hinschreiben muss,
-/// wird nicht gewaehlt, sondern geerbt — und dann weiss niemand, gegen was
-/// gemessen wurde.
+/// No `Default`, on purpose: a budget one does not have to write down is not
+/// chosen but inherited — and then nobody knows what was measured against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     pub observation_us: u64,
@@ -269,11 +262,11 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Pfad ohne Modellaufruf: Makro-Treffer oder AX-Heuristik.
+    /// Path without a model call: a macro hit or the AX heuristic.
     ///
-    /// `dispatch_us` ist nicht frei gewaehlt: `InputSink::cancel` verspricht in
-    /// `seam.rs`, in unter 10 ms zu greifen. Kostet das Absenden allein schon
-    /// mehr als die Haelfte davon, ist das Versprechen nicht mehr haltbar.
+    /// `dispatch_us` is not chosen freely: `InputSink::cancel` promises in
+    /// `seam.rs` to take effect in under 10 ms. If sending alone already costs
+    /// more than half of that, the promise no longer holds.
     pub const LOCAL: Budget = Budget {
         observation_us: 10_000,
         transport_us: 2_000,
@@ -283,13 +276,13 @@ impl Budget {
         feedback_us: 20_000,
     };
 
-    /// Tiny-LM-Pfad.
+    /// Tiny-LM path.
     pub const TINY: Budget = Budget {
         inference_us: 300_000,
         ..Budget::LOCAL
     };
 
-    /// VLM-Pfad.
+    /// VLM path.
     pub const VLM: Budget = Budget {
         inference_us: 1_200_000,
         ..Budget::LOCAL
@@ -306,22 +299,20 @@ impl Budget {
         }
     }
 
-    /// Budget aus aufgezeichneten Laeufen: p95 je Phase plus Zuschlag.
+    /// Budget from recorded runs: p95 per phase plus a markup.
     ///
-    /// Das ist das Regressionsgate der Kette `profile -> record -> diff ->
-    /// bench -> gate`: der naechste Lauf darf nicht langsamer sein als der
-    /// aufgezeichnete, plus eine benannte Toleranz. `slack_permille` ist die
-    /// Toleranz in Promille (100 = zehn Prozent).
+    /// That is the regression gate of the chain `profile -> record -> diff ->
+    /// bench -> gate`: the next run must not be slower than the recorded one,
+    /// plus a named tolerance. `slack_permille` is the tolerance in permille (100
+    /// = ten percent).
     ///
-    /// Verfahren: Nearest-Rank-p95, also der kleinste aufgezeichnete Wert,
-    /// unter dem mindestens 95 Prozent der Laeufe liegen. Bei weniger als 20
-    /// Laeufen *ist* dieser Wert das Maximum — das ist keine Eigenschaft des
-    /// Verfahrens, sondern eine Eigenschaft der Stichprobe, und deshalb steht
-    /// es hier und nicht im Kopf des Lesers.
+    /// Method: nearest-rank p95, that is the smallest recorded value below which
+    /// at least 95 percent of the runs lie. With fewer than 20 runs this value
+    /// *is* the maximum — that is not a property of the method but a property of
+    /// the sample, and that is why it stands here and not in the reader's head.
     ///
-    /// `None` bei leerer Aufzeichnung: aus null Messungen laesst sich kein
-    /// Budget ableiten, und ein Budget von null wuerde jede Aktion als Befund
-    /// melden.
+    /// `None` for an empty recording: no budget can be derived from zero
+    /// measurements, and a budget of zero would report every action as a finding.
     pub fn from_records(runs: &[Clocks], slack_permille: u32) -> Option<Budget> {
         if runs.is_empty() {
             return None;
@@ -345,7 +336,7 @@ impl Budget {
     }
 }
 
-/// Eine Phase, die ihr Budget ueberschritten hat.
+/// A phase that has overrun its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finding {
     pub phase: Phase,
@@ -354,18 +345,17 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// Wird nur fuer tatsaechliche Ueberschreitungen gebaut, deshalb genuegt
-    /// die Differenz ohne Vorzeichenpruefung.
+    /// Only built for actual overruns, so the difference needs no sign check.
     pub const fn overrun_us(&self) -> u64 {
         self.actual_us - self.budget_us
     }
 
-    /// Der Satz, den ein Mensch liest. Enthaelt den Namen der Phase, den
-    /// gemessenen Wert, das Budget und die Differenz — vier Zahlen, damit
-    /// niemand nachrechnen muss, ob es knapp war.
+    /// The sentence a human reads. Contains the name of the phase, the measured
+    /// value, the budget and the difference — four numbers, so nobody has to work
+    /// out whether it was close.
     pub fn describe(&self) -> String {
         format!(
-            "{}: {} us > {} us (ueberzogen um {} us)",
+            "{}: {} us > {} us (over by {} us)",
             self.phase.name(),
             self.actual_us,
             self.budget_us,
@@ -374,7 +364,7 @@ impl Finding {
     }
 }
 
-/// Das Urteil ueber einen Satz Dauern.
+/// The verdict on a set of durations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Verdict {
     findings: Vec<Finding>,
@@ -389,16 +379,16 @@ impl Verdict {
         &self.findings
     }
 
-    /// Die Namen der ueberschrittenen Phasen, in Ablaufreihenfolge.
+    /// The names of the overrun phases, in the order of the flow.
     pub fn names(&self) -> Vec<&'static str> {
         self.findings.iter().map(|f| f.phase.name()).collect()
     }
 
-    /// Ein Satz fuer die Anzeige. Leer heisst nicht "gut", sondern "kein
-    /// Befund" — der Unterschied steht im Aufrufer, nicht hier.
+    /// One sentence for the display. Empty does not mean "good" but "no finding"
+    /// — the difference lives in the caller, not here.
     pub fn summary(&self) -> String {
         if self.findings.is_empty() {
-            return "im Budget".to_string();
+            return "within budget".to_string();
         }
         self.findings
             .iter()
@@ -408,14 +398,14 @@ impl Verdict {
     }
 }
 
-/// Was nach der Aktion herauskam.
+/// What came out of the action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Nachbedingung erfuellt.
+    /// Postcondition met.
     Ok,
-    /// Nachbedingung verletzt. Ein Befund, kein Absturz.
+    /// Postcondition violated. A finding, not a crash.
     Failed,
-    /// Abgebrochen, etwa durch den Menschen ueber den KillSwitch.
+    /// Aborted, for instance by the human via the kill switch.
     Aborted,
 }
 
@@ -429,31 +419,30 @@ impl Outcome {
     }
 }
 
-/// Eine Aktion, wie sie in die Aufzeichnung geht.
+/// An action as it goes into the recording.
 ///
-/// Geliehen statt besessen: die Zeile wird geschrieben und vergessen, und eine
-/// Kopie je Aktion waere Rauschen im Speicherprofil eines Werkzeugs, das mit
-/// 8,9 MB RSS antritt.
+/// Borrowed instead of owned: the line is written and forgotten, and a copy per
+/// action would be noise in the memory profile of a tool that starts with 8.9 MB
+/// RSS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Record<'a> {
     pub action: &'a str,
     pub target: &'a str,
-    /// Die Entscheidung des Gates, nicht ihr Text: eine neue Variante dort
-    /// bricht hier die Uebersetzung, statt still eine unbekannte Zeichenkette
-    /// in die Aufzeichnung zu schreiben.
+    /// The decision of the gate, not its text: a new variant there breaks the
+    /// translation here instead of silently writing an unknown string into the
+    /// recording.
     pub decision: Decision,
     pub clocks: Clocks,
     pub outcome: Outcome,
 }
 
 impl Record<'_> {
-    /// Eine Zeile JSONL, ohne Zeilenumbruch — den setzt der Aufrufer.
+    /// One JSONL line, without a line break — the caller sets that.
     ///
-    /// Sie traegt neben den sechs Dauern auch das Budget und das Urteil. Das
-    /// ist Absicht: nur so kann ein Dritter das Gate auf der Aufzeichnung
-    /// erneut laufen lassen, ohne unsere Konstanten zu kennen. Eine
-    /// Aufzeichnung, die sich nur mit dem Code ihres Erzeugers pruefen laesst,
-    /// ist ein Log.
+    /// Besides the six durations it also carries the budget and the verdict. That
+    /// is deliberate: only so can a third party run the gate over the recording
+    /// again without knowing our constants. A recording that can only be checked
+    /// with its generator's code is a log.
     pub fn to_jsonl(&self, budget: &Budget) -> String {
         let verdict = self.clocks.verdict(budget);
         let mut s = String::with_capacity(320);
@@ -465,8 +454,8 @@ impl Record<'_> {
         s.push_str(",\"decision\":");
         push_json_str(&mut s, self.decision.tag());
 
-        // Feste Reihenfolge, siehe Modulkopf: `diff` zwischen zwei Laeufen
-        // soll zeilenweise lesbar bleiben.
+        // Fixed order, see the module head: `diff` between two runs should stay
+        // readable line by line.
         for phase in Phase::ALL {
             let _ = write!(s, ",\"{}_us\":{}", phase.short(), self.clocks.get(phase));
         }
@@ -500,12 +489,12 @@ impl Record<'_> {
     }
 }
 
-/// Schreibt einen String als JSON-String, maskiert.
+/// Writes a string as an escaped JSON string.
 ///
-/// Handgeschrieben heisst nicht naiv: ein AX-Label ist Text aus einer fremden
-/// App und enthaelt Anfuehrungszeichen, Backslashes und Zeilenumbrueche. Eine
-/// Zeile, die daran zerbricht, faellt nicht auf — sie ist einfach eine Zeile
-/// weniger, und die Aufzeichnung ist still kuerzer.
+/// Written by hand does not mean naive: an AX label is text from a foreign app
+/// and contains quotation marks, backslashes and line breaks. A line that breaks
+/// on that does not stand out — it is simply one line fewer, and the recording is
+/// quietly shorter.
 fn push_json_str(out: &mut String, value: &str) {
     out.push('"');
     for c in value.chars() {
@@ -515,7 +504,7 @@ fn push_json_str(out: &mut String, value: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // Alles unter 0x20 ist in JSON nicht erlaubt, roh schon gar nicht.
+            // Everything below 0x20 is not allowed in JSON, and certainly not raw.
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -555,27 +544,27 @@ mod tests {
     }
 
     #[test]
-    fn summe_ist_die_summe_der_sechs() {
+    fn the_sum_is_the_sum_of_the_six() {
         let c = sample();
         assert_eq!(c.sum_us(), (3_000 + 200) + 1_800 + 25_000 + 4_000);
         assert_eq!(c.sum_us(), 34_000);
     }
 
     #[test]
-    fn anteile_summe_auf_hundert() {
+    fn shares_add_up_to_a_hundred() {
         let c = sample();
         let total: f64 = Phase::ALL.iter().map(|p| c.share(*p)).sum();
         assert!(
             (total - 100.0).abs() < 1e-6,
-            "Anteile summieren auf {total}, nicht auf 100"
+            "shares add up to {total}, not to 100"
         );
     }
 
     #[test]
-    fn ganze_anteile_summe_genau_auf_hundert() {
-        // Drei gleiche Phasen: 33,33 Prozent je Phase summieren sich als
-        // gerundete Zahlen auf 99. Das Restverfahren muss die fehlende
-        // Einheit genau einmal vergeben.
+    fn whole_shares_add_up_to_exactly_a_hundred() {
+        // Three equal phases: 33.33 percent each add up to 99 as rounded
+        // numbers. The remainder method has to hand out the missing unit exactly
+        // once.
         let c = Clocks {
             observation_us: 1,
             transport_us: 1,
@@ -586,25 +575,25 @@ mod tests {
         assert_eq!(whole.iter().map(|v| u32::from(*v)).sum::<u32>(), 100);
         assert_eq!(whole, [34, 33, 33, 0, 0, 0]);
 
-        // Und mit ungleichen Werten, die keine glatten Prozent ergeben.
+        // And with unequal values that give no round percentages.
         let c = sample();
         let whole = c.shares_whole();
         assert_eq!(whole.iter().map(|v| u32::from(*v)).sum::<u32>(), 100);
     }
 
     #[test]
-    fn nullwerte_ergeben_keine_division_durch_null() {
+    fn zero_values_cause_no_division_by_zero() {
         let c = Clocks::ZERO;
         assert_eq!(c.sum_us(), 0);
         assert_eq!(c.share(Phase::Observation), 0.0);
         assert!(!c.share(Phase::Feedback).is_nan());
         assert!(!c.share(Phase::Inference).is_infinite());
         assert_eq!(c.shares_whole(), [0; 6]);
-        assert!(c.verdict(&local()).is_ok(), "null ist im Budget");
+        assert!(c.verdict(&local()).is_ok(), "zero is within budget");
     }
 
     #[test]
-    fn ueberschreitung_wird_mit_namen_gemeldet() {
+    fn an_overrun_is_reported_with_its_name() {
         let c = Clocks {
             dispatch_us: 9_000,
             ..Clocks::ZERO
@@ -614,28 +603,25 @@ mod tests {
         assert_eq!(v.names(), vec!["absenden"]);
         assert_eq!(v.findings()[0].overrun_us(), 4_000);
         assert!(v.summary().contains("absenden"), "{}", v.summary());
-        assert!(v.summary().contains("ueberzogen"), "{}", v.summary());
+        assert!(v.summary().contains("over by"), "{}", v.summary());
     }
 
     #[test]
-    fn genau_am_budget_ist_kein_befund() {
+    fn exactly_at_the_budget_is_no_finding() {
         let c = Clocks {
             dispatch_us: Budget::LOCAL.dispatch_us,
             ..Clocks::ZERO
         };
-        assert!(c.verdict(&local()).is_ok(), "die Grenze ist im Budget");
+        assert!(c.verdict(&local()).is_ok(), "the limit is within budget");
         let c = Clocks {
             dispatch_us: Budget::LOCAL.dispatch_us + 1,
             ..Clocks::ZERO
         };
-        assert!(
-            !c.verdict(&local()).is_ok(),
-            "ein us darueber ist ein Befund"
-        );
+        assert!(!c.verdict(&local()).is_ok(), "one us above is a finding");
     }
 
     #[test]
-    fn gleichstand_bleibt_im_budget_und_mehrere_befunde_kommen_in_ablaufreihenfolge() {
+    fn a_tie_stays_within_budget_and_several_findings_come_in_flow_order() {
         let c = Clocks {
             inference_us: 500,
             dispatch_us: 6_000,
@@ -647,11 +633,11 @@ mod tests {
     }
 
     #[test]
-    fn gleiche_summe_verschiedene_phasen_verschiedenes_urteil() {
-        // Der Kern des Ganzen: zwei Aktionen mit identischer Gesamtdauer sind
-        // nicht gleich gut. Wer nur die Summe prueft, sieht hier zweimal 6 ms;
-        // wer die Phasen prueft, sieht einmal ein Problem beim Absenden und
-        // einmal beim Modell.
+    fn same_sum_different_phases_different_verdict() {
+        // The heart of the whole thing: two actions with an identical total
+        // duration are not equally good. Whoever checks only the sum sees 6 ms
+        // twice here; whoever checks the phases sees a problem on dispatch once
+        // and on the model once.
         let im_budget = Clocks {
             observation_us: 3_000,
             dispatch_us: 3_000,
@@ -670,11 +656,11 @@ mod tests {
     }
 
     #[test]
-    fn ttfa_endet_am_absenden() {
+    fn ttfa_ends_at_dispatch() {
         let c = sample();
         assert_eq!(c.to_dispatch_us(), 5_000);
-        // Die beiden nachgelagerten Phasen duerfen die Reaktionszeit nicht
-        // aufblaehen, sonst vergleichen wir eine andere Groesse.
+        // The two downstream phases must not inflate the response time,
+        // otherwise we compare a different quantity.
         assert!(c.sum_us() > c.to_dispatch_us());
         let langsam_gezeichnet = Clocks {
             app_response_us: 900_000,
@@ -684,10 +670,10 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_ist_gueltiges_json_mit_allen_feldern() {
+    fn jsonl_is_valid_json_with_all_fields() {
         let line = record().to_jsonl(&local());
-        assert!(!line.contains('\n'), "eine Zeile ist eine Zeile");
-        let v: serde_json::Value = serde_json::from_str(&line).expect("gueltiges JSON");
+        assert!(!line.contains('\n'), "one line is one line");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(v["v"], 1);
         assert_eq!(v["action"], "click");
         assert_eq!(v["target"], "AXButton#4711");
@@ -702,32 +688,32 @@ mod tests {
         assert_eq!(v["to_dispatch_us"], 5_000);
         assert_eq!(v["outcome"], "ok");
         assert_eq!(v["budget"], "ok");
-        assert_eq!(v["findings"].as_array().expect("Feld").len(), 0);
+        assert_eq!(v["findings"].as_array().expect("field").len(), 0);
         for phase in Phase::ALL {
             assert_eq!(v["budget_us"][phase.short()], Budget::LOCAL.get(phase));
         }
     }
 
     #[test]
-    fn jsonl_maskiert_zeichen_im_ziel() {
-        // Ein Label aus einer fremden App: Anfuehrungszeichen, Backslash,
-        // Zeilenumbruch, Umlaut. Alle vier muessen die Zeile ueberleben.
-        let label = "Speichern \"unter\" \\ neu\nZeile\u{0007}ä";
+    fn jsonl_escapes_characters_in_the_target() {
+        // A label from a foreign app: quotation mark, backslash, line break,
+        // non-ASCII letter. All four have to survive the line.
+        let label = "Save \"under\" \\ new\nline\u{0007}é";
         let r = Record {
             target: label,
             ..record()
         };
         let line = r.to_jsonl(&local());
-        let v: serde_json::Value = serde_json::from_str(&line).expect("gueltiges JSON");
-        assert_eq!(v["target"], label, "Ziel muss unveraendert zurueckkommen");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(v["target"], label, "the target has to come back unchanged");
         assert!(
             !line.contains('\n'),
-            "der Umbruch darf nicht roh drinstehen"
+            "the break may not stand in the line raw"
         );
     }
 
     #[test]
-    fn jsonl_nennt_die_ueberzogene_phase() {
+    fn jsonl_names_the_overrun_phase() {
         let r = Record {
             clocks: Clocks {
                 dispatch_us: 9_000,
@@ -737,59 +723,59 @@ mod tests {
             ..record()
         };
         let line = r.to_jsonl(&local());
-        let v: serde_json::Value = serde_json::from_str(&line).expect("gueltiges JSON");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
         assert_eq!(v["budget"], "ueberzogen");
         assert_eq!(v["outcome"], "fehlgeschlagen");
         let names: Vec<&str> = v["findings"]
             .as_array()
-            .expect("Feld")
+            .expect("field")
             .iter()
-            .map(|n| n.as_str().expect("Name"))
+            .map(|n| n.as_str().expect("name"))
             .collect();
         assert_eq!(names, vec!["absenden"]);
         assert!(
             line.contains("\"disp_us\":9000"),
-            "die Zahl steht in der Zeile"
+            "the number stands in the line"
         );
     }
 
     #[test]
-    fn budget_aus_aufzeichnung_ist_p95_plus_zuschlag() {
+    fn budget_from_records_is_p95_plus_markup() {
         let runs: Vec<Clocks> = (1..=20)
             .map(|i| Clocks {
                 dispatch_us: i * 1_000,
                 ..Clocks::ZERO
             })
             .collect();
-        // p95 von 1..20 (ms 1000..20000) ist 19000; zehn Prozent Zuschlag
-        // ergeben 20900 us.
-        let b = Budget::from_records(&runs, 100).expect("Budget");
+        // p95 of 1..20 (ms 1000..20000) is 19000; a ten percent markup gives
+        // 20900 us.
+        let b = Budget::from_records(&runs, 100).expect("budget");
         assert_eq!(b.dispatch_us, 20_900);
-        assert_eq!(b.observation_us, 0, "eine Phase ohne Messung bleibt null");
+        assert_eq!(
+            b.observation_us, 0,
+            "a phase without a measurement stays zero"
+        );
     }
 
     #[test]
-    fn leere_aufzeichnung_hat_kein_budget() {
+    fn an_empty_recording_has_no_budget() {
         assert!(Budget::from_records(&[], 100).is_none());
     }
 
     #[test]
-    fn budget_aus_aufzeichnung_faengt_eine_verschlechterung() {
+    fn budget_from_records_catches_a_regression() {
         let alt: Vec<Clocks> = (0..20)
             .map(|_| Clocks {
                 dispatch_us: 2_000,
                 ..Clocks::ZERO
             })
             .collect();
-        let b = Budget::from_records(&alt, 100).expect("Budget");
+        let b = Budget::from_records(&alt, 100).expect("budget");
         assert!(alt[0].verdict(&b).is_ok());
         let neu = Clocks {
             dispatch_us: 2_500,
             ..Clocks::ZERO
         };
-        assert!(
-            !neu.verdict(&b).is_ok(),
-            "25 Prozent langsamer ist ein Befund"
-        );
+        assert!(!neu.verdict(&b).is_ok(), "25 percent slower is a finding");
     }
 }

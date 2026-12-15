@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Identitaet. An dieser Zeichenkette haengen die Berechtigungen des
-	     Systems: Bedienungshilfen, Mikrofon, Spracherkennung. Sie darf sich
-	     zwischen zwei Versionen nie aendern, sonst fragt macOS erneut und der
-	     Nutzer muss die Freigabe noch einmal erteilen. -->
+	<!-- Identity. The system's permissions hang on this string: Accessibility,
+	     Microphone, Speech Recognition. It must never change between two
+	     versions, or macOS asks again and the user has to grant the permission
+	     a second time. -->
 	<key>CFBundleIdentifier</key>
 	<string>dev.rustdive.RustDive</string>
 
@@ -14,7 +14,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>RustDive</string>
 
-	<!-- Muss der Datei in Contents/MacOS/ entsprechen. -->
+	<!-- Has to match the file in Contents/MacOS/. -->
 	<key>CFBundleExecutable</key>
 	<string>RustDive</string>
 
@@ -32,42 +32,39 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 
-	<!-- Kein Symbol im Dock und kein Eintrag im Programmwechsel. Der Dienst
-	     soll laufen, nicht angeben. Das ist die eine Stelle, an der eine
-	     Menueleiste spaeter etwas aendert: sie braucht trotzdem kein Dock-
-	     Symbol, nur ein Element oben in der Leiste. -->
+	<!-- No Dock icon and no entry in the app switcher. The service is meant to
+	     run, not to show off. This is the one place a menu bar changes later:
+	     it still needs no Dock icon, only an item at the top of the bar. -->
 	<key>LSUIElement</key>
 	<true/>
 
-	<!-- Diese beiden Schluessel sind der eigentliche Grund fuer das Bundle.
-	     Ohne sie beendet macOS ein Kommandozeilenprogramm, sobald es das
-	     Mikrofon oder die Spracherkennung anfasst — nicht mit einer
-	     Fehlermeldung, sondern durch Beenden des Prozesses. -->
+	<!-- These two keys are the actual reason for the bundle. Without them
+	     macOS terminates a command line program as soon as it touches the
+	     microphone or speech recognition — not with an error message, but by
+	     ending the process. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>RustDive hoert dir zu, waehrend du sprichst, damit du Aufgaben diktieren kannst statt sie zu tippen. Die Aufnahme bleibt auf diesem Rechner.</string>
+	<string>RustDive listens while you speak so you can dictate a task instead of typing it. The audio stays on this Mac.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>RustDive wandelt deine Sprache auf diesem Rechner in Text um. Die Erkennung laeuft lokal, es wird nichts gesendet.</string>
+	<string>RustDive turns your speech into text on this Mac. Recognition runs on device and nothing is sent.</string>
 
-	<!-- Es gibt keinen Schluessel fuer Bedienungshilfen. Die Freigabe wird
-	     nicht ueber die Info.plist beschrieben, sondern vom System erfragt,
-	     sobald das Programm zum ersten Mal einen Accessibility-Aufruf macht.
-	     Ein erfundener Schluessel wie NSAccessibilityUsageDescription haette
-	     keine Wirkung — und hier stand er zwischenzeitlich. -->
+	<!-- There is no key for Accessibility. The permission is not described in
+	     the Info.plist but asked for by the system as soon as the program makes
+	     its first Accessibility call. An invented key such as
+	     NSAccessibilityUsageDescription would have no effect — and it stood
+	     here for a while. -->
 
-	<!-- Bildschirmaufnahme hat ebenfalls keinen Nutzungsschluessel. Anders
-	     als Kamera, Mikrofon und Spracherkennung kennt macOS fuer die
-	     Bildschirmaufnahme keinen eigenen NS*UsageDescription. Den Dialog
-	     stellt das System, er nennt nur den Programmnamen, und der Text laesst
-	     sich nicht beeinflussen. Gegenprobe auf diesem Rechner: Apples
-	     Screenshot.app und Chrome nehmen beide auf und kommen ohne einen
-	     einzigen Nutzungsschluessel aus. Ein selbst erfundener Schluessel
-	     haette keine Wirkung, saehe in einer Pruefung aber wie eine Zusage
-	     aus. -->
+	<!-- Screen recording has no usage key either. Unlike camera, microphone
+	     and speech recognition, macOS knows no NS*UsageDescription for screen
+	     recording. The system shows the dialog, it names only the program, and
+	     the text cannot be influenced. Cross-check on this machine: Apple's
+	     Screenshot.app and Chrome both record and manage without a single usage
+	     key. A key of our own invention would have no effect but would look
+	     like a promise in a review. -->
 
-	<!-- Automatisierung braucht NSAppleEventsUsageDescription. Der Schluessel
-	     steht hier bewusst nicht: RustDive steuert ueber den Baum der
-	     Bedienungshilfen und sendet keine Apple Events. Sobald ein Adapter
-	     osascript oder NSAppleScript benutzt, muss er hier stehen, sonst
-	     beendet macOS den Prozess beim ersten Zugriff, ohne Fehlermeldung. -->
+	<!-- Automation needs NSAppleEventsUsageDescription. The key deliberately
+	     does not stand here: RustDive drives through the accessibility tree and
+	     sends no Apple Events. As soon as an adapter uses osascript or
+	     NSAppleScript it has to stand here, or macOS terminates the process on
+	     first access without an error message. -->
 </dict>
 </plist>

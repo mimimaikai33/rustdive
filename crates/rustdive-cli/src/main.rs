@@ -4,31 +4,36 @@ use rustdive::{
     bench, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
 };
 
-const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
+const USAGE: &str = "rustdive - computer use, local. No account, no network, no key.
 
-AUFRUF
-    rustdive doctor [--fix]      Umgebung, Berechtigungen, Inferenz, Signatur
-    rustdive dump [--pid P]      Accessibility-Tree als JSONL
-    rustdive watch [--pid P]     Dauerlauf ueber eine Verbindung, mit Perzentilen
-    rustdive serve               Dienst: haelt Verbindungen und Cache warm
-    rustdive status              Laeuft der Dienst, und was weiss er
-    rustdive trust [--ask]       Was der Dienst darf; --ask fragt das System
-    rustdive latency --pid P ID  Wie spaet das System eine Aenderung meldet
-    rustdive speech --file DATEI Sprache zu Text, lokal, ueber den Dienst
-    rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
-    rustdive replay              Journal pruefen: Kette, Kopf, letzte Eintraege
-    rustdive models              Welche Modelle da sind, und wie schnell
-    rustdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
-    rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
-    rustdive run --pid P ZIEL    Sehen, ranken, pruefen, handeln, verifizieren
-    rustdive task --pid P Z1 Z2  Mehrere Akte, jeder mit eigener Nachbedingung
-    rustdive bench --pid P ZIEL  Messen: Stufen, Perzentile, Kontrolle mit --no-act
-    rustdive type --text TEXT    In das fokussierte Element tippen
-    rustdive type --key NAME     Eine Taste: return, tab, escape, backspace, up/down/left/right
+USAGE
+    rustdive doctor [--fix]      Environment, permissions, inference, signature
+    rustdive dump [--pid P]      Accessibility tree as JSONL
+    rustdive watch [--pid P]     Long run over one connection, with percentiles
+    rustdive serve               Service: keeps connections and the cache warm
+    rustdive status              Is the service running, and what does it know
+    rustdive trust [--ask]       What the service may do; --ask asks the system
+    rustdive latency --pid P ID  How late the system reports a change
+    rustdive speech --file FILE  Speech to text, local, via the service
+    rustdive ask --pid P GOAL    Like plan, but over the service
+    rustdive replay              Check the journal: chain, head, last entries
+    rustdive models              Which models are there, and how fast
+    rustdive plan --pid P GOAL   Rank candidates; --semantic takes path 2
+    rustdive press --pid P ID    Preview an action; with --confirm run it
+    rustdive run --pid P GOAL    See, rank, check, act, verify
+    rustdive task --pid P G1 G2  Several acts, each with its own postcondition
+    rustdive bench --pid P GOAL  Measure: stages, percentiles, control with --no-act
+    rustdive type --text TEXT    Type into the focused element
+    rustdive type --key NAME     One key: return, tab, escape, backspace, up/down/left/right
     rustdive --version | --help
 
-NOCH NICHT GEBAUT
-    menubar, policy-Compiler
+LANGUAGE
+    Matching works in any language: the ranker searches the labels of the app
+    itself, not a dictionary. Speech takes the system language; RUSTDIVE_LOCALE
+    or --locale overrides it, and without either the fallback is en-US.
+
+NOT BUILT YET
+    menubar, policy compiler
 ";
 
 fn main() -> ExitCode {
@@ -70,8 +75,8 @@ fn main() -> ExitCode {
         Some("press") => {
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
             let confirm = args.iter().any(|a| a == "--confirm");
-            // Die ID ist das erste freie Argument — aber nicht der Wert von
-            // --pid. Ohne diese Unterscheidung klickt der Befehl auf Knoten 673.
+            // The ID is the first free argument — but not the value of
+            // --pid. Without that distinction the command clicks node 673.
             let id = positional(&args, &["--pid"]).find(|a| a.parse::<u64>().is_ok());
             match (pid, id) {
                 (Some(p), Some(i)) => {
@@ -82,7 +87,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive press --pid N <node-id> [--confirm]");
+                    eprintln!("Usage: rustdive press --pid N <node-id> [--confirm]");
                     ExitCode::from(64)
                 }
             }
@@ -107,7 +112,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Aufruf: rustdive plan --pid N \"was soll passieren\" [--top 5] [--semantic]"
+                        "Usage: rustdive plan --pid N \"what should happen\" [--top 5] [--semantic]"
                     );
                     ExitCode::from(64)
                 }
@@ -132,7 +137,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive run --pid N ZIEL [--confirm] [--settle 180]");
+                    eprintln!("Usage: rustdive run --pid N GOAL [--confirm] [--settle 180]");
                     ExitCode::from(64)
                 }
             }
@@ -140,9 +145,9 @@ fn main() -> ExitCode {
         Some("task") => {
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
             let confirm = args.iter().any(|a| a == "--confirm");
-            // Jedes freie Argument ist ein Schritt. Anders als bei `run` wird
-            // hier nichts zusammengeklebt: "Speichern unter" waere sonst ein
-            // Ziel, das aus zwei Schritten besteht.
+            // Every free argument is a step. Unlike `run`, nothing is glued
+            // together here: "Save as" would otherwise be one goal made of
+            // two steps.
             let goals: Vec<String> = positional(&args, &["--pid"]).cloned().collect();
             match pid {
                 Some(p) if !goals.is_empty() => {
@@ -153,7 +158,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive task --pid N ZIEL [ZIEL ...] [--confirm]");
+                    eprintln!("Usage: rustdive task --pid N GOAL [GOAL ...] [--confirm]");
                     ExitCode::from(64)
                 }
             }
@@ -183,7 +188,7 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!(
-                        "Aufruf: rustdive bench --pid N ZIEL [--runs N] [--repeat] [--no-act] [--confirm]"
+                        "Usage: rustdive bench --pid N GOAL [--runs N] [--repeat] [--no-act] [--confirm]"
                     );
                     ExitCode::from(64)
                 }
@@ -208,10 +213,10 @@ fn main() -> ExitCode {
             let runs = flag_value(&args, "--runs")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(8);
-            // Die Knoten stehen als Wert hinter --nodes und nicht als freie
-            // Argumente. Der Positions-Parser ueberspringt die Werte von Flags,
-            // und bei mehreren Knoten hinter einem Flag-Wert hat er sie
-            // verschluckt — ein Fehler, der wie ein Aufruffehler aussieht.
+            // The nodes are a value after --nodes, not free arguments. The
+            // positional parser skips the values of flags, and with several
+            // nodes behind one flag value it swallowed them — a bug that
+            // looks like a usage error.
             let ids: Vec<String> = flag_value(&args, "--nodes")
                 .map(|v| {
                     v.split(',')
@@ -230,32 +235,32 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]");
+                    eprintln!("Usage: rustdive latency --pid N --nodes id1,id2,... [--runs 8]");
                     ExitCode::from(64)
                 }
             }
         }
         Some("type") => {
-            // Tippen geht in das fokussierte Element und nirgendwo sonst.
-            // Deshalb gibt es hier keinen --pid: das Ziel ist das, was den
-            // Fokus hat, und wer den Fokus setzt, ist der Aufrufer.
+            // Typing goes into the focused element and nowhere else. That is
+            // why there is no --pid here: the target is whatever holds the
+            // focus, and the caller is who sets it.
             let text = flag_value(&args, "--text");
             let key = flag_value(&args, "--key");
 
             match (text, key) {
-                // Ueber den Dienst, nicht aus diesem Prozess: ein Ereignis
-                // braucht die Freigabe des absetzenden Programms, und das ist
-                // das Bundle. Ohne Dienst bleibt der direkte Weg als
-                // Rueckfall — er funktioniert nur, wenn der Aufrufer selbst
-                // das Recht hat.
+                // Via the service, not from this process: an event needs the
+                // permission of the program that posts it, and that is the
+                // bundle. Without a service the direct path stays as a
+                // fallback — it only works if the caller itself holds the
+                // permission.
                 (Some(t), None) => {
                     if let Some(v) = serve::type_text(&t) {
                         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                         let ms = v.get("ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
                         if ok {
-                            println!("{} Zeichen in {ms:.1} ms", t.chars().count());
+                            println!("{} characters in {ms:.1} ms", t.chars().count());
                         } else {
-                            eprintln!("Der Dienst konnte nicht tippen: {v}");
+                            eprintln!("The service could not type: {v}");
                         }
                         if ok {
                             ExitCode::SUCCESS
@@ -266,8 +271,8 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     } else {
                         eprintln!(
-                            "Nichts getippt. Entweder fehlt die Bedienungshilfen-Freigabe, \
-                             oder das Ereignis liess sich nicht erzeugen."
+                            "Nothing typed. Either the Accessibility permission is \
+                             missing, or the event could not be created."
                         );
                         ExitCode::from(1)
                     }
@@ -276,7 +281,7 @@ fn main() -> ExitCode {
                     if let Some(v) = serve::press_key(&name) {
                         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                         if !ok {
-                            eprintln!("Der Dienst konnte die Taste nicht zustellen: {v}");
+                            eprintln!("The service could not deliver the key: {v}");
                         }
                         return if ok {
                             ExitCode::SUCCESS
@@ -289,23 +294,21 @@ fn main() -> ExitCode {
                             if rustdive_mac::input::press_key(k) {
                                 ExitCode::SUCCESS
                             } else {
-                                eprintln!("Taste {name} liess sich nicht zustellen.");
+                                eprintln!("Key {name} could not be delivered.");
                                 ExitCode::from(1)
                             }
                         }
                         None => {
-                            eprintln!("Unbekannte Taste: {name}");
+                            eprintln!("Unknown key: {name}");
                             eprintln!(
-                                "Bekannt: return, tab, escape, backspace, left, right, up, down"
+                                "Known: return, tab, escape, backspace, left, right, up, down"
                             );
                             ExitCode::from(64)
                         }
                     }
                 }
                 _ => {
-                    eprintln!(
-                        "Aufruf: rustdive type --text \"Hallo\" | rustdive type --key return"
-                    );
+                    eprintln!("Usage: rustdive type --text \"Hello\" | rustdive type --key return");
                     ExitCode::from(64)
                 }
             }
@@ -313,7 +316,9 @@ fn main() -> ExitCode {
         Some("speech") => {
             let file = flag_value(&args, "--file")
                 .or_else(|| positional(&args, &["--locale"]).next().cloned());
-            let locale = flag_value(&args, "--locale").unwrap_or_else(|| "de-DE".to_string());
+            // No locale means: the service asks the system. Passing a hard
+            // "de-DE" here would decide for every user of this tool.
+            let locale = flag_value(&args, "--locale").unwrap_or_default();
             match file {
                 Some(f) => {
                     if serve::speech_cmd(&f, &locale) {
@@ -323,7 +328,7 @@ fn main() -> ExitCode {
                     }
                 }
                 None => {
-                    eprintln!("Aufruf: rustdive speech --file DATEI [--locale de-DE]");
+                    eprintln!("Usage: rustdive speech --file FILE [--locale LL-CC]");
                     ExitCode::from(64)
                 }
             }
@@ -355,7 +360,7 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Aufruf: rustdive ask --pid N ZIEL [--semantic] [--top 3]");
+                    eprintln!("Usage: rustdive ask --pid N GOAL [--semantic] [--top 3]");
                     ExitCode::from(64)
                 }
             }
@@ -389,7 +394,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("unbekannter Befehl: {other}\n");
+            eprintln!("unknown command: {other}\n");
             print!("{USAGE}");
             ExitCode::from(64)
         }
@@ -400,15 +405,15 @@ fn main() -> ExitCode {
     }
 }
 
-/// Freie Argumente, ohne Flags und ohne deren Werte.
+/// Free arguments, without flags and without their values.
 fn positional<'a>(
     args: &'a [String],
     flags_with_value: &'a [&'a str],
 ) -> impl Iterator<Item = &'a String> {
     let mut skip_next = false;
-    // `filter`, nicht `filter_map`: jeder Zweig gibt das Argument entweder
-    // unveraendert durch oder gar nicht. Ein `Option<&String>`, das nur
-    // Some(a) und None kennt, ist eine Filterbedingung mit Umweg.
+    // `filter`, not `filter_map`: every branch either passes the argument
+    // through unchanged or not at all. An `Option<&String>` that only knows
+    // Some(a) and None is a filter condition with a detour.
     args.iter().skip(1).filter(move |a| {
         if skip_next {
             skip_next = false;
@@ -422,7 +427,7 @@ fn positional<'a>(
     })
 }
 
-/// Wert eines Flags in beiden Schreibweisen: `--limit 5` und `--limit=5`.
+/// Value of a flag in both spellings: `--limit 5` and `--limit=5`.
 fn flag_value(args: &[String], name: &str) -> Option<String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
