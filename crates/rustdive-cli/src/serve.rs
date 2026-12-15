@@ -39,12 +39,18 @@ use crate::plan;
 /// bundle the old service was still running, the new command line sent an op it
 /// did not know, and the reply was "unknown operation" — a message that sounds
 /// like a typo and is in truth a service from yesterday.
-pub const PROTO: u32 = 1;
+///
+/// 2 is not a typo of 1: 0.0.3 made `--pid` a required field of `type` and added
+/// the brake. A service that still answers like 1 ignores the pid and types into
+/// the frontmost window while the client reports success — so the difference has
+/// to be visible before the first keystroke, not after it.
+pub const PROTO: u32 = 2;
 
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
-    "capture", "hello", "ping", "plan", "press", "resolve", "speech", "trust", "type",
+    "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech", "stop", "stopped",
+    "trust", "type",
 ];
 
 /// Where the socket lives.
@@ -120,6 +126,81 @@ struct State {
     /// model, no connection). Whoever throws them together looks in the wrong
     /// place at the next cold ranking.
     warm_state: String,
+    /// The abort a human can reach. Built and tested in `rustdive-core` long
+    /// before it was connected to anything; this is the connection.
+    kill: rustdive_core::KillSwitch,
+}
+
+/// Where the brake leaves its mark.
+///
+/// The latch lives in the service, and the service can be restarted by a crash,
+/// by launchd, by the next command. A brake that forgets is none. So the state
+/// is a file beside the journal: still set after a restart, and readable by the
+/// direct paths that run without a service at all.
+pub fn brake_path() -> PathBuf {
+    let dir = journal_path()
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("rustdive"));
+    // 0700: the brake is a decision, not a log file. In a directory other accounts
+    // can write to they could remove it — or plant one and lock the owner out.
+    if std::fs::create_dir_all(&dir).is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join("stopped")
+}
+
+/// Is the brake set at this path?
+///
+/// The answer has to fail closed: an unreadable marker is a brake, not the absence
+/// of one. `exists()` did the opposite — a permission error on the directory read
+/// as "free to press" — and it also counted a directory of that name as a stop.
+pub fn brake_marker_set_at(path: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => !meta.is_dir(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+pub fn set_brake_marker(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A symlink here would make `stop` truncate whatever it points at. The brake is
+    // written by its owner and read by its owner; a link is never part of that.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "the brake file is a symlink, refusing to write through it",
+        ));
+    }
+    std::fs::write(path, b"stopped\n")
+}
+
+/// Removes the marker. `Ok(true)` means it was there, `Ok(false)` means there was
+/// nothing to release, `Err` means it was there and could not be removed — the one
+/// answer that must never be reported as a release.
+pub fn clear_brake_marker(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Is the brake set, whoever is asking and whether or not a service runs?
+pub fn brake_is_set() -> bool {
+    brake_marker_set_at(&brake_path())
+}
+
+/// Seconds since the epoch, the time base `KillSwitch` expects.
+fn now_s() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// Where the journal lives.
@@ -311,6 +392,7 @@ pub fn serve() -> bool {
         journal_path,
         journal_state,
         warm_state: String::new(),
+        kill: rustdive_core::KillSwitch::new(),
     }));
 
     // Warm path 2, but not on the start path.
@@ -402,6 +484,25 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(),
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
+            continue;
+        }
+
+        // A stream is not one answer. `listen` writes one line per partial
+        // result and needs the writer while it runs, so it is handled here and
+        // not in `dispatch`, which is built for one answer per question.
+        if let Ok(req) = serde_json::from_str::<Value>(&line)
+            && req.get("op").and_then(|v| v.as_str()) == Some("listen")
+        {
+            // No lock. `stream_listen` needs no state, and holding the one lock
+            // the whole service shares for the length of a recording — up to two
+            // minutes — would block every other request, `stop` included. The
+            // brake must never be the thing that waits.
+            if let Err(e) = stream_listen(&req, &mut writer) {
+                let mut text = json!({"ok": false, "final": true, "error": e}).to_string();
+                text.push('\n');
+                let _ = writer.write_all(text.as_bytes());
+                let _ = writer.flush();
+            }
             continue;
         }
 
@@ -544,6 +645,17 @@ fn has_locale_shape(s: &str) -> bool {
     }
 }
 
+/// The pid a request names, or nothing.
+///
+/// Not `as i32`: a value above `i32::MAX` truncates to some other, real process,
+/// and the frontmost check would then pass for the wrong app.
+fn req_pid(req: &Value) -> Option<i32> {
+    req.get("pid")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|v| *v > 0)
+}
+
 fn dispatch(req: &Value, state: &mut State) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -647,7 +759,9 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
             let started = std::time::Instant::now();
             match std::process::Command::new(&helper)
+                .arg("--file")
                 .arg(file)
+                .arg("--locale")
                 .arg(&locale)
                 .output()
             {
@@ -677,6 +791,46 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
         // attempt. The service is RustDive.app with its own signature and its own
         // permission; from there the event arrives.
         "type" => {
+            // Typing goes wherever the focus is, so without a target it writes
+            // into whatever the user happened to be in. Measured on this
+            // machine: `type --text` wrote into an open document. A keystroke
+            // nobody aimed is a data loss, so the pid is required here and the
+            // caller is refused when another program is in front — the service
+            // cannot raise the window for it without stealing the focus the
+            // user is using.
+            // The brake covers typing first: a keystroke is the one action
+            // with no undo, so it is the worst one to let past a stop.
+            if state.kill.is_stopped() || brake_is_set() {
+                return json!({
+                    "ok": false,
+                    "stopped": true,
+                    "error": "stopped — clear it with `rustdive stop --clear`",
+                });
+            }
+            let Some(pid) = req_pid(req) else {
+                return json!({
+                    "ok": false,
+                    "error": "pid missing — typing without a target writes into whatever holds focus",
+                });
+            };
+            let front = rustdive_mac::ax::frontmost_pid();
+            if front != Some(pid) {
+                return json!({
+                    "ok": false,
+                    // No `Some(967)`: a debug rendering is not a message. The pid
+                    // and the next step are what the user can act on.
+                    "error": format!(
+                        "The app in front is {}, not {pid} — nothing typed. Bring {pid} to the front and try again.",
+                        match front {
+                            Some(p) => format!("pid {p}"),
+                            None => "no app".to_string(),
+                        }
+                    ),
+                    "front": front,
+                    "pid": pid,
+                });
+            }
+
             if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
                 let t0 = std::time::Instant::now();
                 let ok = rustdive_mac::input::type_text(text);
@@ -701,8 +855,73 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             json!({"ok": false, "error": "neither text nor key"})
         }
 
+        // The brake. It latches: nothing clears it but a human, because a brake
+        // that releases itself is none.
+        "stop" => {
+            if req.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+                let was = state.kill.is_stopped() || brake_is_set();
+                // File first, latch second: a release that could not remove the
+                // marker must not free the latch either, or the two halves of the
+                // brake disagree and every action is refused by the half that
+                // still remembers.
+                return match clear_brake_marker(&brake_path()) {
+                    Ok(_) => {
+                        state.kill.reset_by_human();
+                        json!({"ok": true, "cleared": was, "stopped": false})
+                    }
+                    Err(e) => json!({
+                        "ok": false,
+                        "stopped": true,
+                        "error": format!("the brake file could not be removed: {e}"),
+                    }),
+                };
+            }
+            let reason = req
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .and_then(rustdive_core::StopReason::from_tag)
+                .unwrap_or(rustdive_core::StopReason::Explicit);
+            state.kill.stop(reason, now_s());
+            // Also to disk: the latch has to outlive this process, and a path
+            // without a service has to be able to see it. If that write fails,
+            // the stop is real but forgetful — the one difference the file was
+            // introduced for. It is reported instead of hidden behind a plain
+            // `ok`: a brake that dies with the next restart is not a brake.
+            let mut reply = json!({
+                "ok": true,
+                "stopped": true,
+                "reason": reason.tag(),
+            });
+            match set_brake_marker(&brake_path()) {
+                Ok(()) => reply["durable"] = json!(true),
+                Err(e) => {
+                    reply["durable"] = json!(false);
+                    reply["error"] = json!(format!(
+                        "stopped in this service, but the brake file could not be written: {e}"
+                    ));
+                }
+            }
+            reply
+        }
+
+        "stopped" => {
+            let stopped = state.kill.is_stopped() || brake_is_set();
+            json!({
+                "ok": true,
+                "stopped": stopped,
+                // Only a stop has a reason. Answering "marker" while nothing was
+                // stopped made a status query read like a state it did not have.
+                "reason": if stopped {
+                    state.kill.reason().map(|r| r.tag()).or(Some("marker"))
+                } else {
+                    None
+                },
+                "at": state.kill.stopped_at(),
+            })
+        }
+
         "capture" => {
-            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+            let Some(pid) = req_pid(req) else {
                 return json!({"ok": false, "error": "pid missing"});
             };
 
@@ -740,7 +959,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
         }
 
         "plan" => {
-            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+            let Some(pid) = req_pid(req) else {
                 return json!({"ok": false, "error": "pid missing"});
             };
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
@@ -772,26 +991,18 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             state.captures += 1;
 
             let t1 = std::time::Instant::now();
-            let mut ranked = plan::rank(&nodes, goal);
-            // A menu item stands in no window, so without the bar `ask` reported
-            // "no literal match" for the command that `run` then pressed. Read
-            // only on a miss, like everywhere else.
-            //
-            // The exact title is checked by hand because `rank` never surfaces a
-            // menu item: those nodes carry no area on screen, and the scorer
-            // ranks what it can point at.
+            // `candidates` is the one place that decides where a goal may live.
+            // The exact title is still checked by hand: `rank` never surfaces a
+            // menu item, because those nodes carry no area on screen and the
+            // scorer ranks what it can point at.
             let mut menu_hit = None;
-            if ranked.is_empty()
-                && let Ok(menus) = state
-                    .handle(pid)
-                    .map(|h| h.menu_nodes().unwrap_or_default())
-                && !menus.is_empty()
-            {
-                nodes.extend(menus);
-                ranked = plan::rank(&nodes, goal);
-                if ranked.is_empty() {
-                    menu_hit = crate::task::exact_menu(&nodes, goal);
-                }
+            if let Ok(handle) = state.handle(pid) {
+                let (with_menus, _) = crate::task::candidates(handle, &nodes, goal);
+                nodes = with_menus;
+            }
+            let ranked = plan::rank(&nodes, goal);
+            if ranked.is_empty() {
+                menu_hit = crate::task::exact_menu(&nodes, goal);
             }
             let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
             let path1_empty = ranked.is_empty() && menu_hit.is_none();
@@ -887,14 +1098,14 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
         // decide a second time who wins, and exactly that used to sit in
         // `run_via_daemon`.
         "resolve" => {
-            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+            let Some(pid) = req_pid(req) else {
                 return json!({"ok": false, "error": "pid missing"});
             };
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
 
             let t0 = std::time::Instant::now();
             let mut nodes;
-            let mut menus_read = 0usize;
+            let menus_read;
             let capture_ms;
             {
                 // The handle borrows `state`, so the capture counter is written
@@ -909,15 +1120,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 };
                 capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-                // Tree first, menu bar only if the tree has no answer — the
-                // same order as `run` and the chain. Without this the service
-                // answers "not found" for every menu command: a menu item
-                // stands in no window, so a tree-only resolve cannot see it.
-                if crate::task::resolve(&nodes, goal, false).is_err() {
-                    let menus = handle.menu_nodes().unwrap_or_default();
-                    menus_read = menus.len();
-                    nodes.extend(menus);
-                }
+                // One place decides where a goal may live: `candidates`.
+                let (with_menus, read) = crate::task::candidates(handle, &nodes, goal);
+                nodes = with_menus;
+                menus_read = read;
             }
             state.captures += 1;
 
@@ -956,12 +1162,25 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
         }
 
         "press" => {
-            let Some(pid) = req.get("pid").and_then(|v| v.as_i64()).map(|v| v as i32) else {
+            let Some(pid) = req_pid(req) else {
                 return json!({"ok": false, "error": "pid missing"});
             };
             let Some(id) = req.get("id").and_then(|v| v.as_u64()) else {
                 return json!({"ok": false, "error": "id missing"});
             };
+
+            // A latched stop outranks everything, including `confirm`: the
+            // whole point of a brake is that no later message drives past it.
+            if state.kill.is_stopped() || brake_is_set() {
+                return json!({
+                    "ok": false,
+                    "stopped": true,
+                    "error": format!(
+                        "stopped ({}) — clear it with `rustdive stop --clear`",
+                        state.kill.reason().map(|r| r.tag()).unwrap_or("stop")
+                    ),
+                });
+            }
 
             // The gate belongs in the service, not only in the client.
             //
@@ -1090,7 +1309,22 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     .map_err(|e| e.to_string())
             }) {
                 Ok(o) => o,
-                Err(e) => return json!({"ok": false, "error": e}),
+                Err(e) => {
+                    // An attempt that failed was still an attempt. Finder
+                    // answers AXOpen with -25205 and opens the folder anyway —
+                    // measured, windows 0 to 1 — and a journal that keeps only
+                    // successes cannot tell "did nothing" from "nobody tried".
+                    // The failure is written here and not through the `merke`
+                    // closure below: that one is defined after this point, and
+                    // moving the record down would lose the case where nothing
+                    // is pressed at all.
+                    let _ = record(
+                        state,
+                        Kind::Act,
+                        format!("pid={pid} id={id} posted=false error={e}"),
+                    );
+                    return json!({"ok": false, "error": e});
+                }
             };
             let act_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1306,19 +1540,176 @@ pub fn request(req: &Value) -> Option<Value> {
     serde_json::from_str(&line).ok()
 }
 
+/// A request whose answer decides whether an action may be repeated.
+///
+/// `request` folds two different facts into `None`: nobody is listening, and the
+/// answer was lost. For a read that is a footnote. For a keystroke it is the whole
+/// difference — an unanswered `type` that falls back to the direct path types the
+/// same text twice, and the second one goes into whichever app is in front by
+/// then. So this separates them: `Ok(None)` means no service (the direct path may
+/// run), `Err` means an answer was lost and nothing may be repeated.
+pub fn request_guarded(req: &Value) -> Result<Option<Value>, String> {
+    use std::io::ErrorKind;
+    let mut stream = match UnixStream::connect(socket_path()) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::ConnectionRefused => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("service not reachable: {e}")),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+
+    let mut text = req.to_string();
+    text.push('\n');
+    stream
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("request not sent: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("request not sent: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("no answer from the service: {e}"))?;
+    if line.trim().is_empty() {
+        return Err("the service closed the connection without an answer".to_string());
+    }
+    let value =
+        serde_json::from_str(&line).map_err(|e| format!("the answer was not readable: {e}"))?;
+    Ok(Some(value))
+}
+
+/// The brake, from the command line.
+pub fn stop_cmd(clear: bool) -> bool {
+    let reply = request(&json!({"op": "stop", "clear": clear}));
+    let Some(v) = reply else {
+        // The service is not the only place the brake lives — that is the whole
+        // point of the marker. Saying "the brake lives in it" here left the user
+        // who had stopped the tool and then lost the service with no way back in.
+        return stop_without_service(clear);
+    };
+    if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+        if v.get("err").and_then(|e| e.as_str()) == Some("unknown_op") {
+            // A service from before 0.0.3 knows neither the brake nor `--pid`, and
+            // it would type into the frontmost window whatever this command says.
+            eprintln!("The running service is older than this command: it knows neither");
+            eprintln!("the brake nor --pid, and would act on the frontmost window.");
+            eprintln!("Restart it: open -a RustDive.app");
+            if clear {
+                // Nothing older than 0.0.3 can be latched, so only the file is left.
+                return stop_without_service_at(&brake_path(), true);
+            }
+            // Setting the file protects the next start. Reporting a stop here would
+            // be the one message that is certainly false: this service keeps going.
+            let _ = set_brake_marker(&brake_path());
+            eprintln!("The brake file is set for the next start — this service is not stopped.");
+            return false;
+        }
+        eprintln!(
+            "The service refused: {}",
+            v.get("error").and_then(|e| e.as_str()).unwrap_or("unknown")
+        );
+        return false;
+    }
+    if clear {
+        let was = v.get("cleared").and_then(|b| b.as_bool()).unwrap_or(false);
+        println!(
+            "{}",
+            if was {
+                "Released. The next action may run."
+            } else {
+                "The brake was not set."
+            }
+        );
+        return true;
+    }
+    println!("Stopped. Nothing is pressed until `rustdive stop --clear`.");
+    if v.get("durable").and_then(|d| d.as_bool()) == Some(false) {
+        // Stopped in this process only: after a restart it would be as if nothing
+        // had happened. That is worth a non-zero exit, not a footnote.
+        eprintln!(
+            "  Warning: {}",
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("the brake could not be written to disk")
+        );
+        return false;
+    }
+    true
+}
+
+/// The brake without a service.
+///
+/// The marker is the half of the brake that does not depend on a process: it
+/// outlives the service, and the direct paths read it. So the command that sets
+/// it has to work when nothing is running — otherwise a user who stopped the
+/// tool and then lost the service is locked out by the very file that was meant
+/// to be reachable.
+fn stop_without_service(clear: bool) -> bool {
+    stop_without_service_at(&brake_path(), clear)
+}
+
+fn stop_without_service_at(path: &std::path::Path, clear: bool) -> bool {
+    if clear {
+        // "Nothing to release" and "could not release" are different facts, and
+        // only the first one means the user may act again.
+        return match clear_brake_marker(path) {
+            Ok(was) => {
+                println!(
+                    "{}",
+                    if was {
+                        "Released. The next action may run."
+                    } else {
+                        "The brake was not set."
+                    }
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("The brake is still set ({}): {e}", path.display());
+                eprintln!("Remove that file by hand, or start the service: open -a RustDive.app");
+                false
+            }
+        };
+    }
+    match set_brake_marker(path) {
+        Ok(()) => {
+            println!(
+                "Stopped. No service is running, so the brake sits on disk ({}) and blocks the next action until `rustdive stop --clear`.",
+                path.display()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("The brake could not be set ({}): {e}", path.display());
+            eprintln!(
+                "No service runs either, so nothing can press. Start one: open -a RustDive.app"
+            );
+            false
+        }
+    }
+}
+
+/// Is the brake set?
+pub fn stopped() -> Option<Value> {
+    request(&json!({"op": "stopped"}))
+}
+
 /// Is a service running?
 pub fn status() -> Option<Value> {
     request(&json!({"op": "ping"}))
 }
 
 /// Typing via the service.
-pub fn type_text(text: &str) -> Option<Value> {
-    request(&json!({"op": "type", "text": text}))
+pub fn type_text(text: &str, pid: i32) -> Result<Option<Value>, String> {
+    request_guarded(&json!({"op": "type", "text": text, "pid": pid}))
 }
 
 /// One key via the service.
-pub fn press_key(name: &str) -> Option<Value> {
-    request(&json!({"op": "type", "key": name}))
+pub fn press_key(name: &str, pid: i32) -> Result<Option<Value>, String> {
+    request_guarded(&json!({"op": "type", "key": name, "pid": pid}))
 }
 
 /// Speech recognition via the service.
@@ -1372,6 +1763,205 @@ pub fn speech_cmd(file: &str, locale: &str) -> bool {
             false
         }
     }
+}
+
+/// Runs the speech helper in streaming mode and relays it line by line.
+///
+/// The helper is the only program with the speech permission: it sits in the
+/// bundle and is signed with it. So even a file stream goes through the service,
+/// not around it.
+fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
+    let file = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
+    let (locale, _) =
+        match normalize_locale(req.get("locale").and_then(|v| v.as_str()).unwrap_or("")) {
+            Some(l) => (l, "given"),
+            None => locale_choice(),
+        };
+
+    let helper = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("rustdive-speech")))
+        .ok_or("own path cannot be determined")?;
+    if !helper.exists() {
+        return Err(format!(
+            "rustdive-speech is missing from the bundle ({})",
+            helper.display()
+        ));
+    }
+
+    let mut cmd = std::process::Command::new(&helper);
+    if !file.is_empty() {
+        cmd.arg("--file").arg(file);
+    }
+    // The locale goes as a flag. As a bare positional it was read as the file
+    // name by the helper, and the microphone path — the one without a file — died
+    // on "File not found: de-DE" before it ever reached the engine.
+    cmd.arg("--locale").arg(&locale).arg("--stream");
+    if req.get("fast").and_then(|v| v.as_bool()) == Some(true) {
+        cmd.arg("--fast");
+    }
+    cmd.stdout(std::process::Stdio::piped());
+    // The helper's own messages are diagnostics, not data. Piped and unread they
+    // fill the pipe and block the helper that is being listened to — a deadlock in
+    // the middle of a recording. Inherited, they land in the service log.
+    cmd.stderr(std::process::Stdio::inherit());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("helper cannot start: {e}"))?;
+    let stdout = child.stdout.take().ok_or("helper stdout not readable")?;
+
+    // The relay can fail because the caller closed the socket, and then the
+    // helper must not keep recording until its own deadline: without the kill it
+    // holds the microphone for two minutes, and nobody is there to hear it.
+    let relayed = (|| -> Result<bool, String> {
+        let mut saw_final = false;
+        for line in BufReader::new(stdout).lines() {
+            let line = line.map_err(|e| format!("stream read failed: {e}"))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            // The field, not a substring of the serialization: a different key
+            // order would otherwise turn a good result into "no result" — and
+            // then the next line blames the permission.
+            if serde_json::from_str::<Value>(&line)
+                .map(|v| v.get("final").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false)
+            {
+                saw_final = true;
+            }
+            let mut text = line;
+            text.push('\n');
+            writer
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("stream not writable: {e}"))?;
+            writer.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(saw_final)
+    })();
+
+    if relayed.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !relayed? {
+        // No final line means the caller would wait forever. Its absence is the
+        // finding, not something to paper over.
+        return Err(format!("helper ended without a result (status {status})"));
+    }
+    Ok(())
+}
+
+/// `rustdive listen` — speech while it happens.
+///
+/// The difference to `speech` is not the output but the time: partial results
+/// arrive while the sentence is still being spoken, so a caller can act on what
+/// it has instead of waiting for the full stop.
+pub fn listen(file: Option<&str>, locale: &str, act: Option<i32>, confirm: bool) -> bool {
+    let path = socket_path();
+    let Ok(mut stream) = UnixStream::connect(&path) else {
+        eprintln!("No service. Start: open -a RustDive.app");
+        eprintln!("Speech only works through the service: it is the program with");
+        eprintln!("the identity macOS asks for the microphone.");
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+
+    // `RUSTDIVE_FAST` fills a file at once instead of at the speed of speech.
+    // It exists to answer one question with a measurement: whether the
+    // recognizer loses the first word because it is still attaching, or because
+    // the streaming API drops the onset.
+    let fast = std::env::var("RUSTDIVE_FAST").is_ok();
+    let req = json!({"op": "listen", "file": file.unwrap_or(""), "locale": locale, "fast": fast});
+    let mut text = req.to_string();
+    text.push('\n');
+    if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {
+        eprintln!("Request not writable.");
+        return false;
+    }
+
+    let started = std::time::Instant::now();
+    let mut final_text = String::new();
+    let mut got_final = false;
+    let mut partials = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else {
+            // A read error is not an empty recognizer. Saying nothing about it
+            // sends the user to the permission dialog for a closed socket.
+            eprintln!("The stream could not be read: the service closed it.");
+            break;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // A service from before this command existed answers this way and then
+        // goes quiet: without this the caller waits for the whole read timeout.
+        if v.get("err").and_then(|e| e.as_str()) == Some("unknown_op") {
+            eprintln!(
+                "The running service does not know `listen` — it is older than this command."
+            );
+            eprintln!("Restart it: open -a RustDive.app");
+            return false;
+        }
+        let is_final = v.get("final").and_then(Value::as_bool) == Some(true);
+        let heard = v.get("text").and_then(|v| v.as_str()).unwrap_or("");
+
+        if v.get("ok").and_then(Value::as_bool) == Some(false) {
+            let message = v
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("speech failed without a reason")
+                .to_string();
+            eprintln!("{message}");
+            last_error = Some(message);
+            if is_final {
+                break;
+            }
+            continue;
+        }
+
+        if is_final {
+            final_text = heard.to_string();
+            got_final = true;
+            break;
+        }
+
+        partials += 1;
+        if heard.is_empty() {
+            println!("Listening …");
+        } else {
+            println!("  {heard}");
+        }
+    }
+
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if !got_final {
+        if let Some(message) = last_error {
+            // The helper said why. Repeating it is more useful than guessing at a
+            // permission that is probably fine.
+            eprintln!("No result: {message}");
+        } else {
+            eprintln!("The stream ended without a result — the recognizer gave nothing back.");
+            eprintln!("If nothing was heard: System Settings → Privacy & Security →");
+            eprintln!("Microphone and Speech Recognition, then `rustdive listen` again.");
+        }
+        return false;
+    }
+
+    println!("Hearing  {partials} partial result(s) · {total_ms:.0} ms");
+    println!("Text     {final_text:?}");
+
+    let Some(pid) = act else {
+        return true;
+    };
+    if final_text.trim().is_empty() {
+        eprintln!("Nothing was recognized — nothing acts.");
+        return false;
+    }
+    println!();
+    crate::run::run(pid, final_text.trim(), confirm, 180)
 }
 
 /// The permission state of the service, not the own one.
@@ -1810,6 +2400,7 @@ mod tests {
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
             warm_state: String::new(),
+            kill: rustdive_core::KillSwitch::new(),
         };
         let r = dispatch(&json!({"op": "doesnotexist"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -1830,6 +2421,7 @@ mod tests {
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
             warm_state: String::new(),
+            kill: rustdive_core::KillSwitch::new(),
         };
         let r = dispatch(&json!({"op": "resolve"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -1848,6 +2440,7 @@ mod tests {
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
             warm_state: String::new(),
+            kill: rustdive_core::KillSwitch::new(),
         };
         let r = dispatch(&json!({"op": "capture"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -1865,6 +2458,7 @@ mod tests {
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
             warm_state: String::new(),
+            kill: rustdive_core::KillSwitch::new(),
         }
     }
 
@@ -1955,12 +2549,19 @@ mod tests {
         // that is in OPS but missing from the match must stand out.
         //
         // `type` is not called. It types into the frontmost window, and a test
-        // that types into a real window is no test any more. The price is that
-        // exactly this one op is not covered — that is better than a test that
-        // can do damage when it runs.
+        // that types into a real window is no test any more. `stop` is not called
+        // either: it would write the real brake file in the user's home and leave
+        // the developer's own tool stopped after a test run. `listen` starts the
+        // speech helper with a real microphone. The price is that exactly these
+        // three are not covered — better than a test that can do damage.
         let mut state = leerer_zustand();
-        let geprueft: Vec<&str> = OPS.iter().copied().filter(|o| *o != "type").collect();
-        assert_eq!(geprueft.len(), OPS.len() - 1);
+        let unberuehrt = ["type", "stop", "listen"];
+        let geprueft: Vec<&str> = OPS
+            .iter()
+            .copied()
+            .filter(|o| !unberuehrt.contains(o))
+            .collect();
+        assert_eq!(geprueft.len(), OPS.len() - unberuehrt.len());
         for op in geprueft {
             let r = dispatch(&json!({"op": op}), &mut state);
             assert_ne!(
@@ -1969,5 +2570,96 @@ mod tests {
                 "op missing from the match: {op}"
             );
         }
+    }
+
+    /// A brake file per test, so two tests never share one marker.
+    fn brake_file(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("rustdive-brake-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn a_stop_without_a_service_sets_the_brake_on_disk() {
+        let path = brake_file("set");
+        assert!(stop_without_service_at(&path, false));
+        assert!(
+            brake_marker_set_at(&path),
+            "no marker at {}",
+            path.display()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_brake_outlives_the_process_that_set_it() {
+        // Outliving is the only property the file was added for: a reader that
+        // never saw the state — a restarted service, a direct path — must see it.
+        let path = brake_file("survive");
+        set_brake_marker(&path).expect("marker");
+        assert!(
+            brake_marker_set_at(&path),
+            "a fresh reader does not see the brake"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn clearing_without_a_service_releases_the_brake() {
+        let path = brake_file("clear");
+        set_brake_marker(&path).expect("marker");
+        assert!(stop_without_service_at(&path, true));
+        assert!(!brake_marker_set_at(&path), "the marker survived the clear");
+    }
+
+    #[test]
+    fn a_brake_write_that_fails_is_reported_and_not_swallowed() {
+        // /dev/null is a file, so nothing can be created below it. The write has
+        // to fail loudly: a stop that silently never reached the disk is exactly
+        // the message a user must be able to trust.
+        let impossible = std::path::Path::new("/dev/null/stopped");
+        assert!(set_brake_marker(impossible).is_err());
+        assert!(!stop_without_service_at(impossible, false));
+    }
+
+    #[test]
+    fn clearing_a_brake_that_was_never_set_says_so_and_leaves_nothing() {
+        let path = brake_file("never");
+        assert!(stop_without_service_at(&path, true));
+        assert!(!brake_marker_set_at(&path));
+    }
+
+    #[test]
+    fn a_brake_file_that_is_a_symlink_is_refused_not_followed() {
+        // A link at the brake path would make `stop` truncate whatever it points
+        // at. The brake is written by its owner for its owner; a link is not part
+        // of that, however harmless it looks in a test.
+        let target = brake_file("symlink-target");
+        std::fs::write(&target, b"do not touch\n").expect("target");
+        let link = brake_file("symlink");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let refused = set_brake_marker(&link).is_err();
+        let untouched = std::fs::read(&link).expect("target readable");
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        assert!(refused, "the write went through a symlink");
+        assert_eq!(untouched, b"do not touch\n", "the target was overwritten");
+    }
+
+    #[test]
+    fn a_brake_that_cannot_be_read_counts_as_set() {
+        // Failing open is the one direction that turns a permission error into a
+        // free run. A directory of that name is not a brake the user can clear.
+        let dir = brake_file("is-a-dir");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let counted = brake_marker_set_at(&dir);
+        let _ = std::fs::remove_dir(&dir);
+        assert!(!counted, "a directory named `stopped` is not a marker");
+        // `/dev/null` is a file, so every lookup below it fails with ENOTDIR — an
+        // error that is not "not found". Only "not found" may mean "free to press".
+        assert!(
+            brake_marker_set_at(std::path::Path::new("/dev/null/no-access/stopped")),
+            "an unreadable brake path has to fail closed"
+        );
     }
 }

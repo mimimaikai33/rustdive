@@ -100,6 +100,16 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         return false;
     };
 
+    // The brake, before the first press. This command presses up to `runs` times
+    // and used to ask nobody: one stop that four commands honour and a fifth
+    // ignores is not a stop.
+    if crate::serve::brake_is_set() {
+        eprintln!(
+            "Stopped — the brake is set, nothing pressed. `rustdive stop --clear` releases it."
+        );
+        return false;
+    }
+
     // Lead-in. Everything that happened before the first measurement is none
     // of our business; without this pause the first action counts a backlog
     // that arose during startup.

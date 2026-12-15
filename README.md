@@ -119,9 +119,12 @@ permission. It is listed because you will see the prompt and deserve to know why
 it is there.
 
 `rustdive trust` tells you what is missing. `rustdive trust --ask` raises the
-system dialogs. The grants belong to the **bundle**, not to your terminal: a
-`rustdive-cli` started from a shell inherits the shell's grants, which is why
-typing and speech go through the service.
+system dialogs. It reports Accessibility and Screen Recording; the microphone
+and speech permissions are not in that answer yet, so grant them in System
+Settings → Privacy & Security → Microphone and Speech Recognition, and check
+them by running `rustdive listen`. The grants belong to the **bundle**, not to
+your terminal: a `rustdive-cli` started from a shell inherits the shell's grants,
+which is why typing and speech go through the service.
 
 **What a first task looks like.** `P` is a process id — get it from `pgrep`:
 
@@ -149,9 +152,14 @@ rustdive ask --pid P TARGET   like plan, but through the service
 rustdive press --pid P ID     preview an action; --confirm executes it
 rustdive run --pid P TARGET   see, rank, check, act, verify
 rustdive task --pid P T1 T2   several acts, each with its own postcondition
-rustdive type --text TEXT     type into the focused element
-rustdive type --key NAME      one key: return, tab, escape, backspace, arrows
+rustdive type --pid P --text TEXT   type, only into that app and only if it is in front
+rustdive type --pid P --key NAME    one key: return, tab, escape, backspace, arrows
 rustdive speech --file FILE   speech to text, locally, through the service
+rustdive listen [--file F]    speech while it happens: partial results as they arrive,
+                              the microphone without --file; with --pid P --confirm the
+                              final transcript runs as a goal. Needs the service.
+rustdive stop [--clear]       the brake: no keystroke and no press until you clear it,
+                              and it survives a restart of the service
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
 rustdive latency --pid P ID   how late the system reports a change
 rustdive models               which models are present, and how fast
@@ -159,7 +167,8 @@ rustdive serve | status       the service
 rustdive replay               verify the journal: chain, head, entries
 ```
 
-Not built yet: the menu bar, and a policy compiler.
+Not built yet: the status-bar item (reading an app's menu bar has worked since
+0.0.2), and a policy compiler.
 
 ## Measured
 
@@ -211,8 +220,9 @@ is no telemetry, no update check, and no account.
 - **No planner.** RustDive does not decompose a task. The steps come from you or
   from your caller.
 - **One app per chain.** An app switch is a second invocation.
-- **Menu bar not wired.** The crate exists with seven states; 0.0.1 does not ship
-  it.
+- **Status-bar item not shipped.** The crate exists with seven states; 0.0.3 does
+  not ship it. Reading an app's menu bar — the thing the first example presses —
+  has worked since 0.0.2.
 - **No Linux, no Windows.** `rustdive-linux` is a scaffold that builds.
 - **Not notarized.** See above.
 - **No sandbox.** Not an omission: `AXUIElement*` and `CGEventPost` are not

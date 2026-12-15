@@ -162,6 +162,12 @@ impl Host for MacHost {
     }
 
     fn press(&mut self, id: NodeId) -> Result<Press, String> {
+        // The chain presses in this process, so the service's guard never runs
+        // for it. Checking here is the difference between a brake that stops the
+        // next step and one that only stops the next command.
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
         // The node stands in the tree of the last access, and the handle to
         // it in the handle. If one of the two is missing, that is a failure
         // and no reason to read the tree again: the chain has just read it.
@@ -329,6 +335,31 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
 
     for (i, goal) in goals.iter().enumerate() {
         let n = i + 1;
+
+        // A brake that only exists between commands is none: the chain asks
+        // before every step, so a stop that arrives mid-run lands before the
+        // next action and not after the last one. Without a service there is
+        // nobody to ask, and the chain runs as before.
+        if let Some(v) = crate::serve::stopped()
+            && v.get("stopped").and_then(|b| b.as_bool()) == Some(true)
+        {
+            let reason = v
+                .get("reason")
+                .and_then(|r| r.as_str())
+                .unwrap_or("stop")
+                .to_string();
+            let _ = record(
+                &mut journal,
+                settings.journal,
+                Kind::Decide,
+                format!("step={n}/{total} abort=stopped reason={reason}"),
+            );
+            println!("  Stopped by a human ({reason}) — nothing further.");
+            stop = Stop::Rot;
+            stopped_at = Some(n);
+            break;
+        }
+
         println!("Step {n}/{total}  {goal:?}");
 
         let report = match one_step(host, &mut journal, settings, n, total, goal) {
@@ -724,6 +755,33 @@ pub(crate) fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> 
 /// This is the only place where a goal becomes a node. `run`, the
 /// chain and the service ask here; before, the rule stood three times in the
 /// code, and every copy had its own opinion about when a margin suffices.
+/// The nodes a goal is resolved against: the windows' tree and, only when the
+/// tree has no literal answer, the menu bar.
+///
+/// One place, because five commands had their own copy and every one of them
+/// forgot it at least once: `run`, `plan`, `ask` and `bench` all reported
+/// "not found" for a menu command that `task` could press, and `run` even
+/// offered a foreign window for it. A menu item stands in no window, so a
+/// command that never reads the bar cannot see one — that is not a detail a
+/// caller should have to remember.
+///
+/// `press` is not a caller: it looks a node up by id, not by goal, and reads
+/// the bar for the id it was given.
+pub fn candidates(
+    handle: &rustdive_mac::ax::AppHandle,
+    tree: &[Node],
+    goal: &str,
+) -> (Vec<Node>, usize) {
+    let mut nodes = tree.to_vec();
+    if !crate::plan::rank(&nodes, goal).is_empty() {
+        return (nodes, 0);
+    }
+    let menus = handle.menu_nodes().unwrap_or_default();
+    let read = menus.len();
+    nodes.extend(menus);
+    (nodes, read)
+}
+
 pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
     // Menu items first, but only on exact equality. A menu is a
     // list of commands, and "Save" next to "Save as ..." is the case

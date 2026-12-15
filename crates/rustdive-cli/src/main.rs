@@ -15,6 +15,10 @@ USAGE
     rustdive trust [--ask]       What the service may do; --ask asks the system
     rustdive latency --pid P ID  How late the system reports a change
     rustdive speech --file FILE  Speech to text, local, via the service
+    rustdive listen [--file F]   Speech as it happens, partial results; without
+                                 --file the microphone; --pid acts on the final
+                                 result, and only with --confirm
+    rustdive stop [--clear]      The brake: nothing is pressed until --clear
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
@@ -23,8 +27,8 @@ USAGE
     rustdive run --pid P GOAL    See, rank, check, act, verify
     rustdive task --pid P G1 G2  Several acts, each with its own postcondition
     rustdive bench --pid P GOAL  Measure: stages, percentiles, control with --no-act
-    rustdive type --text TEXT    Type into the focused element
-    rustdive type --key NAME     One key: return, tab, escape, backspace, up/down/left/right
+    rustdive type --pid P --text TEXT  Type, only into that app, only if it is in front
+    rustdive type --pid P --key NAME   One key: return, tab, escape, backspace, arrows
     rustdive --version | --help
 
 LANGUAGE
@@ -241,9 +245,22 @@ fn main() -> ExitCode {
             }
         }
         Some("type") => {
-            // Typing goes into the focused element and nowhere else. That is
-            // why there is no --pid here: the target is whatever holds the
-            // focus, and the caller is who sets it.
+            // A keystroke needs a target. It used to have none: the service
+            // wrote into whatever held the focus, and on this machine that was
+            // a document the user had open. `--pid` is required now, and the
+            // app has to be the one in front — raising it ourselves would steal
+            // the focus the user is working in, which is the same mistake with
+            // better manners.
+            let Some(pid) = flag_value(&args, "--pid").and_then(|p| p.parse::<i32>().ok()) else {
+                eprintln!("Usage: rustdive type --pid P --text TEXT");
+                eprintln!("       rustdive type --pid P --key NAME");
+                eprintln!("A keystroke without a target writes into whatever holds the focus.");
+                return ExitCode::from(64);
+            };
+            if serve::brake_is_set() {
+                eprintln!("Stopped — nothing typed. Clear it with `rustdive stop --clear`.");
+                return ExitCode::from(1);
+            }
             let text = flag_value(&args, "--text");
             let key = flag_value(&args, "--key");
 
@@ -254,19 +271,44 @@ fn main() -> ExitCode {
                 // fallback — it only works if the caller itself holds the
                 // permission.
                 (Some(t), None) => {
-                    if let Some(v) = serve::type_text(&t) {
+                    let replied = match serve::type_text(&t, pid) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // Not "no service": an answer was lost. The text may
+                            // already be in a window, and typing it again is the one
+                            // mistake this command must not make.
+                            eprintln!("Nothing typed twice: {e}.");
+                            eprintln!("The service may have typed already — nothing is repeated.");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if let Some(v) = replied {
                         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                         let ms = v.get("ms").and_then(|x| x.as_f64()).unwrap_or(0.0);
                         if ok {
                             println!("{} characters in {ms:.1} ms", t.chars().count());
+                        } else if v.get("stopped").and_then(|x| x.as_bool()) == Some(true) {
+                            // The same state the line above the service call prints
+                            // as a sentence. A JSON blob here reads like a crash.
+                            eprintln!(
+                                "Stopped — nothing typed. Clear it with `rustdive stop --clear`."
+                            );
                         } else {
-                            eprintln!("The service could not type: {v}");
+                            eprintln!(
+                                "The service could not type: {}",
+                                v.get("error")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("no reason given")
+                            );
                         }
                         if ok {
                             ExitCode::SUCCESS
                         } else {
                             ExitCode::from(1)
                         }
+                    } else if rustdive_mac::ax::frontmost_pid() != Some(pid) {
+                        eprintln!("The app in front is not {pid} — nothing typed.");
+                        ExitCode::from(1)
                     } else if rustdive_mac::input::type_text(&t) {
                         ExitCode::SUCCESS
                     } else {
@@ -278,16 +320,32 @@ fn main() -> ExitCode {
                     }
                 }
                 (None, Some(name)) => {
-                    if let Some(v) = serve::press_key(&name) {
+                    let replied = match serve::press_key(&name, pid) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("Nothing pressed twice: {e}.");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if let Some(v) = replied {
                         let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
                         if !ok {
-                            eprintln!("The service could not deliver the key: {v}");
+                            eprintln!(
+                                "The service could not deliver the key: {}",
+                                v.get("error")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("no reason given")
+                            );
                         }
                         return if ok {
                             ExitCode::SUCCESS
                         } else {
                             ExitCode::from(1)
                         };
+                    }
+                    if rustdive_mac::ax::frontmost_pid() != Some(pid) {
+                        eprintln!("The app in front is not {pid} — nothing typed.");
+                        return ExitCode::from(1);
                     }
                     match rustdive_mac::input::Key::from_name(&name) {
                         Some(k) => {
@@ -308,7 +366,10 @@ fn main() -> ExitCode {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: rustdive type --text \"Hello\" | rustdive type --key return");
+                    eprintln!("Usage: rustdive type --pid P --text \"Hello\"");
+                    eprintln!("       rustdive type --pid P --key return");
+                    eprintln!("Both forms need a target: without --pid the keystroke");
+                    eprintln!("would go into whichever app holds the focus.");
                     ExitCode::from(64)
                 }
             }
@@ -331,6 +392,25 @@ fn main() -> ExitCode {
                     eprintln!("Usage: rustdive speech --file FILE [--locale LL-CC]");
                     ExitCode::from(64)
                 }
+            }
+        }
+        Some("stop") => {
+            let clear = args.iter().any(|a| a == "--clear");
+            if serve::stop_cmd(clear) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("listen") => {
+            let file = flag_value(&args, "--file");
+            let locale = flag_value(&args, "--locale").unwrap_or_default();
+            let pid = flag_value(&args, "--pid").and_then(|p| p.parse::<i32>().ok());
+            let confirm = args.iter().any(|a| a == "--confirm");
+            if serve::listen(file.as_deref(), &locale, pid, confirm) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         Some("trust") => {

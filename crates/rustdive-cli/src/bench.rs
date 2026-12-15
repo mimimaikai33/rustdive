@@ -257,6 +257,15 @@ pub fn run(
         return false;
     }
 
+    // The brake, before anything is measured: a run that presses must ask it,
+    // whether it comes through the service or not.
+    if !no_act && crate::serve::brake_is_set() {
+        eprintln!(
+            "Stopped — the brake is set, nothing pressed. `rustdive stop --clear` releases it."
+        );
+        return false;
+    }
+
     let display = rustdive_mac::display_info();
     let scale = display.map(|d| d.scale).unwrap_or_default();
 
@@ -352,13 +361,7 @@ pub fn run(
         // Without this, `bench "Neues Fenster"` reported "no goal" seven times
         // out of seven while `run` executed it: a benchmark that measures a
         // different search than the command it benchmarks measures nothing.
-        let mut decision_nodes = tree.nodes.clone();
-        if plan::rank(&decision_nodes, goal).is_empty() {
-            let menus = handle.menu_nodes().unwrap_or_default();
-            if !menus.is_empty() {
-                decision_nodes.extend(menus);
-            }
-        }
+        let (decision_nodes, _) = task::candidates(&handle, &tree.nodes, goal);
 
         let t_decide = Instant::now();
         let resolved = task::resolve(&decision_nodes, goal, true);

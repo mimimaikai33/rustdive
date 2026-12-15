@@ -5,6 +5,73 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.3] – 2026-12-15
+
+Speech that arrives while the sentence is still being spoken, a brake that can
+be reached, and a keystroke that needs a target.
+
+### Added
+
+- **`rustdive listen`** — partial results while the sentence is still being
+  spoken, from a file (`--file`) or from the microphone (no `--file`), in the
+  language `--locale` names and otherwise the system one. The service writes one
+  JSON line per partial on the socket; the command prints them as they arrive.
+  With `--pid P --confirm` the final transcript runs as a goal, so a spoken goal
+  needs no second command. Needs the running service: it is the program with the
+  microphone permission. The microphone mode ends 1.5 s after the last new
+  partial, or after 120 s at the latest, and prints `Listening …` when it starts.
+  Measured with Apple's on-device recognizer on a 2.9 s sentence: first partial
+  "Öffne" after **1.06 s**, full sentence after 2.5 s, final immediately after
+  the audio ends — the verb is available 1.4 s before the sentence is over,
+  which is what "it acts while you talk" needs to be possible at all.
+- **`rustdive stop [--clear]`** — the brake. `KillSwitch` was built and tested in
+  `rustdive-core` and connected to nothing; it is connected now. It covers every
+  path that can press or type: the `type` and `press` ops, the chain in `task`,
+  and the direct paths of `press`, `run`, `bench` and `latency`. It latches, and
+  it outlives a restart: the state is a marker file next to the journal
+  (`~/Library/Application Support/rustdive/stopped`), so a service that died does
+  not free the brake. `stop --clear` releases it, and works without a service.
+- `type --pid P --text` and `type --pid P --key`: the target is required, and
+  the service refuses unless that app is the one in front.
+
+### Fixed
+
+- **A keystroke without a target.** `type --text` wrote into whatever held the
+  focus; on this machine that was a document the user had open. Nothing reached
+  the disk, but it was the only place in the tool that changed foreign state
+  without naming whose state it was.
+- **A lost answer typed twice.** `type` fell back to its direct path whenever the
+  service did not answer — and an unanswered request may already have typed, so
+  the text went into a second, unknown window. A lost answer is now a refusal
+  ("nothing typed twice"), and only a service that is not running is a fallback.
+- **A failed action was invisible.** Finder answers `AXOpen` with `-25205` and
+  opens the folder anyway (windows 0 to 1, measured). The report said "Nothing
+  pressed" and the journal had no entry at all. An attempt that failed is now
+  recorded as an attempt.
+- **`bench` measured a different search** than the command it benchmarks
+  ("no goal" 7 of 7 for a goal `run` executes), and `ask` saw no menu bar.
+- **A release that says "released" while the file stays.** Clearing the brake
+  ignored the result of removing the marker: a marker that could not be removed
+  still reported "the next action may run". The file is authoritative now, and
+  a failed removal is an error.
+- **An old service typed where it wanted.** `PROTO` is 2: a service that predates
+  the pid requirement ignores `--pid` and reports success. `stop` and `listen`
+  now name that case instead of hanging or claiming a stop.
+
+### Changed
+
+- `run`, `ask` and `bench` resolve through **one** menu-bar reader
+  (`task::candidates`). `plan` reads the bar itself by design, and the `press` op
+  looks a node up by id.
+- `listen` no longer holds the service lock while it streams: a recording used to
+  block every other request, the brake included, for up to two minutes.
+- 241 tests; `cargo fmt` and `cargo clippy -D warnings` clean.
+
+### Breaking
+
+- `type` without `--pid` is refused with exit 64. The old form typed into the
+  frontmost window by design, and that is the defect this release removes.
+
 ## [0.0.2] – 2026-12-15
 
 Menu commands work. That sounds like a feature and is a repair: on 0.0.1 no menu

@@ -73,13 +73,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     //
     // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
     // than on every run.
-    let mut nodes = before.nodes.clone();
-    let mut menus_read = 0usize;
-    if task::resolve(&nodes, goal, false).is_err() {
-        let menus = handle.menu_nodes().unwrap_or_default();
-        menus_read = menus.len();
-        nodes.extend(menus);
-    }
+    let (nodes, menus_read) = task::candidates(&handle, &before.nodes, goal);
     let resolved = task::resolve(&nodes, goal, true);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
@@ -131,6 +125,14 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
         println!();
         println!("Dry run. With --confirm it presses.");
         return true;
+    }
+
+    // The brake covers every path that can press, not only the service. A stop
+    // that one command honours and the next ignores is no stop — and this is the
+    // command an agent calls in a loop.
+    if crate::serve::brake_is_set() {
+        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        return false;
     }
 
     let front_before = rustdive_mac::ax::frontmost_pid();

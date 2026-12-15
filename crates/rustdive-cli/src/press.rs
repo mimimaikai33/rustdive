@@ -78,6 +78,10 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         return false;
     }
 
+    if crate::serve::brake_is_set() {
+        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        return false;
+    }
     match handle.press(target) {
         Ok(done) => {
             println!(

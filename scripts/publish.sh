@@ -160,10 +160,13 @@ if gh release view "$TAG" --repo "$NEU" > /dev/null 2>&1; then
     dist/install.sh dist/SHA256SUMS
 else
   say "== Release $TAG"
+  # The notes come from the section of THIS version, not from a fixed one. The
+  # awk was pinned to 0.0.1 and would have published the 0.0.1 text as the notes
+  # of 0.0.3 — a release page that describes another release.
   gh release create "$TAG" --repo "$NEU" --title "RustDive $VERSION" \
-    --notes-file <(awk -v v="$TAG" '
-        /^## \[0.0.1\]/ {f=1; next}
-        /^\[0.0.1\]:/ {f=0}
+    --notes-file <(awk -v v="$VERSION" '
+        index($0, "## [" v "]") == 1 {f=1; next}
+        /^## \[/ {f=0}
         f' CHANGELOG.md) \
     "dist/$ZIP_ASSET" \
     "dist/$DMG_ASSET" \
