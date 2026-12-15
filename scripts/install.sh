@@ -30,7 +30,7 @@
 #
 # Usage:
 #
-#   curl -fsSLO https://github.com/bemlerlabs/rustdive/releases/download/v0.0.1/install.sh
+#   curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/install.sh
 #   less install.sh        # read it, do not skip it
 #   sh install.sh
 #
@@ -38,13 +38,13 @@
 #   RUSTDIVE_VERSION   version; the default below is substituted when
 #                      release.sh publishes
 #   RUSTDIVE_DIR       target, default ~/Applications
-#   RUSTDIVE_REPO      repository, default bemlerlabs/rustdive
+#   RUSTDIVE_REPO      repository, default mimimaikai33/rustdive
 #   RUSTDIVE_FILE      instead of the network: a local zip to install
 
 set -euo pipefail
 
 VERSION="${RUSTDIVE_VERSION:-0.0.1}"
-REPO="${RUSTDIVE_REPO:-bemlerlabs/rustdive}"
+REPO="${RUSTDIVE_REPO:-mimimaikai33/rustdive}"
 DIR="${RUSTDIVE_DIR:-$HOME/Applications}"
 TEAM="${RUSTDIVE_TEAM:-63X96LFZ6Z}"
 LOCAL_ZIP="${RUSTDIVE_FILE:-}"

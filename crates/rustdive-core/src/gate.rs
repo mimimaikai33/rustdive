@@ -35,10 +35,10 @@ impl Risk {
 
     pub fn tag(self) -> &'static str {
         match self {
-            Risk::Reversible => "reversibel",
-            Risk::Compensable => "korrigierbar",
-            Risk::Irreversible => "irreversibel",
-            Risk::Unknown => "unbekannt",
+            Risk::Reversible => "reversible",
+            Risk::Compensable => "compensable",
+            Risk::Irreversible => "irreversible",
+            Risk::Unknown => "unknown",
         }
     }
 }
@@ -63,10 +63,10 @@ pub enum Decision {
 impl Decision {
     pub fn tag(self) -> &'static str {
         match self {
-            Decision::Allow => "erlaubt",
-            Decision::AllowWithUndo => "erlaubt+undo",
-            Decision::Preview => "vorschau",
-            Decision::Ask => "frage",
+            Decision::Allow => "allow",
+            Decision::AllowWithUndo => "allow+undo",
+            Decision::Preview => "preview",
+            Decision::Ask => "ask",
         }
     }
 }
@@ -594,10 +594,10 @@ mod tests {
 
     #[test]
     fn ask_is_a_question_and_not_a_permission() {
-        // A tag of its own, so it does not collide with "vorschau" in the log:
+        // A tag of its own, so it does not collide with "preview" in the log:
         // the justification is a different one, and the caller has to react
         // differently.
-        assert_eq!(Decision::Ask.tag(), "frage");
+        assert_eq!(Decision::Ask.tag(), "ask");
         assert_ne!(Decision::Ask, Decision::Preview);
         assert_ne!(Decision::Ask, Decision::Allow);
         assert_ne!(Decision::Ask, Decision::AllowWithUndo);

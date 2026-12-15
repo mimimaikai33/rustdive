@@ -368,10 +368,7 @@ fn warm_embedder(state: Arc<Mutex<State>>) {
     let endpoint = Endpoint::from_env();
 
     let outcome = if !endpoint.is_local() {
-        format!(
-            "skipped: {} is not on this machine",
-            endpoint.label()
-        )
+        format!("skipped: {} is not on this machine", endpoint.label())
     } else {
         let started = std::time::Instant::now();
         let ms = |t: &std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
@@ -527,11 +524,7 @@ fn normalize_locale(raw: &str) -> Option<String> {
         return None;
     }
     let s = cut.replace('_', "-");
-    if has_locale_shape(&s) {
-        Some(s)
-    } else {
-        None
-    }
+    if has_locale_shape(&s) { Some(s) } else { None }
 }
 
 /// `xx` or `xx-YY`, nothing else.
@@ -1490,7 +1483,11 @@ pub fn status_cmd() -> bool {
             let warm = v.get("warm").and_then(|w| w.as_str()).unwrap_or("");
             println!(
                 "Path 2   {}",
-                if warm.is_empty() { "still warming" } else { warm }
+                if warm.is_empty() {
+                    "still warming"
+                } else {
+                    warm
+                }
             );
             if let Some(c) = v.get("cache") {
                 println!(
@@ -1577,7 +1574,7 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
 
     let id = target["id"].as_u64().unwrap_or(0);
     let risk = target["risk"].as_str().unwrap_or("unknown");
-    let decision = target["decision"].as_str().unwrap_or("frage");
+    let decision = target["decision"].as_str().unwrap_or("ask");
 
     println!(
         "Target   {} {:?}",
@@ -1592,11 +1589,11 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     // automation watching the exit code would never have noticed the difference.
     //
     // The decision is made on the verdict, not on the text: here stood
-    // `risk == "irreversible"` against a tag that is called "irreversibel" —
+    // `risk == "irreversible"` against a tag that used to be called "irreversibel" —
     // the condition was never true for irreversible targets, and only the
     // service one level deeper stopped them. The verdict now comes finished
     // from `task::resolve` and is the same on both paths.
-    if decision == "vorschau" || decision == "frage" {
+    if decision == "preview" || decision == "ask" {
         eprintln!("Gate: preview — {risk} is not speculative.");
         if confirm {
             eprintln!("--confirm set: an irreversible action is still refused.");
@@ -1786,10 +1783,7 @@ mod tests {
         let r = state.handle(999_999);
         assert!(r.is_err());
         assert!(r.err().unwrap().contains("is not running"));
-        assert!(
-            state.handles.is_empty(),
-            "no grip for a dead process"
-        );
+        assert!(state.handles.is_empty(), "no grip for a dead process");
     }
 
     #[test]
@@ -1874,7 +1868,11 @@ mod tests {
         assert_eq!(geprueft.len(), OPS.len() - 1);
         for op in geprueft {
             let r = dispatch(&json!({"op": op}), &mut state);
-            assert_ne!(r["err"], json!("unknown_op"), "op missing from the match: {op}");
+            assert_ne!(
+                r["err"],
+                json!("unknown_op"),
+                "op missing from the match: {op}"
+            );
         }
     }
 }

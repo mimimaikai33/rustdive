@@ -99,12 +99,12 @@ impl Phase {
     /// both in the verdict and in the JSONL line.
     pub const fn name(self) -> &'static str {
         match self {
-            Phase::Observation => "beobachtung",
+            Phase::Observation => "observation",
             Phase::Transport => "transport",
-            Phase::Inference => "modell",
-            Phase::Dispatch => "absenden",
-            Phase::AppResponse => "app-reaktion",
-            Phase::Feedback => "rueckmeldung",
+            Phase::Inference => "inference",
+            Phase::Dispatch => "dispatch",
+            Phase::AppResponse => "app-response",
+            Phase::Feedback => "feedback",
         }
     }
 
@@ -466,7 +466,7 @@ impl Record<'_> {
         push_json_str(&mut s, self.outcome.tag());
 
         s.push_str(",\"budget\":");
-        push_json_str(&mut s, if verdict.is_ok() { "ok" } else { "ueberzogen" });
+        push_json_str(&mut s, if verdict.is_ok() { "ok" } else { "over-budget" });
 
         s.push_str(",\"findings\":[");
         for (i, name) in verdict.names().iter().enumerate() {
@@ -600,9 +600,9 @@ mod tests {
         };
         let v = c.verdict(&local());
         assert!(!v.is_ok());
-        assert_eq!(v.names(), vec!["absenden"]);
+        assert_eq!(v.names(), vec!["dispatch"]);
         assert_eq!(v.findings()[0].overrun_us(), 4_000);
-        assert!(v.summary().contains("absenden"), "{}", v.summary());
+        assert!(v.summary().contains("dispatch"), "{}", v.summary());
         assert!(v.summary().contains("over by"), "{}", v.summary());
     }
 
@@ -629,7 +629,7 @@ mod tests {
             ..Clocks::ZERO
         };
         let v = c.verdict(&local());
-        assert_eq!(v.names(), vec!["modell", "absenden", "rueckmeldung"]);
+        assert_eq!(v.names(), vec!["inference", "dispatch", "feedback"]);
     }
 
     #[test]
@@ -652,7 +652,7 @@ mod tests {
         assert!(im_budget.verdict(&local()).is_ok());
         let v = zu_langsam.verdict(&local());
         assert!(!v.is_ok());
-        assert_eq!(v.names(), vec!["modell"]);
+        assert_eq!(v.names(), vec!["inference"]);
     }
 
     #[test]
@@ -724,7 +724,7 @@ mod tests {
         };
         let line = r.to_jsonl(&local());
         let v: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
-        assert_eq!(v["budget"], "ueberzogen");
+        assert_eq!(v["budget"], "over-budget");
         assert_eq!(v["outcome"], "fehlgeschlagen");
         let names: Vec<&str> = v["findings"]
             .as_array()
@@ -732,7 +732,7 @@ mod tests {
             .iter()
             .map(|n| n.as_str().expect("name"))
             .collect();
-        assert_eq!(names, vec!["absenden"]);
+        assert_eq!(names, vec!["dispatch"]);
         assert!(
             line.contains("\"disp_us\":9000"),
             "the number stands in the line"

@@ -23,20 +23,20 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [profile.release]
-# Fat LTO statt thin: der Linker sieht das ganze Programm. Preis ist Buildzeit,
-# nicht Laufzeit. Gemessen auf diesem Rechner, kalt:
-#   rustdive      1.255.760 -> 972.672 Byte
-#   rustdive-app    975.952 -> 723.904 Byte
-#   Build            9,13 s ->  15,50 s
+# Fat LTO instead of thin: the linker sees the whole program. The price is build
+# time, not run time. Measured on this machine, cold:
+#   rustdive      1,255,760 -> 972,672 bytes
+#   rustdive-app    975,952 -> 723,904 bytes
+#   build             9.13 s -> 15.50 s
 lto = true
 codegen-units = 1
-# Symbole ganz weg, nicht nur Debuginfo. Ein lokales Werkzeug wird nicht
-# nachtraeglich entbuggt; wenn doch, baut man mit --profile dev.
+# Drop symbols entirely, not just debug info. A local tool is not debugged after
+# the fact; if it has to be, build with --profile dev.
 strip = true
 
-# Kein `panic = "abort"`, obwohl es gemessen 99 KB (rustdive 972.672 -> 873.376)
-# und 4 s Buildzeit spart. Der Dienst faengt Paniken je Anfrage ab
-# (serve.rs, catch_unwind), damit ein Fehler in einer Anfrage nicht Cache,
-# AppHandle und Socket mitnimmt und einen toten Socket hinterlaesst. Mit abort
-# gibt es kein Entspannen, also auch kein Abfangen: die erste Panik toetet den
-# Dienst. 99 KB sind kein Preis fuer diese Isolation.
+# No `panic = "abort"`, although it measures 99 KB (rustdive 972,672 -> 873,376)
+# and 4 s of build time. The service catches panics per request (serve.rs,
+# catch_unwind) so that an error in one request does not take the cache, the app
+# handles and the socket with it, leaving a dead socket behind. With abort there
+# is no unwinding, so nothing to catch: the first panic kills the service. 99 KB
+# is not a price for that isolation.
