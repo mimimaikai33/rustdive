@@ -35,6 +35,64 @@ Zahl ist eine Obergrenze, keine Antwort.
 **Was daraus folgt:** Sprache muss gestreamt werden, nicht als fertige Datei.
 Ein Satz, der erst nach dem letzten Wort beginnt, ist ein Dialog mit Pause.
 
+## Gemessen: Apple Speech, on-device, deutsch
+
+Aufbau: ein echtes `.app`-Bundle (`dev.rustdive.stimmprobe`), signiert mit der
+Developer ID, gestartet ueber LaunchServices (`open -a`), nicht als Binary aus
+`Contents/MacOS`. Freigabe einmalig erteilt. Erkannt wurde synthetische
+Sprache (`say -v Anna`), drei Saetze.
+
+```
+de-DE verfuegbar · on-device ja · Autorisierung 3 (erlaubt)
+
+Datei            Audio    A) erstes Teil  A) final   Faktor
+w1  2,39 s       0,08x        145 ms      202 ms
+w2  1,22 s       0,04x         35 ms       44 ms
+w3  2,93 s       0,03x         31 ms       77 ms
+```
+
+Alle drei Transkripte waren **wortgenau richtig**, inklusive Umlauten und
+Komposita:
+
+* „Sortiere meine Downloads nach Datum"
+* „Öffne Notizen"
+* „Mach das Fenster größer und speichere die Datei"
+
+**Was das sagt:** die Erkennung selbst ist praktisch kostenlos. Ein 2,93-s-Satz
+ist in 77 ms erkannt, das sind 38-fach schneller als Echtzeit. Auf einem
+Live-Strom ist die Rechenzeit also nicht die Grenze — die Grenze ist, dass das
+Audio in Echtzeit ankommt. Der Posten, der im Dialog zaehlt, ist nur das Ende:
+**22 bis 36 ms** nach dem letzten Audiostueck liegt das finale Transkript vor.
+Geschaetzt waren 150 bis 400 ms. Es ist also rund **fuenf- bis zehnfach
+besser** als angenommen.
+
+### Ein Fehler in meinem eigenen Aufbau
+
+Die Zeile „Turn-Stille: 22-36 ms" ist **nicht** die Turn-Stille. Das Programm
+ruft direkt nach dem letzten Audiostueck `endAudio()` auf — das heisst dem
+Erkenner ausdruecklich „hör auf, schliess ab". Gemessen ist damit die
+*erzwungene* Finalisierung, nicht die natuerliche Endpunkterkennung.
+
+Die tatsaechliche Stille-Frist ist weiterhin offen. Um sie zu messen, muss man
+**Stille einspeisen statt abzuschliessen**: nach dem letzten Wortende noch
+1 bis 2 Sekunden digitale Stille in den Strom geben, `endAudio()` weglassen,
+und messen, wann der Erkenner von selbst `isFinal` meldet. Erst diese Zahl
+sagt, wie lange das Werkzeug nach dem letzten Wort wartet, bevor es zu handeln
+beginnt.
+
+Das ist der naechste Schritt, nicht eine Wiederholung des letzten.
+
+### Was fuer die Architektur folgt
+
+Apple Speech ist damit belegt: on-device, deutsch, wortgenau, ohne Download,
+und der Rechenaufwand ist im Dialog vernachlaessigbar. Der Preis ist der
+Bundle-Zwang und eine einmalige Freigabe durch den Benutzer.
+
+Der Weg ueber `whisper-cli` ist damit fuer den Dialog erledigt: er braucht
+kein Bundle, ist aber kein Streaming-Erkenner und rechnet immer ein
+30-Sekunden-Fenster. Er bleibt fuer das Nachtraegliche und als Rueckfall auf
+Systemen ohne Apple Speech.
+
 ## Nicht gemessen, weil nicht messbar an dieser Stelle
 
 **Apple Speech laesst sich nicht von einem Kommandozeilenwerkzeug benutzen.**
