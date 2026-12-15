@@ -1,0 +1,10 @@
+* text=auto eol=lf
+
+# Signaturen sterben an Zeilenende-Umwandlung: das Zip muss Byte fuer Byte
+# bleiben, sonst ist die Signatur hin und die App "beschaedigt".
+*.zip binary
+*.dmg binary
+*.png binary
+
+*.sh text eol=lf
+*.rs text eol=lf

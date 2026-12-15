@@ -1,0 +1,18 @@
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    # Der Kern hat 26 Crates und das ist Absicht. Ein Sammel-PR ist einfacher zu
+    # beurteilen als fuenf, und jeder einzelne davon muss durch dieselben Tests.
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
