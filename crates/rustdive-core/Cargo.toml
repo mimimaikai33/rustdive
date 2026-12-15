@@ -9,3 +9,4 @@ description = "Plattformunabhaengiger Kern: Datentypen, Seams und das Hash-Schem
 [dependencies]
 blake3.workspace = true
 serde.workspace = true
+serde_json.workspace = true

@@ -5,6 +5,7 @@ mod embed;
 mod net;
 mod plan;
 mod probe;
+mod replay;
 mod run;
 mod serve;
 mod models;
@@ -22,6 +23,7 @@ AUFRUF
     rustdive serve               Dienst: haelt Verbindungen und Cache warm
     rustdive status              Laeuft der Dienst, und was weiss er
     rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
+    rustdive replay              Journal pruefen: Kette, Kopf, letzte Eintraege
     rustdive models              Welche Modelle da sind, und wie schnell
     rustdive plan --pid P ZIEL   Kandidaten ranken; --semantic nimmt Pfad 2
     rustdive press --pid P ID    Aktion vorschauen; mit --confirm ausfuehren
@@ -29,7 +31,7 @@ AUFRUF
     rustdive --version | --help
 
 NOCH NICHT GEBAUT
-    replay, menubar, policy-Compiler
+    menubar, policy-Compiler
 ";
 
 fn main() -> ExitCode {
@@ -172,6 +174,18 @@ fn main() -> ExitCode {
                     eprintln!("Aufruf: rustdive ask --pid N ZIEL [--semantic] [--top 3]");
                     ExitCode::from(64)
                 }
+            }
+        }
+        Some("replay") => {
+            let path = flag_value(&args, "--journal");
+            let expect = flag_value(&args, "--assert-hash");
+            let show = flag_value(&args, "--last")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(12);
+            if replay::run(path, expect, show) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         Some("models") => {

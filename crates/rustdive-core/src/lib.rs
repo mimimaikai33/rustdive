@@ -6,6 +6,7 @@
 //! aarch64-Linux baut.
 
 pub mod gate;
+pub mod journal;
 pub mod rect;
 pub mod scene;
 pub mod seam;
@@ -18,6 +19,7 @@ pub use gate::{
 pub use rect::{Point, Rect, Scale};
 pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};
+pub use journal::{Broken, Entry, Journal, Kind};
 pub use vector::{Confidence, Embedding, Scored, Thresholds, assess, cosine, rank};
 
 /// Herkunft der Daten.

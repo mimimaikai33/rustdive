@@ -24,7 +24,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rustdive_core::{Platform, SceneSnapshot};
+use rustdive_core::{Journal, Kind, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 use serde_json::{Value, json};
 
@@ -66,6 +66,42 @@ struct State {
     embedder: Option<Embedder>,
     scale: rustdive_core::Scale,
     captures: u64,
+    /// Was der Dienst getan hat, als pruefbare Kette.
+    journal: Journal,
+    journal_path: PathBuf,
+}
+
+/// Wo das Journal liegt.
+///
+/// Application Support, nicht Logs: das hier ist kein Protokoll zum
+/// Wegwerfen, sondern der Nachweis, was auf dem Schreibtisch passiert ist.
+pub fn journal_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = PathBuf::from(home).join("Library/Application Support/rustdive");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("journal.jsonl");
+    }
+    std::env::temp_dir().join("rustdive-journal.jsonl")
+}
+
+/// Haengt einen Eintrag an die Kette und an die Datei.
+///
+/// Bewusst nur anhaengen, nicht neu schreiben: eine Datei, die bei jedem
+/// Schritt komplett ersetzt wird, ist genau dann halb geschrieben, wenn der
+/// Strom ausgeht — und ein halber Eintrag ist ein gebrochener Nachweis.
+fn record(state: &mut State, kind: Kind, payload: String) {
+    let Ok(entry) = state.journal.append(kind, payload) else {
+        return;
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&state.journal_path)
+    {
+        if let Ok(line) = serde_json::to_string(&entry) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
 }
 
 impl State {
@@ -129,11 +165,25 @@ pub fn serve() -> bool {
     println!("Beenden  Strg-C oder: rm {}", path.display());
     println!();
 
+    let journal_path = journal_path();
+    let journal = std::fs::read_to_string(&journal_path)
+        .ok()
+        .and_then(|t| Journal::from_jsonl(&t).ok())
+        .unwrap_or_default();
+
+    if let Err(b) = journal.verify() {
+        eprintln!("WARNUNG  Das Journal ist gebrochen: {b}");
+        eprintln!("         Neue Eintraege entstehen in einer eigenen Kette.");
+        eprintln!("         Pruefen mit: rustdive replay");
+    }
+
     let state = Arc::new(Mutex::new(State {
         handles: HashMap::new(),
         embedder: None,
         scale,
         captures: 0,
+        journal,
+        journal_path,
     }));
 
     // Eine Verbindung je Thread, der Zustand hinter einem Mutex.
@@ -494,6 +544,36 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // AXUIElementPerformAction 0 zurueckgab: ein Aufrufer, der `ok`
             // liest, haette einen Klick protokolliert, den es nie gab.
             let changed = intent_changed || exact_changed || node_gone;
+
+            // Der Nachweis: was gesehen, was gedrueckt, was danach gemessen.
+            // Drei Eintraege, weil drei verschiedene Aussagen — eine
+            // zusammengefasste Zeile liesse sich nicht mehr auseinandernehmen.
+            record(
+                state,
+                Kind::Capture,
+                format!(
+                    "pid={pid} knoten={} hash={} intent={}",
+                    before.nodes.len(),
+                    snap_before.hash_hex(),
+                    snap_before.intent_hex()
+                ),
+            );
+            record(
+                state,
+                Kind::Act,
+                format!(
+                    "pid={pid} id={id} aktion={} gesendet={}",
+                    outcome.action, outcome.performed
+                ),
+            );
+            record(
+                state,
+                Kind::Verify,
+                format!(
+                    "pid={pid} intent={intent_changed} exakt={exact_changed} weg={node_gone} gruen={changed}"
+                ),
+            );
+            let head = state.journal.head();
             json!({
                 "ok": outcome.performed && changed,
                 "performed": outcome.performed,
@@ -503,6 +583,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "exact_changed": exact_changed,
                 "node_gone": node_gone,
                 "green": outcome.performed && changed,
+                "journal_head": head,
             })
         }
 
@@ -684,6 +765,8 @@ mod tests {
             embedder: None,
             scale: rustdive_core::Scale::new(2.0),
             captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
         };
         let r = dispatch(&json!({"op": "gibtsnicht"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -697,6 +780,8 @@ mod tests {
             embedder: None,
             scale: rustdive_core::Scale::new(2.0),
             captures: 0,
+            journal: Journal::new(),
+            journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
         };
         let r = dispatch(&json!({"op": "capture"}), &mut state);
         assert_eq!(r["ok"], json!(false));
@@ -865,11 +950,13 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     }))?;
     let total_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    if done.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        eprintln!(
-            "Nichts gedrueckt: {}",
-            done.get("error").and_then(|v| v.as_str()).unwrap_or("unbekannt")
-        );
+    // `ok` heisst "hat gewirkt". Eine Aktion, die gesendet wurde und nichts
+    // geaendert hat, ist nicht dasselbe wie eine, die nie rausging — und
+    // beides ist nicht dasselbe wie eine, die das Gate verweigert hat. Wer
+    // die drei als "Fehler" zusammenfasst, hat den interessanten Fall
+    // verloren.
+    if let Some(err) = done.get("error").and_then(|v| v.as_str()) {
+        eprintln!("Nichts gedrueckt: {err}");
         return Some(false);
     }
 
