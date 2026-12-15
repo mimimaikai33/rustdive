@@ -189,7 +189,14 @@ final class Model: ObservableObject {
         talk.onFinal = { [weak self] text in
             guard let self else { return }
             self.listening = false
-            if !text.isEmpty { self.transcript = text }
+            guard !text.isEmpty else { return }
+            self.transcript = text
+            // Act while the sentence is still fresh, the way the product this
+            // competes with does: no second press between speaking and acting.
+            // The gate still decides what may happen — `run --confirm` refuses an
+            // irreversible target, and the brake refuses everything — so the
+            // saving is a click, not a safety check.
+            self.runTranscript()
         }
         talk.onError = { [weak self] message in
             guard let self else { return }
@@ -457,10 +464,11 @@ struct Panel: View {
                 }
                 if !model.listening && !model.transcript.isEmpty {
                     HStack(spacing: 8) {
-                        // A button and not an automatic act: the words decide what
-                        // happens, and the person sees them before they do.
-                        Button("Run") { model.runTranscript() }
-                            .buttonStyle(.borderedProminent).controlSize(.small)
+                        // It has already run by itself when the gate allowed it.
+                        // The button stays for the one case that wants a second
+                        // try — a target that had moved, a sentence said wrong.
+                        Button("Run again") { model.runTranscript() }
+                            .buttonStyle(.bordered).controlSize(.small)
                         Button("Dismiss") { model.clearTranscript() }
                             .buttonStyle(.bordered).controlSize(.small)
                         Spacer()

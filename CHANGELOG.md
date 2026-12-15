@@ -5,6 +5,34 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.12] – 2026-12-16
+
+Speaking acts, and the tree is read as a stream.
+
+### Changed
+
+- **A sentence no longer waits for a click.** After the recognizer's final result
+  the panel runs the goal itself, bound to the app that was in front when talking
+  started. Nothing about safety moved: `run --confirm` still asks the gate, the
+  brake still refuses everything, and an irreversible target is still refused. The
+  click that disappeared was a click, not a check. Proven with a stub CLI: one
+  ⌃⌥Space produced `listen --json`, then `run --pid <frontmost> "Open a new
+  window" --confirm`, with the report in the panel — no interaction between.
+
+### Added
+
+- **`rustdive live --pid P [--seconds S] [--hz N]`** — the stream, not the step.
+  One connection, the tree read continuously, one JSON line per *change* and
+  nothing per unchanged frame; the statistics go to stderr so a pipe stays
+  parseable. Measured on a 994-node WebKit window: 18 frames in 6.1 s, 3.0 Hz
+  held, capture p50 107.1 ms / p90 112.9 ms, and it caught a tooltip appearing
+  and disappearing (`added`/`removed` labels in the two change lines).
+
+  Why this is the honest counterpart to a video stream: the reading is the
+  bottleneck, not the acting. A press costs 0.1 ms, AX change notifications
+  arrive late or not at all (p50 352 ms, 60 % without a report on this machine),
+  so a stream that is paced by the tree read is the fastest true thing available.
+
 ## [0.0.11] – 2026-12-16
 
 Talking to it, and a goal in the window.

@@ -15,6 +15,7 @@ pub mod doctor;
 pub mod dump;
 pub mod embed;
 pub mod latency;
+pub mod live;
 pub mod llm;
 pub mod models;
 pub mod net;

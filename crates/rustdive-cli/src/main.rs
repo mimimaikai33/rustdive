@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
 use rustdive::{
-    bench, config, doctor, dump, latency, models, plan, press, replay, run, serve, task, watch,
+    bench, config, doctor, dump, latency, live, models, plan, press, replay, run, serve, task,
+    watch,
 };
 
 /// Exit codes, so a caller can tell three states apart that all used to be 1.
@@ -22,6 +23,9 @@ USAGE
     rustdive doctor [--fix]      Environment, permissions, inference, signature
     rustdive dump [--pid P]      Accessibility tree as JSONL
     rustdive watch [--pid P]     Long run over one connection, with percentiles
+    rustdive live --pid P        The stream, not the step: one connection, the
+                                 tree read continuously, one JSON line per change
+                                 (--seconds S, --hz N)
     rustdive serve               Service: keeps connections and the cache warm
     rustdive status              Is the service running, and what does it know
     rustdive trust [--ask]       What the service may do; --ask asks the system
@@ -462,6 +466,32 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             }
             if serve::listen(file.as_deref(), &locale, pid, confirm, json) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("live") => {
+            let pid = match flag_value(&args, "--pid") {
+                Some(p) => match p.parse::<i32>() {
+                    Ok(pid) => pid,
+                    Err(_) => {
+                        eprintln!("--pid needs a number, got {p:?}");
+                        return ExitCode::from(64);
+                    }
+                },
+                None => {
+                    eprintln!("live needs --pid. Example: rustdive live --pid 679 --seconds 5");
+                    return ExitCode::from(64);
+                }
+            };
+            let seconds = flag_value(&args, "--seconds")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(10.0);
+            let hz = flag_value(&args, "--hz")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(3.0);
+            if live::run(pid, seconds, hz) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
