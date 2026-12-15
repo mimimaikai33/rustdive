@@ -14,7 +14,7 @@
 # a release publishes a release when someone starts it twice by accident.
 #
 # Usage:  ./scripts/release.sh            (version from Cargo.toml, tag optional)
-#         TAG=v0.0.1 ./scripts/release.sh
+#         TAG=vX.Y.Z ./scripts/release.sh
 
 set -euo pipefail
 

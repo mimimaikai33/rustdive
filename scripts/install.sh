@@ -30,7 +30,7 @@
 #
 # Usage:
 #
-#   curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/install.sh
+#   curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/latest/download/install.sh
 #   less install.sh        # read it, do not skip it
 #   sh install.sh
 #

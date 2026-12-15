@@ -23,7 +23,7 @@ screen frame is about 1200 tokens and a video pipeline.
 lines, because reading comes before running:
 
 ```
-curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/install.sh
+curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/latest/download/install.sh
 less install.sh
 sh install.sh
 ```
@@ -83,7 +83,7 @@ label.
 ```
 codesign --verify --deep --strict ~/Applications/RustDive.app
 codesign -dvvv ~/Applications/RustDive.app | grep -E 'TeamIdentifier|Timestamp'
-curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/download/v0.0.1/SHA256SUMS
+curl -fsSLO https://github.com/mimimaikai33/rustdive/releases/latest/download/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
 
