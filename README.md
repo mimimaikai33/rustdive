@@ -22,6 +22,48 @@ nicht, also auch keinen Weg für Ungeduldige. Eine Kette fährt eine App; ein
 App-Wechsel ist ein zweiter Aufruf. Und es gibt keinen Planer: RustDive denkt nicht
 über Aufgaben nach, es führt aus, was ihm gesagt wird.
 
+## Installieren
+
+Es gibt **keinen Doppelklick-Install**. Das ist keine Nachlaessigkeit, sondern
+eine Entscheidung, die ich nicht treffen kann: eine notarisierte App braucht eine
+aktive Apple-Developer-Mitgliedschaft. Wer sie hat, kann
+`xcrun notarytool store-credentials rustdive-notary` einrichten; dann notarisiert
+`scripts/release.sh` und die Artefakte heissen normal. Ohne sie heissen sie
+`-unnotarized`, und das ist Absicht — niemand soll ein ungeprueftes Image
+versehentlich als fertig ausliefern.
+
+Zwei Wege, beide ehrlich:
+
+**A. Aus dem Quelltext bauen.** Kein Gatekeeper, keine Warnung, weil lokal
+gebaute Programme kein Quarantäne-Attribut tragen. Das ist der Weg fuer
+Entwickler und heute der einzige ohne Reibung.
+
+```
+git clone <repo> && cd rustdive
+cargo build --release
+./scripts/dev-sign.sh target/release/rustdive
+./scripts/package.sh
+open -a ~/Applications/RustDive.app
+```
+
+**B. Fertiges Zip.** Signiert, aber nicht notarisiert. Nach dem Download
+blockiert Gatekeeper den ersten Start. Einmal Rechtsklick → **Öffnen**, oder:
+
+```
+xattr -dr com.apple.quarantine /Applications/RustDive.app
+```
+
+Das ist derselbe Handgriff, den jedes unnotarisierte Open-Source-Programm
+verlangt. Er ist unangenehm, und ich schreibe ihn hierhin statt ihn zu verstecken.
+
+**Warum die Signatur trotzdem zaehlt.** Bedienungshilfen und
+Bildschirmaufnahme haengen an der Signatur, nicht am Gatekeeper-Urteil. Eine
+stabile Zertifikatsidentitaet bedeutet: die Freigabe ueberlebt Rebuilds. Eine
+Ad-hoc-Signatur nicht — dort muss man die Haekchen nach jedem Build neu setzen.
+Das Zertifikat in diesem Projekt laeuft am **1. Februar 2027** ab. Danach haelt
+`dev-sign.sh` mit einem selbstsignierten Zertifikat die Identitaet stabil (kostet
+nichts), und Notarisierung bleibt der einzige fehlende Teil.
+
 ## Bauen
 
 Vorausgesetzt: macOS 13 oder neuer, Apple Silicon, Rust über Homebrew

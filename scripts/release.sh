@@ -83,19 +83,53 @@ echo "  $DMG"
 
 echo
 echo "== notarisieren und stempeln"
-./scripts/notarize.sh "$APP" "$DMG"
+# Notarisierung braucht eine aktive Apple-Developer-Mitgliedschaft. Fehlt sie,
+# wird NICHT stillschweigend unnotarisiert ausgeliefert: die Artefakte bekommen
+# dann "-unnotarized" im Namen. Wer das spaeter wegbenennt, tut es bewusst.
+#
+# Signiert ist auch ohne Notarisierung. Und nur die Signatur entscheidet ueber
+# die Berechtigungen: ein Zertifikat im Schluesselbund haelt TCC-Grants ueber
+# Rebuilds hinweg, auch wenn das Gatekeeper-Urteil fehlt.
+NOTARIZED=0
+if xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" > /dev/null 2>&1; then
+  ./scripts/notarize.sh "$APP" "$DMG"
+  NOTARIZED=1
+else
+  echo "  Kein Profil '$NOTARY_PROFILE' im Schluesselbund — es wird NICHT notarisiert."
+  echo
+  echo "  Was das bedeutet: die App ist signiert und laeuft, aber der erste Start"
+  echo "  nach einem Download wird von Gatekeeper blockiert. Der Nutzer muss"
+  echo "  einmal Rechtsklick > Oeffnen, oder:"
+  echo "      xattr -dr com.apple.quarantine /Applications/RustDive.app"
+  echo
+  echo "  Einloesen kann das nur, wer eine Mitgliedschaft hat:"
+  echo "      xcrun notarytool store-credentials $NOTARY_PROFILE \\"
+  echo "        --apple-id DEINE@ID --team-id TEAMID --password APP-PASSWORT"
+fi
 
 echo
 echo "== Zip neu legen (nach dem Stempeln)"
-ZIP="dist/RustDive-$VERSION.zip"
+SUFFIX=""
+[ "$NOTARIZED" = "0" ] && SUFFIX="-unnotarized"
+if [ "$NOTARIZED" = "0" ]; then
+  mv "$DMG" "${DMG%.dmg}-unnotarized.dmg"
+  DMG="${DMG%.dmg}-unnotarized.dmg"
+fi
+ZIP="dist/RustDive-$VERSION$SUFFIX.zip"
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 echo "  $ZIP"
 
 echo
 echo "== Pruefsummen"
-( cd dist && shasum -a 256 "RustDive-$VERSION.dmg" "RustDive-$VERSION.zip" > SHA256SUMS )
+( cd dist && shasum -a 256 "$(basename "$DMG")" "$(basename "$ZIP")" > SHA256SUMS )
 cat dist/SHA256SUMS | sed 's/^/  /'
+
+if [ "$NOTARIZED" = "0" ]; then
+  echo
+  echo "  HINWEIS: Diese Artefakte sind signiert, aber nicht notarisiert."
+  echo "  Sie tragen '-unnotarized' im Namen, damit das niemand uebersieht."
+fi
 
 echo
 echo "Fertig. Drei Dateien gehoeren an das Release:"
