@@ -1,7 +1,7 @@
 
 use std::process::ExitCode;
 
-use rustdive::{doctor, dump, models, plan, press, replay, run, serve, watch};
+use rustdive::{doctor, dump, latency, models, plan, press, replay, run, serve, watch};
 
 const USAGE: &str = "rustdive - Computer-Use, lokal. Kein Account, kein Netz, kein Key.
 
@@ -12,6 +12,7 @@ AUFRUF
     rustdive serve               Dienst: haelt Verbindungen und Cache warm
     rustdive status              Laeuft der Dienst, und was weiss er
     rustdive trust [--ask]       Was der Dienst darf; --ask fragt das System
+    rustdive latency --pid P ID  Wie spaet das System eine Aenderung meldet
     rustdive ask --pid P ZIEL    Wie plan, aber ueber den Dienst
     rustdive replay              Journal pruefen: Kette, Kopf, letzte Eintraege
     rustdive models              Welche Modelle da sind, und wie schnell
@@ -140,6 +141,40 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("latency") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let runs = flag_value(&args, "--runs")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8);
+            // Die Knoten stehen als Wert hinter --nodes und nicht als freie
+            // Argumente. Der Positions-Parser ueberspringt die Werte von Flags,
+            // und bei mehreren Knoten hinter einem Flag-Wert hat er sie
+            // verschluckt — ein Fehler, der wie ein Aufruffehler aussieht.
+            let ids: Vec<String> = flag_value(&args, "--nodes")
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match (pid, ids.is_empty()) {
+                (Some(p), false) => {
+                    if latency::run(p, &ids, runs) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Aufruf: rustdive latency --pid N --nodes id1,id2,... [--runs 8]"
+                    );
+                    ExitCode::from(64)
+                }
             }
         }
         Some("trust") => {

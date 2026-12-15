@@ -148,7 +148,7 @@ unsafe extern "C" {
 // ---------------------------------------------------------------- CF-Besitz
 
 /// Ein CFTypeRef, der beim Drop freigegeben wird.
-struct Cf(CFTypeRef);
+pub struct Cf(CFTypeRef);
 
 // SAFETY: Ein CFTypeRef ist ein referenzgezaehlter, unveraenderlicher Handle.
 // Die Accessibility-Funktionen, die wir darauf aufrufen, sind laut Apples
@@ -170,7 +170,7 @@ impl Cf {
         Self::new(s)
     }
 
-    fn raw(&self) -> CFTypeRef {
+    pub(crate) fn raw(&self) -> CFTypeRef {
         self.0
     }
 
@@ -238,7 +238,7 @@ impl Drop for Cf {
     }
 }
 
-unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
+pub(crate) unsafe fn cfstring_to_rust(s: CFStringRef) -> Option<String> {
     // SAFETY: s ist ein gueltiger CFString; die Puffergroesse wird aus der
     // tatsaechlichen Laenge berechnet, nicht geraten.
     unsafe {
@@ -264,7 +264,7 @@ fn blank(n: usize) -> Vec<Option<Cf>> {
     (0..n).map(|_| None).collect()
 }
 
-unsafe fn cfstring(name: &str) -> Option<Cf> {
+pub(crate) unsafe fn cfstring(name: &str) -> Option<Cf> {
     // SAFETY: CString ist nullterminiert, der String wird kopiert.
     unsafe {
         let c = std::ffi::CString::new(name).ok()?;
@@ -957,6 +957,38 @@ impl AppHandle {
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             context,
         })
+    }
+
+    /// Das Element zu einer Node-ID.
+    ///
+    /// Wird fuer Anmeldungen am Element gebraucht: `AXObserver` meldet
+    /// element-eigene Ereignisse nur dem, der sich *an diesem Element*
+    /// angemeldet hat. Am Programm-Root angemeldet kommt
+    /// `AXSelectedChildrenChanged` nie an, und das sieht dann aus wie
+    /// "dieses Programm meldet nichts".
+    pub fn element_for(&self, target: NodeId) -> Option<Cf> {
+        let mut timings = Timings::default();
+        let mut found: Option<Cf> = None;
+        // SAFETY: wie in `press`; der Baum wird nur gelesen.
+        unsafe { read_windows(self, false, &mut timings, Some(target), &mut found) }.ok()?;
+        found
+    }
+
+    /// Fuehrt eine Aktion auf einem bereits aufgeloesten Element aus.
+    ///
+    /// Der Unterschied zu `press` ist die Messung: `press` sucht das Element
+    /// erst im Baum und drueckt dann, und das Baumlesen dauert laenger als
+    /// alles andere. Wer damit die Latenz der Benachrichtigung misst, misst
+    /// sein eigenes Suchen mit und bekommt Zahlen, die um Faktor zwanzig zu
+    /// hoch sind. Hier ist nur die Aktion zwischen den Zeitmarken.
+    pub fn perform(&self, element: &Cf, action: &str) -> bool {
+        // SAFETY: element ist retained, action ist eine bekannte Konstante.
+        unsafe {
+            match cfstring(action) {
+                Some(a) => AXUIElementPerformAction(element.raw(), a.raw()) == 0,
+                None => false,
+            }
+        }
     }
 
     /// Loest `AXPress` auf einem Knoten aus — ohne Maus, ohne Koordinaten.

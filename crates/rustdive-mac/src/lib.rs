@@ -8,6 +8,7 @@ use rustdive_core::{DisplayInfo, Platform, SceneSnapshot, SnapshotSource, Source
 
 #[cfg(target_os = "macos")]
 pub mod ax;
+pub mod notify;
 
 pub use imp::*;
 
