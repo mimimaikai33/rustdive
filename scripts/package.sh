@@ -59,7 +59,7 @@ echo "RustDive $VERSION"
 echo "Identity: ${IDENTITY:-none yet}"
 
 echo "== build =="
-cargo build --release --bin rustdive --bin rustdive-app
+cargo build --release --bin rustdive --bin rustdive-app --bin rustdive-ui
 
 # A universal binary, if the machine can make one. The Intel standard library
 # lives in the rustup toolchain, not in a Homebrew rustc, and cargo finds
@@ -80,7 +80,7 @@ elif ! rustup target list --installed 2>/dev/null | grep -qx 'x86_64-apple-darwi
   echo "  the bundle stays arm64 only, which is a working bundle"
 else
   PATH="$RUSTUP_BIN:$PATH" cargo build --release --target x86_64-apple-darwin \
-    --bin rustdive --bin rustdive-app
+    --bin rustdive --bin rustdive-app --bin rustdive-ui
   UNIVERSAL=1
 fi
 
@@ -167,6 +167,13 @@ if [ "${SPEECH:-0}" = "1" ]; then
   install -m 755 "$SPEECH_BIN" "$APP/Contents/MacOS/rustdive-speech"
 fi
 
+# The window. A second program in the bundle, because a WKWebView needs an
+# application object and an event loop of its own, and the service must not own
+# one: a service that shows a window is a service that can be closed by a click.
+platzieren "$APP/Contents/MacOS/rustdive-ui" target/release/rustdive-ui \
+  target/x86_64-apple-darwin/release/rustdive-ui
+install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html"
+
 sed "s/@@VERSION@@/$VERSION/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" > /dev/null
 printf 'APPL????' > "$APP/Contents/PkgInfo"
@@ -200,6 +207,7 @@ sign_one() {
 }
 
 echo "== sign, inside out =="
+sign_one "$APP/Contents/MacOS/rustdive-ui"
 sign_one "$APP/Contents/MacOS/rustdive-cli"
 [ "${SPEECH:-0}" = "1" ] && sign_one "$APP/Contents/MacOS/rustdive-speech"
 sign_one "$APP"

@@ -5,6 +5,36 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.7] – 2026-12-15
+
+There is a window now.
+
+### Added
+
+- **`rustdive ui`** — a real window: service state, round trip, accessibility,
+  brake, both model roles with the source they were resolved from, and the
+  journal as it is written. It reads; it does not press. The goal field is
+  disabled and says why.
+- **`rustdive-ui`, a second program in the bundle** (under 1 MB): a WKWebView
+  with a page from `Contents/Resources`, driven by Rust. The same engine Tauri
+  uses on macOS, without Tauri's dependency tree, its CLI or its Node tooling —
+  `crates/rustdive-ui/src/objc.rs` talks to AppKit and WebKit through the
+  Objective-C runtime, as the accessibility code already does. Still no foreign
+  crate.
+
+### Fixed
+
+- **Nothing referenced WebKit, so the linker dropped it.** `objc_getClass
+  ("WKWebView")` returned null while every other check passed, and the window
+  reported "AppKit or WebKit is not reachable". Reading one symbol from the
+  framework is what keeps it in the binary.
+
+### Note
+
+- The journal carries no timestamp — `seq`, `kind`, `payload`, `prev`, `hash`.
+  The window therefore shows sequence numbers, not times. Adding `at` to the
+  journal is a change to the chain format and belongs in its own release.
+
 ## [0.0.6] – 2026-12-15
 
 The ranking number carried the model's time.

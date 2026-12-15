@@ -1,0 +1,11 @@
+[package]
+name = "rustdive-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The window: a WKWebView with a page from the bundle, driven by Rust."
+
+[dependencies]
+rustdive.workspace = true
+serde_json.workspace = true

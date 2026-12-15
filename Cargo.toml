@@ -6,10 +6,11 @@ members = [
     "crates/rustdive-linux",
     "crates/rustdive-cli",
     "crates/rustdive-menubar",
+    "crates/rustdive-ui",
 ]
 
 [workspace.package]
-version = "0.0.6"
+version = "0.0.7"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.85"

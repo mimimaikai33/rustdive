@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RustDive</title>
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#111419; --panel2:#0e1116; --line:#1d222a;
+    --text:#e7ebf3; --muted:#8a93a3; --dim:#5d6573;
+    --accent:#6ea8fe; --ok:#34d399; --warn:#f5b942; --bad:#f87171;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font:13px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
+    display:grid; grid-template-columns:212px 1fr 272px; overflow:hidden;
+    -webkit-font-smoothing:antialiased;
+  }
+  .mono{font-family:"SF Mono",ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+
+  /* ---- rail ---- */
+  .rail{background:var(--panel2);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 10px}
+  .logo{display:flex;align-items:center;gap:8px;padding:2px 8px 18px;font-weight:600;letter-spacing:.2px}
+  .logo b{font-weight:600}
+  .dot{width:9px;height:9px;border-radius:3px;background:var(--accent);box-shadow:0 0 14px var(--accent)}
+  .nav{display:flex;flex-direction:column;gap:2px}
+  .nav a{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;color:var(--muted);text-decoration:none}
+  .nav a.on{background:#161b22;color:var(--text)}
+  .nav a.off{opacity:.45}
+  .nav .k{font-size:10px;color:var(--dim);margin-left:auto}
+  .rail .foot{margin-top:auto;padding:8px;color:var(--dim);font-size:11px;display:flex;justify-content:space-between}
+
+  /* ---- main ---- */
+  .main{display:flex;flex-direction:column;min-width:0}
+  .bar{display:flex;align-items:center;gap:8px;padding:12px 18px;border-bottom:1px solid var(--line)}
+  .pill{white-space:nowrap;display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;color:var(--muted);font-size:11.5px}
+  .pill i{width:6px;height:6px;border-radius:50%;background:var(--dim)}
+  .pill.ok i{background:var(--ok)} .pill.warn i{background:var(--warn)} .pill.bad i{background:var(--bad)}
+  .pill b{color:var(--text);font-weight:500}
+  .spacer{flex:1}
+
+  .body{padding:18px;overflow:auto;display:flex;flex-direction:column;gap:16px}
+  h2{margin:0 0 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:var(--dim);font-weight:600}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
+  .goal{padding:12px}
+  .goal .row{display:flex;gap:8px}
+  .goal input{flex:1;background:var(--panel2);border:1px solid var(--line);color:var(--text);
+    padding:9px 11px;border-radius:8px;font-size:13px;outline:none}
+  .goal input:focus{border-color:#2a3644}
+  .goal button{background:#1a2130;color:var(--muted);border:1px solid var(--line);
+    padding:9px 16px;border-radius:8px;font-size:13px;cursor:not-allowed}
+  .goal .hint{margin-top:8px;color:var(--dim);font-size:11.5px}
+
+  .stat{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border-radius:10px;overflow:hidden}
+  .stat div{background:var(--panel);padding:11px 12px}
+  .stat .v{font-size:17px;letter-spacing:-.2px}
+  .stat .l{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;margin-top:2px}
+
+  .log{padding:4px 0;max-height:none}
+  .log .e{display:grid;grid-template-columns:92px 1fr;gap:10px;padding:7px 14px;border-top:1px solid #151a21}
+  .log .e:first-child{border-top:none}
+  .log .e .t{color:var(--dim);font-size:11px}
+  .log .e .n{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .log .e .n b{color:var(--text);font-weight:500}
+  .empty{padding:14px;color:var(--dim)}
+
+  /* ---- facts ---- */
+  .side{border-left:1px solid var(--line);background:var(--panel2);padding:14px;display:flex;flex-direction:column;gap:14px;overflow:auto}
+  .fact{display:flex;flex-direction:column;gap:3px;padding-bottom:12px;border-bottom:1px solid #151a21}
+  .fact:last-child{border-bottom:none}
+  .fact .l{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.7px}
+  .fact .v{color:var(--text);word-break:break-word}
+  .fact .s{color:var(--dim);font-size:11px}
+  .brake{margin-top:auto;border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--panel)}
+  .brake .big{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .brake .big i{width:8px;height:8px;border-radius:50%;background:var(--ok)}
+  .brake.on .big i{background:var(--bad)}
+  .brake .cmd{margin-top:6px;color:var(--dim);font-size:11px}
+</style>
+</head>
+<body>
+  <aside class="rail">
+    <div class="logo"><span class="dot"></span><b>RustDive</b></div>
+    <nav class="nav">
+      <a class="on" href="#">Overview</a>
+      <a class="off" href="#">Journal</a>
+      <a class="off" href="#">Models</a>
+      <a class="off" href="#">Permissions</a>
+      <a class="off" href="#">Settings</a>
+    </nav>
+    <div class="foot"><span id="ver">0.0.6</span><span>local</span></div>
+  </aside>
+
+  <main class="main">
+    <div class="bar">
+      <span class="pill" id="p-service"><i></i>Service <b id="service">reading</b></span>
+      <span class="pill" id="p-round"><i></i>Round trip <b id="round">–</b></span>
+      <span class="pill" id="p-ax"><i></i>Accessibility <b id="ax">–</b></span>
+      <span class="pill" id="p-brake"><i></i>Brake <b id="brake">–</b></span>
+      <span class="spacer"></span>
+      <span class="pill"><i></i>no account · no key</span>
+    </div>
+
+    <div class="body">
+      <section>
+        <h2>Goal</h2>
+        <div class="card goal">
+          <div class="row">
+            <input id="goal" placeholder="&ldquo;open a new window&rdquo; — or hold the fn key and speak" disabled>
+            <button disabled>Run</button>
+          </div>
+          <div class="hint">The window reads state. Sending a goal needs the message bridge into Rust — that is the next build, not a hidden feature.</div>
+        </div>
+      </section>
+
+      <section class="stat card" style="border:none">
+        <div><div class="v mono" id="captures">0</div><div class="l">Captures</div></div>
+        <div><div class="v mono" id="jcount">0</div><div class="l">Entries shown</div></div>
+        <div><div class="v mono" id="jkind">–</div><div class="l">Last kind</div></div>
+        <div><div class="v mono" id="round2">–</div><div class="l">Service</div></div>
+      </section>
+
+      <section>
+        <h2>Journal</h2>
+        <div class="card log" id="log"><div class="empty">Reading the journal…</div></div>
+      </section>
+    </div>
+  </main>
+
+  <aside class="side">
+    <div class="fact"><div class="l">Ranking model</div><div class="v" id="embed">–</div><div class="s" id="embed-s"></div></div>
+    <div class="fact"><div class="l">Chat model</div><div class="v" id="llm">–</div><div class="s" id="llm-s"></div></div>
+    <div class="fact"><div class="l">Screen recording</div><div class="v" id="screen">–</div></div>
+    <div class="fact"><div class="l">Version</div><div class="v mono" id="version">–</div></div>
+    <div class="brake" id="brake-card">
+      <div class="big"><i></i><span id="brake-text">Running</span></div>
+      <div class="cmd mono" id="brake-cmd">rustdive stop</div>
+    </div>
+  </aside>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function setPill(pill, state, text) {
+  const el = $(pill);
+  el.className = "pill " + (state || "");
+  el.querySelector("b").textContent = text;
+}
+
+function row(kind, note, seq) {
+  const e = document.createElement("div");
+  e.className = "e";
+  const t = document.createElement("div");
+  t.className = "t mono";
+  t.textContent = "#" + seq;
+  const n = document.createElement("div");
+  n.className = "n";
+  const b = document.createElement("b");
+  b.textContent = kind;
+  n.appendChild(b);
+  n.appendChild(document.createTextNode(note ? "  " + note : ""));
+  e.appendChild(t);
+  e.appendChild(n);
+  return e;
+}
+
+window.rd = {
+  loading() {
+    setPill("p-service", "", "reading");
+  },
+  update(s) {
+    setPill("p-service", s.reachable ? "ok" : "bad", s.reachable ? "running" : "not running");
+    setPill("p-round", s.reachable && s.round_ms < 50 ? "ok" : s.reachable ? "warn" : "", s.round_ms ? s.round_ms + " ms" : "–");
+    setPill("p-ax", s.permissions.accessibility ? "ok" : "bad", s.permissions.accessibility ? "granted" : "missing");
+    setPill("p-brake", s.brake ? "bad" : "ok", s.brake ? "stopped" : "off");
+
+    $("captures").textContent = s.captures;
+    $("jcount").textContent = (s.journal || []).length;
+    $("jkind").textContent = s.journal && s.journal.length ? s.journal[s.journal.length - 1].kind : "–";
+    $("round2").textContent = s.reachable ? s.round_ms + " ms" : "down";
+    $("version").textContent = s.version;
+    $("ver").textContent = s.version;
+    $("screen").textContent = s.permissions.screen ? "granted (unused)" : "not granted";
+
+    $("embed").textContent = s.embed.label;
+    $("embed-s").textContent = "from " + s.embed.source;
+    if (s.llm) {
+      $("llm").textContent = s.llm.label;
+      $("llm-s").textContent = "from " + s.llm.source;
+    } else {
+      $("llm").textContent = "not configured";
+      $("llm-s").textContent = "rustdive config set --role llm …";
+    }
+
+    const card = $("brake-card");
+    card.className = s.brake ? "brake on" : "brake";
+    $("brake-text").textContent = s.brake ? "Stopped" : "Running";
+    $("brake-cmd").textContent = s.brake ? "rustdive stop --clear" : "rustdive stop";
+
+    const log = $("log");
+    if (!s.journal || s.journal.length === 0) {
+      log.innerHTML = '<div class="empty">No entries yet. The first action writes the first line.</div>';
+    } else {
+      log.textContent = "";
+      for (const e of s.journal) log.appendChild(row(e.kind, e.note, e.seq));
+    }
+  }
+};
+</script>
+</body>
+</html>

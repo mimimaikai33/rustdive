@@ -163,6 +163,7 @@ rustdive stop [--clear]       the brake: no keystroke and no press until you cle
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
 rustdive latency --pid P ID   how late the system reports a change
 rustdive models               which models are present, and how fast
+rustdive ui                   the window: state, brake, models, journal
 rustdive serve | status       the service
 rustdive replay               verify the journal: chain, head, entries
 ```
@@ -208,6 +209,31 @@ Limits: plain HTTP/1.1 only — no TLS, so a local or tailnet address (put a pro
 in front if you need HTTPS). The chat role needs two fields the server may
 ignore: `chat_template_kwargs.enable_thinking=false` is sent, which took a 35B
 answer from 5.2 s to 1.2 s where it is honoured.
+
+## The window
+
+```
+rustdive ui
+```
+
+A real window: status pills (service, round trip, accessibility, brake), the
+ranking and chat models with the source they came from, and the journal as it is
+written. It reads; it does not press. The goal input is disabled on purpose — a
+button that clicks without showing the consequence is the wrong order.
+
+How it is built, and why: the page is HTML/CSS/JS in a **WKWebView**, driven by a
+second Rust program inside the bundle (`rustdive-ui`, under 1 MB). That is the
+same engine Tauri uses on macOS — without Tauri's dependency tree, its CLI and
+its Node tooling, because this project has no foreign crate at all. Everything
+Tauri hands you (window, bridge, bundler) is here a few hundred lines of
+`crates/rustdive-ui/src/objc.rs`, written against the Objective-C runtime the
+same way the accessibility code already talks to AppKit.
+
+Two facts the window made visible, and neither was in a document: the journal has
+**no timestamp** (only `seq`, `kind`, `payload`, two hashes), so the list shows
+sequence numbers instead of an invented time; and a WebKit framework that nothing
+references is dropped by the linker, so `WKWebView` simply does not exist until
+one symbol from it is read.
 
 ## Measured
 

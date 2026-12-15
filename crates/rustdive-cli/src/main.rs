@@ -22,6 +22,7 @@ USAGE
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
+    rustdive ui                  The window: state, brake, models, journal
     rustdive config              Which model endpoint is set, and where it comes from
     rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]
     rustdive config unset --role embed|llm
@@ -465,6 +466,29 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("ui") => {
+            // The window is a program of its own in the bundle. This command only
+            // finds it: a CLI that grew its own event loop would be a second app.
+            let Ok(own) = std::env::current_exe() else {
+                eprintln!("Own path unknown — start RustDive.app instead.");
+                return ExitCode::from(1);
+            };
+            let ui = own.with_file_name("rustdive-ui");
+            if !ui.exists() {
+                eprintln!("The window is not next to this command ({}).", ui.display());
+                eprintln!("In the bundle it is Contents/MacOS/rustdive-ui. From source:");
+                eprintln!("    cargo run --release -p rustdive-ui");
+                return ExitCode::from(1);
+            }
+            match std::process::Command::new(&ui).status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(1),
+                Err(e) => {
+                    eprintln!("The window could not start: {e}");
+                    ExitCode::from(1)
+                }
             }
         }
         Some("config") => {
