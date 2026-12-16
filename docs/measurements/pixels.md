@@ -130,7 +130,7 @@ was measured is the honest failure: asked with an image, Ollama 0.40.22 answers
 
 for `qwen3:1.7b`, the only chat model installed. `rustdive run --pixels` prints
 that as a `Note` and keeps the OCR answer — a model that is missing must not cost
-the stage that works. The request itself is OpenAI-compatible: one
+the stage that works. The request itself uses the common `/v1` form: one
 `/v1/chat/completions` with a `text` part and an `image_url` part carrying the
 PNG as a `data:` URI, `temperature 0`, `chat_template_kwargs.enable_thinking
 false`, and a system prompt asking for a JSON array of
@@ -422,7 +422,7 @@ make a step greener than the whole window would.
 ## 7. What is not measured here, and why
 
 * **caption mode end to end.** No vision-language model runs on this machine;
-  the request shape was written against the OpenAI-compatible surface and the
+  the request shape was written against the common `/v1/chat/completions` surface and the
   measured answer is the 400 above. The commands that would start one are in
   section 4.
 * **embed mode with a working image embedder.** The installed multimodal model

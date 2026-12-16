@@ -44,7 +44,8 @@ the wrong file, but it comes from the same host as the binary. Authenticity
 rests on the signature alone.
 
 **B. From source.** No Gatekeeper either, because a locally built program
-carries no quarantine attribute. Needs Rust and the Xcode Command Line Tools.
+carries no quarantine attribute. Needs Rust and a linker — the Command Line Tools
+provide one. No Swift: the icon, the speech helper and the menu bar are Rust.
 
 ```
 git clone https://github.com/mimimaikai33/rustdive
@@ -164,10 +165,13 @@ rustdive run --pid P TARGET   see, rank, check, act, verify; --pixels falls back
 rustdive task --pid P T1 T2   several acts, each with its own postcondition
 rustdive do --pid P TARGET    the chat model plans the steps; --confirm presses,
                               --dry-run plans only, --json one object per step
-rustdive type --pid P --text TEXT   type, only into that app and only if it is in front
-rustdive type --pid P --key NAME    one key: return, tab, escape, backspace, arrows
-rustdive type --pid P --field NAME --text TEXT  name the field, focus it, type,
-                              and read the value back with --verify
+rustdive type --pid P --confirm --text TEXT   type, only into that app and only if
+                              it is in front. A keystroke cannot be undone, so it
+                              needs the same --confirm as a press
+rustdive type --pid P --confirm --key NAME    one key: return, tab, escape,
+                              backspace, arrows
+rustdive type --pid P --confirm --field NAME --text TEXT  name the field, focus
+                              it, type, and read the value back with --verify
 rustdive see --pid P          what the pixels show: OCR first, no model needed; the
                               vision role only for what has no text
 rustdive speech --file FILE   speech to text, locally, through the service
@@ -272,12 +276,21 @@ on disk, so a restarted service stays stopped. The panel shows service state,
 round trip, both permissions, both model roles and the brake as its one big
 control.
 
-Why Swift here and not a Rust UI framework: the interaction is three seconds long.
-GPUI (Zed, Apache-2.0 since December 2026) and Floem (Lapce, MIT) are both open to
-us, but either would bring a window system and a dependency tree into a bundle
-that is 2 MB because it has no foreign crate. SwiftUI is already in this bundle
-for the speech helper, and this app decides nothing about safety: it asks the
-service over the same socket the CLI uses.
+The status mark is the product's: **a grid of small hexagons**, outline while the
+service is ready and filled while it works. The exception states keep their own
+badges — no service, starting, paused, waiting for you, restart needed — because a
+paused tool must not look like a busier version of a working one. Every symbol is
+template-drawn, so it inverts with the menu bar's appearance instead of carrying a
+colour of its own.
+
+**There is no Swift in this bundle.** The bar, the speech helper and the icon
+generator are Rust: `rustdive-menubar`, `rustdive-speaking` (Objective-C runtime
+FFI against Speech and AVFoundation) and `rustdive-icon`, which writes a PNG and
+an `.icns` by hand. The reason is the same one that kept a UI framework out: a
+second toolchain is a second precondition, and a build that needs `swiftc` cannot
+be reproduced on a machine that has only Rust. The bar still decides nothing about
+safety — it asks the service over the same socket the CLI uses, with the same
+session token.
 
 ## The window
 
@@ -285,30 +298,43 @@ service over the same socket the CLI uses.
 rustdive ui
 ```
 
-A real window: status pills (service, round trip, accessibility, brake), the
-ranking and chat models with the source they came from, the journal as it is
-written, and the change stream — what appeared and disappeared in the app you are
-driving, one row per change, with what that frame's read cost. Same gate as the
-CLI: a goal from the field goes through `run --confirm`, and an irreversible one
-is refused there too.
+A real window and an agent workspace in one, six views:
 
-The change stream is a real child process (`rustdive-cli live`), and the panel
-says why it stopped when it stops: killed, exit code, or alive but silent. A list
-that simply freezes is the one thing it does not do.
+| View | What it is |
+|---|---|
+| **Chat** | write a sentence. It is classified as a question or an action: a question is answered by the configured chat model, an action becomes a dry plan — nothing is pressed from here without a confirmation |
+| **Plan** | the steps that would run, each with the element it would touch, the risk the gate assigned and the decision it would take |
+| **Approvals** | what is waiting for you: allow or deny, one card per pending action, the irreversible ones marked as such |
+| **History** | the journal as it is written — sequence number, kind, payload, chain |
+| **Settings** | the model roles with the source each one came from, the in-front rule, the write budget |
+| **Permissions** | onboarding for the two rights, with the current state and the button that asks for the missing one |
+
+One window at a time, enforced: a second instance takes no lock, says so and
+exits, and `package.sh` removes a second `RustDive.app` from the other
+conventional location instead of leaving two identities on the machine.
+
+Nothing in the window is a second safety path: a goal from the chat goes through
+`run --confirm` and the same gate, an approval is a nonce bound to one target and
+one risk and is consumed by the press it authorises, and the brake in the panel is
+the same brake the hotkey sets. The change stream is still a real child process
+(`rustdive-cli live`), and the panel says why it stopped when it stops: killed,
+exit code, or alive but silent. A list that simply freezes is the one thing it
+does not do.
 
 It is also the only part of the bundle that takes a Dock slot, under the name
 RustDive and with the app's own icon; the menu bar item stays an accessory. The
-icon is drawn from `scripts/make-icon.swift` on every build — ten
-representations, 16 to 1024 px — so it cannot drift from the design and no
-graphics file in the repository has to be trusted.
+icon is drawn from source on every build by `rustdive-icon` — a rosette of small
+hexagons whose points trace an octagram, in rust on navy, ten representations from
+16 to 1024 px — so it cannot drift from the design and no graphics file in the
+repository has to be trusted. Two runs produce the same `sha256`.
 
 How it is built, and why: the page is HTML/CSS/JS in a **WKWebView**, driven by a
-second Rust program inside the bundle (`rustdive-ui`, under 1 MB). That is the
-same engine Tauri uses on macOS — without Tauri's dependency tree, its CLI and
-its Node tooling, because this project has no foreign crate at all. Everything
-Tauri hands you (window, bridge, bundler) is here a few hundred lines of
-`crates/rustdive-ui/src/objc.rs`, written against the Objective-C runtime the
-same way the accessibility code already talks to AppKit.
+second Rust program inside the bundle (`rustdive-ui`). That is the same engine
+Tauri uses on macOS — without Tauri's dependency tree, its CLI and its Node
+tooling, because this project has no foreign crate at all. Everything Tauri hands
+you (window, bridge, bundler) is here a few hundred lines of
+`crates/rustdive-ui/src/objc.rs`, written against the Objective-C runtime the same
+way the accessibility code already talks to AppKit.
 
 Two facts the window made visible, and neither was in a document: the journal has
 **no timestamp** (only `seq`, `kind`, `payload`, two hashes), so the list shows

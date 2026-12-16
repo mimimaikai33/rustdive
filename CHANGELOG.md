@@ -5,6 +5,138 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.15] – 2026-12-16
+
+No Swift left in the bundle, a window that can be worked in, and an approval that
+is a decision with an owner rather than a button. The icon is the hexagon family
+again, drawn with an octagram in it.
+
+### Changed
+
+- **The last Swift is gone.** The speech helper, the menu bar and the icon
+  generator are Rust: `rustdive-speaking` (Objective-C runtime against Speech and
+  AVFoundation), `rustdive-menubar` (Carbon hotkeys, the status item) and
+  `rustdive-icon` (PNG and `.icns` written by hand). `scripts/package.sh` builds
+  six binaries and needs no `swiftc`; `scripts/make-icon.swift`,
+  `packaging/menubar/RustDiveBar.swift` and `packaging/speech/rustdive-speech.swift`
+  are deleted. A build toolchain that only one machine has is a build that only
+  one machine can reproduce.
+
+- **The icon is the hexagon family.** Eight small hexagons, point outwards, on a
+  rust ring, with a second ring turned by half a step in deep rust behind them;
+  the chips' outer vertices are the eight points of an octagram and their gaps are
+  its notches. Below 64 px the chips grow until they fuse into one octagram with a
+  star-shaped hole, because eight separate chips at 16 px are a cog — that was
+  rendered and looked at, not assumed.
+
+  The container was wrong and is fixed: `icp6` was the stray `icon_48x48.png`,
+  `icp5`/`ic08`/`ic09` were each written twice, `ic11..ic14` never — so four
+  representations were missing. Now ten entries, ten distinct types, each PNG at
+  its own pixel size, and the same bytes go into `RustDive.iconset/`.
+  **6,911,005 → 130,011 bytes** (53×, and 17 % above the old Swift file) after row
+  filters and a real fixed-Huffman deflate replaced stored blocks. PNG carries
+  straight alpha now; the old encoder wrote premultiplied values, which darkened
+  every rim pixel. Deterministic: two runs, same `sha256`
+  (`37edab5a7618ef5f…`), checked against `shasum -a 256` and by `cmp`.
+
+- **The menu bar's status mark is the hexagon grid again** — outline while the
+  service is ready, filled while it works. The exception states keep their own
+  badges: a paused or broken tool must not look like a busier version of a working
+  one, and a hexagon has no pause, no slash and no arrow.
+
+- **A keystroke needs `--confirm`.** `type` refuses without it, in all three forms.
+  Typing cannot be undone, and the flag a press has had all along was missing on
+  the one command that changes a document.
+
+- **Revalidation reads the actions as an eighth attribute.** The same rectangle
+  with a different set of actions is a different thing to do there; a cache that
+  ignored it could press "Öffnen" where it had resolved "Umbenennen". The order is
+  not identity, the set is.
+
+- **The gate speaks four languages now** for destructive words (French and Spanish
+  added: `supprimer`, `envoyer`, `eliminar`, `papelera`, …), and **generic action
+  names no longer count as words**: `AXConfirm` does not mean the label says
+  "confirm" — it is how some fields submit. Destructive custom actions such as
+  `AXDelete` still contribute their tokens.
+
+### Added
+
+- **The window is a workspace, not a dashboard.** Six views: **Chat** (a sentence
+  is classified as a question or an action; questions are answered by the local
+  model, actions become a dry plan), **Plan** (the steps, the element each would
+  touch, the risk and the decision), **Approvals**, **History** (the journal as it
+  is written), **Settings** (model roles with their source), **Permissions**
+  (onboarding for both rights, with the state and the button that asks). Nothing
+  in it is a second safety path: a goal still goes through `run --confirm`, and
+  the brake in the panel is the brake the hotkey sets.
+
+- **A session token on every request.** 32 bytes from `/dev/urandom`, written
+  0600 into a 0700 directory, compared in constant time (**1.7–3.4 ns**), checked
+  before the brake, before `listen` and before every operation — including `stop`.
+  An admission check costs **6.2–13.5 ns**; the client's read of the token file
+  **9.2–13.6 µs**. Until now, any process running as the same user could press
+  through the socket.
+
+- **Approvals are decisions with an owner, a scope and an expiry.** A nonce is
+  bound to the exact `(pid, node id, risk, decision)` it was asked for, is
+  single use (spending is a `remove` under the mutex), expires after **120 s**
+  (purged on every touch), and refuses an unknown, expired, replayed or
+  wrong-target nonce — with `unknown` and `expired` deliberately one answer, since
+  saying which would reveal whether a nonce ever existed.
+
+  What it may lift is one rule, `Decision::liftable()`, read by the press path and
+  the chain alike: `Preview` (irreversible) needs `confirm_irreversible: true` in
+  its own field, and **`Ask` is never liftable** — an element nobody can describe
+  cannot be approved, only waved through, and an approval that means "stop asking"
+  is not an approval of an action. Every step is journalled in five states
+  (`requested`, `allowed`, `denied`, `revoked`, `used`) with the risk, the decision
+  and a 12-hex hash of the token for the run — never the token, never a window
+  title.
+
+- **`scroll_at` and `drag`**, the two input primitives that were missing: tested at
+  the decision layer (brake, in-front rule, coordinates outside the window) rather
+  than at the FFI, and covered by the same Accessibility grant (no Input
+  Monitoring: input is posted, never observed).
+
+- **One rights report, in `doctor` and `trust`.** Accessibility (the tree and every
+  event, scroll and drag included), Screen Recording (pixels, and the second look
+  that proves a pixel click landed), Microphone, Speech Recognition — each with
+  what it is for and its state — plus the absences, named: no Automation or
+  AppleEvents, no Full Disk Access, no Input Monitoring.
+
+- **`docs/measurements/approvals.md`** — the token and approval numbers above, the
+  journal vocabulary, the scroll/drag refusal table, the `stat` proof of 0600/0700,
+  and seven items under "not measured".
+
+### Fixed
+
+- **One window, one installation.** A second window used to be possible — from
+  the Dock, from a script, from a terminal — and two windows are two polls against
+  one service and two journal tails with no way to tell which one the person is
+  looking at. The window now takes an exclusive lock on
+  `~/Library/Application Support/rustdive/window.lock` and the second instance
+  says so and exits 0; the lock is released by the kernel, so a crash cannot leave
+  a door shut. The build does the other half: if a second `RustDive.app` sits in
+  the other conventional place (`/Applications` next to `~/Applications`), it is
+  removed and named, because two bundles are two identities, two permission
+  grants and two services, and nothing inside an app can see its twin.
+
+- **The state parser's test caught up with the eighth slot.** `AXActions` went into
+  `STATE_ATTRS` and `state_from`, and the fixture still handed seven values, so
+  `cargo test` was red on the tree this release was cut from. The fixture is eight
+  wide, the comment no longer says "all seven", and a new test says that a changed
+  action set is a different element.
+
+- **An approval that cannot be written to the journal is withdrawn** and the
+  request refused: a decision without a record is not a decision.
+
+### Not measured
+
+Where the icon's 16 px reading stops being a star (it is a scalloped ring, and the
+doc says so); an approval answered by anything but the window — a person at a
+terminal cannot answer one, which is a reachability gap and is named in
+`approvals.md` §10 rather than papered over; `drag` against a real drag target.
+
 ## [0.0.14] – 2026-12-16
 
 The gaps that were still open are closed: a press costs one walk instead of three,
