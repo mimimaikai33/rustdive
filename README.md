@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
 
 **RustDive presses the button you name. Locally, in about a millisecond, and it
-never takes a screenshot.**
+reads the screen only when the tree has nothing to say.**
 
 It reads the accessibility tree macOS already keeps, decides which element you
 meant, acts with `AXPress` or a keystroke, and then checks whether the action
@@ -14,9 +14,12 @@ you point a model role at another host on purpose.
 
 The design follows from two measurements. Reading a window's element tree — roles,
 labels, rectangles, available actions — costs tens of milliseconds and is exact;
-acting on one of those elements costs 0.1 to 0.2 ms. Perception is the expensive
-part, doing is nearly free, and both fit on the machine in front of you: a window
-with 989 elements reads in 75.7 ms, the window you are in with 188 in 37.2 ms.
+acting on one of those elements costs half a millisecond. Perception is the
+expensive part, doing is nearly free, and both fit on the machine in front of you:
+a window with 989 elements reads in 75.7 ms, the window you are in with 188 in
+37.2 ms. Where there is no tree at all — a canvas, a game, a remote desktop —
+`run --pixels` takes one picture and reads its words with the system's own
+recogniser. One picture on request, never a stream of them.
 
 ## Install
 
@@ -112,12 +115,12 @@ Three permissions, each for its own reason, each granted once:
 | Permission | What for | Without it |
 |---|---|---|
 | Accessibility | read the tree, press, type | nothing works |
-| Screen Recording | **unused today** — `trust` only reports the status | no effect; needed only once a pixel path exists |
+| Screen Recording | one picture, only for `see` and `run --pixels`; the tree needs no pixels | everything works except the pixel path |
 | Microphone and Speech Recognition | dictation | no voice input |
 
-That second row is deliberate. RustDive reads no pixels, so it does not use the
-permission. It is listed because you will see the prompt and deserve to know why
-it is there.
+The second row is the one to think about. RustDive reads the tree by default and
+takes a picture only when you ask for `--pixels` or `see`, so the permission is
+still the narrowest of the three: it buys a fallback, not a stream.
 
 `rustdive trust` tells you what is missing, and it reports all four: Accessibility
 and Screen Recording as granted or missing, Microphone and Speech Recognition as
@@ -151,20 +154,37 @@ rustdive dump [--pid P]       accessibility tree as JSONL
 rustdive watch [--pid P]      continuous run over one connection, with percentiles
 rustdive live --pid P          the tree as a stream: one JSON line per change, with
                               capture percentiles (--seconds S, --hz N)
+rustdive text [--pid P]       what the window says, one line per readable thing;
+                              --focus names the element that takes the next keystroke
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
 rustdive ask --pid P TARGET   like plan, but through the service
 rustdive press --pid P ID     preview an action; --confirm executes it
-rustdive run --pid P TARGET   see, rank, check, act, verify
+rustdive run --pid P TARGET   see, rank, check, act, verify; --pixels falls back to
+                              the screen when the tree has nothing, and says so
 rustdive task --pid P T1 T2   several acts, each with its own postcondition
+rustdive do --pid P TARGET    the chat model plans the steps; --confirm presses,
+                              --dry-run plans only, --json one object per step
 rustdive type --pid P --text TEXT   type, only into that app and only if it is in front
 rustdive type --pid P --key NAME    one key: return, tab, escape, backspace, arrows
+rustdive type --pid P --field NAME --text TEXT  name the field, focus it, type,
+                              and read the value back with --verify
+rustdive see --pid P          what the pixels show: OCR first, no model needed; the
+                              vision role only for what has no text
 rustdive speech --file FILE   speech to text, locally, through the service
 rustdive listen [--file F]    speech while it happens: partial results as they arrive,
                               the microphone without --file; with --pid P --confirm the
-                              final transcript runs as a goal. Needs the service.
+                              final transcript runs as a goal. --follow keeps one stream
+                              open across sentences, and with --interrupt a sentence
+                              ends the step in flight instead of naming a goal.
+                              Needs the service.
 rustdive stop [--clear]       the brake: no keystroke and no press until you clear it,
-                              and it survives a restart of the service
+                              and it survives a restart of the service. --once ends the
+                              step in flight and nothing else
+rustdive mark --pid P --label "…" [--seconds S]   a highlight on the screen that
+                              points at something and presses nothing
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
+rustdive rate --pid P TARGET  clicks per minute: resolve, press, verdict, per stage;
+                              --cold is the control that drops the tree generation
 rustdive latency --pid P ID   how late the system reports a change
 rustdive models               which models are present, and how fast
 rustdive ui                   the window: state, the change stream, models, journal
@@ -182,26 +202,32 @@ Not built yet: a policy compiler, and a pixel fallback for what has no tree.
 
 ## Use another model
 
-Two roles, and they are not interchangeable. Both can point anywhere that speaks
+Three roles, and they are not interchangeable. All can point anywhere that speaks
 plain HTTP — local, in the tailnet, or a machine on your desk.
 
 | Role | What it does | Default |
 |---|---|---|
 | `embed` | ranks the tree for path 2 | local Ollama, `embeddinggemma:300m` |
-| `llm` | names other phrasings when a goal matches nothing literally | none |
+| `llm` | names other phrasings when a goal matches nothing literally, and plans the steps of `do` | none |
+| `vision` | names what the pixels show where OCR has no word and the tree has no node — `--kind caption` for a vision-language model, `--kind embed` for a multimodal embedder | none |
+
+The pixel path does not need the vision role to work: `rustdive see` and
+`run --pixels` read text with the system's own recogniser first, on device, in
+about 100 ms per megapixel. A model is the second opinion, not the first.
 
 ```
 rustdive config                                        # what is set, and where it comes from
 rustdive config set --role llm --url 100.64.0.2:8000 --model Qwen4-35B-A3B
 rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma:300m
+rustdive config set --role vision --url 127.0.0.1:11434 --model qwen2.5vl:7b --kind caption
 rustdive config set --role llm --key sk-…              # bearer token, file is 0600
 rustdive config unset --role llm                       # back to the default
 ```
 
 Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with
-`LLM`), then `~/Library/Application Support/rustdive/config.json`, then the
-local default. `rustdive models` prints the endpoint, which source won, and
-whether the chat role answers.
+`LLM` and `VISION`), then `~/Library/Application Support/rustdive/config.json`,
+then the local default. `rustdive models` prints the endpoint, which source won,
+and whether the chat role answers.
 
 Measured on a MacBook against a DGX Spark over a tailnet (Qwen4-35B-A3B on
 llama.cpp): the goal "mach das fenster zu" matched nothing literally, and path 2
@@ -297,27 +323,38 @@ nothing here is rounded in the flattering direction.
 
 | | |
 |---|---|
-| Heuristic router (path 1) | 17–73 µs |
-| Embeddings (path 2), warm | 16–21 ms |
+| One action, end to end, WebKit window | 135–154 ms |
+| One action, end to end, Finder window | 483–529 ms on a goal that answers; the fallback path is in the doc |
+| The action itself (`AXPress` or a posted click) | 0.4–0.6 ms |
+| Clicks per minute, each followed by a verdict | 185.9 (Finder, 639 nodes) · 406.6 (WebKit, 1377 nodes) |
+| Heuristic router (path 1) | 47 µs when nothing matches, 2.3–4.8 ms with 918 candidates |
+| Embeddings (path 2), warm | 16–21 ms end to end; 10.7 ms p50 on the model itself |
 | A goal the tree cannot answer, first time | 417–638 ms (one model round trip) |
 | The same goal again | 11.6 ms — the answer is kept per app and goal |
+| Planning one step (`do`) | 55–70 ms of own work; 902 ms round trip to a 35B over a tailnet |
 | Read a window, 989 elements | 75.7 ms (p50 of nine reads, same window) |
 | Read the focused window, 188 elements | 37.2 ms |
 | Read a whole app, 7 windows | not done: the focused window is the default |
-| Action (`AXPress`) | 0.1–0.2 ms |
+| Capture a window as a picture | 85.1 ms, 770 KB PNG for a 1512×949 pt window |
+| Read the words on a window (OCR) | 55–101 ms per megapixel; 227 ms for 79 lines |
+| Read what a window says (`text`) | 156 ms for a 721-item page |
 | Round trip over the socket | 0.2–7.9 ms |
-| Type 14 characters | 33 ms |
+| Type 5 characters | 0.8–1.5 ms; the read-back needs 12–16 ms |
 | Speech, 1.7 s German audio | 81.5 ms (21× realtime, on device) |
 | Speech, 1.4 s English audio | 353 ms (first call for that language) |
 | Stream of changes, one window | 2.5–11.4 Hz held, app-dependent |
+| Interrupt the step in flight | p50 291 ms, max 496 ms |
+| Ask whether a person is at the keyboard | 0.08 µs |
+| One journal append | 192 µs empty, 8.3 ms at 5000 entries |
 | Service memory | 3.6 MB (`vmmap`, physical footprint) |
-| `rustdive-app` | 723,904 bytes |
-| `rustdive` | 972,672 bytes |
+| `rustdive-app` | 956,192 bytes |
+| `rustdive` | 1,454,192 bytes |
 
 Read cost is not one number, because the app answers at its own speed: the same
 walk that takes 76 ms against a WebKit window takes 0.6 ms per element against
 Finder's. The percentiles above are therefore always next to the window they were
-measured on.
+measured on, and each group is in `docs/measurements/` with the fixture, the run
+count and the spread.
 
 The 8.9 MB that `ps` reports as RSS is not the requirement: it includes shared
 dyld and `__TEXT` pages that exist once physically. The honest number is the
@@ -329,30 +366,49 @@ does not act.
 
 ## Where the "nothing leaves this machine" claim holds
 
-Path 2 talks to an Embedding endpoint, which is local by default:
-`127.0.0.1:11434`. There is one setting that changes that, and it exists so you
-can point the path at your own machine across a tailnet:
+Three roles, and each one is a door — local by default, and the default is the
+only one that needs no decision:
+
+| Role | What would go out | Default |
+|---|---|---|
+| `embed` | the visible text of your windows (element names, values) | local `127.0.0.1:11434` |
+| `llm` | a goal, the element list of one window, and the steps taken so far | not configured |
+| `vision` | **the window as a picture** | not configured |
+
+A role is pointed at another host by one setting, and `rustdive status` and
+`rustdive models` name every endpoint once it is used:
 
 ```
-RUSTDIVE_EMBED_URL=host:port
+RUSTDIVE_EMBED_URL=host:port     RUSTDIVE_LLM_URL=host:port     RUSTDIVE_VISION_URL=host:port
 ```
 
-If you set it, element labels — the visible text of your windows — go to that
-host. That is the only way out, it is opt-in, and `rustdive status` names the
-endpoint once path 2 has loaded a model. Nothing else opens a connection: there
-is no telemetry, no update check, and no account.
+If you set one, that is what leaves: labels for `embed`, words for `llm`, pixels
+for `vision`. Opt-in, named, and never the default. Nothing else opens a
+connection: there is no telemetry, no update check, and no account. The OCR stage
+of the pixel path is part of the system, so `see` and `run --pixels` read the
+screen without any endpoint at all.
 
 ## Limits
 
-- **No image path.** Where there is no tree — games, canvases, Electron surfaces
-  without accessibility, remote desktops — RustDive sees nothing. It reads no
-  pixels and cannot fall back to them.
-- **No planner.** RustDive does not decompose a task. The steps come from you or
-  from your caller.
+- **The pixel path needs a window, and half of it needs text.** Where the tree has
+  no node — a canvas, a game, an Electron surface without accessibility, a remote
+  desktop — `--pixels` reads the screen instead: the system recogniser gives words
+  with rectangles, and a click on one is a click at a coordinate. What it cannot
+  do: name an icon that carries no text (that is what the vision role is for), and
+  prove a click that changes no word — a selection, a focus ring, a toggle is
+  reported as unverified. Never green, and never claimed.
+- **The planner is bounded and it is not in charge.** `do` asks a chat model for
+  one step at a time, ranks it, and hands it to the same gate as every other
+  command: the model supplies words, not decisions. Six steps by default, twelve at
+  most, and every refusal ends the loop instead of retrying a wording.
 - **One app per chain.** An app switch is a second invocation.
 - **One window per read.** The focused window is what is read, so a target in a
   second window of the same app is not found until that window has the focus.
   `dump --all` shows everything; no goal runs against all of it.
+- **A tie is a name, not an answer.** The ranking now reads labels, values,
+  identifiers and subroles, which makes a window of files nameable at all — and it
+  makes some goals ambiguous that used to have no candidate. When two candidates
+  score the same, `run` says so instead of picking one.
 - **No Linux, no Windows.** `rustdive-linux` is a scaffold that builds.
 - **Not notarized.** See above.
 - **No sandbox.** Not an omission: `AXUIElement*` and `CGEventPost` are not

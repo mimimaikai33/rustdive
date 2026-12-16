@@ -5,6 +5,191 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.14] – 2026-12-16
+
+The gaps that were still open are closed: a press costs one walk instead of three,
+a model can plan a short task, the screen can be read where the tree has nothing,
+and a person can talk over the machine while it works. Six measurement documents
+come with it, and every number below is from this machine.
+
+### Changed
+
+- **A press no longer pays for a walk it has already made.** A goal used to cost
+  three tree reads: one to resolve, one to find the element again in `press`, and
+  one for the verdict. `capture` and `resolve` now hand out a generation, `press`
+  accepts it, and the press validates its element against one node revalidation —
+  four attribute reads in one round trip, about a millisecond — instead of a full
+  walk. Measured on a 1377-node page window, same pair: press with generation
+  **144.7 ms** against **255.6 ms** without; the walk it skipped was 124.8 ms.
+  Finder, 639 nodes: press p50 **598.4 → 322.8 ms**, clicks per minute **100.3 →
+  185.9**. End to end the WebKit window comes in at **135–154 ms** (target was
+  200), the Finder green fixture at **483–529 ms** (target was 800).
+
+  The generation is a hint, never a licence: if the element no longer answers with
+  the role, label and frame it was resolved with, the cache is dropped and the
+  element is looked up again before anything is pressed. A stale cache may cost
+  time; it may not press something else.
+
+- **The click fallback stops buying a second verdict.** When `AXPress` is swallowed
+  — Finder does that for a column sort — a click follows, and that click used to be
+  judged against a full read of its own. It now stands on the tree the first verdict
+  last read, which is the state the press left. That is also a correctness fix: a
+  click that only repeated the press's effect could read as its own.
+
+  A press + fallback + verdict is bounded by **700 ms** from the start of the
+  action, and the bound can cut only the fallback, never the verdict. A cut red is
+  reported as **"unproven — the retry was cut by the ceiling"**, not as a silent
+  no-op, and `rate` counts it apart. On the sort-column fixture: spent **1641.9 →
+  726.8 ms**, end to end **2372.7 → 1536.2 ms** at 730–880 ms per read; on a quiet
+  machine **530.4 → 519.4 ms** with no cut at all. Where a read costs ~450 ms the
+  Finder target still misses, and the honest reason is in the doc: the verdict's
+  read is a plain capture and is not filed as a snapshot, so no command can start
+  from the tree its predecessor ended on.
+
+- **The ranker reads the names macOS actually uses.** `label` alone named 5 of 918
+  Finder elements, because a row's name lives in `value`. Sources are now label,
+  value, identifier and subrole (weights 40 / 35 / 30 / 20, five apart so the order
+  is total), and `plan::name_of` is the one place all three paths use — `clean_label`,
+  `embed_text` and the ranking. Finder: **5 → 608** nameable elements, Safari
+  269 → 399, TextEdit 3 → 6. A name that *is* the goal beats one that contains it,
+  so `f1.txt` is not a search for `txt` across 291 rows. Nothing was demoted: over
+  273 goals, zero candidates ended with fewer points.
+
+- **A tie refuses instead of picking one.** With values in the pool, a window of
+  1200 files answers a goal for a file it does not hold with 291 rows at identical
+  score. `task::outcome` returns `One`, `Shared` or `Missed` for every caller —
+  `run`, `task`, `do` and the service path — and a shared best score names what it
+  saw and presses nothing. One element delivered twice is not a tie (role, label,
+  value, identifier and rectangle decide it), and two elements with one name are
+  reported as exactly that, not as the same string twice.
+
+- **One writer on the journal, and the file is the authority.** The service loaded
+  the chain once at startup and the CLI numbered its own, so two writers forked one
+  file — measured on this machine: entry 164 carried sequence number 116. An append
+  now takes an exclusive lock, re-reads the file under it, and continues from that
+  sequence and head; a writer with a stale head adopts the file instead of forking
+  it, and a lock that cannot be taken is a failed append, not an unlocked one. A
+  file that has already forked is set aside at service start as
+  `journal.broken-<epoch>` — evidence, never rewritten, because re-hashing would
+  produce a chain that merely claims to be the old one. Cost: **192 µs** per append
+  into an empty file, **8.3 ms** at 5000 entries.
+
+- **`rust-version` is 1.89.** `File::try_lock` needs it; the manifest had claimed
+  1.85 while the code already needed 1.88. The bump surfaced 18 `collapsible_if`
+  and `is_multiple_of` findings across six files that predate this round — all
+  fixed, because a warning budget nobody enforces is not a budget.
+
+### Added
+
+- **`rustdive rate --pid P GOAL`** — clicks per minute, the number nobody had. Per
+  stage p50/p95/max for resolve, press, act and verdict, both "press only" and
+  "press + verified", with `--cold` as the control that drops the generation and
+  `--no-act` as the resolve-only control.
+
+- **`rustdive do --pid P GOAL`** — the planner. Observe, ask the local chat model
+  for one step, rank it, gate it, act, verify, repeat. Six steps by default, twelve
+  at most; a refusal ends the loop instead of retrying a wording, and the model
+  proposes goals, never node ids and never a risk verdict. Own work per step
+  measured at **55–70 ms**; the round trip to a 35B on a DGX Spark over a tailnet
+  is **902 ms** median, which is where the time goes and why the doc says so.
+
+- **The pixel path.** `rustdive see` and `run --pixels`: a window is captured
+  through `CGWindowListCreateImage` (**85.1 ms** for a 1512×949 pt window, 770 KB
+  PNG) and read by the system's own recogniser, **55–101 ms per megapixel**, 227 ms
+  for 79 lines — no model, no download, real rectangles. A click lands on a
+  rectangle's centre. A press over pixels is green only when the window's words
+  changed; unchanged text and no text both read **unverified**, never green.
+
+  The vision role is the second opinion for what OCR cannot name: `--kind caption`
+  for a vision-language model, `--kind embed` for a multimodal embedder. Both were
+  measured, and the negative result is recorded: one image through
+  `embeddinggemma-2:440m` costs **534 ms**, shrinking the crop does not make it
+  cheaper (the encoder emits ~280 vision tokens whatever the size), and ranking 52
+  OCR regions by crop scored 5/8 against 6/8 for their text at 230–300× the cost.
+  A model is not the first stage; OCR is.
+
+- **`rustdive text`** — what the window says, one line per readable thing, with
+  `--focus` for the element that takes the next keystroke. 156 ms for a 721-item
+  page, 2.3 s for a Finder window at the 3000-node cap.
+
+- **`rustdive type --field NAME --text TEXT --verify`** — name the field, focus it
+  (`AXFocused` write, then `AXPress`, then a click, each confirmed before a
+  keystroke is posted), type, and read the value back. The read-back repeats for up
+  to 200 ms because posting is not delivering: one read at 1 ms reported `"" → ""`
+  for text that was in the field a moment later.
+
+  Two defects the measuring found: a node's `focused` flag can lie about the
+  keyboard (the web view claimed focus while the address bar had it, and three runs
+  typed into the address bar), and the Finder search field publishes no
+  `AXPlaceholderValue` at all. Both are now answered by asking the app which
+  element holds the focus, and by reading `subrole` — `search` resolves the Finder
+  field through the platform's own word for it.
+
+- **Barge-in.** `rustdive stop --once` ends the step in flight without latching the
+  brake: a timestamp in its own file, dead after five seconds, refused by
+  `StopReason::from_tag` so it can never be latched by accident. Measured abort at
+  **p50 291 ms, max 496 ms** — the rest of the step in flight, since one step on
+  that fixture is 388 ms. `listen --follow --interrupt` sends it from a sentence.
+
+- **The human wins.** Any keystroke or mouse movement within 1500 ms stands the
+  chain back, checked before every step, before the press and between the pieces of
+  the postcondition wait. One `CGEventSourceSecondsSinceLastEventType` call,
+  **0.08 µs**, no event tap, no permission. The event that started the command is
+  not an intervention — an event older than the chain itself is ignored.
+
+- **`rustdive mark --pid P --label "…"`** — a highlighted rectangle with a label,
+  held for a few seconds and faded. It points at something and presses nothing: no
+  gate, no `Kind::Act`. The overlay that already drew the ring draws this too.
+
+- **`docs/parity.md`** — the ledger: one line per capability that sets the bar,
+  what this tool does, the number behind it and which document it came from,
+  including the four axes where the other shape is better and the platforms that
+  are not there (Linux, Windows, notarisation).
+
+### Fixed
+
+- **A pixel click now asks whether its app is still in front**, and asks it
+  immediately before posting. Between the capture and the click sit 85–227 ms of
+  OCR (more with a vision role) — long enough for a notification banner. The check
+  costs **160 µs**, and "cannot tell" counts as "not in front".
+- **A second look answers only about the same window.** The verdict compared text
+  from "the front window of that app, now", so a click that opened a document
+  window — or a person switching — produced added and removed lines and read
+  **green** from another window's words. A different window is now its own signal
+  that decides nothing, and the two sets are not printed side by side, because they
+  are not comparable.
+- **The tree cannot make a pixel press green.** A pixel click on an app that has a
+  tree but no candidate used to turn green through `focus_changed` — "the tree
+  moved". A press is now judged by the channel that owns it; the tree is printed as
+  context and decides nothing.
+- **`press --pid P ID --confirm` no longer lifts the gate for an unknown element.**
+  It refused `Irreversible` and pressed `Unknown`, while `run`, `task`, `do` and the
+  socket all refuse both with the same sentence: a switch on the command line is not
+  an answer to a question that goes to the human.
+- **Two enabled menu items with one title refuse** instead of pressing whichever
+  comes first in bar order — the case that silently runs a document-scope command
+  in window scope. The advice names `rustdive press --pid P ID` because a longer
+  name cannot separate two identical titles.
+- **`do` gets the barge-in rule `task` has**, at four sites rather than three: the
+  model round trip sits between two of them, and a `stop --once` that arrives in
+  those 902 ms was previously never seen. An interrupted step reports the round trip
+  it already paid for instead of looking cheap.
+- **`type --field` asks the brake before the focus too**, not only before the
+  keystrokes: after a stop, nothing moves — including the keyboard focus.
+- **`--yield-ms 400` with a space** is accepted next to `--yield-ms=400`; a bare
+  number is still a goal.
+- **A `run` over the service no longer sends a press without the generation** it
+  was resolved from, and prints `Tree`, `Verify` and `Retry` lines so the stages
+  can be read instead of guessed.
+
+### Not measured
+
+A press on a game or canvas end to end; a press on an app with no accessibility
+tree at all; the caption mode with a vision-language model actually installed;
+where between 200 and 471 ms per read the Finder fallback crosses 800 ms; the
+six-step planner against a local model rather than the Spark. Each measurement
+document ends with its own list, and none of it is rounded into a claim.
+
 ## [0.0.13] – 2026-12-15
 
 A goal is named once, and the tree is read in the window the person is in.
