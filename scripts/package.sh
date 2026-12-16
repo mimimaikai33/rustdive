@@ -59,7 +59,7 @@ echo "RustDive $VERSION"
 echo "Identity: ${IDENTITY:-none yet}"
 
 echo "== build =="
-cargo build --release --bin rustdive --bin rustdive-app --bin rustdive-ui
+cargo build --release --bin rustdive --bin rustdive-app --bin rustdive-ui --bin rustdive-menubar --bin rustdive-icon --bin rustdive-speaking
 
 # A universal binary, if the machine can make one. The Intel standard library
 # lives in the rustup toolchain, not in a Homebrew rustc, and cargo finds
@@ -80,7 +80,7 @@ elif ! rustup target list --installed 2>/dev/null | grep -qx 'x86_64-apple-darwi
   echo "  the bundle stays arm64 only, which is a working bundle"
 else
   PATH="$RUSTUP_BIN:$PATH" cargo build --release --target x86_64-apple-darwin \
-    --bin rustdive --bin rustdive-app --bin rustdive-ui
+    --bin rustdive --bin rustdive-app --bin rustdive-ui --bin rustdive-menubar --bin rustdive-icon --bin rustdive-speaking
   UNIVERSAL=1
 fi
 
@@ -103,56 +103,39 @@ if [ -z "$IDENTITY" ]; then
   exit 1
 fi
 
-# The speech helper is Swift and not Rust, and that is a deliberate choice:
-# SFSpeechRecognizer delivers through a delegate and needs a running run loop.
-# Rebuilding that in Rust would mean pumping a foreign framework's run loop in
-# your own thread - more risk than gain for around a hundred lines. It is
-# signed with the same certificate as the bundle and sits inside it, so that
-# its usage descriptions and grants apply.
+# The speech helper is a Rust binary. It is built with the workspace and
+# linked only against system frameworks, so it needs no Swift toolchain.
 mkdir -p target/speech
-if command -v swiftc > /dev/null; then
-  swiftc -O -o target/speech/rustdive-speech-arm64 packaging/speech/rustdive-speech.swift
-  SPEECH_BIN="target/speech/rustdive-speech-arm64"
-  # The same source, compiled for Intel and merged. A helper that stayed arm64
-  # would leave speech switched off on Intel without a word.
-  if [ "$UNIVERSAL" = "1" ]; then
-    swiftc -O -target x86_64-apple-macos13.0 \
-      -o target/speech/rustdive-speech-x86_64 packaging/speech/rustdive-speech.swift
-    lipo -create -output target/speech/rustdive-speech \
-      target/speech/rustdive-speech-arm64 target/speech/rustdive-speech-x86_64
-    SPEECH_BIN="target/speech/rustdive-speech"
-  fi
+SPEECH=0
+if [ -f target/release/rustdive-speaking ]; then
+  cp target/release/rustdive-speaking target/speech/rustdive-speech
   SPEECH=1
+  SPEECH_BIN="target/speech/rustdive-speech"
+  if [ "$UNIVERSAL" = "1" ]; then
+    lipo -create -output target/speech/rustdive-speech \
+      target/release/rustdive-speaking target/x86_64-apple-darwin/release/rustdive-speaking
+  fi
 else
-  echo "  Note: no swiftc found, speech stays out."
-  SPEECH=0
+  echo "  Note: rustdive-speaking was not built, speech stays out."
 fi
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/rustdive.XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 APP="$WORKDIR/RustDive.app"
 
-# The icon. Drawn from source on every build, so the repository carries the
-# design and not a binary that can drift from it: scripts/make-icon.swift is
-# the design, and the same source produces the same .icns.
-#
-# Unlike the speech helper and the menu bar above, this one does not degrade
-# when its tool is missing. Those are programs — their absence is a smaller
-# bundle and the build says so in a line. The icon is the bundle's identity:
-# the Info.plist names a file, and if that file is not there nothing reports
-# it, the Dock simply draws a generic page icon. A build that ships that is
-# wrong without a symptom, so it stops here. The Command Line Tools are a
-# precondition of this project anyway — the README says so, and release.sh
-# refuses to run without swiftc.
-if ! command -v swift > /dev/null || ! command -v iconutil > /dev/null; then
-  echo "Error: no swift or no iconutil, so no icon." >&2
-  echo "       The bundle would claim an icon that is not in it." >&2
-  echo "       Install the Command Line Tools: xcode-select --install" >&2
+# The icon. Drawn from source on every build by the Rust icon generator: no
+# Swift, no iconutil, deterministic PNG output packed into an .icns container.
+echo "== icon =="
+if [ ! -x target/release/rustdive-icon ]; then
+  echo "Error: target/release/rustdive-icon is missing." >&2
   exit 1
 fi
-echo "== icon =="
-swift scripts/make-icon.swift target/icon
+target/release/rustdive-icon target/icon
 ICON="target/icon/RustDive.icns"
+if [ "$UNIVERSAL" = "1" ]; then
+  lipo -create -output target/icon/rustdive-icon \
+    target/release/rustdive-icon target/x86_64-apple-darwin/release/rustdive-icon
+fi
 
 echo "== assemble =="
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -200,14 +183,13 @@ install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html
 # About panel all resolve the icon through that key.
 install -m 644 "$ICON" "$APP/Contents/Resources/RustDive.icns"
 
-# The menu bar. Swift, because the interaction is three seconds long and SwiftUI
-# is already in this bundle for the speech helper. It speaks to the service over
-# the socket, so it holds no safety decision of its own.
-if command -v swiftc > /dev/null; then
-  swiftc -O -parse-as-library -o target/rustdive-bar packaging/menubar/RustDiveBar.swift
-  install -m 755 target/rustdive-bar "$APP/Contents/MacOS/rustdive-bar"
+# The menu bar is Rust too. It mirrors the service and registers the global
+# Carbon hotkeys; it holds no safety decision of its own.
+if [ -f target/release/rustdive-menubar ]; then
+  platzieren "$APP/Contents/MacOS/rustdive-bar" target/release/rustdive-menubar \
+    target/x86_64-apple-darwin/release/rustdive-menubar
 else
-  echo "  Note: no swiftc, the menu bar stays out."
+  echo "  Note: rustdive-menubar was not built, the menu bar stays out."
 fi
 
 sed "s/@@VERSION@@/$VERSION/g" packaging/Info.plist.in > "$APP/Contents/Info.plist"
@@ -307,6 +289,29 @@ if codesign --verify --strict "$INSTALL_DIR/RustDive.app" 2>/dev/null; then
 else
   echo "  Note: verification at the destination was disturbed, the signature is in the file."
 fi
+
+# One installation, not two.
+#
+# The other conventional place for a user application is the system one, and a
+# copy that stayed there would be launched by Spotlight, the Dock or a stale
+# login item while this one is the version the person thinks they run. Two
+# bundles are two identities, two permission grants and two services - the
+# window refuses a second instance of itself, but nothing inside an app can see
+# its twin. So the build removes it, and says which one it removed.
+if [ "$INSTALL_DIR" = "$HOME/Applications" ]; then OTHER="/Applications"; else OTHER="$HOME/Applications"; fi
+if [ -d "$OTHER/RustDive.app" ]; then
+  rm -rf "$OTHER/RustDive.app"
+  echo "  removed the other copy: $OTHER/RustDive.app"
+fi
+
+# Builds in a scratch directory are not installations; they are leftovers from
+# a measurement. Named here so a `package.sh` run does not pile them up either.
+for stray in "${TMPDIR:-/tmp}"/rustdive-dist/RustDive.app "${TMPDIR:-/tmp}"/rd-*/RustDive.app; do
+  if [ -d "$stray" ] && [ "$(dirname "$(dirname "$(dirname "$stray")")")" != "$INSTALL_DIR" ]; then
+    rm -rf "$(dirname "$stray")"
+    echo "  removed a scratch build: $(dirname "$stray")"
+  fi
+done
 
 # And once as an archive, because an archive survives the copy with its
 # signature intact and because that is the route a different machine takes.

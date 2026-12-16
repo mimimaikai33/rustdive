@@ -219,12 +219,237 @@ pub fn press_key(key: Key) -> bool {
 pub fn click_at(x: f64, y: f64) -> bool {
     #[cfg(target_os = "macos")]
     {
+        if !x.is_finite() || !y.is_finite() || !sys::allowed() {
+            return false;
+        }
         sys::click(x, y)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (x, y);
         false
+    }
+}
+
+// ---------------------------------------------------- the blind-post decisions
+//
+// A click aims at an element the tree named, and the tree says where it is. A
+// scroll and a drag are the two posts that aim at a *coordinate*: the wheel goes
+// wherever the pointer is, and a drag is two points with nothing in between. That
+// is why they get a gate of their own, and why the gate is made of facts from
+// outside the coordinates — no arithmetic on a number can tell you whether the
+// window it was meant for is still in front.
+//
+// Everything below is the decision. The post itself is three lines of `CGEvent`
+// at the bottom of this file, and it is the only part that cannot be tested
+// without a machine, so it is deliberately the only part that is not.
+
+/// What the machine says before an event is posted into a window, in points —
+/// the unit `CGEvent` is posted in.
+///
+/// Four facts, and each of them is a way for a coordinate to be wrong even
+/// though the number is right: the person pressed the brake while the tree was
+/// being ranked, another app came to the front, the window moved, or there is no
+/// window at all. A stub in the tests, a reading of the system in the caller.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    /// The app this event is meant for.
+    pub pid: i32,
+    /// The app that is in front, as the system reports it now.
+    pub frontmost: Option<i32>,
+    /// Whether the brake is set.
+    pub braked: bool,
+    /// The window the event would land in, in points. `None` when no window of
+    /// that app can be read: a window that cannot be named is not a place to
+    /// post a blind coordinate into.
+    pub window: Option<rustdive_core::Rect>,
+}
+
+/// Why an event was not posted.
+///
+/// A refusal and not a `false`: `false` said "did not work", and every caller
+/// then had to invent the reason for a message. The reason is here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The brake is set. Checked first on every path: it is the one stop that
+    /// outranks a request.
+    Braked,
+    /// The app meant is not the app in front.
+    NotFrontmost,
+    /// No readable window for that app, so nowhere to aim.
+    NoWindow,
+    /// A coordinate that is not a number.
+    NotFinite,
+    /// An amount no wheel or hand produces.
+    TooLarge,
+    /// The point is outside the window the event was meant for.
+    OutsideWindow,
+    /// The system did not accept the event — Accessibility is the usual reason.
+    NotPosted,
+    /// This platform has no mouse injection at all.
+    Unsupported,
+}
+
+impl Refused {
+    /// The word in a message and in a journal, one spelling.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Refused::Braked => "braked",
+            Refused::NotFrontmost => "not_frontmost",
+            Refused::NoWindow => "no_window",
+            Refused::NotFinite => "not_finite",
+            Refused::TooLarge => "too_large",
+            Refused::OutsideWindow => "outside_window",
+            Refused::NotPosted => "not_posted",
+            Refused::Unsupported => "unsupported",
+        }
+    }
+
+    /// One sentence for the person who asked for the scroll.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Refused::Braked => "stopped — clear it with `rustdive stop --clear`",
+            Refused::NotFrontmost => "target app is not frontmost",
+            Refused::NoWindow => "target app has no readable window — nothing posted",
+            Refused::NotFinite => "the coordinate is not a number",
+            Refused::TooLarge => "the scroll amount is larger than any wheel produces",
+            Refused::OutsideWindow => "the point is outside the window the event was meant for",
+            Refused::NotPosted => {
+                "the system did not accept the event — Accessibility is the usual reason"
+            }
+            Refused::Unsupported => "this platform has no mouse injection",
+        }
+    }
+}
+
+/// Is this point inside that rectangle? The edge counts as inside.
+///
+/// A window's frame is inclusive in the way the person sees it: the pixel on the
+/// border belongs to the window, and refusing a scroll aimed at the last row of
+/// a list because it sits one point from the edge would be an off-by-one in the
+/// direction of a bug report.
+fn inside(window: rustdive_core::Rect, x: f64, y: f64) -> bool {
+    x >= window.x
+        && x <= window.x + window.w
+        && y >= window.y
+        && y <= window.y + window.h
+        && window.w > 0.0
+        && window.h > 0.0
+}
+
+/// May a scroll wheel event be posted at this point?
+///
+/// The order is the order of what is cheapest to be wrong about: the brake
+/// first, because it is the one instruction that overrides the request; then
+/// whose window this would be; then whether there is a window at all; then the
+/// geometry. A point outside the window is not a smaller mistake than a brake —
+/// it is only cheaper to notice.
+pub fn may_scroll(reach: Reach, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), Refused> {
+    if reach.braked {
+        return Err(Refused::Braked);
+    }
+    if reach.frontmost != Some(reach.pid) {
+        return Err(Refused::NotFrontmost);
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return Err(Refused::NotFinite);
+    }
+    if dx.abs() > 5000 || dy.abs() > 5000 {
+        return Err(Refused::TooLarge);
+    }
+    let Some(window) = reach.window else {
+        return Err(Refused::NoWindow);
+    };
+    if !inside(window, x, y) {
+        return Err(Refused::OutsideWindow);
+    }
+    Ok(())
+}
+
+/// May a drag be posted from one point to another?
+///
+/// Both ends, in one window, and no third case: a drag that starts in one
+/// application and ends in another is a drop the person cannot see coming, and a
+/// drag that leaves the window it started in is a gesture the application never
+/// asked for.
+pub fn may_drag(
+    reach: Reach,
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+) -> Result<(), Refused> {
+    may_scroll(reach, from_x, from_y, 0, 0)?;
+    if !to_x.is_finite() || !to_y.is_finite() {
+        return Err(Refused::NotFinite);
+    }
+    let Some(window) = reach.window else {
+        return Err(Refused::NoWindow);
+    };
+    if !inside(window, to_x, to_y) {
+        return Err(Refused::OutsideWindow);
+    }
+    Ok(())
+}
+
+/// Scrolls at a screen coordinate, if the machine agrees to it.
+///
+/// Positive `dy` scrolls up in CG coordinates; callers pass direction-aware
+/// deltas. The post goes through `post`, which is a parameter for one reason: a
+/// test can hand in a counter and prove that a refusal posts nothing and an
+/// allowance posts exactly once, without a wheel anywhere near it.
+fn scroll_with<F>(reach: Reach, x: f64, y: f64, dx: i32, dy: i32, post: F) -> Result<(), Refused>
+where
+    F: FnOnce(f64, f64, i32, i32) -> bool,
+{
+    may_scroll(reach, x, y, dx, dy)?;
+    if post(x, y, dx, dy) {
+        Ok(())
+    } else {
+        Err(Refused::NotPosted)
+    }
+}
+
+/// Drags from one point to another, if the machine agrees to it.
+fn drag_with<F>(reach: Reach, from: (f64, f64), to: (f64, f64), post: F) -> Result<(), Refused>
+where
+    F: FnOnce(f64, f64, f64, f64) -> bool,
+{
+    may_drag(reach, from.0, from.1, to.0, to.1)?;
+    if post(from.0, from.1, to.0, to.1) {
+        Ok(())
+    } else {
+        Err(Refused::NotPosted)
+    }
+}
+
+/// Scrolls at a screen coordinate. Refuses before it posts, and says why.
+pub fn scroll_at(reach: Reach, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), Refused> {
+    #[cfg(target_os = "macos")]
+    {
+        scroll_with(reach, x, y, dx, dy, |x, y, dx, dy| {
+            sys::scroll(x, y, dx, dy)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (reach, x, y, dx, dy);
+        Err(Refused::Unsupported)
+    }
+}
+
+/// Drags from one point to another. Refuses before it posts, and says why.
+pub fn drag(reach: Reach, from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> Result<(), Refused> {
+    #[cfg(target_os = "macos")]
+    {
+        drag_with(reach, (from_x, from_y), (to_x, to_y), |a, b, c, d| {
+            sys::drag(a, b, c, d)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (reach, from_x, from_y, to_x, to_y);
+        Err(Refused::Unsupported)
     }
 }
 
@@ -347,6 +572,33 @@ mod sys {
         /// file asks the system about the person, and it answers with a duration
         /// and no content.
         fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+        fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+    }
+
+    /// kCGEventSourceUserData: our own events carry this tag so the input
+    /// arbiter can tell them apart from human input.
+    const SOURCE_USER_DATA: u32 = 42;
+    const SCROLL_UNIT_LINE: u32 = 1;
+
+    fn tag(event: CGEventRef) {
+        if !event.is_null() {
+            // SAFETY: event is a live CGEvent; field/value are integers.
+            unsafe {
+                CGEventSetIntegerValueField(
+                    event,
+                    SOURCE_USER_DATA,
+                    rustdive_core::EVENT_TAG as i64,
+                );
+            }
+        }
     }
 
     /// kCGEventLeftMouseDown / kCGEventLeftMouseUp.
@@ -381,6 +633,9 @@ mod sys {
 
     /// Moves the pointer, then presses and releases the left button.
     pub(super) fn click(x: f64, y: f64) -> bool {
+        if !allowed() {
+            return false;
+        }
         let point = CGPoint { x, y };
         // SAFETY: two events created and released exactly once; the source is
         // released after them. Posting copies the event into the system.
@@ -394,6 +649,8 @@ mod sys {
             let up = CGEventCreateMouseEvent(source, LEFT_UP, point, LEFT_BUTTON);
             let mut ok = false;
             if !down.is_null() && !up.is_null() {
+                tag(down);
+                tag(up);
                 CGEventPost(HID_TAP, down);
                 // A click with no dwell is a click in the same millisecond as the
                 // move, and some apps rate-limit that into nothing.
@@ -412,6 +669,86 @@ mod sys {
                 note_own_post();
             }
             ok
+        }
+    }
+
+    /// Scrolls at a point by posting a wheel event.
+    pub(super) fn scroll(x: f64, y: f64, dx: i32, dy: i32) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let point = CGPoint { x, y };
+        // SAFETY: event created/released once; source released once.
+        unsafe {
+            let _ = CGWarpMouseCursorPosition(point);
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            let event = CGEventCreateScrollWheelEvent2(source, SCROLL_UNIT_LINE, 2, dy, dx, 0);
+            let mut ok = false;
+            if !event.is_null() {
+                tag(event);
+                CGEventSetIntegerValueField(event, 0, 0);
+                CGEventPost(HID_TAP, event);
+                ok = true;
+                CFRelease(event as *const c_void);
+            }
+            CFRelease(source as *const c_void);
+            if ok {
+                note_own_post();
+            }
+            ok
+        }
+    }
+
+    /// Press, drag, release. Each event is tagged; the intermediate moves are
+    /// several positions so apps that need movement events see a real drag.
+    pub(super) fn drag(x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+        if !allowed() {
+            return false;
+        }
+        // kCGEventLeftMouseDragged = 6
+        const DRAGGED: u32 = 6;
+        // SAFETY: events created/released once; source released once.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            let down =
+                CGEventCreateMouseEvent(source, LEFT_DOWN, CGPoint { x: x1, y: y1 }, LEFT_BUTTON);
+            if down.is_null() {
+                CFRelease(source as *const c_void);
+                return false;
+            }
+            tag(down);
+            CGEventPost(HID_TAP, down);
+            CFRelease(down as *const c_void);
+            let steps = 8;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let px = x1 + (x2 - x1) * t;
+                let py = y1 + (y2 - y1) * t;
+                let ev =
+                    CGEventCreateMouseEvent(source, DRAGGED, CGPoint { x: px, y: py }, LEFT_BUTTON);
+                if !ev.is_null() {
+                    tag(ev);
+                    CGEventPost(HID_TAP, ev);
+                    CFRelease(ev as *const c_void);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+            let up =
+                CGEventCreateMouseEvent(source, LEFT_UP, CGPoint { x: x2, y: y2 }, LEFT_BUTTON);
+            if !up.is_null() {
+                tag(up);
+                CGEventPost(HID_TAP, up);
+                CFRelease(up as *const c_void);
+            }
+            CFRelease(source as *const c_void);
+            note_own_post();
+            true
         }
     }
 
@@ -441,6 +778,8 @@ mod sys {
                 CGEventKeyboardSetUnicodeString(down, units.len(), units.as_ptr());
                 CGEventKeyboardSetUnicodeString(up, units.len(), units.as_ptr());
             }
+            tag(down);
+            tag(up);
             CGEventPost(HID_TAP, down);
             CGEventPost(HID_TAP, up);
             CFRelease(down as *const c_void);
@@ -455,7 +794,7 @@ mod sys {
     }
 
     /// The permission without which every event lands in nowhere.
-    fn allowed() -> bool {
+    pub(super) fn allowed() -> bool {
         crate::tcc_status().accessibility
     }
 
@@ -591,5 +930,254 @@ mod tests {
         let parts = chunks("😀😀", 1);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts.concat(), "😀😀");
+    }
+
+    // --------------------------------------------- the blind-post decisions
+    //
+    // A scroll and a drag aim at a coordinate, not at an element the tree named,
+    // so the only thing standing between a stale point and the wrong window is
+    // this gate. It is tested here with a stub `Reach` and a stub poster: no
+    // wheel, no window, no machine.
+
+    /// A window at 100,200 of 800x600 points, and everything in order at it.
+    fn reach() -> Reach {
+        Reach {
+            pid: 42,
+            frontmost: Some(42),
+            braked: false,
+            window: Some(rustdive_core::Rect::new(100.0, 200.0, 800.0, 600.0)),
+        }
+    }
+
+    #[test]
+    fn the_brake_stops_a_scroll_before_anything_else() {
+        let braked = Reach {
+            braked: true,
+            ..reach()
+        };
+        assert_eq!(
+            may_scroll(braked, 300.0, 300.0, 0, -3),
+            Err(Refused::Braked)
+        );
+        // The brake outranks every other reason, because it is the one
+        // instruction that overrides the request: a person who said stop gets one
+        // sentence, not a list of everything else that was also wrong.
+        let everything_wrong = Reach {
+            braked: true,
+            frontmost: None,
+            window: None,
+            ..reach()
+        };
+        assert_eq!(
+            may_drag(everything_wrong, 0.0, 0.0, 1.0, 1.0),
+            Err(Refused::Braked)
+        );
+
+        // And a refused scroll reaches no poster at all.
+        let mut posted = 0;
+        assert_eq!(
+            scroll_with(braked, 300.0, 300.0, 0, -3, |_, _, _, _| {
+                posted += 1;
+                true
+            }),
+            Err(Refused::Braked)
+        );
+        assert_eq!(posted, 0, "the brake posts nothing");
+    }
+
+    #[test]
+    fn an_app_that_is_not_in_front_gets_no_wheel() {
+        let behind = Reach {
+            frontmost: Some(7),
+            ..reach()
+        };
+        assert_eq!(
+            may_scroll(behind, 300.0, 300.0, 0, -3),
+            Err(Refused::NotFrontmost)
+        );
+        // No frontmost app at all is not "anything goes".
+        let none = Reach {
+            frontmost: None,
+            ..reach()
+        };
+        assert_eq!(
+            may_scroll(none, 300.0, 300.0, 0, -3),
+            Err(Refused::NotFrontmost)
+        );
+        // The point is inside the window in both cases: being in the wrong window
+        // is not a geometry question.
+        assert!(inside(
+            rustdive_core::Rect::new(100.0, 200.0, 800.0, 600.0),
+            300.0,
+            300.0
+        ));
+    }
+
+    #[test]
+    fn a_point_outside_the_window_is_refused() {
+        // The corner belongs to the window; one point past it does not.
+        assert!(
+            may_scroll(reach(), 100.0, 200.0, 0, -3).is_ok(),
+            "top left corner"
+        );
+        assert!(
+            may_scroll(reach(), 900.0, 800.0, 0, -3).is_ok(),
+            "bottom right corner"
+        );
+        assert_eq!(
+            may_scroll(reach(), 900.5, 800.0, 0, -3),
+            Err(Refused::OutsideWindow)
+        );
+        assert_eq!(
+            may_scroll(reach(), 900.0, 800.5, 0, -3),
+            Err(Refused::OutsideWindow)
+        );
+        assert_eq!(
+            may_scroll(reach(), 99.5, 300.0, 0, -3),
+            Err(Refused::OutsideWindow)
+        );
+        assert_eq!(
+            may_scroll(reach(), 300.0, 199.5, 0, -3),
+            Err(Refused::OutsideWindow)
+        );
+
+        // A window with no size is not a place to aim at.
+        let empty = Reach {
+            window: Some(rustdive_core::Rect::new(100.0, 200.0, 0.0, 0.0)),
+            ..reach()
+        };
+        assert_eq!(
+            may_scroll(empty, 100.0, 200.0, 0, -3),
+            Err(Refused::OutsideWindow)
+        );
+        // No window at all is a different answer, because it needs a different
+        // repair: one is a moved window, the other is an app with none.
+        let gone = Reach {
+            window: None,
+            ..reach()
+        };
+        assert_eq!(
+            may_scroll(gone, 300.0, 300.0, 0, -3),
+            Err(Refused::NoWindow)
+        );
+    }
+
+    #[test]
+    fn a_number_that_is_not_a_number_and_an_amount_no_wheel_produces() {
+        assert_eq!(
+            may_scroll(reach(), f64::NAN, 300.0, 0, -3),
+            Err(Refused::NotFinite)
+        );
+        assert_eq!(
+            may_scroll(reach(), 300.0, f64::INFINITY, 0, -3),
+            Err(Refused::NotFinite)
+        );
+        assert_eq!(
+            may_scroll(reach(), 300.0, 300.0, 0, 5001),
+            Err(Refused::TooLarge)
+        );
+        assert_eq!(
+            may_scroll(reach(), 300.0, 300.0, -5001, 0),
+            Err(Refused::TooLarge)
+        );
+        // The bound itself is allowed: it is a bound and not a hint.
+        assert!(may_scroll(reach(), 300.0, 300.0, 5000, 0).is_ok());
+    }
+
+    #[test]
+    fn an_allowed_scroll_posts_exactly_once_with_the_coordinates_it_was_given() {
+        let mut posts = 0;
+        let mut seen = (0.0, 0.0, 0, 0);
+        let out = scroll_with(reach(), 400.0, 500.0, 2, -7, |x, y, dx, dy| {
+            posts += 1;
+            seen = (x, y, dx, dy);
+            true
+        });
+        assert_eq!(out, Ok(()));
+        assert_eq!(posts, 1, "one scroll is one event");
+        assert_eq!(seen, (400.0, 500.0, 2, -7), "the point is passed unchanged");
+    }
+
+    #[test]
+    fn a_system_that_refuses_the_post_says_so() {
+        // A missing Accessibility grant arrives here as a no. The gate let the
+        // event through — the system did not — and the two are different answers.
+        assert_eq!(
+            scroll_with(reach(), 400.0, 500.0, 0, -1, |_, _, _, _| false),
+            Err(Refused::NotPosted)
+        );
+    }
+
+    #[test]
+    fn a_drag_needs_both_ends_in_the_same_window() {
+        let mut posts = 0;
+        assert_eq!(
+            scroll_with(reach(), 400.0, 500.0, 0, 0, |_, _, _, _| {
+                posts += 1;
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            drag_with(reach(), (200.0, 300.0), (800.0, 700.0), |a, b, c, d| {
+                posts += 1;
+                assert_eq!((a, b, c, d), (200.0, 300.0, 800.0, 700.0));
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(posts, 2, "both posts were reached");
+
+        // A start outside the window is refused before anything is posted.
+        let mut posts = 0;
+        assert_eq!(
+            drag_with(reach(), (50.0, 300.0), (800.0, 700.0), |_, _, _, _| {
+                posts += 1;
+                true
+            }),
+            Err(Refused::OutsideWindow)
+        );
+        // An end outside it too: the drop would land on another app or on the
+        // desktop, which is a gesture nobody named.
+        assert_eq!(
+            drag_with(reach(), (200.0, 300.0), (1500.0, 700.0), |_, _, _, _| {
+                posts += 1;
+                true
+            }),
+            Err(Refused::OutsideWindow)
+        );
+        assert_eq!(posts, 0, "a refused drag posts nothing");
+
+        // A non-finite end is the same refusal as a non-finite start.
+        assert_eq!(
+            may_drag(reach(), 200.0, 300.0, f64::NAN, 700.0),
+            Err(Refused::NotFinite)
+        );
+        assert_eq!(
+            may_drag(reach(), f64::NAN, 300.0, 200.0, 700.0),
+            Err(Refused::NotFinite)
+        );
+    }
+
+    #[test]
+    fn every_refusal_has_its_own_word_and_its_own_sentence() {
+        let all = [
+            Refused::Braked,
+            Refused::NotFrontmost,
+            Refused::NoWindow,
+            Refused::NotFinite,
+            Refused::TooLarge,
+            Refused::OutsideWindow,
+            Refused::NotPosted,
+            Refused::Unsupported,
+        ];
+        let mut tags: Vec<&str> = all.iter().map(|r| r.tag()).collect();
+        tags.sort_unstable();
+        let count = tags.len();
+        tags.dedup();
+        assert_eq!(tags.len(), count, "two refusals share a word");
+        for r in all {
+            assert!(!r.message().is_empty(), "{r:?}");
+        }
     }
 }

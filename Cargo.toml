@@ -7,10 +7,12 @@ members = [
     "crates/rustdive-cli",
     "crates/rustdive-menubar",
     "crates/rustdive-ui",
+    "crates/rustdive-icon",
+    "crates/rustdive-speaking",
 ]
 
 [workspace.package]
-version = "0.0.14"
+version = "0.0.15"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.89"

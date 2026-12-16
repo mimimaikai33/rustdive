@@ -1,0 +1,9 @@
+[package]
+name = "rustdive-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministically draws the RustDive app icon and writes RustDive.icns without Swift."
+
+[dependencies]

@@ -797,6 +797,9 @@ pub struct NodeState {
     /// open has none — its node carries an empty rectangle as well, so the two
     /// say the same thing and no comparison invents a difference.
     pub has_frame: bool,
+    /// Action names the live element currently offers. Compared as a sorted set
+    /// so ordering differences never look like drift.
+    pub actions: Vec<String>,
 }
 
 /// How far a live element has drifted from the node a cache said it was.
@@ -833,6 +836,13 @@ impl NodeState {
         if self.enabled != node.enabled {
             return Drift::Changed;
         }
+        let mut live_actions = self.actions.clone();
+        let mut node_actions = node.actions.clone();
+        live_actions.sort();
+        node_actions.sort();
+        if live_actions != node_actions {
+            return Drift::Changed;
+        }
         // Only when both sides have a frame: a menu item stands in no window, and
         // its live element may report one anyway.
         if self.has_frame
@@ -865,7 +875,7 @@ impl NodeState {
 /// The seven attributes that describe an element without walking a tree.
 ///
 /// The order is the slot order, as with `ATTRS`: `state_from` reads by index.
-const STATE_ATTRS: [&str; 7] = [
+const STATE_ATTRS: [&str; 8] = [
     "AXRole",
     "AXTitle",
     "AXDescription",
@@ -873,13 +883,17 @@ const STATE_ATTRS: [&str; 7] = [
     "AXEnabled",
     "AXPosition",
     "AXSize",
+    "AXActions",
 ];
 
 /// Turns the values of `STATE_ATTRS` into a state.
 ///
 /// `None` when the element answered nothing at all — gone, or the handle
-/// recycled. One attribute missing is normal (a leaf has no title); all seven
-/// missing is an element that is no longer there.
+/// recycled — or when the slice is not exactly as long as the attribute list:
+/// a short answer would index into the wrong slot and call one attribute by
+/// another's name. One attribute missing is normal (a leaf has no title, a
+/// button has no frame); all of them missing is an element that is no longer
+/// there.
 fn state_from(vals: &[Option<Cf>], scale: Scale) -> Option<NodeState> {
     if vals.len() != STATE_ATTRS.len() || vals.iter().all(|v| v.is_none()) {
         return None;
@@ -893,6 +907,16 @@ fn state_from(vals: &[Option<Cf>], scale: Scale) -> Option<NodeState> {
         (Some((x, y)), Some((w, h))) => (Rect::new(x, y, w, h).from_logical(scale), true),
         _ => (Rect::new(0.0, 0.0, 0.0, 0.0), false),
     };
+    let actions = vals[7]
+        .as_ref()
+        .and_then(|v| v.as_array_owned())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     Some(NodeState {
         role: string(0).unwrap_or_default(),
         label: label_of(
@@ -903,6 +927,7 @@ fn state_from(vals: &[Option<Cf>], scale: Scale) -> Option<NodeState> {
         enabled: vals[4].as_ref().and_then(|c| c.as_bool()).unwrap_or(true),
         bounds,
         has_frame,
+        actions,
     })
 }
 
@@ -1817,11 +1842,35 @@ impl AppHandle {
             return Err(perform_failure(-25202));
         }
 
+        // Live revalidation immediately before the action: role, label, frame,
+        // enabled and actions are all read from the element now. A cached node
+        // that has moved or changed its action set is not the thing that was
+        // resolved.
+        // SAFETY: element is retained by the caller; returned objects are released.
+        let live = state_from(
+            &unsafe { attr_bulk(element.raw(), &STATE_ATTRS) },
+            self.scale,
+        )
+        .ok_or_else(|| perform_failure(-25202))?;
+        match live.drift_from(node) {
+            Drift::Same => {}
+            Drift::Moved => {
+                return Err(SourceError::Os(
+                    "element moved between resolution and press — nothing pressed".into(),
+                ));
+            }
+            Drift::Changed => {
+                return Err(SourceError::Os(
+                    "element changed between resolution and press (role, label, frame, state or actions) — nothing pressed".into(),
+                ));
+            }
+        }
+
         // A disabled element is a silent no-op: `AXPress` acknowledges it with
         // success and does nothing (measured on a grayed-out menu item: code 0 in
         // 0.1 ms, no effect). Whoever takes that as success reports an action
         // that never happened.
-        if !node.enabled {
+        if !node.enabled || !live.enabled {
             return Err(SourceError::Os(format!(
                 "element {:?} is disabled — reachable but not triggerable; nothing pressed",
                 node.label
@@ -1829,6 +1878,12 @@ impl AppHandle {
         }
 
         let action = pick_action(&node.actions);
+        if !action.is_empty() && !live.actions.iter().any(|a| a == action) {
+            return Err(SourceError::Os(format!(
+                "element {:?} no longer offers {action} — nothing pressed",
+                node.label
+            )));
+        }
 
         if action.is_empty() {
             return Ok(PressOutcome {
@@ -1860,32 +1915,9 @@ impl AppHandle {
     /// now. A node ID points at the element. Incidentally it also works in the
     /// background window.
     pub fn press(&self, target: NodeId) -> Result<PressOutcome, SourceError> {
-        // The last walk kept the elements. Taking them is the same press without
-        // a second tree run — at 124 nodes those are the measured 85 ms, for a
-        // handle the first walk already had.
-        //
-        // On a failure there is NO walk and second press: a second attempt on a
-        // dead element would be a press on a hunch. Only when the handle is
-        // missing or the element names no fitting action is the tree read as
-        // before.
-        if let Some(element) = self.element(target)
-            && let Some(action) = self.usable_action(&element, rustdive_core::TRIGGER_ACTIONS)
-        {
-            let t0 = std::time::Instant::now();
-            self.perform_checked(&element, &action)?;
-            return Ok(PressOutcome {
-                node: None,
-                nodes_seen: 0,
-                action,
-                performed: true,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                context: rustdive_core::TreeContext {
-                    dialog_open: false,
-                    undo_available: false,
-                },
-            });
-        }
-
+        // No cached shortcut with a fabricated tree context: read the tree now
+        // so the gate sees the real dialog/undo context, then revalidate the
+        // element immediately before performing the action.
         let t0 = std::time::Instant::now();
         let mut timings = Timings::default();
         let mut found: Option<Cf> = None;
@@ -1930,6 +1962,13 @@ impl AppHandle {
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 context,
             });
+        }
+
+        if node.as_ref().is_some_and(|n| !n.enabled) {
+            return Err(SourceError::Os(format!(
+                "element {:?} is disabled — reachable but not triggerable; nothing pressed",
+                node.as_ref().map(|n| n.label.as_str()).unwrap_or("")
+            )));
         }
 
         // SAFETY: element is retained, action is a known constant.
@@ -2033,6 +2072,7 @@ mod tests {
             enabled: true,
             bounds: Rect::new(100.0, 200.0, 40.0, 20.0),
             has_frame: true,
+            actions: vec!["AXPress".into()],
         }
     }
 
@@ -2068,6 +2108,22 @@ mod tests {
         let mut off = state();
         off.enabled = false;
         assert_eq!(off.drift_from(&node()), Drift::Changed);
+    }
+
+    /// The actions are part of the identity, because the press door picks one of
+    /// them: the same rectangle with a different set of actions is a different
+    /// thing to do there, and a cache that ignored it could press "Öffnen" where
+    /// it had resolved "Umbenennen".
+    #[test]
+    fn a_changed_set_of_actions_is_a_change() {
+        let mut other = state();
+        other.actions = vec!["AXOpen".into(), "AXShowMenu".into()];
+        assert_eq!(other.drift_from(&node()), Drift::Changed);
+
+        // Order is not identity: the same actions in another order are the same.
+        let mut reversed = state();
+        reversed.actions = vec!["AXPress".into()];
+        assert_eq!(reversed.drift_from(&node()), Drift::Same);
     }
 
     /// A menu item stands in no window: its node carries an empty rectangle while
@@ -2242,19 +2298,21 @@ mod tests {
             None,
             None,
             None,
+            None,
         ];
-        let state = state_from(&vals, Scale::default()).expect("four of seven is an answer");
+        let state = state_from(&vals, Scale::default()).expect("four of eight is an answer");
         assert_eq!(state.role, "AXTextField");
         assert_eq!(state.label, "Search", "the prompt is the name");
         assert!(state.enabled, "an absent AXEnabled means enabled");
         assert!(!state.has_frame);
+        assert!(state.actions.is_empty(), "no actions is an empty list");
     }
 
     /// Nothing readable is not a state. Taking it as one would let a caller
     /// compare against a role of "" and confirm whatever answered nothing.
     #[test]
     fn no_answer_is_no_state() {
-        let empty: Vec<Option<Cf>> = vec![None, None, None, None, None, None, None];
+        let empty: Vec<Option<Cf>> = vec![None, None, None, None, None, None, None, None];
         assert!(state_from(&empty, Scale::default()).is_none());
         assert!(state_from(&[], Scale::default()).is_none());
     }

@@ -134,12 +134,45 @@ impl Config {
 
     /// Writes the file with 0600. A key that others can read is not a key.
     pub fn save(&self) -> Result<PathBuf, String> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let path = config_path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "{} is a symlink — refusing to write",
+                path.display()
+            ));
+        }
         let text = serde_json::to_string_pretty(&self.to_json())
             .map_err(|e| format!("not writable: {e}"))?;
-        std::fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        // Atomic private write: temp file 0600, fsync, rename. A crash cannot
+        // leave a half-written config and a symlink cannot redirect the key.
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(if cfg!(target_os = "macos") {
+                0x100
+            } else {
+                0o400000
+            })
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        drop(file);
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(path)
     }
 }
@@ -185,13 +218,39 @@ impl Model {
     pub fn shown_key(&self) -> String {
         match &self.api_key {
             None => "none".into(),
-            Some(k) if k.len() <= 8 => "set".into(),
-            Some(k) => format!("{}…{}", &k[..4], &k[k.len() - 4..]),
+            Some(k) if k.chars().count() <= 8 => "set".into(),
+            Some(k) => {
+                let chars: Vec<char> = k.chars().collect();
+                let n = chars.len();
+                let head: String = chars[..4].iter().collect();
+                let tail: String = chars[n - 4..].iter().collect();
+                format!("{head}…{tail}")
+            }
         }
     }
 
     /// Refuses what cannot work instead of failing later with a timeout.
     pub fn check(&self) -> Result<(), String> {
+        if self
+            .url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+            || self.model.chars().any(|c| c.is_control())
+            || self
+                .api_key
+                .as_deref()
+                .is_some_and(|k| k.chars().any(|c| c.is_control()))
+        {
+            return Err(
+                "url, model and key must not contain control characters or newlines".into(),
+            );
+        }
+        if !self.url.starts_with("http://")
+            && !self.url.starts_with("https://")
+            && self.url.contains("://")
+        {
+            return Err("only http:// URLs are supported".into());
+        }
         if self.url.starts_with("https://") {
             return Err(
                 "https is not supported: this client speaks plain HTTP/1.1 and has no TLS. \
@@ -202,6 +261,13 @@ impl Model {
         let (host, port) = self.host_port();
         if host.is_empty() {
             return Err(format!("no host in {:?}", self.url));
+        }
+        if host.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+        }) {
+            return Err(format!("invalid host in {:?}", self.url));
         }
         if port == 0 {
             return Err(format!("no port in {:?}", self.url));

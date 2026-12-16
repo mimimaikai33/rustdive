@@ -100,7 +100,34 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
         return false;
     }
-    match handle.press(target) {
+    if let Err(e) = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Decide,
+        format!(
+            "intent action=press pid={pid} id={} role={} risk={}",
+            node.id.0,
+            node.role_short(),
+            risk.tag()
+        ),
+    ) {
+        eprintln!("Journal not writable ({e}) — nothing pressed.");
+        return false;
+    }
+    if crate::serve::brake_is_set() {
+        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        return false;
+    }
+    let result = handle.press(target);
+    let _ = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Act,
+        match &result {
+            Ok(done) => format!(
+                "pid={pid} id={} action={} posted={}",
+                node.id.0, done.action, done.performed
+            ),
+            Err(e) => format!("pid={pid} id={} posted=false error={e}", node.id.0),
+        },
+    );
+    match result {
         Ok(done) => {
             println!(
                 "Sent {} in {:.1} ms · success {}",

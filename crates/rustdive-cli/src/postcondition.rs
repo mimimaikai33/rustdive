@@ -51,6 +51,10 @@ pub struct Verdict {
     pub exact_changed: bool,
     pub node_gone: bool,
     pub focus_changed: bool,
+    /// The pressed node itself changed (label/value/actions/enabled/focus/frame)
+    /// in the after tree. This is the target-specific evidence; broad intent or
+    /// focus changes elsewhere are diagnostics, not proof this action worked.
+    pub target_changed: bool,
     /// Whether the expectation set beforehand took effect. `None` means:
     /// there was none, and the signals decide.
     pub expect_met: Option<bool>,
@@ -76,13 +80,17 @@ impl Verdict {
     /// `focus_changed` at the app that came to the front. The hash is in
     /// `moved()` and in the display, but it does not decide.
     pub fn changed(&self) -> bool {
-        self.intent_changed || self.node_gone || self.focus_changed
+        self.target_changed || self.node_gone
     }
 
     /// The fine distinction for the display: did the tree move at all,
     /// whether robust or not?
     pub fn moved(&self) -> bool {
-        self.intent_changed || self.exact_changed || self.node_gone || self.focus_changed
+        self.intent_changed
+            || self.exact_changed
+            || self.node_gone
+            || self.focus_changed
+            || self.target_changed
     }
 
     /// The verdict: does the step count as having taken effect?
@@ -178,6 +186,29 @@ pub struct Probe {
 /// unverifiable action has to read as unverified, not as green.
 pub fn left(before: &[Node], after: &[Node], node: NodeId) -> bool {
     before.iter().any(|n| n.id == node) && !after.iter().any(|n| n.id == node)
+}
+
+/// Whether the pressed node itself carries a different state after the action.
+///
+/// Broad `intent` changes can come from a blinking timestamp elsewhere, and a
+/// frontmost-pid change says nothing about the target. Only the node the action
+/// aimed at changing (or disappearing) counts as effect evidence.
+pub fn target_changed(before: &[Node], after: &[Node], node: NodeId) -> bool {
+    let Some(b) = before.iter().find(|n| n.id == node) else {
+        return false;
+    };
+    let Some(a) = after.iter().find(|n| n.id == node) else {
+        return false;
+    };
+    b.role != a.role
+        || b.subrole != a.subrole
+        || b.label != a.label
+        || b.value != a.value
+        || b.identifier != a.identifier
+        || b.actions != a.actions
+        || b.enabled != a.enabled
+        || b.focused != a.focused
+        || b.bounds.quantized() != a.bounds.quantized()
 }
 
 /// Watches until something has shown up — at most `budget_ms` long.
@@ -352,6 +383,7 @@ fn watching<S: Sensor>(
                 exact_changed: before.hash != snap.hash,
                 node_gone: left(&before.nodes, &snap.nodes, node),
                 focus_changed: front_before.is_some() && front_before != front_after,
+                target_changed: target_changed(&before.nodes, &snap.nodes, node),
                 expect_met: expect.map(|e| e.holds_snapshot(&snap)),
                 attempts,
                 read_ms,
@@ -417,6 +449,7 @@ mod tests {
             exact_changed: exact,
             node_gone: false,
             focus_changed: false,
+            target_changed: false,
             expect_met: None,
             attempts: 1,
             read_ms: 0.0,
@@ -432,6 +465,7 @@ mod tests {
             exact_changed: true,
             node_gone: true,
             focus_changed: true,
+            target_changed: true,
             expect_met: expect,
             attempts: 2,
             read_ms: 7.0,
@@ -450,19 +484,23 @@ mod tests {
 
     #[test]
     fn belastbare_signale_entscheiden() {
-        let mut v = only(false);
+        let v = only(false);
         assert!(!v.changed());
 
-        v.intent_changed = true;
+        let mut v = only(false);
+        v.target_changed = true;
         assert!(v.changed());
 
         let mut v = only(false);
         v.node_gone = true;
         assert!(v.changed());
 
+        // Broad intent and focus changes elsewhere are not target evidence.
         let mut v = only(false);
+        v.intent_changed = true;
         v.focus_changed = true;
-        assert!(v.changed());
+        assert!(!v.changed());
+        assert!(v.moved());
     }
 
     /// The reason for the rework: a moved tree is not a success when the
@@ -499,6 +537,7 @@ mod tests {
         v.intent_changed = false;
         v.node_gone = false;
         v.focus_changed = false;
+        v.target_changed = false;
         assert!(!v.ok());
         assert!(!v.changed());
     }

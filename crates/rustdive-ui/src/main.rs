@@ -25,10 +25,42 @@ mod live;
 #[cfg(target_os = "macos")]
 mod objc;
 
+/// One window, ever.
+///
+/// The bundle can be opened twice — from the Dock, from a terminal, from a
+/// script — and two windows would be two polls against one service and two
+/// journal tails, with no way to tell which one the person is looking at. The
+/// lock is the same mechanism the journal uses: an exclusive lock on a file,
+/// released by the kernel when the process ends, so a window that crashed does
+/// not leave a lock behind that stops the next start.
+///
+/// `None` means: somebody else holds it. That is not an error — it is the
+/// answer "the window you are looking for already exists".
+#[cfg(target_os = "macos")]
+fn window_lock() -> Option<std::fs::File> {
+    let path = rustdive::serve::journal_path().with_file_name("window.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use std::sync::mpsc;
     use std::time::Duration;
+
+    // Held for the life of the process, dropped only by the kernel.
+    let Some(_only_window) = window_lock() else {
+        eprintln!("The window is already open — there is one, and this would be the second.");
+        eprintln!("It is in the Dock under RustDive; the menu bar shows it with ⌥⌘R.");
+        return std::process::ExitCode::SUCCESS;
+    };
 
     let page = seite();
     let fenster = match objc::Fenster::neu("RustDive", &page, 1040.0, 700.0) {
@@ -43,6 +75,7 @@ fn main() -> std::process::ExitCode {
     // takes seconds, and a window that freezes for them is a window nobody
     // trusts twice.
     let bericht = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let workspace = std::sync::Arc::new(std::sync::Mutex::new(Workspace::default()));
 
     // The change stream of the app the picker points at. Its producer is a child
     // process on a thread of its own, so the window never waits on a tree read.
@@ -53,11 +86,22 @@ fn main() -> std::process::ExitCode {
     // freeze the window, and it must not delay the first paint either.
     let (tx, rx) = mpsc::channel::<String>();
     let bericht_fuer_poll = std::sync::Arc::clone(&bericht);
+    let workspace_fuer_poll = std::sync::Arc::clone(&workspace);
     let stream_fuer_poll = stream.clone();
     std::thread::spawn(move || {
         loop {
-            let snapshot = zustand(&bericht_fuer_poll, &stream_fuer_poll);
-            if tx.send(snapshot).is_err() {
+            let mut snapshot: serde_json::Value =
+                serde_json::from_str(&zustand(&bericht_fuer_poll, &stream_fuer_poll))
+                    .unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(ws) = workspace_fuer_poll
+                .lock()
+                .ok()
+                .map(|w| w.json(&journal_tail(), &settings_json()))
+            {
+                snapshot["workspace"] = ws;
+            }
+            let text = snapshot.to_string();
+            if tx.send(text).is_err() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -81,7 +125,146 @@ fn main() -> std::process::ExitCode {
             fenster.js(&format!("window.rd && window.rd.update({state})"));
         }
         if let Some(url) = fenster.adresse() {
-            if let Some((pid, goal)) = auftrag(&url) {
+            if let Some(command) = cmd(&url) {
+                fenster.js("history.replaceState(null, '', location.pathname)");
+                match command {
+                    Cmd::Approve {
+                        nonce,
+                        allow,
+                        confirm_irreversible,
+                    } => {
+                        let reply = rustdive::serve::request(&serde_json::json!({
+                            "op": "approve",
+                            "nonce": nonce,
+                            "allow": allow,
+                            "confirm_irreversible": confirm_irreversible,
+                        }));
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.resolve_pending(&nonce);
+                        let msg = if reply
+                            .as_ref()
+                            .and_then(|v| v.get("ok"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            if allow {
+                                "Approved — you can press again."
+                            } else {
+                                "Denied — nothing was pressed."
+                            }
+                        } else {
+                            reply
+                                .as_ref()
+                                .and_then(|v| v.get("error"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Approval failed")
+                        };
+                        ws.push("system", msg, "approval");
+                        ws.note = msg.to_string();
+                    }
+                    Cmd::Stop { clear } => {
+                        let reply = rustdive::serve::stop_lockfree(clear, "human");
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.note = if clear {
+                            "Brake cleared."
+                        } else {
+                            "Stopped. Nothing is pressed."
+                        }
+                        .to_string();
+                        let note = ws.note.clone();
+                        ws.push("system", &note, "brake");
+                        let _ = reply;
+                    }
+                    Cmd::Trust { prompt } => {
+                        let reply = rustdive::serve::request(
+                            &serde_json::json!({"op": "trust", "prompt": prompt}),
+                        );
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.note = "Permission status refreshed.".to_string();
+                        let _ = reply;
+                    }
+                    Cmd::Plan { pid, goal } => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.push("user", &goal, "plan");
+                        match plan_for(pid, &goal) {
+                            Ok(plan) => {
+                                ws.last_plan = Some(plan.clone());
+                                ws.note = "Plan ready — nothing was pressed.".to_string();
+                                let note = ws.note.clone();
+                                ws.push("assistant", &note, "plan");
+                            }
+                            Err(e) => {
+                                ws.last_plan = None;
+                                ws.note = format!("Plan failed: {e}");
+                                let note = ws.note.clone();
+                                ws.push("assistant", &note, "error");
+                            }
+                        }
+                    }
+                    Cmd::Press { pid, id, approval } => {
+                        let mut req = serde_json::json!({"op": "press", "pid": pid, "id": id, "confirm": true});
+                        if let Some(nonce) = approval {
+                            req["approval"] = serde_json::json!(nonce);
+                        }
+                        let reply = rustdive::serve::request(&req);
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        if reply
+                            .as_ref()
+                            .and_then(|v| v.get("approval_required"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            if let Some(v) = reply.as_ref() {
+                                ws.pending_for(v);
+                            }
+                            ws.note = reply
+                                .as_ref()
+                                .and_then(|v| v.get("error"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Approval required")
+                                .to_string();
+                            let note = ws.note.clone();
+                            ws.push("assistant", &note, "approval");
+                        } else if reply
+                            .as_ref()
+                            .and_then(|v| v.get("ok"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true)
+                        {
+                            ws.note = "Pressed.".to_string();
+                            ws.last_result = reply.clone();
+                            ws.push("assistant", "Pressed.", "result");
+                        } else {
+                            ws.note = reply
+                                .as_ref()
+                                .and_then(|v| v.get("error"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Press failed")
+                                .to_string();
+                            ws.last_result = reply.clone();
+                            let note = ws.note.clone();
+                            ws.push("assistant", &note, "error");
+                        }
+                    }
+                    Cmd::Run { pid, goal } => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.push("user", &goal, "run");
+                        ws.note = "Running — see journal.".to_string();
+                        let bericht = std::sync::Arc::clone(&bericht);
+                        stream.choose(pid);
+                        std::thread::spawn(move || {
+                            let ok = rustdive::run::run(pid, &goal, true, 180);
+                            let mut slot = bericht.lock().unwrap_or_else(|e| e.into_inner());
+                            *slot = if ok {
+                                format!("done · {goal}")
+                            } else {
+                                format!("not done · {goal} — see the journal")
+                            };
+                        });
+                    }
+                    Cmd::Refresh => {}
+                }
+            } else if let Some((pid, goal)) = auftrag(&url) {
                 // Cleared before the run starts, so the same goal cannot be read
                 // twice from a URL that is still there on the next tick.
                 fenster.js("history.replaceState(null, '', location.pathname)");
@@ -114,6 +297,45 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn plan_for(pid: i32, goal: &str) -> Result<serde_json::Value, String> {
+    let scale = rustdive_mac::display_info()
+        .map(|d| d.scale)
+        .unwrap_or_default();
+    let handle = rustdive_mac::ax::AppHandle::attach(pid, scale).map_err(|e| e.to_string())?;
+    let tree = handle.capture().map_err(|e| e.to_string())?;
+    let menus = handle.menu_nodes().unwrap_or_default();
+    Ok(rustdive::chat::preview_plan(pid, goal, &tree.nodes, &menus))
+}
+
+#[cfg(target_os = "macos")]
+fn settings_json() -> serde_json::Value {
+    let (cfg, err) = rustdive::config::Config::load();
+    let mask = |m: &Option<rustdive::config::Model>| -> serde_json::Value {
+        match m {
+            Some(m) => serde_json::json!({
+                "url": m.url,
+                "model": m.model,
+                "enabled": m.enabled,
+                "kind": m.kind,
+                "key": m.shown_key(),
+                "has_key": m.api_key.is_some(),
+            }),
+            None => serde_json::Value::Null,
+        }
+    };
+    let (embed, _, _) = rustdive::config::resolve_embed();
+    let (llm, _, _) = rustdive::config::resolve_llm();
+    serde_json::json!({
+        "embed": mask(&cfg.embed),
+        "llm": mask(&cfg.llm),
+        "vision": mask(&cfg.vision),
+        "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
+        "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "error": err,
+    })
 }
 
 /// The page: in the bundle's Resources, or the source tree when run from `cargo`.
@@ -153,6 +375,170 @@ fn auftrag(url: &str) -> Option<(i32, String)> {
         return None;
     }
     Some((pid, goal))
+}
+
+/// A command sent by the workspace page through the `#rd-cmd:` fragment.
+///
+/// The page builds the JSON with `encodeURIComponent`; the host decodes it and
+/// accepts only a small, explicit set of ops. This keeps the bridge simple
+/// while ensuring a page cannot ask the host to run an arbitrary task.
+#[derive(Debug, Clone, PartialEq)]
+enum Cmd {
+    Approve {
+        nonce: String,
+        allow: bool,
+        confirm_irreversible: bool,
+    },
+    Stop {
+        clear: bool,
+    },
+    Trust {
+        prompt: bool,
+    },
+    Plan {
+        pid: i32,
+        goal: String,
+    },
+    Press {
+        pid: i32,
+        id: u64,
+        approval: Option<String>,
+    },
+    Run {
+        pid: i32,
+        goal: String,
+    },
+    Refresh,
+}
+
+#[cfg(target_os = "macos")]
+fn cmd(url: &str) -> Option<Cmd> {
+    let fragment = url.split_once("#rd-cmd:")?.1;
+    let json = serde_json::from_str::<serde_json::Value>(&entkodiere(fragment)).ok()?;
+    let op = json.get("op")?.as_str()?;
+    match op {
+        "approve" => Some(Cmd::Approve {
+            nonce: json.get("nonce")?.as_str()?.to_string(),
+            allow: json.get("allow").and_then(|v| v.as_bool()).unwrap_or(false),
+            confirm_irreversible: json
+                .get("confirm_irreversible")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }),
+        "stop" => Some(Cmd::Stop {
+            clear: json.get("clear").and_then(|v| v.as_bool()).unwrap_or(false),
+        }),
+        "trust" => Some(Cmd::Trust {
+            prompt: json
+                .get("prompt")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }),
+        "plan" => {
+            let pid = json.get("pid")?.as_i64()? as i32;
+            let goal = json.get("goal")?.as_str()?.trim().to_string();
+            if pid <= 0 || goal.is_empty() {
+                return None;
+            }
+            Some(Cmd::Plan { pid, goal })
+        }
+        "press" => {
+            let pid = json.get("pid")?.as_i64()? as i32;
+            let id = json.get("id")?.as_u64()?;
+            let approval = json
+                .get("approval")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if pid <= 0 {
+                return None;
+            }
+            Some(Cmd::Press { pid, id, approval })
+        }
+        "run" => {
+            let pid = json.get("pid")?.as_i64()? as i32;
+            let goal = json.get("goal")?.as_str()?.trim().to_string();
+            if pid <= 0 || goal.is_empty() {
+                return None;
+            }
+            Some(Cmd::Run { pid, goal })
+        }
+        "refresh" => Some(Cmd::Refresh),
+        _ => None,
+    }
+}
+
+/// The workspace state: chat turns, pending approvals, history and settings.
+///
+/// Kept in the UI process and not in the service: it is presentation state. The
+/// service remains the authority for approvals, the brake and the gate. Every
+/// mutation is bounded and sanitized before it reaches the page.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Workspace {
+    messages: Vec<serde_json::Value>,
+    pending: Vec<serde_json::Value>,
+    last_plan: Option<serde_json::Value>,
+    last_result: Option<serde_json::Value>,
+    note: String,
+}
+
+#[cfg(target_os = "macos")]
+impl Workspace {
+    fn push(&mut self, role: &str, text: &str, kind: &str) {
+        let text: String = text.chars().take(4000).collect();
+        self.messages
+            .push(rustdive::chat::message(role, &text, kind));
+        if self.messages.len() > 80 {
+            let drop = self.messages.len() - 80;
+            self.messages.drain(0..drop);
+        }
+    }
+
+    fn pending_for(&mut self, approval: &serde_json::Value) {
+        let nonce = approval
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if nonce.is_empty() {
+            return;
+        }
+        self.pending
+            .retain(|p| p.get("nonce").and_then(|v| v.as_str()) != Some(&nonce));
+        self.pending.push(serde_json::json!({
+            "nonce": nonce,
+            "target": approval.get("target").cloned().unwrap_or(serde_json::json!({})),
+            "risk": approval.get("risk").cloned().unwrap_or(serde_json::json!("")),
+            "decision": approval.get("decision").cloned().unwrap_or(serde_json::json!("")),
+            "expires_in_s": approval.get("expires_in_s").cloned().unwrap_or(serde_json::json!(0)),
+            "error": approval.get("error").cloned().unwrap_or(serde_json::json!("")),
+        }));
+        if self.pending.len() > 12 {
+            let drop = self.pending.len() - 12;
+            self.pending.drain(0..drop);
+        }
+    }
+
+    fn resolve_pending(&mut self, nonce: &str) {
+        self.pending
+            .retain(|p| p.get("nonce").and_then(|v| v.as_str()) != Some(nonce));
+    }
+
+    fn json(
+        &self,
+        journal: &[serde_json::Value],
+        settings: &serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "messages": self.messages,
+            "pending": self.pending,
+            "last_plan": self.last_plan,
+            "last_result": self.last_result,
+            "note": self.note,
+            "history": journal,
+            "settings": settings,
+        })
+    }
 }
 
 /// `%20` and `+` back to what was typed. Only what `encodeURIComponent` produces
@@ -371,6 +757,51 @@ mod tests {
             auftrag("file:///x#rd-run:%7B%22pid%22%3A679%2C%22goal%22%3A%22%20%22%7D"),
             None
         );
+    }
+
+    #[test]
+    fn workspace_commands_parse_explicitly() {
+        let plan = "file:///x#rd-cmd:%7B%22op%22%3A%22plan%22%2C%22pid%22%3A679%2C%22goal%22%3A%22open%20a%20window%22%7D";
+        assert_eq!(
+            cmd(plan),
+            Some(Cmd::Plan {
+                pid: 679,
+                goal: "open a window".into()
+            })
+        );
+        let approve = "file:///x#rd-cmd:%7B%22op%22%3A%22approve%22%2C%22nonce%22%3A%22abc%22%2C%22allow%22%3Atrue%7D";
+        assert_eq!(
+            cmd(approve),
+            Some(Cmd::Approve {
+                nonce: "abc".into(),
+                allow: true,
+                confirm_irreversible: false
+            })
+        );
+        let stop = "file:///x#rd-cmd:%7B%22op%22%3A%22stop%22%2C%22clear%22%3Atrue%7D";
+        assert_eq!(cmd(stop), Some(Cmd::Stop { clear: true }));
+        assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+        assert_eq!(
+            cmd(
+                "file:///x#rd-cmd:%7B%22op%22%3A%22plan%22%2C%22pid%22%3A0%2C%22goal%22%3A%22a%22%7D"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_state_is_bounded_and_pending_is_keyed() {
+        let mut ws = Workspace::default();
+        for i in 0..120 {
+            ws.push("user", &format!("msg {i}"), "chat");
+        }
+        assert_eq!(ws.messages.len(), 80);
+        ws.pending_for(&serde_json::json!({"nonce": "n1", "target": {"label": "Save"}, "risk": "Unknown", "decision": "Ask", "expires_in_s": 120}));
+        assert_eq!(ws.pending.len(), 1);
+        ws.pending_for(&serde_json::json!({"nonce": "n1", "target": {"label": "Save"}, "risk": "Unknown", "decision": "Ask", "expires_in_s": 120}));
+        assert_eq!(ws.pending.len(), 1);
+        ws.resolve_pending("n1");
+        assert!(ws.pending.is_empty());
     }
 
     #[test]

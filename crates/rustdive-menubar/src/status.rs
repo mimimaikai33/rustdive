@@ -58,12 +58,18 @@ pub enum Form {
 
 impl Form {
     /// SF Symbol name. `nil` means: this macOS does not know the name.
+    ///
+    /// Two forms carry the mark the product is recognised by: the grid of small
+    /// hexagons, outline when the service is ready and filled while it is
+    /// working. The exception states keep their own badges — a paused or broken
+    /// tool must not look like a busier version of a working one, and a hexagon
+    /// has no pause, no slash and no arrow.
     pub fn symbol(self) -> &'static str {
         match self {
             Form::KeinDienst => "circle.slash",
             Form::Startet => "circle.dotted",
-            Form::Bereit => "circle",
-            Form::Laeuft => "circle.inset.filled",
+            Form::Bereit => "circle.hexagongrid",
+            Form::Laeuft => "circle.hexagongrid.fill",
             Form::Wartet => "pause.circle",
             Form::Angehalten => "exclamationmark.circle",
             // Seven states, six names from the brief. The seventh is not a

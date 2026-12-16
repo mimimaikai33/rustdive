@@ -246,6 +246,31 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
 
     // ---- 4. Act
     //
+    // Fail closed before the first side effect: the intent must be in the
+    // verifiable journal, and the brake must still be clear. A journal that
+    // cannot be written means no action — otherwise an agent leaves no trace.
+    if crate::serve::brake_is_set() {
+        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        return false;
+    }
+    if let Err(e) = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Decide,
+        format!(
+            "intent action=run pid={pid} id={} label={:?} source={} risk={}",
+            node.id.0,
+            node.label,
+            pick.source,
+            pick.risk.tag()
+        ),
+    ) {
+        eprintln!("Journal not writable ({e}) — nothing pressed.");
+        return false;
+    }
+    if crate::serve::brake_is_set() {
+        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        return false;
+    }
+    //
     // Two ways to the same element. A tree node has an element and an action;
     // a pixel node has a rectangle and nothing else, so the action is a click at
     // its centre — what a person does there, and the only thing a screen offers.
@@ -293,12 +318,20 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
                 );
                 return false;
             }
+            if crate::serve::brake_is_set() {
+                eprintln!("Stopped — nothing clicked. Clear it with `rustdive stop --clear`.");
+                return false;
+            }
             let point = before.frame.to_points(node.bounds.center());
             let sent = rustdive_mac::input::click_at(point.x, point.y);
             (format!("click {:.0},{:.0} pt", point.x, point.y), sent)
         }
     };
     let act_ms = t_act.elapsed().as_secs_f64() * 1000.0;
+    let _ = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Act,
+        format!("pid={pid} action={action} posted={performed}"),
+    );
     println!("Action   {action} in {act_ms:.1} ms · sent {performed}");
     if !performed {
         eprintln!("The action was not accepted.");
@@ -713,10 +746,10 @@ mod tests {
         // The tree offered candidates and refused to pick one. Overriding that
         // is how the wrong thing gets pressed twice.
         assert!(!after_miss(&Miss::Insecure {
-            best: "Skydive parity gap roadmap".into(),
+            best: "RustDive parity gap roadmap".into(),
             score: 0.346,
             margin: 0.346,
-            hits: vec![("Skydive parity gap roadmap".into(), 0.346)],
+            hits: vec![("RustDive parity gap roadmap".into(), 0.346)],
         }));
     }
 

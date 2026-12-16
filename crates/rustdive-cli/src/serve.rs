@@ -20,9 +20,11 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustdive_core::gate::{Decision, Risk};
 use rustdive_core::{Journal, Kind, Node, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 use serde_json::{Value, json};
@@ -45,6 +47,55 @@ use crate::plan;
 /// the frontmost window while the client reports success — so the difference has
 /// to be visible before the first keystroke, not after it.
 pub const PROTO: u32 = 2;
+
+/// Lock-free emergency brake state.
+///
+/// The service serialises every ordinary request behind one mutex. A stop
+/// request must never wait behind a long tree walk or a model round trip — an
+/// emergency brake that blocks on the thing it is meant to abort is not one.
+/// These atomics are therefore set and cleared before the state lock is ever
+/// touched, and every action path consults the marker on disk as well.
+static EMERGENCY_STOPPED: AtomicBool = AtomicBool::new(false);
+static EMERGENCY_REASON: AtomicU8 = AtomicU8::new(0);
+static EMERGENCY_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn reason_code(reason: rustdive_core::StopReason) -> u8 {
+    match reason {
+        rustdive_core::StopReason::Explicit => 1,
+        rustdive_core::StopReason::EscapeTwice => 2,
+        rustdive_core::StopReason::HumanInput => 3,
+    }
+}
+
+fn reason_from_code(code: u8) -> Option<rustdive_core::StopReason> {
+    match code {
+        1 => Some(rustdive_core::StopReason::Explicit),
+        2 => Some(rustdive_core::StopReason::EscapeTwice),
+        3 => Some(rustdive_core::StopReason::HumanInput),
+        _ => None,
+    }
+}
+
+/// Is any brake engaged right now? Lock-free and fail-closed.
+fn stopped_now(state: Option<&State>) -> bool {
+    let _ = state;
+    EMERGENCY_STOPPED.load(Ordering::Acquire) || brake_is_set()
+}
+
+fn stop_reason_now(state: Option<&State>) -> Option<rustdive_core::StopReason> {
+    if EMERGENCY_STOPPED.load(Ordering::Acquire) {
+        return reason_from_code(EMERGENCY_REASON.load(Ordering::Acquire));
+    }
+    if let Some(s) = state
+        && let Some(r) = s.kill.reason()
+    {
+        return Some(r);
+    }
+    if brake_marker_set_at(&brake_path()) {
+        return Some(rustdive_core::StopReason::Explicit);
+    }
+    None
+}
 
 /// One walk of one app, kept until it is too old or replaced.
 ///
@@ -99,8 +150,8 @@ const WARM_TTL: Duration = Duration::from_millis(500);
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
-    "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech", "stop",
-    "stopped", "trust", "type",
+    "approve", "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech",
+    "stop", "stopped", "trust", "type",
 ];
 
 /// Where the socket lives.
@@ -127,6 +178,175 @@ pub fn socket_path() -> PathBuf {
         return dir.join("rustdive.sock");
     }
     PathBuf::from("/tmp/rustdive.sock")
+}
+
+/// Per-session capability token beside the socket. Mode 0600.
+///
+/// The socket is already 0600 and peer-uid checked; the token is a second,
+/// short-lived capability that rotates whenever the service starts. A process
+/// that inherits a file descriptor or races a stale socket still cannot issue a
+/// mutation without reading the owner-only token file.
+pub fn session_token_path() -> PathBuf {
+    socket_path().with_file_name("rustdive.token")
+}
+
+fn new_session_token() -> Option<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    Some(out)
+}
+
+fn install_session_token(token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = session_token_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other("session token path is a symlink"));
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    let _ = std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    std::fs::rename(&tmp, &path)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn authorized(req: &Value, token: &str) -> bool {
+    req.get("token")
+        .and_then(|v| v.as_str())
+        .is_some_and(|given| constant_time_eq(given, token))
+}
+
+/// The admission check every request passes, in one place.
+///
+/// It stands before the brake, before `listen` and before `dispatch` for one
+/// reason: `stop`, `listen` and `approve` are as much a capability as `press` is.
+/// An unauthenticated caller that could stop the tool would own the person's
+/// brake; one that could approve would own the person's decision.
+///
+/// The reply is complete here and not a `&str`, so that the refusal cannot be
+/// written with a different word in two places.
+fn admit(req: &Value, token: &str) -> Result<(), Value> {
+    if authorized(req, token) {
+        return Ok(());
+    }
+    Err(json!({
+        "ok": false,
+        "code": "unauthorized",
+        "error": "unauthorized: session token missing or wrong",
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn peer_is_owner(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn getpeereid(fd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+        fn geteuid() -> u32;
+    }
+    let mut uid = 0u32;
+    let mut gid = 0u32;
+    // SAFETY: valid fd for this connection, valid out-pointers.
+    let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: geteuid has no preconditions.
+    uid == unsafe { geteuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn peer_is_owner(_stream: &UnixStream) -> bool {
+    // On Linux the socket is 0600 inside a private directory; CI compiles the
+    // core/Linux targets, while the macOS service uses getpeereid above.
+    true
+}
+
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnectionSlot;
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Reads one newline-terminated request with a hard cap, without `lines()`
+/// allocating an unbounded string first.
+fn read_request_line(
+    reader: &mut BufReader<UnixStream>,
+    max: usize,
+) -> Result<Option<String>, String> {
+    use std::io::BufRead;
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|e| e.to_string())?;
+        if buf.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if bytes.len() + pos > max {
+                return Err(format!("request exceeds {max} bytes"));
+            }
+            bytes.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        if bytes.len() + buf.len() > max {
+            return Err(format!("request exceeds {max} bytes"));
+        }
+        bytes.extend_from_slice(buf);
+        let len = buf.len();
+        reader.consume(len);
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "request is not UTF-8".to_string())
 }
 
 /// A held grip on an app, with proof of WHICH instance is meant.
@@ -378,7 +598,37 @@ pub fn set_brake_marker(path: &std::path::Path) -> std::io::Result<()> {
             "the brake file is a symlink, refusing to write through it",
         ));
     }
-    std::fs::write(path, b"stopped\n")
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Atomic replacement: write a private temporary file beside the marker and
+    // rename it into place. Rename never follows a symlink at the destination,
+    // and a reader sees either the old marker or the new one, never a truncated
+    // file. 0600 because the brake is an owner decision.
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("stopped");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    if let Err(e) = file.write_all(b"stopped\n").and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Removes the marker. `Ok(true)` means it was there, `Ok(false)` means there was
@@ -657,6 +907,102 @@ fn record(state: &mut State, kind: Kind, payload: String) -> Result<(), String> 
     Ok(())
 }
 
+/// Append a journal entry for direct CLI paths (no service state available).
+///
+/// Returns an error when the journal cannot be written or verified; callers must
+/// abort the action before touching the app.
+pub fn journal_direct(kind: Kind, payload: String) -> Result<(), String> {
+    rustdive_core::journal::append_to(&journal_path(), kind, payload).map(|_| ())
+}
+
+/// Journal an entry even when the state lock is not available (lock-free stop).
+fn record_any(state: Option<&mut State>, kind: Kind, payload: String) -> Result<(), String> {
+    match state {
+        Some(s) => record(s, kind, payload),
+        None => {
+            let _ = rustdive_core::journal::append_to(&journal_path(), kind, payload)?;
+            Ok(())
+        }
+    }
+}
+
+/// Lock-free brake entry point for other Rust binaries in this workspace.
+pub fn stop_lockfree(clear: bool, reason: &str) -> Value {
+    stop_reply(
+        &json!({"op": "stop", "clear": clear, "reason": reason}),
+        None,
+    )
+}
+
+/// Handles `stop` and `stop --clear` without taking the global state lock first.
+///
+/// The marker on disk and the atomics above are the authoritative brake for
+/// action paths. The mutex-protected `KillSwitch` is updated opportunistically
+/// when the lock is free; it is never allowed to delay a stop or a release.
+fn stop_reply(req: &Value, mut state: Option<&mut State>) -> Value {
+    if req.get("clear").and_then(|v| v.as_bool()) == Some(true) {
+        let marker_was = brake_marker_set_at(&brake_path());
+        let was = EMERGENCY_STOPPED.load(Ordering::Acquire)
+            || brake_is_set()
+            || state.as_ref().is_some_and(|s| s.kill.is_stopped());
+        if let Err(e) = clear_brake_marker(&brake_path()) {
+            return json!({
+                "ok": false,
+                "stopped": true,
+                "error": format!("the brake file could not be removed: {e}"),
+            });
+        }
+        EMERGENCY_STOPPED.store(false, Ordering::Release);
+        EMERGENCY_REASON.store(0, Ordering::Release);
+        EMERGENCY_AT.store(0, Ordering::Release);
+        let pending = take_barge_in_age_ms().is_some();
+        if let Some(s) = state.as_deref_mut() {
+            s.kill.reset_by_human();
+        }
+        let _ = record_any(state, Kind::Decide, format!("brake=off was={was}"));
+        let _ = marker_was;
+        return json!({
+            "ok": true,
+            "cleared": was,
+            "interrupt": pending,
+            "stopped": false,
+        });
+    }
+    let reason = req
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .and_then(rustdive_core::StopReason::from_tag)
+        .unwrap_or(rustdive_core::StopReason::Explicit);
+    let now = now_s();
+    EMERGENCY_STOPPED.store(true, Ordering::Release);
+    EMERGENCY_REASON.store(reason_code(reason), Ordering::Release);
+    EMERGENCY_AT.store(now.to_bits(), Ordering::Release);
+    if let Some(s) = state.as_deref_mut() {
+        s.kill.stop(reason, now);
+    }
+    let marker = set_brake_marker(&brake_path());
+    let _ = record_any(
+        state,
+        Kind::Decide,
+        format!("brake=on reason={}", reason.tag()),
+    );
+    let mut reply = json!({
+        "ok": true,
+        "stopped": true,
+        "reason": reason.tag(),
+    });
+    match marker {
+        Ok(()) => reply["durable"] = json!(true),
+        Err(e) => {
+            reply["durable"] = json!(false);
+            reply["error"] = json!(format!(
+                "stopped in this service, but the brake file could not be written: {e}"
+            ));
+        }
+    }
+    reply
+}
+
 impl State {
     /// The tree a caller quoted, when it is still young enough to be that tree.
     ///
@@ -810,6 +1156,18 @@ pub fn serve() -> bool {
         }
     };
 
+    let Some(token) = new_session_token() else {
+        eprintln!("session token cannot be generated from /dev/urandom");
+        let _ = std::fs::remove_file(&path);
+        return false;
+    };
+    if let Err(e) = install_session_token(&token) {
+        eprintln!("session token cannot be written: {e}");
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    let token = Arc::new(token);
+
     // Only the own user may trigger clicks. If that fails, the service is not
     // started: a socket that accepts requests to press and whose permissions
     // nobody noticed is worse than a service that is not running.
@@ -929,9 +1287,20 @@ pub fn serve() -> bool {
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
+                let active = ACTIVE_CONNECTIONS.fetch_add(1, Ordering::AcqRel) + 1;
+                if active > MAX_CONNECTIONS {
+                    ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+                    let mut stream = stream;
+                    let _ =
+                        stream.write_all(b"{\"ok\":false,\"error\":\"too many connections\"}\n");
+                    continue;
+                }
+                let slot = ConnectionSlot;
                 let shared = Arc::clone(&state);
+                let token = Arc::clone(&token);
                 std::thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, shared) {
+                    let _slot = slot;
+                    if let Err(e) = handle_connection(stream, shared, token) {
                         eprintln!("request failed: {e}");
                     }
                 });
@@ -941,6 +1310,7 @@ pub fn serve() -> bool {
     }
 
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(session_token_path());
     true
 }
 
@@ -985,17 +1355,61 @@ fn warm_embedder(state: Arc<Mutex<State>>) {
     }
 }
 
-fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(), String> {
+fn handle_connection(
+    stream: UnixStream,
+    state: Arc<Mutex<State>>,
+    token: Arc<String>,
+) -> Result<(), String> {
+    if !peer_is_owner(&stream) {
+        return Err("peer is not the socket owner".to_string());
+    }
     stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
 
     let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
-    let reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| e.to_string())?;
+    while let Some(line) = read_request_line(&mut reader, MAX_REQUEST_BYTES)? {
         if line.trim().is_empty() {
+            continue;
+        }
+
+        // Every request — including stop and listen — needs the session token.
+        // The token is checked before the brake triggers, so an unauthenticated
+        // caller cannot stop or release the owner's tool.
+        let parsed = serde_json::from_str::<Value>(&line);
+        if let Ok(req) = &parsed
+            && let Err(refusal) = admit(req, &token)
+        {
+            let mut text = refusal.to_string();
+            text.push('\n');
+            writer
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("reply not writable: {e}"))?;
+            writer.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
+
+        // The brake is answered before the state lock. A stop request that
+        // waited behind a tree walk or a model call would be no emergency brake.
+        if let Ok(req) = &parsed
+            && req.get("op").and_then(|v| v.as_str()) == Some("stop")
+        {
+            let reply = match state.try_lock() {
+                Ok(mut guard) => stop_reply(req, Some(&mut guard)),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let mut guard = p.into_inner();
+                    stop_reply(req, Some(&mut guard))
+                }
+                Err(std::sync::TryLockError::WouldBlock) => stop_reply(req, None),
+            };
+            let mut text = reply.to_string();
+            text.push('\n');
+            writer
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("reply not writable: {e}"))?;
+            writer.flush().map_err(|e| e.to_string())?;
             continue;
         }
 
@@ -1029,7 +1443,7 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(),
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    dispatch(&req, &mut guard)
+                    dispatch(&req, &mut guard, &token)
                 })) {
                     Ok(v) => v,
                     Err(_) => json!({
@@ -1053,7 +1467,7 @@ fn handle_connection(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<(),
 }
 
 /// Risk of a node in the context of its tree.
-fn fastdive_risk(nodes: &[rustdive_core::Node], n: &rustdive_core::Node) -> &'static str {
+fn rustdive_risk(nodes: &[rustdive_core::Node], n: &rustdive_core::Node) -> &'static str {
     let context = rustdive_core::tree_context(nodes);
     rustdive_core::classify(&rustdive_core::risk_input(n, context)).tag()
 }
@@ -1168,7 +1582,552 @@ fn req_pid(req: &Value) -> Option<i32> {
         .filter(|v| *v > 0)
 }
 
-fn dispatch(req: &Value, state: &mut State) -> Value {
+/// One question the gate asked, and the answer if a person has given one.
+#[derive(Clone, Debug)]
+struct PendingApproval {
+    /// What the question is about. All four are compared on every use: a nonce
+    /// that names a different element names nothing.
+    pid: i32,
+    id: u64,
+    risk: Risk,
+    decision: Decision,
+    /// When the question was minted and when it stops counting. Why that number
+    /// is what it is stands at [`APPROVAL_TTL_S`].
+    created: u64,
+    expires: u64,
+    /// `None` while nobody has answered. Once answered, the entry is still
+    /// spendable — and spending it removes it.
+    answer: Option<Answer>,
+}
+
+/// What a person said to one question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Answer {
+    allow: bool,
+    /// The second sentence an irreversible action needs. Meaningless for a
+    /// decision that can be taken back, and ignored there — [`Decision::liftable`]
+    /// is the one place that says which decisions need it.
+    confirm_irreversible: bool,
+}
+
+impl Answer {
+    fn allow(confirm_irreversible: bool) -> Answer {
+        Answer {
+            allow: true,
+            confirm_irreversible,
+        }
+    }
+
+    fn deny() -> Answer {
+        Answer {
+            allow: false,
+            confirm_irreversible: false,
+        }
+    }
+}
+
+/// An answer a press may not have, in the words the caller sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalRefusal {
+    /// No such nonce — or one that has outlived [`APPROVAL_TTL_S`].
+    ///
+    /// Deliberately one answer for both. Saying which of the two it was says
+    /// whether the nonce ever existed, and that is a question only a guesser
+    /// asks.
+    Unknown,
+    /// The question exists and nobody has answered it yet.
+    NotApproved,
+    /// The nonce belongs to another (pid, node id, risk, decision).
+    WrongTarget,
+    /// `Preview` without `confirm_irreversible: true`.
+    NeedsIrreversibleFlag,
+    /// `Ask`: an action the gate could not describe cannot be approved.
+    NotApprovable,
+    /// Somebody already said yes; a second yes would be a second owner of one
+    /// press.
+    AlreadyDecided,
+}
+
+impl ApprovalRefusal {
+    /// The word on the wire. Stable, because the window and the docs quote it.
+    const fn code(self) -> &'static str {
+        match self {
+            ApprovalRefusal::Unknown => "unknown_nonce",
+            ApprovalRefusal::NotApproved => "not_approved",
+            ApprovalRefusal::WrongTarget => "wrong_target",
+            ApprovalRefusal::NeedsIrreversibleFlag => "needs_irreversible_flag",
+            ApprovalRefusal::NotApprovable => "not_approvable",
+            ApprovalRefusal::AlreadyDecided => "already_decided",
+        }
+    }
+
+    /// One sentence a person can act on, naming the number of seconds where the
+    /// number is the reason.
+    fn message(self) -> String {
+        match self {
+            ApprovalRefusal::Unknown => {
+                format!("approval nonce is unknown or older than {APPROVAL_TTL_S} s — ask again")
+            }
+            ApprovalRefusal::NotApproved => {
+                "approval nonce was not approved by a person — nothing pressed".into()
+            }
+            ApprovalRefusal::WrongTarget => {
+                "approval nonce belongs to another target (pid, id, risk or decision differs)"
+                    .into()
+            }
+            ApprovalRefusal::NeedsIrreversibleFlag => {
+                "irreversible action needs confirm_irreversible: true on approve".into()
+            }
+            ApprovalRefusal::NotApprovable => {
+                "the gate could not describe this action, so there is nothing to approve — \
+                 make the element readable instead (name it, open its dialog)"
+                    .into()
+            }
+            ApprovalRefusal::AlreadyDecided => {
+                "this approval was already given — one press, one decision".into()
+            }
+        }
+    }
+}
+
+/// Where a question stands in the journal.
+///
+/// One enum, so that a new state cannot appear in one place and be spelled
+/// differently in another — `replay` and the window both read this vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ApprovalStep {
+    /// The gate asked. The nonce is in the reply and in the window.
+    Requested,
+    /// A person allowed it.
+    Allowed,
+    /// A person refused it; the entry is gone.
+    Denied,
+    /// A person withdrew an earlier allow; the entry is gone.
+    Revoked,
+    /// The press it authorised spent it. Nothing else can use it now.
+    Used,
+}
+
+impl ApprovalStep {
+    const fn tag(self) -> &'static str {
+        match self {
+            ApprovalStep::Requested => "requested",
+            ApprovalStep::Allowed => "allowed",
+            ApprovalStep::Denied => "denied",
+            ApprovalStep::Revoked => "revoked",
+            ApprovalStep::Used => "used",
+        }
+    }
+}
+
+/// A question as it goes into the chain.
+#[derive(Clone, Debug)]
+struct Approval {
+    nonce: String,
+    pid: i32,
+    id: u64,
+    risk: Risk,
+    decision: Decision,
+    expires: u64,
+    answer: Option<Answer>,
+}
+
+impl Approval {
+    /// The journal line, with every field the record needs to answer "who
+    /// allowed what" afterwards: the nonce, the target, the risk, the decision,
+    /// whether the irreversible flag was set — and `session`, which names the
+    /// token that asked without writing the token down.
+    fn line(&self, step: ApprovalStep, session: &str) -> String {
+        format!(
+            "approval={} nonce={} pid={} id={} risk={} decision={} confirm_irreversible={} session={session}",
+            step.tag(),
+            self.nonce,
+            self.pid,
+            self.id,
+            self.risk.tag(),
+            self.decision.tag(),
+            self.answer.is_some_and(|a| a.confirm_irreversible),
+        )
+    }
+}
+
+/// What the book knows about one nonce, copied out in one piece.
+///
+/// Copied and not borrowed because every use ends in `remove`: reading the entry
+/// and taking it out have to be one step under the lock, or two presses could
+/// read the same yes.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    pid: i32,
+    id: u64,
+    risk: Risk,
+    decision: Decision,
+    answer: Option<Answer>,
+}
+
+/// Every question this service has asked and not yet spent.
+#[derive(Default)]
+struct Approvals {
+    map: HashMap<String, PendingApproval>,
+}
+
+/// How many questions may stand at once.
+///
+/// Not a security number: a nonce is 128 bits and cannot be guessed. It is the
+/// answer to a client that retries a refused press in a loop — the table stops
+/// growing at 128 questions, and the oldest one (the one closest to expiry any-
+/// way) makes room.
+const MAX_PENDING_APPROVALS: usize = 128;
+
+/// How long a question stays answerable, and why that number.
+///
+/// Two minutes. The loop this bounds is "the gate asks, the window lists the
+/// question, a person reads the line and clicks". Its mechanical parts are
+/// measured — one approval round trip through the socket costs ~0.11 ms, the
+/// window's own tick up to 500 ms (`crates/rustdive-ui/src/main.rs` sleeps 500 ms
+/// between updates)
+/// (`docs/measurements/approvals.md`) — and everything else in that loop is a
+/// human deciding. A person looking at the screen answers in a few seconds; one
+/// who is in a call takes tens. Two minutes covers the second case with room to
+/// spare, and it is about where a question stops being about the screen in front
+/// of somebody.
+///
+/// What expiry buys is the other end of it. A nonce that leaked — read off the
+/// screen during a screen share, left in a scrollback — can spend at most one
+/// press of the one element it was minted for, and only inside those two
+/// minutes. Nothing here is a standing permission, so the number never has to
+/// carry a revocation story.
+const APPROVAL_TTL_S: u64 = 120;
+
+impl Approvals {
+    /// Drops every question past its deadline.
+    ///
+    /// Before every use, not on a timer: a timer is one more thing that can be
+    /// dead, and the check it would save is a comparison per request.
+    fn purge(&mut self, now: u64) {
+        self.map.retain(|_, p| p.expires > now);
+    }
+
+    fn seen(&self, nonce: &str) -> Option<Seen> {
+        self.map.get(nonce).map(|p| Seen {
+            pid: p.pid,
+            id: p.id,
+            risk: p.risk,
+            decision: p.decision,
+            answer: p.answer,
+        })
+    }
+
+    /// Mints a question and files it. The caller journals it before it is used.
+    fn request(&mut self, pid: i32, id: u64, risk: Risk, decision: Decision, now: u64) -> Approval {
+        self.purge(now);
+        while self.map.len() >= MAX_PENDING_APPROVALS {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, p)| p.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        let nonce = random_nonce();
+        let entry = PendingApproval {
+            pid,
+            id,
+            risk,
+            decision,
+            created: now,
+            expires: now.saturating_add(APPROVAL_TTL_S),
+            answer: None,
+        };
+        let approval = Approval {
+            nonce: nonce.clone(),
+            pid,
+            id,
+            risk,
+            decision,
+            expires: entry.expires,
+            answer: None,
+        };
+        self.map.insert(nonce, entry);
+        approval
+    }
+
+    /// Records what a person said to one question.
+    ///
+    /// A deny removes the entry — there is nothing left to decide, and a list
+    /// that keeps a refused question around is a list that offers it again. A
+    /// deny after an allow is a revocation and removes it too, because a
+    /// decision that can be taken back is not a decision.
+    fn answer(
+        &mut self,
+        nonce: &str,
+        answer: Answer,
+        now: u64,
+    ) -> Result<(Approval, ApprovalStep), ApprovalRefusal> {
+        self.purge(now);
+        let Some(seen) = self.seen(nonce) else {
+            return Err(ApprovalRefusal::Unknown);
+        };
+
+        // `Ask` is not approvable. The entry goes with the refusal: a button
+        // that can never work must not stay in the window, where the only thing
+        // it can do is teach somebody that the window lies.
+        if answer.allow && seen.decision.liftable().is_none() {
+            self.map.remove(nonce);
+            return Err(ApprovalRefusal::NotApprovable);
+        }
+        // One decision per question. A second yes would name a second owner for
+        // one press; the first owner keeps it.
+        if answer.allow && seen.answer.is_some() {
+            return Err(ApprovalRefusal::AlreadyDecided);
+        }
+        // The irreversible case needs its own field, and only it.
+        if answer.allow && seen.decision.liftable() == Some(true) && !answer.confirm_irreversible {
+            return Err(ApprovalRefusal::NeedsIrreversibleFlag);
+        }
+
+        let step = match (answer.allow, seen.answer) {
+            (true, _) => ApprovalStep::Allowed,
+            (false, Some(_)) => ApprovalStep::Revoked,
+            (false, None) => ApprovalStep::Denied,
+        };
+        let Some(mut entry) = self.map.remove(nonce) else {
+            return Err(ApprovalRefusal::Unknown);
+        };
+        let snapshot = Approval {
+            nonce: nonce.to_string(),
+            pid: entry.pid,
+            id: entry.id,
+            risk: entry.risk,
+            decision: entry.decision,
+            expires: entry.expires,
+            answer: Some(answer),
+        };
+        if answer.allow {
+            entry.answer = Some(answer);
+            self.map.insert(nonce.to_string(), entry);
+        }
+        Ok((snapshot, step))
+    }
+
+    /// Takes the approval a press presents, if it is exactly this press's.
+    ///
+    /// Checks run in the order of what they cost to be wrong about: does the
+    /// nonce exist at all, does it name this target, did a person allow it, and
+    /// does the decision it lifts need the irreversible flag. Every one of them
+    /// refuses; the entry is removed only when all of them pass, so an approval
+    /// is spent by the single press it authorises and by nothing else.
+    fn consume(
+        &mut self,
+        nonce: &str,
+        pid: i32,
+        id: u64,
+        risk: Risk,
+        decision: Decision,
+        now: u64,
+    ) -> Result<Approval, ApprovalRefusal> {
+        self.purge(now);
+        let Some(seen) = self.seen(nonce) else {
+            return Err(ApprovalRefusal::Unknown);
+        };
+        // The binding first: what the nonce allows is worth nothing until it is
+        // known to be about *this* element.
+        if seen.pid != pid || seen.id != id || seen.risk != risk || seen.decision != decision {
+            return Err(ApprovalRefusal::WrongTarget);
+        }
+        let Some(answer) = seen.answer else {
+            return Err(ApprovalRefusal::NotApproved);
+        };
+        if !answer.allow {
+            return Err(ApprovalRefusal::NotApproved);
+        }
+        // Defence in depth: `answer` refuses to record these, and the press must
+        // not be the first place that finds out if it ever stops doing so.
+        match decision.liftable() {
+            None => return Err(ApprovalRefusal::NotApprovable),
+            Some(true) if !answer.confirm_irreversible => {
+                return Err(ApprovalRefusal::NeedsIrreversibleFlag);
+            }
+            Some(_) => {}
+        }
+        let Some(entry) = self.map.remove(nonce) else {
+            return Err(ApprovalRefusal::Unknown);
+        };
+        Ok(Approval {
+            nonce: nonce.to_string(),
+            pid: entry.pid,
+            id: entry.id,
+            risk: entry.risk,
+            decision: entry.decision,
+            expires: entry.expires,
+            answer: Some(answer),
+        })
+    }
+
+    /// Forgets a nonce that was minted but could not be written down.
+    fn forget(&mut self, nonce: &str) {
+        self.map.remove(nonce);
+    }
+}
+
+/// The service's one book. Process-global because a nonce is answered by a
+/// different connection than the one that asked for it.
+fn approvals() -> &'static Mutex<Approvals> {
+    static APPROVALS: std::sync::OnceLock<Mutex<Approvals>> = std::sync::OnceLock::new();
+    APPROVALS.get_or_init(|| Mutex::new(Approvals::default()))
+}
+
+fn random_nonce() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok()
+    {
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        return out;
+    }
+    let seed = format!(
+        "{}:{}:{}",
+        std::process::id(),
+        now_s().to_bits(),
+        &bytes as *const _ as usize
+    );
+    blake3::hash(seed.as_bytes()).to_hex().to_string()[..32].to_string()
+}
+
+/// The session named in the chain, without the token itself.
+///
+/// Twelve hex characters of a hash of the token: enough to tell one service run
+/// from another in the journal, useless as a capability — and the token is what
+/// a same-user process would have to read anyway, so the journal is not the
+/// easiest road to it.
+fn session_tag(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()[..12].to_string()
+}
+
+/// Mints a question in the service's book.
+fn request_approval(pid: i32, id: u64, risk: Risk, decision: Decision) -> Approval {
+    let now = now_s() as u64;
+    let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+    book.request(pid, id, risk, decision, now)
+}
+
+/// Forgets a nonce in the service's book.
+///
+/// Used when something after minting fails — a journal that cannot be written —
+/// and by the tests to clear an entry a parallel test would otherwise see.
+fn drop_approval_book(nonce: &str) {
+    let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+    book.forget(nonce);
+}
+
+/// Takes the approval a press presents, if there is one.
+///
+/// `Ok(None)` is "the request presented no approval" — the branch that mints a
+/// question. `Err` is "it presented one and it does not count", which is a
+/// refusal and never a quiet fall-through to minting a second nonce: a caller
+/// that presents a bad nonce must not be handed a good one.
+fn consume_approval(
+    req: &Value,
+    pid: i32,
+    id: u64,
+    risk: Risk,
+    decision: Decision,
+) -> Result<Option<Approval>, ApprovalRefusal> {
+    let Some(nonce) = req.get("approval").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let now = now_s() as u64;
+    let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+    book.consume(nonce, pid, id, risk, decision, now).map(Some)
+}
+
+/// The `approve` operation: a person's answer to one pending question.
+///
+/// Two locks, one key: the socket refuses a request without the session token
+/// (see `admit`), and this operation checks it again, because "who may approve"
+/// is not a property of the transport. A same-user process *can* read the token
+/// file — that is stated in `docs/measurements/approvals.md` and not pretended
+/// away — so the token is a capability, not an identity, and the journal writes
+/// the session it stood for.
+fn approve_reply(req: &Value, state: &mut State, token: &str) -> Value {
+    if !authorized(req, token) {
+        return json!({
+            "ok": false,
+            "code": "unauthorized",
+            "error": "unauthorized: approving needs the session token",
+        });
+    }
+    let Some(nonce) = req.get("nonce").and_then(|v| v.as_str()) else {
+        return json!({"ok": false, "code": "needs_nonce", "error": "approve needs a nonce"});
+    };
+    let allow = req.get("allow").and_then(|v| v.as_bool()).unwrap_or(false);
+    let confirm_irreversible = req
+        .get("confirm_irreversible")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let answer = if allow {
+        Answer::allow(confirm_irreversible)
+    } else {
+        Answer::deny()
+    };
+
+    let now = now_s() as u64;
+    let decided = {
+        let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+        book.answer(nonce, answer, now)
+    };
+    let (approval, step) = match decided {
+        Ok(pair) => pair,
+        Err(refusal) => {
+            return json!({
+                "ok": false,
+                "code": refusal.code(),
+                "nonce": nonce,
+                "error": refusal.message(),
+            });
+        }
+    };
+
+    // The record before the answer counts. An approval that cannot be written
+    // down is not given: the whole point of the journal is the question "who
+    // allowed this" after the fact.
+    if let Err(e) = record(
+        state,
+        Kind::Decide,
+        approval.line(step, &session_tag(token)),
+    ) {
+        let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+        book.forget(nonce);
+        return json!({
+            "ok": false,
+            "code": "journal",
+            "error": format!("journal not writable: {e} — the decision is withdrawn"),
+        });
+    }
+
+    json!({
+        "ok": true,
+        "approved": answer.allow,
+        "nonce": approval.nonce,
+        "pid": approval.pid,
+        "id": approval.id,
+        "risk": approval.risk.tag(),
+        "decision": approval.decision.tag(),
+        "confirm_irreversible": answer.confirm_irreversible,
+        "step": step.tag(),
+        "expires_in_s": approval.expires.saturating_sub(now),
+    })
+}
+
+fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
     match op {
@@ -1185,6 +2144,8 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "socket": socket_path().display().to_string(),
             })
         }
+
+        "approve" => approve_reply(req, state, token),
 
         "ping" => {
             let (hits, misses) = state
@@ -1317,7 +2278,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // user is using.
             // The brake covers typing first: a keystroke is the one action
             // with no undo, so it is the worst one to let past a stop.
-            if state.kill.is_stopped() || brake_is_set() {
+            if stopped_now(Some(state)) {
                 return json!({
                     "ok": false,
                     "stopped": true,
@@ -1348,7 +2309,26 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             }
 
+            if req.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return json!({
+                    "ok": false,
+                    "error": "type needs \"confirm\": true — typing is an un-undoable change",
+                });
+            }
             if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
+                if stopped_now(Some(state)) {
+                    return json!({"ok": false, "stopped": true, "error": "stopped — nothing typed"});
+                }
+                if let Err(e) = record(
+                    state,
+                    Kind::Decide,
+                    format!(
+                        "intent action=type pid={pid} chars={}",
+                        text.chars().count()
+                    ),
+                ) {
+                    return json!({"ok": false, "error": format!("journal not writable: {e} — nothing typed")});
+                }
                 let t0 = std::time::Instant::now();
                 let ok = rustdive_mac::input::type_text(text);
                 // The one action without an undo left no trace. A typed text is in
@@ -1373,6 +2353,16 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 let Some(key) = rustdive_mac::input::Key::from_name(name) else {
                     return json!({"ok": false, "error": format!("unknown key: {name}")});
                 };
+                if stopped_now(Some(state)) {
+                    return json!({"ok": false, "stopped": true, "error": "stopped — no key pressed"});
+                }
+                if let Err(e) = record(
+                    state,
+                    Kind::Decide,
+                    format!("intent action=key pid={pid} name={name}"),
+                ) {
+                    return json!({"ok": false, "error": format!("journal not writable: {e} — nothing pressed")});
+                }
                 let t0 = std::time::Instant::now();
                 let ok = rustdive_mac::input::press_key(key);
                 let _ = record(
@@ -1391,81 +2381,17 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
         // The brake. It latches: nothing clears it but a human, because a brake
         // that releases itself is none.
-        "stop" => {
-            if req.get("clear").and_then(|v| v.as_bool()) == Some(true) {
-                let was = state.kill.is_stopped() || brake_is_set();
-                // File first, latch second: a release that could not remove the
-                // marker must not free the latch either, or the two halves of the
-                // brake disagree and every action is refused by the half that
-                // still remembers.
-                return match clear_brake_marker(&brake_path()) {
-                    Ok(_) => {
-                        state.kill.reset_by_human();
-                        // A human release releases the interrupt as well. Both
-                        // answers to "may this action run?" live behind the same
-                        // gesture, and a one-shot left behind would keep the
-                        // door shut for the rest of its window without anything
-                        // in the reply saying why.
-                        let pending = take_barge_in_age_ms().is_some();
-                        // A stop that nobody can find afterwards is a rumour. The
-                        // journal is where "a human stopped it at step n" belongs.
-                        let _ = record(state, Kind::Decide, format!("brake=off was={was}"));
-                        json!({
-                            "ok": true,
-                            "cleared": was,
-                            "interrupt": pending,
-                            "stopped": false,
-                        })
-                    }
-                    Err(e) => json!({
-                        "ok": false,
-                        "stopped": true,
-                        "error": format!("the brake file could not be removed: {e}"),
-                    }),
-                };
-            }
-            let reason = req
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .and_then(rustdive_core::StopReason::from_tag)
-                .unwrap_or(rustdive_core::StopReason::Explicit);
-            state.kill.stop(reason, now_s());
-            // Also to disk: the latch has to outlive this process, and a path
-            // without a service has to be able to see it. If that write fails,
-            // the stop is real but forgetful — the one difference the file was
-            // introduced for. It is reported instead of hidden behind a plain
-            // `ok`: a brake that dies with the next restart is not a brake.
-            let mut reply = json!({
-                "ok": true,
-                "stopped": true,
-                "reason": reason.tag(),
-            });
-            let _ = record(
-                state,
-                Kind::Decide,
-                format!("brake=on reason={}", reason.tag()),
-            );
-            match set_brake_marker(&brake_path()) {
-                Ok(()) => reply["durable"] = json!(true),
-                Err(e) => {
-                    reply["durable"] = json!(false);
-                    reply["error"] = json!(format!(
-                        "stopped in this service, but the brake file could not be written: {e}"
-                    ));
-                }
-            }
-            reply
-        }
+        "stop" => stop_reply(req, Some(state)),
 
         "stopped" => {
-            let stopped = state.kill.is_stopped() || brake_is_set();
+            let stopped = stopped_now(Some(state));
             json!({
                 "ok": true,
                 "stopped": stopped,
                 // Only a stop has a reason. Answering "marker" while nothing was
                 // stopped made a status query read like a state it did not have.
                 "reason": if stopped {
-                    state.kill.reason().map(|r| r.tag()).or(Some("marker"))
+                    stop_reason_now(Some(state)).map(|r| r.tag()).or(Some("marker"))
                 } else {
                     None
                 },
@@ -1643,7 +2569,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                                                 // Without the risk the client would have to guess,
                                                 // and the dry run of an irreversible target would
                                                 // look like that of a harmless one.
-                                                "risk": fastdive_risk(&nodes, n),
+                                                "risk": rustdive_risk(&nodes, n),
                                             })
                                         })
                                         .collect();
@@ -1848,13 +2774,13 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
             // A latched stop outranks everything, including `confirm`: the
             // whole point of a brake is that no later message drives past it.
-            if state.kill.is_stopped() || brake_is_set() {
+            if stopped_now(Some(state)) {
                 return json!({
                     "ok": false,
                     "stopped": true,
                     "error": format!(
                         "stopped ({}) — clear it with `rustdive stop --clear`",
-                        state.kill.reason().map(|r| r.tag()).unwrap_or("stop")
+                        stop_reason_now(Some(state)).map(|r| r.tag()).unwrap_or("stop")
                     ),
                 });
             }
@@ -1950,30 +2876,103 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // thing.
             publish_target(node, state.scale.factor);
 
-            // `Preview` and `Ask` both stop. `Ask` is the question to the human
-            // when the heuristic does not understand the node; answering it via
-            // `"confirm": true` would be the same blank cheque as `--confirm` on
-            // the command line.
-            if decision == rustdive_core::Decision::Preview
-                || decision == rustdive_core::Decision::Ask
-            {
-                let asks = decision == rustdive_core::Decision::Ask;
-                return json!({
-                    "ok": false,
-                    "risk": risk.tag(),
-                    "asked": asks,
-                    "error": if asks {
-                        format!(
-                            "gate: {} is unknown — I ask instead of guessing",
-                            risk.tag()
-                        )
-                    } else {
-                        format!(
-                            "gate: {} is not speculative — nothing pressed",
-                            risk.tag()
-                        )
-                    },
-                });
+            // `Preview` and `Ask` need a person's decision, bound to this exact
+            // (pid, node id, risk, decision). The service mints a single-use
+            // nonce; the `approve` op answers it and is journaled; the press
+            // presents the same nonce again and spends it. `"confirm": true`
+            // alone is not an answer, and neither is a nonce for something else.
+            //
+            // `liftable()` is the one place that says which decisions can be
+            // resolved this way: `Preview` with the irreversible flag, `Ask`
+            // never. A present-but-wrong nonce is a refusal, not a reason to mint
+            // a fresh question — otherwise a typo would hand out a licence.
+            if decision.asks_a_human() {
+                match consume_approval(req, pid, id, risk, decision) {
+                    Ok(Some(approval)) => {
+                        if let Err(e) = record(
+                            state,
+                            Kind::Decide,
+                            approval.line(ApprovalStep::Used, &session_tag(token)),
+                        ) {
+                            return json!({"ok": false, "error": format!("journal not writable: {e} — nothing pressed")});
+                        }
+                    }
+                    Ok(None) => {
+                        // `Ask` is never minted. Nothing could approve it — the
+                        // gate could not say what the element is — so a nonce
+                        // would be a button in the window that cannot work, and
+                        // the person would learn that by clicking it. What the
+                        // tool met is worth a record, though, and the record is
+                        // the gate's, not an approval's: no `approval=` field, so
+                        // nothing downstream mistakes it for a decision.
+                        if decision.liftable().is_none() {
+                            let _ = record(
+                                state,
+                                Kind::Decide,
+                                format!(
+                                    "gate=stopped pid={pid} id={id} risk={} decision={} \
+                                     reason=undescribable",
+                                    risk.tag(),
+                                    decision.tag()
+                                ),
+                            );
+                            return json!({
+                                "ok": false,
+                                "risk": risk.tag(),
+                                "asked": true,
+                                "approval_required": false,
+                                "decision": decision.tag(),
+                                "target": {"pid": pid, "id": id, "role": node.role_short(), "label": node.label},
+                                "error": format!(
+                                    "gate: {} is unknown — nothing to approve: an approval is a \
+                                     decision about a known action. Name the element or open its \
+                                     dialog first; until then nothing is pressed.",
+                                    risk.tag()
+                                ),
+                            });
+                        }
+                        let approval = request_approval(pid, id, risk, decision);
+                        if let Err(e) = record(
+                            state,
+                            Kind::Decide,
+                            approval.line(ApprovalStep::Requested, &session_tag(token)),
+                        ) {
+                            // Nothing is minted that is not written down: an
+                            // approval the journal does not know about is exactly
+                            // the approval nobody can be held to afterwards.
+                            drop_approval_book(&approval.nonce);
+                            return json!({
+                                "ok": false,
+                                "error": format!("journal not writable: {e} — no approval was asked"),
+                            });
+                        }
+                        let nonce = &approval.nonce;
+                        return json!({
+                            "ok": false,
+                            "risk": risk.tag(),
+                            "asked": decision == Decision::Ask,
+                            "approval_required": true,
+                            "nonce": nonce,
+                            "expires_in_s": approval.expires.saturating_sub(now_s() as u64),
+                            "decision": decision.tag(),
+                            "target": {"pid": pid, "id": id, "role": node.role_short(), "label": node.label},
+                            "error": format!(
+                                "gate: {} is irreversible — a person has to allow it (nonce {nonce})",
+                                risk.tag()
+                            ),
+                        });
+                    }
+                    Err(refusal) => {
+                        return json!({
+                            "ok": false,
+                            "risk": risk.tag(),
+                            "asked": decision == Decision::Ask,
+                            "approval_required": true,
+                            "code": refusal.code(),
+                            "error": format!("gate: {} — nothing pressed", refusal.message()),
+                        });
+                    }
+                }
             }
             let snap_before = SceneSnapshot::seal_with(
                 Platform::MacOs,
@@ -1999,6 +2998,33 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 return json!({"ok": false, "error": "element no longer in the tree — nothing pressed"});
             };
 
+            if stopped_now(Some(state)) {
+                return json!({
+                    "ok": false,
+                    "stopped": true,
+                    "error": "stopped — nothing pressed",
+                });
+            }
+            if let Err(e) = record(
+                state,
+                Kind::Decide,
+                format!(
+                    "intent action=press pid={pid} id={id} role={}",
+                    node.role_short()
+                ),
+            ) {
+                return json!({
+                    "ok": false,
+                    "error": format!("journal not writable: {e} — nothing pressed"),
+                });
+            }
+            if stopped_now(Some(state)) {
+                return json!({
+                    "ok": false,
+                    "stopped": true,
+                    "error": "stopped — nothing pressed",
+                });
+            }
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
                 h.press_resolved(nodes, node, &element)
@@ -2523,8 +3549,24 @@ fn miss_note(miss: &Value) -> String {
 
 // ------------------------------------------------------------------ Client
 
+/// Adds the per-session token when the service has published one.
+fn with_session_token(req: &Value) -> Value {
+    let mut req = req.clone();
+    if let (Some(map), Ok(text)) = (
+        req.as_object_mut(),
+        std::fs::read_to_string(session_token_path()),
+    ) {
+        let token = text.trim();
+        if !token.is_empty() && !map.contains_key("token") {
+            map.insert("token".into(), json!(token));
+        }
+    }
+    req
+}
+
 /// A request to the service, or `None` if none is running.
 pub fn request(req: &Value) -> Option<Value> {
+    let req = with_session_token(req);
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).ok()?;
     stream
@@ -2552,6 +3594,7 @@ pub fn request(req: &Value) -> Option<Value> {
 /// run), `Err` means an answer was lost and nothing may be repeated.
 pub fn request_guarded(req: &Value) -> Result<Option<Value>, String> {
     use std::io::ErrorKind;
+    let req = with_session_token(req);
     let mut stream = match UnixStream::connect(socket_path()) {
         Ok(s) => s,
         Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::ConnectionRefused => {
@@ -2585,6 +3628,12 @@ pub fn request_guarded(req: &Value) -> Result<Option<Value>, String> {
 
 /// The brake, from the command line.
 pub fn stop_cmd(clear: bool) -> bool {
+    // Write the marker on disk *before* even trying the socket for a stop. If
+    // the service is busy behind a long request, the marker is already visible
+    // to every action path — including direct paths that never talk to it.
+    if !clear {
+        let _ = set_brake_marker(&brake_path());
+    }
     let reply = request(&json!({"op": "stop", "clear": clear}));
     let Some(v) = reply else {
         // The service is not the only place the brake lives — that is the whole
@@ -2706,12 +3755,12 @@ pub fn status() -> Option<Value> {
 
 /// Typing via the service.
 pub fn type_text(text: &str, pid: i32) -> Result<Option<Value>, String> {
-    request_guarded(&json!({"op": "type", "text": text, "pid": pid}))
+    request_guarded(&json!({"op": "type", "text": text, "pid": pid, "confirm": true}))
 }
 
 /// One key via the service.
 pub fn press_key(name: &str, pid: i32) -> Result<Option<Value>, String> {
-    request_guarded(&json!({"op": "type", "key": name, "pid": pid}))
+    request_guarded(&json!({"op": "type", "key": name, "pid": pid, "confirm": true}))
 }
 
 /// Speech recognition via the service.
@@ -3241,18 +4290,26 @@ pub fn trust_cmd(prompt: bool) -> bool {
         None => println!("Service  {path}  (pid {pid}, no bundle)"),
     }
     println!();
-    println!(
-        "Accessibility      {}",
-        if ax { "granted" } else { "missing" }
-    );
-    println!(
-        "Screen recording   {}",
-        if screen { "granted" } else { "missing" }
-    );
+    // The same table `doctor` prints, read from *the service's* own state instead
+    // of the caller's: every right the program can use, what for, and the
+    // absences said plainly. One table in one place, so the two reports cannot
+    // disagree about what this program asks for.
     let mic = v.get("microphone").and_then(Value::as_str).unwrap_or("?");
     let speech = v.get("speech").and_then(Value::as_str).unwrap_or("?");
-    println!("Microphone         {mic}");
-    println!("Speech recognition {speech}");
+    let rights = crate::doctor::Rights {
+        accessibility: if ax { "granted" } else { "missing" }.to_string(),
+        screen_recording: if screen { "granted" } else { "missing" }.to_string(),
+        microphone: mic.to_string(),
+        speech: speech.to_string(),
+    };
+    for right in rights.rows() {
+        println!("{:<20} {} · {}", right.name, right.word, right.what_for);
+    }
+    println!();
+    for sentence in crate::doctor::NO_OTHER_RIGHTS {
+        println!("{sentence}");
+    }
+    println!();
 
     // Voice is reported before anything can return: a report that stops early on
     // the two rights it needs stayed silent about the one a person is about to
@@ -3910,7 +4967,7 @@ mod tests {
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
-        let r = dispatch(&json!({"op": "doesnotexist"}), &mut state);
+        let r = dispatch(&json!({"op": "doesnotexist"}), &mut state, TOKEN);
         assert_eq!(r["ok"], json!(false));
         assert!(r["error"].as_str().unwrap_or("").contains("doesnotexist"));
     }
@@ -3935,7 +4992,7 @@ mod tests {
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
-        let r = dispatch(&json!({"op": "resolve"}), &mut state);
+        let r = dispatch(&json!({"op": "resolve"}), &mut state, TOKEN);
         assert_eq!(r["ok"], json!(false));
         assert!(r["error"].as_str().unwrap_or("").contains("pid"));
     }
@@ -3958,10 +5015,18 @@ mod tests {
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         };
-        let r = dispatch(&json!({"op": "capture"}), &mut state);
+        let r = dispatch(&json!({"op": "capture"}), &mut state, TOKEN);
         assert_eq!(r["ok"], json!(false));
         assert!(r["error"].as_str().unwrap_or("").contains("pid"));
     }
+
+    /// The session token the tests present.
+    ///
+    /// Deliberately the same shape as a real one — 64 hex characters — because
+    /// `constant_time_eq` compares lengths first, and a short test token would
+    /// leave the equal-length path untested.
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const OTHER_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
     fn leerer_zustand() -> State {
         State {
@@ -4081,7 +5146,7 @@ mod tests {
     #[test]
     fn hello_reports_version_and_all_ops() {
         let mut state = leerer_zustand();
-        let r = dispatch(&json!({"op": "hello"}), &mut state);
+        let r = dispatch(&json!({"op": "hello"}), &mut state, TOKEN);
         assert_eq!(r["ok"], json!(true));
         assert_eq!(r["proto"], json!(PROTO));
         let ops: Vec<&str> = r["ops"]
@@ -4100,7 +5165,7 @@ mod tests {
         // service, instead of reading "unknown operation" and believing a typo.
         // The error carries its answer itself.
         let mut state = leerer_zustand();
-        let r = dispatch(&json!({"op": "doesnotexist"}), &mut state);
+        let r = dispatch(&json!({"op": "doesnotexist"}), &mut state, TOKEN);
         assert_eq!(r["err"], json!("unknown_op"));
         assert_eq!(r["op"], json!("doesnotexist"));
         assert_eq!(r["proto"], json!(PROTO));
@@ -4166,7 +5231,10 @@ mod tests {
             .collect();
         assert_eq!(geprueft.len(), OPS.len() - unberuehrt.len());
         for op in geprueft {
-            let r = dispatch(&json!({"op": op}), &mut state);
+            // With the session token, because `approve` answers unauthorized
+            // without it — and an unauthorized answer would hide a missing match
+            // arm behind a refusal that is correct.
+            let r = dispatch(&json!({"op": op, "token": TOKEN}), &mut state, TOKEN);
             assert_ne!(
                 r["err"],
                 json!("unknown_op"),
@@ -4353,5 +5421,805 @@ mod tests {
         );
         assert!(!path.exists(), "consumed means removed");
         assert!(!rustdive_core::kill::barge_in_pending_at(&path, 100.1));
+    }
+
+    // ------------------------------------------------------------- approvals
+    //
+    // The deliverable of this section is the second decision the owner asked
+    // for: an irreversible press becomes possible, through a person's explicit
+    // answer, never through the same request that presses and never silently.
+    //
+    // What is *not* in here: a real AX press. These tests drive the decision
+    // layer — the book, the admission, the journal line — and model the press as
+    // a counter. A test that presses a real app is no test; that the press runs
+    // once is proved by the counter and by the book having nothing left.
+
+    /// A book per test. The service's own is a `OnceLock`: two tests sharing it
+    /// would answer each other's nonces, and a test that has to be run alone is a
+    /// test that will be.
+    fn fresh() -> Approvals {
+        Approvals::default()
+    }
+
+    /// The service's own book, for the one test that goes over the socket — the
+    /// same object the answering thread reaches.
+    fn service_book() -> std::sync::MutexGuard<'static, Approvals> {
+        approvals().lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A moment, so that expiry is a comparison and not a sleep.
+    const NOW: u64 = 1_700_000_000;
+
+    /// One element of one app, and the two words the gate said about it.
+    #[derive(Clone, Copy, Debug)]
+    struct Target {
+        pid: i32,
+        id: u64,
+        risk: Risk,
+        decision: Decision,
+    }
+
+    const IRREVERSIBLE: Target = Target {
+        pid: 4711,
+        id: 42,
+        risk: Risk::Irreversible,
+        decision: Decision::Preview,
+    };
+
+    /// What the press would have done, counted.
+    #[derive(Default)]
+    struct Pressed(u32);
+
+    impl Pressed {
+        /// The one door a press goes through: the approval is taken first, and
+        /// only a taken approval counts as a press.
+        fn press(
+            &mut self,
+            book: &mut Approvals,
+            nonce: &str,
+            target: Target,
+            now: u64,
+        ) -> Result<(), ApprovalRefusal> {
+            book.consume(
+                nonce,
+                target.pid,
+                target.id,
+                target.risk,
+                target.decision,
+                now,
+            )?;
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    /// Minted, answered, spent — the whole cycle at one target, for tests that
+    /// only care about what happens afterwards.
+    fn allowed(book: &mut Approvals, target: Target) -> String {
+        let a = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        book.answer(&a.nonce, Answer::allow(true), NOW)
+            .expect("the irreversible flag is the price of a preview");
+        a.nonce
+    }
+
+    /// Who may approve: only a request that carries this session's token.
+    ///
+    /// Two locks, one key. The socket refuses the request before it reaches the
+    /// operation, and the operation refuses it again — "who may approve" is not a
+    /// property of the transport.
+    #[test]
+    fn approving_needs_the_session_token() {
+        let mut state = leerer_zustand();
+
+        // No token at all: the socket says no, and so does the operation.
+        let bare = json!({"op": "approve", "nonce": "abc", "allow": true});
+        let refusal = admit(&bare, TOKEN).expect_err("no token, no admission");
+        assert_eq!(refusal["code"], json!("unauthorized"));
+        let r = approve_reply(&bare, &mut state, TOKEN);
+        assert_eq!(r["ok"], json!(false));
+        assert_eq!(r["code"], json!("unauthorized"));
+
+        // A token that is not this session's: the same answer, and deliberately
+        // the same word — a wrong token learns nothing about whether it was
+        // close.
+        let wrong = json!({"op": "approve", "nonce": "abc", "allow": true, "token": OTHER_TOKEN});
+        assert_eq!(
+            admit(&wrong, TOKEN).expect_err("another session")["code"],
+            json!("unauthorized")
+        );
+        assert_eq!(
+            approve_reply(&wrong, &mut state, TOKEN)["code"],
+            json!("unauthorized")
+        );
+
+        // And with the right one the operation gets through to its own answer:
+        // the nonce is unknown, which is a different refusal than unauthorized.
+        let good = json!({"op": "approve", "nonce": "abc", "allow": true, "token": TOKEN});
+        assert!(admit(&good, TOKEN).is_ok());
+        let r = approve_reply(&good, &mut state, TOKEN);
+        assert_eq!(r["code"], json!("unknown_nonce"));
+    }
+
+    /// The token is required for *every* op, `stop` and `listen` included.
+    ///
+    /// Written as a sweep over `OPS` and not as a list of the eight that hurt:
+    /// an op added tomorrow is covered by this test the day it is added, which is
+    /// the day somebody would forget.
+    #[test]
+    fn every_op_needs_the_token_including_stop_and_listen() {
+        for op in OPS {
+            assert!(
+                admit(&json!({"op": op}), TOKEN).is_err(),
+                "{op} was admitted without a token"
+            );
+            assert!(
+                admit(&json!({"op": op, "token": OTHER_TOKEN}), TOKEN).is_err(),
+                "{op} was admitted with another session's token"
+            );
+            assert!(
+                admit(&json!({"op": op, "token": ""}), TOKEN).is_err(),
+                "{op} was admitted with an empty token"
+            );
+            assert!(
+                admit(&json!({"op": op, "token": TOKEN}), TOKEN).is_ok(),
+                "{op} was refused with the right token"
+            );
+        }
+    }
+
+    /// A nonce nobody minted is refused, and asking about it does not create one.
+    #[test]
+    fn an_unknown_nonce_is_refused() {
+        let mut book = fresh();
+        assert!(
+            book.consume("00", 1, 2, Risk::Irreversible, Decision::Preview, NOW)
+                .is_err()
+        );
+        assert_eq!(
+            book.answer("00", Answer::allow(true), NOW).unwrap_err(),
+            ApprovalRefusal::Unknown
+        );
+        assert_eq!(ApprovalRefusal::Unknown.code(), "unknown_nonce");
+    }
+
+    /// An expired nonce fails closed, and the entry is gone rather than asleep.
+    #[test]
+    fn an_expired_nonce_fails_closed() {
+        let mut book = fresh();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        assert_eq!(
+            book.answer(&a.nonce, Answer::allow(true), NOW)
+                .ok()
+                .map(|(_, step)| step),
+            Some(ApprovalStep::Allowed)
+        );
+
+        // One second before the deadline the decision still counts. The press
+        // that follows is the one this approval belongs to.
+        let mut pressed = Pressed::default();
+        assert!(
+            pressed
+                .press(&mut book, &a.nonce, IRREVERSIBLE, NOW + APPROVAL_TTL_S - 1)
+                .is_ok()
+        );
+        assert_eq!(pressed.0, 1);
+
+        // At the deadline it does not, and the answer is the same one an unknown
+        // nonce gets: whether a nonce ever existed is not something a caller
+        // learns from a refusal.
+        let late = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        assert!(book.answer(&late.nonce, Answer::allow(true), NOW).is_ok());
+        let mut pressed = Pressed::default();
+        assert_eq!(
+            pressed
+                .press(&mut book, &late.nonce, IRREVERSIBLE, NOW + APPROVAL_TTL_S)
+                .unwrap_err(),
+            ApprovalRefusal::Unknown
+        );
+        // Expired means removed: no clock can make it valid again.
+        assert!(
+            pressed
+                .press(&mut book, &late.nonce, IRREVERSIBLE, NOW)
+                .is_err()
+        );
+        assert_eq!(pressed.0, 0, "an expired approval pressed nothing");
+        assert_eq!(APPROVAL_TTL_S, 120, "the doc names this number");
+    }
+
+    /// A deny removes the question, and the press that follows has nothing.
+    #[test]
+    fn a_deny_removes_the_question_and_nothing_is_pressed() {
+        let mut book = fresh();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        let (decided, step) = book
+            .answer(&a.nonce, Answer::deny(), NOW)
+            .expect("a no is an answer");
+        assert_eq!(step, ApprovalStep::Denied);
+        assert_eq!(decided.answer, Some(Answer::deny()));
+
+        let mut pressed = Pressed::default();
+        assert_eq!(
+            pressed
+                .press(&mut book, &a.nonce, IRREVERSIBLE, NOW)
+                .unwrap_err(),
+            ApprovalRefusal::Unknown
+        );
+        assert_eq!(pressed.0, 0);
+    }
+
+    /// The whole point: an irreversible press becomes possible — once — and only
+    /// after a person said yes with the flag.
+    #[test]
+    fn an_allowed_irreversible_press_runs_exactly_once() {
+        let mut book = fresh();
+        let mut pressed = Pressed::default();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+
+        // `allow` without `confirm_irreversible`: refused, and the question is
+        // still there — the person can answer it properly next time.
+        assert_eq!(
+            book.answer(&a.nonce, Answer::allow(false), NOW)
+                .unwrap_err(),
+            ApprovalRefusal::NeedsIrreversibleFlag
+        );
+        // An unanswered question authorises nothing.
+        assert_eq!(
+            pressed
+                .press(&mut book, &a.nonce, IRREVERSIBLE, NOW)
+                .unwrap_err(),
+            ApprovalRefusal::NotApproved
+        );
+
+        // With the flag: allowed, and the press runs once.
+        assert_eq!(
+            book.answer(&a.nonce, Answer::allow(true), NOW)
+                .ok()
+                .map(|(_, step)| step),
+            Some(ApprovalStep::Allowed)
+        );
+        assert!(
+            pressed
+                .press(&mut book, &a.nonce, IRREVERSIBLE, NOW)
+                .is_ok()
+        );
+        assert_eq!(pressed.0, 1);
+
+        // The same nonce a second time: refused, and nothing else is pressed.
+        assert_eq!(
+            pressed
+                .press(&mut book, &a.nonce, IRREVERSIBLE, NOW)
+                .unwrap_err(),
+            ApprovalRefusal::Unknown
+        );
+        assert_eq!(pressed.0, 1, "two presses must not share one approval");
+    }
+
+    /// Two presses at the same moment: exactly one wins.
+    ///
+    /// The interleaving that matters is the one a mutex decides, so the test has
+    /// eight threads and no sleeps.
+    #[test]
+    fn two_presses_at_the_same_moment_cannot_share_one_approval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let book = std::sync::Arc::new(Mutex::new(fresh()));
+        let nonce = allowed(&mut book.lock().unwrap(), IRREVERSIBLE);
+        let printed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut guard = book.lock().unwrap();
+                    let mut pressed = Pressed::default();
+                    if pressed.press(&mut guard, &nonce, IRREVERSIBLE, NOW).is_ok() {
+                        printed.fetch_add(pressed.0 as usize, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(printed.load(Ordering::SeqCst), 1);
+    }
+
+    /// An approval is bound to the exact (pid, node id, risk, decision) it was
+    /// asked for — and a wrong presentation does not burn the right one.
+    #[test]
+    fn an_approval_belongs_to_one_target_and_to_nothing_else() {
+        let mut book = fresh();
+        let mut pressed = Pressed::default();
+        let nonce = allowed(&mut book, IRREVERSIBLE);
+
+        let mut elsewhere = IRREVERSIBLE;
+        elsewhere.id = IRREVERSIBLE.id + 1;
+        assert_eq!(
+            pressed
+                .press(&mut book, &nonce, elsewhere, NOW)
+                .unwrap_err(),
+            ApprovalRefusal::WrongTarget
+        );
+
+        let mut other_pid = IRREVERSIBLE;
+        other_pid.pid = 1;
+        let mut other_risk = IRREVERSIBLE;
+        other_risk.risk = Risk::Unknown;
+        let mut other_decision = IRREVERSIBLE;
+        other_decision.decision = Decision::Ask;
+        for target in [other_pid, other_risk, other_decision] {
+            assert_eq!(
+                pressed.press(&mut book, &nonce, target, NOW).unwrap_err(),
+                ApprovalRefusal::WrongTarget,
+                "{target:?}"
+            );
+        }
+        assert_eq!(pressed.0, 0);
+
+        // The decision a person actually gave still stands for the element they
+        // were shown: a wrong target is refused, not spent.
+        assert!(pressed.press(&mut book, &nonce, IRREVERSIBLE, NOW).is_ok());
+        assert_eq!(pressed.0, 1);
+    }
+
+    /// `Ask` is not approvable — not even with the same click that approves an
+    /// irreversible action.
+    #[test]
+    fn an_unknown_action_can_be_dismissed_but_never_approved() {
+        let mut book = fresh();
+        let target = Target {
+            pid: 5,
+            id: 6,
+            risk: Risk::Unknown,
+            decision: Decision::Ask,
+        };
+        let ask = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        assert_eq!(
+            book.answer(&ask.nonce, Answer::allow(true), NOW)
+                .unwrap_err(),
+            ApprovalRefusal::NotApprovable
+        );
+        // The refused question is gone: a button that can never work must not
+        // stay in the window and teach people the window lies.
+        assert_eq!(
+            book.consume(
+                &ask.nonce,
+                target.pid,
+                target.id,
+                target.risk,
+                target.decision,
+                NOW
+            )
+            .unwrap_err(),
+            ApprovalRefusal::Unknown
+        );
+
+        // Dismissing one is allowed — a person may always say no.
+        let ask = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        assert_eq!(
+            book.answer(&ask.nonce, Answer::deny(), NOW)
+                .ok()
+                .map(|(_, step)| step),
+            Some(ApprovalStep::Denied)
+        );
+    }
+
+    /// One question, one decision. A second yes names a second owner; a later no
+    /// withdraws the first.
+    #[test]
+    fn one_question_gets_one_decision() {
+        let mut book = fresh();
+        let nonce = allowed(&mut book, IRREVERSIBLE);
+        assert_eq!(
+            book.answer(&nonce, Answer::allow(true), NOW).unwrap_err(),
+            ApprovalRefusal::AlreadyDecided
+        );
+
+        let (_, step) = book
+            .answer(&nonce, Answer::deny(), NOW)
+            .expect("a withdrawal is an answer");
+        assert_eq!(step, ApprovalStep::Revoked);
+        let mut pressed = Pressed::default();
+        assert!(
+            pressed.press(&mut book, &nonce, IRREVERSIBLE, NOW).is_err(),
+            "a withdrawn approval presses nothing"
+        );
+        assert_eq!(pressed.0, 0);
+    }
+
+    /// The record has to answer "who allowed what" afterwards.
+    #[test]
+    fn the_journal_line_names_the_nonce_the_target_the_risk_the_decision_and_the_flag() {
+        let mut book = fresh();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        let n = &a.nonce;
+        assert_eq!(
+            a.line(ApprovalStep::Requested, "9f3c1d2e4b5a"),
+            format!(
+                "approval=requested nonce={n} pid=4711 id=42 risk=irreversible \
+                 decision=preview confirm_irreversible=false session=9f3c1d2e4b5a"
+            )
+        );
+
+        let (decided, step) = book
+            .answer(n, Answer::allow(true), NOW)
+            .expect("allowed with the flag");
+        assert_eq!(
+            decided.line(step, "9f3c1d2e4b5a"),
+            format!(
+                "approval=allowed nonce={n} pid=4711 id=42 risk=irreversible \
+                 decision=preview confirm_irreversible=true session=9f3c1d2e4b5a"
+            )
+        );
+
+        let spent = book
+            .consume(
+                n,
+                IRREVERSIBLE.pid,
+                IRREVERSIBLE.id,
+                IRREVERSIBLE.risk,
+                IRREVERSIBLE.decision,
+                NOW,
+            )
+            .expect("spent by the press it authorises");
+        assert_eq!(
+            spent.line(ApprovalStep::Used, "9f3c1d2e4b5a"),
+            format!(
+                "approval=used nonce={n} pid=4711 id=42 risk=irreversible \
+                 decision=preview confirm_irreversible=true session=9f3c1d2e4b5a"
+            )
+        );
+    }
+
+    /// The session in the journal names a run without carrying the capability.
+    #[test]
+    fn the_session_tag_names_a_session_without_carrying_it() {
+        let tag = session_tag(TOKEN);
+        assert_eq!(tag.len(), 12);
+        assert!(
+            !TOKEN.contains(&tag),
+            "the tag must not be a piece of the token"
+        );
+        assert_eq!(tag, session_tag(TOKEN), "same token, same session");
+        assert_ne!(
+            tag,
+            session_tag(OTHER_TOKEN),
+            "another run, another session"
+        );
+    }
+
+    /// A press that presents no approval is asking; one that presents a wrong
+    /// nonce is refused — and never quietly handed a fresh one in its place.
+    #[test]
+    fn a_present_but_wrong_nonce_is_refused_and_never_replaced() {
+        let asking = json!({"op": "press", "pid": 4711, "id": 42, "confirm": true});
+        assert!(
+            matches!(
+                consume_approval(&asking, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision),
+                Ok(None)
+            ),
+            "no field means the branch that asks a person"
+        );
+
+        let lying = json!({"op": "press", "pid": 4711, "id": 42, "approval": "deadbeef"});
+        assert_eq!(
+            consume_approval(&lying, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision)
+                .unwrap_err(),
+            ApprovalRefusal::Unknown,
+            "a nonce that names nothing is a refusal, not a licence to mint one"
+        );
+
+        // A nonce is 128 bits of /dev/urandom: two mints cannot collide, and a
+        // guess has nothing to work with.
+        let mut book = fresh();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            1,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        let b = book.request(
+            IRREVERSIBLE.pid,
+            1,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            NOW,
+        );
+        assert_eq!(a.nonce.len(), 32);
+        assert_ne!(a.nonce, b.nonce);
+        assert!(a.nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// One request over a real AF_UNIX pair, through the same `handle_connection`
+    /// the service runs: admission, dispatch, writer and all.
+    ///
+    /// The state is a temp journal, so the `approve` op appends to a file this
+    /// test owns and can read back.
+    fn socket_round_trips(
+        token: &str,
+        requests: &[Value],
+        rounds: usize,
+    ) -> (Vec<Value>, Vec<f64>, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "rustdive-approval-{}-{}.jsonl",
+            std::process::id(),
+            requests.len() * 31 + rounds
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut state = leerer_zustand();
+        state.journal_path = path.clone();
+        let state = Arc::new(Mutex::new(state));
+        let token = token.to_string();
+
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        let closed = server.try_clone().expect("clone");
+        let worker = std::thread::spawn(move || {
+            let _ = handle_connection(server, state, Arc::new(token));
+        });
+
+        let mut reader = BufReader::new(client.try_clone().expect("clone"));
+        let mut out = Vec::new();
+        let mut times = Vec::new();
+        for _ in 0..rounds {
+            for request in requests {
+                let mut line = request.to_string();
+                line.push('\n');
+                let t0 = std::time::Instant::now();
+                client
+                    .write_all(line.as_bytes())
+                    .expect("the request is writable");
+                client.flush().expect("flush");
+                let mut answer = String::new();
+                reader.read_line(&mut answer).expect("an answer");
+                times.push(t0.elapsed().as_secs_f64() * 1e6);
+                if rounds == 1 {
+                    out.push(serde_json::from_str(&answer).expect("JSON answer"));
+                }
+            }
+        }
+        drop(reader);
+        drop(client);
+        // One more connection, so the worker sees EOF and its loop ends: the
+        // cloned handle keeps the server side of the pair alive.
+        drop(closed);
+        let _ = worker.join();
+        (out, times, path)
+    }
+
+    /// The `approve` op over the socket: unauthorized without the token, and a
+    /// minted question answered through the wire — with the round trip measured,
+    /// because that is what the docs claim.
+    #[test]
+    fn one_approval_goes_through_the_socket_and_is_measured() {
+        // Unauthorized first: the request without a token must not even reach
+        // the approve branch.
+        let (answers, _, _) = socket_round_trips(
+            TOKEN,
+            &[json!({"op": "approve", "nonce": "x", "allow": true})],
+            1,
+        );
+        assert_eq!(answers[0]["code"], json!("unauthorized"));
+
+        // A real question in the service's book, answered over the wire.
+        let minted = request_approval(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+        );
+        let asked = json!({"op": "approve", "nonce": minted.nonce, "allow": true});
+        let (answers, _, _) = socket_round_trips(TOKEN, &[asked], 1);
+        assert_eq!(
+            answers[0]["code"],
+            json!("unauthorized"),
+            "no token, no approval"
+        );
+
+        let asked = json!({
+            "op": "approve",
+            "nonce": minted.nonce,
+            "allow": true,
+            "confirm_irreversible": true,
+            "token": TOKEN,
+        });
+        let (answers, _, journal) = socket_round_trips(TOKEN, std::slice::from_ref(&asked), 1);
+        assert_eq!(answers[0]["ok"], json!(true), "{answers:?}");
+        assert_eq!(answers[0]["step"], json!("allowed"));
+        assert_eq!(answers[0]["confirm_irreversible"], json!(true));
+
+        // The record is on disk, with every field in it.
+        let written = std::fs::read_to_string(&journal).unwrap_or_default();
+        assert!(
+            written.contains(&format!(
+                "approval=allowed nonce={} pid=4711 id=42 risk=irreversible decision=preview \
+                 confirm_irreversible=true session={}",
+                minted.nonce,
+                session_tag(TOKEN)
+            )),
+            "journal: {written}"
+        );
+
+        // A second answer to the same question is refused over the wire too.
+        let mut again = asked;
+        again["allow"] = json!(true);
+        let (answers, _, _) = socket_round_trips(TOKEN, &[again], 1);
+        assert_eq!(answers[0]["code"], json!("already_decided"));
+
+        // Spent, exactly once. In its own scope: the guard is the book the
+        // answering thread needs, and holding it across a socket call would
+        // deadlock the test — which is the same lock a real second press waits on.
+        {
+            let mut book = service_book();
+            let target = (
+                IRREVERSIBLE.pid,
+                IRREVERSIBLE.id,
+                IRREVERSIBLE.risk,
+                IRREVERSIBLE.decision,
+            );
+            let now = now_s() as u64;
+            assert!(
+                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, now)
+                    .is_ok()
+            );
+            assert!(
+                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, now)
+                    .is_err(),
+                "the same nonce a second time"
+            );
+        }
+
+        // The measurement the doc quotes: a round trip that answers without the
+        // book (ping) and one that does write a decision down (approve).
+        let (_, floor, _) =
+            socket_round_trips(TOKEN, &[json!({"op": "ping", "token": TOKEN})], 200);
+        let minted = request_approval(
+            IRREVERSIBLE.pid,
+            43,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+        );
+        let (_, approve, _) = socket_round_trips(
+            TOKEN,
+            &[json!({
+                "op": "approve",
+                "nonce": minted.nonce,
+                "allow": true,
+                "confirm_irreversible": true,
+                "token": TOKEN,
+            })],
+            1,
+        );
+        println!(
+            "approval round trip: ping p50 {:.0} µs, approve {:.0} µs",
+            median(&floor),
+            approve[0]
+        );
+        assert!(median(&floor) > 0.0);
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// p50 of a set of measurements.
+    fn median(values: &[f64]) -> f64 {
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    /// The numbers `docs/measurements/approvals.md` quotes, measured where they
+    /// happen rather than remembered.
+    ///
+    /// Four separate costs, because they land in three different places and only
+    /// one of them is per request: the compare the server does, the JSON lookup
+    /// in front of it, the token file the client reads once per request, and the
+    /// window lookup a `scroll`/`drag` now pays. Run with `--release` and
+    /// `--nocapture` for the numbers in the document.
+    #[test]
+    fn the_token_check_and_the_token_file_are_measured() {
+        let rounds = 100_000usize;
+        // `black_box`, or a release build deletes the work: the first run of this
+        // measurement printed 0.000 µs for the compare, because a 64-byte XOR
+        // loop with two constant inputs is a loop the optimiser may fold away.
+        // A number taken that way is a number about the compiler, not the check.
+        use std::hint::black_box;
+
+        // 1. The compare itself: 64 bytes, in constant time.
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..rounds {
+            if constant_time_eq(black_box(TOKEN), black_box(TOKEN)) {
+                hits += 1;
+            }
+        }
+        black_box(hits);
+        let compare_ns = start.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+        assert_eq!(hits, rounds);
+
+        // 2. The whole check as one request runs it: the field lookup plus the
+        // compare. This is the per-request number.
+        let req = json!({"op": "ping", "token": TOKEN});
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            if !authorized(black_box(&req), black_box(TOKEN)) {
+                panic!("the test token must be admitted");
+            }
+        }
+        let authorized_ns = start.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+
+        // A wrong token costs the same: that is the point of the constant time
+        // compare, and a short-circuiting one would be visible as a faster miss.
+        let wrong = json!({"op": "ping", "token": OTHER_TOKEN});
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            if authorized(black_box(&wrong), black_box(TOKEN)) {
+                panic!("another session must not be admitted");
+            }
+        }
+        let miss_ns = start.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+
+        // 3. The client side: `with_session_token` reads the file once per
+        // request. Measured on a file of the same size in a temp dir and NOT on
+        // the service's own token — a test that read the live token would be a
+        // test that reads the user's capability.
+        let path = std::env::temp_dir().join(format!("rustdive-token-{}", std::process::id()));
+        std::fs::write(&path, format!("{TOKEN}\n")).expect("temp token");
+        let file_rounds = 2_000usize;
+        let start = std::time::Instant::now();
+        for _ in 0..file_rounds {
+            let text = std::fs::read_to_string(&path).expect("readable");
+            assert_eq!(text.trim().len(), 64);
+        }
+        let read_us = start.elapsed().as_secs_f64() * 1e6 / file_rounds as f64;
+        let _ = std::fs::remove_file(&path);
+
+        // 4. What a scroll or a drag now pays for the window the event has to
+        // land in. The test process's own pid has no layer-0 window, so the list
+        // read is paid and nothing is found — the number is the lookup, not the
+        // whole action.
+        #[cfg(target_os = "macos")]
+        let window_us = {
+            let pid = std::process::id() as i32;
+            let _ = rustdive_mac::screen::focused_window(pid);
+            let rounds = 20usize;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                let _ = rustdive_mac::screen::focused_window(pid);
+            }
+            start.elapsed().as_secs_f64() * 1e6 / rounds as f64
+        };
+        #[cfg(not(target_os = "macos"))]
+        let window_us = f64::NAN;
+
+        println!(
+            "token: compare {compare_ns:.1} ns · check {authorized_ns:.1} ns (miss {miss_ns:.1} ns) \
+             · file read {read_us:.1} µs · window lookup {window_us:.1} µs"
+        );
+        assert!(compare_ns > 0.0, "a deleted loop is not a measurement");
+        assert!(authorized_ns > 0.0);
     }
 }

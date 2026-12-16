@@ -325,7 +325,13 @@ pub fn parse_elements(raw: &str, bounds: (u32, u32)) -> Result<Vec<Element>, Str
         };
         // Outside the image is outside the window. A rectangle there would
         // become a click on whatever happens to be at that spot on the screen.
-        if element.rect.w < 1.0 || element.rect.h < 1.0 {
+        if !element.rect.w.is_finite()
+            || !element.rect.h.is_finite()
+            || !element.rect.x.is_finite()
+            || !element.rect.y.is_finite()
+            || element.rect.w < 1.0
+            || element.rect.h < 1.0
+        {
             continue;
         }
         if element.rect.x < 0.0
@@ -417,11 +423,12 @@ fn number_field(map: &serde_json::Map<String, Value>, names: &[&str]) -> Option<
 /// Models write `"x": "120"` often enough that refusing it would reject correct
 /// answers over a quote mark.
 fn number_of(v: &Value) -> Option<f64> {
-    match v {
+    let n = match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
-    }
+    }?;
+    (n.is_finite() && n.abs() <= 1_000_000.0).then_some(n)
 }
 
 /// Every complete `{…}` object in a broken array.
@@ -558,7 +565,7 @@ impl Vision {
     /// One embedding of a cropped image.
     ///
     /// Two request shapes, because two servers exist and only one of them is
-    /// OpenAI's: content parts on `/v1/embeddings`, and Ollama's own
+    /// the common `/v1` form: content parts on `/v1/embeddings`, and Ollama's own
     /// `{"input": [""], "images": [base64]}` on `/api/embed`. Measured on Ollama
     /// 0.40.22: the content-part form answers 400 ("input.image_url must be a
     /// string", and with a string, "unknown input field"), the native form
@@ -596,7 +603,7 @@ impl Vision {
 
     /// One embedding of a text.
     ///
-    /// The plain OpenAI form: `input` as a list of strings. Content parts are
+    /// The plain `/v1` form: `input` as a list of strings. Content parts are
     /// for images; measured on Ollama 0.40.22, a `{"type":"text", …}` part there
     /// answers 400 "unknown input field \"type\"".
     pub fn embed_text(&mut self, text: &str) -> Result<Vec<f32>, String> {
@@ -726,9 +733,9 @@ fn answer_text(raw: &str) -> Result<String, String> {
 
 /// The first vector of a reply, in either shape.
 ///
-/// `{"data":[{"embedding":[…]}]}` is OpenAI's; `{"embeddings":[[…]]}` is
+/// `{"data":[{"embedding":[…]}]}` is the common `/v1` shape; `{"embeddings":[[…]]}` is
 /// Ollama's own. Both measured on the same endpoint: the native one answers in
-/// its own shape, and reading only the OpenAI one turned a working vector into a
+/// its own shape, and reading only the `/v1` one turned a working vector into a
 /// parse error.
 fn embedding_of(raw: &str) -> Result<Vec<f32>, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
@@ -1629,7 +1636,7 @@ mod tests {
         // The tree's ranker and gate, unchanged, over the pixel nodes.
         let choice = crate::task::resolve(&nodes, "cancel", false).expect("found");
         assert_eq!(choice.node.label, "Cancel");
-        assert_eq!(choice.decision, rustdive_core::Decision::AllowWithUndo);
+        assert_eq!(choice.decision, rustdive_core::Decision::Ask);
         // A click on that node lands in its rectangle: the centre is what the
         // pixel path presses.
         let centre = f.to_points(choice.node.bounds.center());
@@ -1676,10 +1683,10 @@ mod tests {
 
     #[test]
     fn two_identical_looks_decide_nothing() {
-        let before = set(&["Projekte", "Skydive parity gap roadmap", "Datei"]);
+        let before = set(&["Projekte", "RustDive parity gap roadmap", "Datei"]);
         let change = compare(
             &before,
-            &set(&["Projekte", "Skydive parity gap roadmap", "Datei"]),
+            &set(&["Projekte", "RustDive parity gap roadmap", "Datei"]),
         );
         assert_eq!(change.signal(), Signal::Unchanged);
         // A set that did not move is the absence of a signal, not evidence that
@@ -1737,9 +1744,9 @@ mod tests {
         let after = set(&["projekte"]);
         assert_eq!(compare(&before, &after).signal(), Signal::Unchanged);
         // Nor is a run of spaces, which the recogniser splits differently.
-        let spaced = TextSet::of(&[line("Skydive   parity", 10.0)]);
+        let spaced = TextSet::of(&[line("RustDive   parity", 10.0)]);
         assert_eq!(
-            compare(&set(&["Skydive parity"]), &spaced).signal(),
+            compare(&set(&["RustDive parity"]), &spaced).signal(),
             Signal::Unchanged
         );
     }
@@ -1959,7 +1966,7 @@ mod tests {
 
     #[test]
     fn a_reply_without_an_embedding_is_an_error() {
-        // OpenAI's shape and Ollama's own.
+        // The common `/v1` shape and Ollama's own.
         assert_eq!(
             embedding_of(r#"{"data":[{"embedding":[0.1,-0.2]}]}"#),
             Ok(vec![0.1, -0.2])

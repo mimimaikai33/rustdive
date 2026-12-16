@@ -350,6 +350,19 @@ impl Journal {
         Ok(journal)
     }
 
+    /// Parses JSONL and verifies the hash chain before returning it.
+    ///
+    /// Readers that make decisions on a journal must use this rather than
+    /// [`Journal::from_jsonl`], which only parses. A parseable chain with a
+    /// modified payload is still a broken chain.
+    pub fn from_jsonl_verified(text: &str) -> Result<Journal, String> {
+        let journal = Journal::from_jsonl(text)?;
+        journal
+            .verify()
+            .map_err(|e| format!("journal chain broken: {e}"))?;
+        Ok(journal)
+    }
+
     /// Writes the chain as JSONL, one line per entry.
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
@@ -409,12 +422,28 @@ impl Locked {
     pub fn open(path: &Path, wait: Duration) -> Result<Locked, String> {
         let deadline = Instant::now() + wait;
         for _ in 0..REPLACED_RETRIES {
-            let file = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // O_NOFOLLOW: a symlink at the journal path must never redirect
+                // the evidence chain. Linux and macOS use different numbers, and
+                // the core crate deliberately does not link libc.
+                #[cfg(target_os = "macos")]
+                const O_NOFOLLOW: i32 = 0x100;
+                #[cfg(all(unix, not(target_os = "macos")))]
+                const O_NOFOLLOW: i32 = 0o400000;
+                opts.mode(0o600).custom_flags(O_NOFOLLOW);
+            }
+            let file = opts
                 .open(path)
                 .map_err(|e| format!("journal {} not openable: {e}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
 
             loop {
                 match file.try_lock() {
@@ -464,7 +493,7 @@ impl Locked {
         self.file
             .read_to_string(&mut text)
             .map_err(|e| format!("journal {} not readable: {e}", self.path.display()))?;
-        Journal::from_jsonl(&text)
+        Journal::from_jsonl_verified(&text)
             .map_err(|e| format!("journal {} not readable: {e}", self.path.display()))
     }
 

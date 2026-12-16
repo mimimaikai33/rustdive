@@ -1,0 +1,10 @@
+[package]
+name = "rustdive-speaking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "On-device speech helper for RustDive. Rust binary, Objective-C runtime FFI; no Swift."
+
+[dependencies]
+serde_json.workspace = true

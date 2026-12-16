@@ -21,6 +21,124 @@ const SCREEN_RECORDING: &str = "Screen Recording";
 /// See `SCREEN_RECORDING`: same source, same spelling.
 const ACCESSIBILITY: &str = "Accessibility";
 
+/// One right this program can use, and what for.
+///
+/// The list is the one thing that may not drift from the program: a right the
+/// code uses without standing here is a right nobody was told about, which is
+/// the failure this table exists against.
+pub struct Right {
+    /// The name macOS uses, from `TccStatus::missing()` — one permission, one
+    /// spelling.
+    pub name: &'static str,
+    /// What it is for, in the words a person who is deciding needs.
+    pub what_for: &'static str,
+    /// The state as macOS reports it: "granted", "missing", "not asked",
+    /// "denied" or "unavailable". Named and not folded into a yes or no: "not
+    /// asked" and "denied" send a person to different places.
+    pub word: String,
+    /// Is it needed for the program to work at all?
+    pub required: bool,
+}
+
+/// Does this right have what it needs?
+impl Right {
+    pub fn granted(&self) -> bool {
+        self.word == "granted"
+    }
+}
+
+/// The four state words, as macOS reports them.
+///
+/// A struct of words rather than a `TccStatus`: `doctor` reads the status of
+/// *this* process, `trust` reads the status of the service, and both have to be
+/// printed by the same table. The words are the wire format of the `trust` reply,
+/// so a third reader — a script — sees exactly what a person sees.
+pub struct Rights {
+    pub accessibility: String,
+    pub screen_recording: String,
+    pub microphone: String,
+    pub speech: String,
+}
+
+impl Rights {
+    /// This process's own rights.
+    pub fn of_this_process() -> Rights {
+        Rights::from(&rustdive_mac::tcc_status())
+    }
+
+    /// Every right this program can use — four of them — with what for.
+    ///
+    /// Ordered by what a person hits first: the tree, then the pixels, then the
+    /// two voice rights that are optional.
+    pub fn rows(&self) -> Vec<Right> {
+        vec![
+            Right {
+                name: ACCESSIBILITY,
+                what_for: "the accessibility tree, and every event: click, key, type, \
+                           scroll, drag, and the mark",
+                word: self.accessibility.clone(),
+                required: true,
+            },
+            Right {
+                name: SCREEN_RECORDING,
+                what_for: "a window as pixels when the tree has no words (`see`, \
+                           `run --pixels`), and the second look that proves a pixel \
+                           click landed",
+                word: self.screen_recording.clone(),
+                required: true,
+            },
+            Right {
+                name: "Microphone",
+                what_for: "the sentence `listen` records. Nothing else records",
+                word: self.microphone.clone(),
+                required: false,
+            },
+            Right {
+                name: "Speech Recognition",
+                what_for: "turning that recording into words, on this machine",
+                word: self.speech.clone(),
+                required: false,
+            },
+        ]
+    }
+}
+
+impl From<&rustdive_mac::TccStatus> for Rights {
+    fn from(tcc: &rustdive_mac::TccStatus) -> Rights {
+        let yes_no = |granted: bool| {
+            if granted {
+                "granted".to_string()
+            } else {
+                "missing".to_string()
+            }
+        };
+        Rights {
+            accessibility: yes_no(tcc.accessibility),
+            screen_recording: yes_no(tcc.screen_recording),
+            microphone: tcc.microphone.tag().to_string(),
+            speech: tcc.speech.tag().to_string(),
+        }
+    }
+}
+
+/// What is deliberately *not* asked for, in one paragraph.
+///
+/// It says more than the four rows above do, and it is the part a security
+/// reviewer needs: the absences are as much a design decision as the requests.
+/// Written as lines so that `doctor` and `trust` print the same words.
+pub const NO_OTHER_RIGHTS: &[&str] = &[
+    "Nothing else is asked for. No Automation (AppleEvents): no app is driven by",
+    "asking another app to do it — the events are posted by this process.",
+    "No Full Disk Access: nothing read here is in a protected location. What it",
+    "writes is the socket, the token, the journal, the config and the brake",
+    "markers — all under the user's own home or temp directory.",
+    "No Input Monitoring: input is *posted*, never observed. The one thing read",
+    "about the person's input is the age of the newest HID event, which needs no",
+    "grant and cannot carry a keystroke.",
+    "`scroll` and `drag` need nothing beyond Accessibility — the same grant as a",
+    "click, because they are posted the same way.",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Ok,
@@ -137,33 +255,24 @@ pub fn run(fix: bool) -> bool {
     let tcc = rustdive_mac::tcc_status();
     let mut perms = Vec::new();
 
-    perms.push(line(
-        if tcc.screen_recording {
-            State::Ok
-        } else {
-            State::Missing
-        },
-        SCREEN_RECORDING,
-        if tcc.screen_recording {
-            "granted"
-        } else {
-            "missing · only to verify that a click landed"
-        },
-    ));
-
-    perms.push(line(
-        if tcc.accessibility {
-            State::Ok
-        } else {
-            State::Missing
-        },
-        ACCESSIBILITY,
-        if tcc.accessibility {
-            "granted"
-        } else {
-            "missing · prerequisite for the accessibility tree and injection"
-        },
-    ));
+    // Every right this program can use, what for, and its state — from the one
+    // table `rustdive trust` prints as well. A right that is in the program and
+    // not in this list is a right nobody was told about.
+    for right in Rights::from(&tcc).rows() {
+        let state = match (right.granted(), right.required) {
+            (true, _) => State::Ok,
+            (false, true) => State::Missing,
+            // An optional right that was never asked for is not a defect. Saying
+            // "missing" there would send a person to a settings pane where
+            // nothing was ever refused.
+            (false, false) => State::Info,
+        };
+        perms.push(line(
+            state,
+            right.name,
+            format!("{} · {}", right.word, right.what_for),
+        ));
+    }
 
     // Whose grant is actually listed here?
     //
@@ -217,6 +326,13 @@ pub fn run(fix: bool) -> bool {
     }
 
     section("Permissions", &perms);
+
+    // The absences, said plainly and once: a report that lists four requests and
+    // stops leaves the reader to guess whether anything was left out.
+    for sentence in NO_OTHER_RIGHTS {
+        println!("  {sentence}");
+    }
+    println!();
 
     if fix && !tcc.complete() {
         let mut opened = Vec::new();
@@ -318,5 +434,62 @@ mod tests {
         let missing = rustdive_mac::TccStatus::default().missing();
         assert!(missing.contains(&SCREEN_RECORDING), "{missing:?}");
         assert!(missing.contains(&ACCESSIBILITY), "{missing:?}");
+    }
+
+    /// The report is the whole list, and it is short on purpose.
+    ///
+    /// Four rights — two that make the program work, two that only voice needs —
+    /// and then the sentence about what is *not* asked for. A right added to the
+    /// program without being added here would be a right nobody was told about,
+    /// which is the failure this table exists against.
+    #[test]
+    fn the_rights_report_is_the_whole_list_and_names_the_absences() {
+        let rows = Rights::from(&rustdive_mac::TccStatus::default()).rows();
+        let names: Vec<&str> = rows.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                ACCESSIBILITY,
+                SCREEN_RECORDING,
+                "Microphone",
+                "Speech Recognition"
+            ],
+            "the four rights, and no fifth"
+        );
+
+        // The two required rows are exactly the two names macOS reports as
+        // missing when nothing is granted: one spelling, one source.
+        let missing = rustdive_mac::TccStatus::default().missing();
+        let required: Vec<&str> = rows.iter().filter(|r| r.required).map(|r| r.name).collect();
+        assert_eq!(required.len(), 2);
+        for name in &required {
+            assert!(
+                missing.contains(name),
+                "{name} is not a name the system reports"
+            );
+        }
+
+        // Every row says what it is for, and the optional ones say so.
+        for right in &rows {
+            assert!(!right.what_for.is_empty(), "{}", right.name);
+            assert!(!right.word.is_empty(), "{}", right.name);
+        }
+        assert!(rows.iter().filter(|r| !r.required).count() == 2);
+
+        // Nothing granted, nothing called granted.
+        assert!(rows.iter().all(|r| !r.granted()));
+
+        // The absences, which are as much a decision as the requests: the three
+        // grants a reviewer looks for on a tool that drives a desktop.
+        let paragraph = NO_OTHER_RIGHTS.join(" ");
+        for absent in ["Automation", "Full Disk Access", "Input Monitoring"] {
+            assert!(paragraph.contains(absent), "{absent} is not named");
+        }
+        // And the two new posts are named in it, with what they need: nothing
+        // beyond Accessibility.
+        assert!(
+            paragraph.contains("`scroll` and `drag` need nothing beyond Accessibility"),
+            "{paragraph}"
+        );
     }
 }

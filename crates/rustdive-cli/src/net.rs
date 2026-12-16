@@ -79,8 +79,13 @@ impl Conn {
 
     /// Sends a bearer token with every following request.
     pub fn authorize(&mut self, key: &str) {
-        if !key.trim().is_empty() {
-            self.auth = Some(key.trim().to_string());
+        let key = key.trim();
+        if !key.is_empty()
+            && !key
+                .chars()
+                .any(|c| c.is_control() || c == '\r' || c == '\n')
+        {
+            self.auth = Some(key.to_string());
         }
     }
 

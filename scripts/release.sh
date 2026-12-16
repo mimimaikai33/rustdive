@@ -54,7 +54,7 @@ fi
 
 echo "Version: $VERSION"
 
-for werkzeug in xcrun hdiutil ditto shasum codesign swiftc; do
+for werkzeug in xcrun hdiutil ditto shasum codesign; do
   command -v "$werkzeug" > /dev/null || fehler "$werkzeug is missing."
 done
 

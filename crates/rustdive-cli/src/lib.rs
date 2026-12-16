@@ -10,6 +10,7 @@
 
 pub mod bench;
 pub mod cache;
+pub mod chat;
 pub mod config;
 pub mod doctor;
 pub mod dump;

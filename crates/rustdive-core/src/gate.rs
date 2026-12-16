@@ -69,6 +69,41 @@ impl Decision {
             Decision::Ask => "ask",
         }
     }
+
+    /// Does the gate stop here and ask a person?
+    ///
+    /// The two stopping decisions, in one place: every path that acts — the
+    /// service's press, the chain, `run` — asks this instead of spelling out
+    /// `Preview || Ask` and drifting apart from the third one that forgot.
+    pub const fn asks_a_human(self) -> bool {
+        matches!(self, Decision::Preview | Decision::Ask)
+    }
+
+    /// What a person's approval has to carry to turn this decision into an
+    /// action.
+    ///
+    /// `Some(true)` — yes, and the approval must say `confirm_irreversible` in
+    /// its own field. The action cannot be brought back, so agreeing to it is a
+    /// second sentence and not the same click that says "allow".
+    ///
+    /// `Some(false)` — nothing to lift: the gate already allows this action, and
+    /// an approval that arrives anyway is not consulted.
+    ///
+    /// `None` — never. `Ask` means the action could not be described: the
+    /// classifier did not understand the element. An approval is a decision
+    /// *about* a known action — what it is, what it would cost to undo — and
+    /// there is no description here to point a person at, so there is nothing
+    /// they could be agreeing to. Sixty seconds of reflection does not turn
+    /// "I do not know what this is" into a decision; the honest repair is to
+    /// make the element describable (give it a name, read its dialog), not to
+    /// ask the person to bless the unknown.
+    pub const fn liftable(self) -> Option<bool> {
+        match self {
+            Decision::Preview => Some(true),
+            Decision::Allow | Decision::AllowWithUndo => Some(false),
+            Decision::Ask => None,
+        }
+    }
 }
 
 /// Everything needed for the classification — from the node, without network.
@@ -88,11 +123,16 @@ impl RiskInput<'_> {
     fn haystack(&self) -> String {
         // Only real action names: see `is_ax_action`. The junk the platform
         // mixes in is prose from another object, and prose must not rate a risk.
+        //
+        // Generic trigger names are not risk words: "AXConfirm" does not mean
+        // the label says "confirm" (it is how some fields submit). Destructive
+        // custom actions such as AXDelete still contribute their tokens.
         let actions: Vec<&str> = self
             .actions
             .iter()
             .map(String::as_str)
             .filter(|a| is_ax_action(a))
+            .filter(|a| !TRIGGER_ACTIONS.contains(a))
             .collect();
         format!(
             "{} {} {} {}",
@@ -101,7 +141,6 @@ impl RiskInput<'_> {
             self.subrole,
             actions.join(" ")
         )
-        .to_lowercase()
     }
 }
 
@@ -252,6 +291,19 @@ const IRREVERSIBLE: &[&str] = &[
     "log out",
     "quit",
     "close without saving",
+    // French / Spanish
+    "supprimer",
+    "effacer",
+    "envoyer",
+    "acheter",
+    "corbeille",
+    "fermer sans enregistrer",
+    "eliminar",
+    "borrar",
+    "enviar",
+    "comprar",
+    "papelera",
+    "cerrar sin guardar",
     // German
     "löschen",
     "loeschen",
@@ -302,6 +354,17 @@ const COMPENSABLE: &[&str] = &[
     "checkbox",
     "toggle",
     "slider",
+    // French / Spanish
+    "enregistrer",
+    "renommer",
+    "modifier",
+    "coller",
+    "copier",
+    "guardar",
+    "renombrar",
+    "editar",
+    "pegar",
+    "copiar",
 ];
 
 /// The actions this tool triggers, in the order it prefers them.
@@ -355,8 +418,49 @@ const NAVIGATION_ROLES: &[&str] = &[
     "AXListItem",
 ];
 
+/// Splits text into lowercase alphanumeric words. Unicodes stay intact, and
+/// camelCase action names (`AXDelete`) become separate words (`ax`, `delete`).
+fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, ch) in chars.iter().copied().enumerate() {
+        if ch.is_alphanumeric() {
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+            if ch.is_uppercase()
+                && !current.is_empty()
+                && (prev.is_some_and(|c| c.is_lowercase()) || next_lower)
+            {
+                out.push(std::mem::take(&mut current));
+            }
+            for lower in ch.to_lowercase() {
+                current.push(lower);
+            }
+        } else {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+/// Matches whole words / contiguous word phrases, never arbitrary substrings.
+/// Keeps `post` from matching `Posteingang` and `confirm` from matching prose.
+fn contains_phrase(haystack: &[String], needle: &str) -> bool {
+    let n = words(needle);
+    if n.is_empty() || n.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(n.len()).any(|w| w == n.as_slice())
+}
+
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| haystack.contains(n))
+    let h = words(haystack);
+    needles.iter().any(|n| contains_phrase(&h, n))
 }
 
 /// Classifies an action out of the node.
@@ -367,25 +471,28 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 pub fn classify(input: &RiskInput) -> Risk {
     let hay = input.haystack();
 
-    // 1. An unambiguous word beats everything else.
+    // 1. An unambiguous word/phrase beats everything else. Matching is by
+    //    whole words, so "Posteingang" is not "post" and "AXConfirm" is not
+    //    the label word "confirm".
     if contains_any(&hay, IRREVERSIBLE) {
         return Risk::Irreversible;
     }
 
-    // 2. An open dialog with a confirmation button is suspect, even if the label
-    //    sounds harmless ("OK", "Continue").
+    // 2. An open dialog with a triggerable control is suspect regardless of
+    //    label length. The old 12-character cutoff let long "Continue"/"OK"
+    //    confirmations through as safe.
     if input.dialog_open {
         let looks_like_default = input
             .actions
             .iter()
             .any(|a| TRIGGER_ACTIONS.contains(&a.as_str()));
-        let short_label = input.label.chars().count() <= 12;
-        if looks_like_default && short_label {
+        if looks_like_default {
             return Risk::Unknown;
         }
     }
 
-    // 3. Correctable change: an undo is available.
+    // 3. Correctable change requires an actual undo offer. Without undo
+    //    evidence it is unknown, not silently auto-allowed.
     if contains_any(&hay, COMPENSABLE) {
         return if input.undo_available {
             Risk::Compensable
@@ -396,13 +503,7 @@ pub fn classify(input: &RiskInput) -> Risk {
 
     // 4. Pure navigation and focus. The context here is the role, not the label:
     //    a folder in Finder is an AXImage with AXOpen, and opening it changes no
-    //    data.
-    // The action that will actually be performed decides this, not the whole
-    // advertised set. Finder's menu items answer with ["AXCancel", "AXPress",
-    // "AXPick"] — 175 of 177 measured — and a set that offers AXCancel can
-    // never satisfy "all actions are harmless". That is how every menu command
-    // reached `Unknown` while the resolver had already found it exactly, and
-    // how `--confirm` still refused it. Mirror of `pick_action`.
+    //    data. Only the action that will actually be invoked decides this.
     let invoked = TRIGGER_ACTIONS
         .iter()
         .find(|want| input.actions.iter().any(|a| a == *want))
@@ -413,35 +514,31 @@ pub fn classify(input: &RiskInput) -> Risk {
         return Risk::Reversible;
     }
 
-    // 5. A labeled, pressable node without a danger word is compensable. The
-    //    label names the effect — "New Document" says what happens, and no danger
-    //    word stands in it.
-    //
-    //    The reverse holds as well: a MISSING label is not proof of harmlessness
-    //    but the absence of any information. Exactly these two cases were
-    //    swapped: labeled counted as unknown, unlabeled as harmless.
-    if only_harmless && input.label.chars().any(char::is_alphabetic) {
-        return Risk::Compensable;
-    }
-
-    // 6. Writing text into a field is correctable.
+    // 5. Writing text into a field is correctable only with undo; typing is
+    //    otherwise an un-undoable change and therefore a question.
     if matches!(input.role, "AXTextField" | "AXTextArea" | "AXComboBox") {
-        return Risk::Compensable;
+        return if input.undo_available {
+            Risk::Compensable
+        } else {
+            Risk::Unknown
+        };
     }
 
-    // 7. None of it: we do not know.
+    // 6. Fail closed. A labeled button is not assumed harmless just because no
+    //    danger word appears in its label: "Neues Dokument" or "Continue" can
+    //    still mutate data. The human answers via the approval flow.
     Risk::Unknown
 }
 
 /// The actual gate decision.
 ///
-/// `Irreversible` stays a veto: an agreement does not lift what cannot be lifted.
-/// `Unknown`, by contrast, is no longer a veto but a question — "I did not
-/// understand this" is a different sentence from "this is dangerous", and both
-/// need a different answer.
+/// `Irreversible` stays a veto for speculative execution: it needs explicit
+/// preview and a human decision. `Unknown` is a question to the human.
 ///
-/// `Ask` still means: do not act until somebody has answered. The rating is not a
-/// permission.
+/// `AllowWithUndo` is only produced for `Compensable`, which classification
+/// now returns only when the tree actually offers an undo. The manual approval
+/// flow in the service binds an explicit approval nonce to pid/id and journals
+/// both request and decision; the rating itself is never a permission.
 pub fn decide(risk: Risk) -> Decision {
     match risk {
         Risk::Reversible => Decision::Allow,
@@ -514,9 +611,11 @@ mod tests {
         ];
         let mut i = input("AXMenuItem", "Neues Fenster", &a);
         i.undo_available = true; // Finder always offers Undo
-        assert_eq!(classify(&i), Risk::Compensable);
+        // Labeled-pressable is no longer a safety shortcut: without a known
+        // compensable word this is a question to the human.
+        assert_eq!(classify(&i), Risk::Unknown);
         i.label = "New Window";
-        assert_eq!(classify(&i), Risk::Compensable);
+        assert_eq!(classify(&i), Risk::Unknown);
     }
 
     #[test]
@@ -530,7 +629,7 @@ mod tests {
         ];
         assert_eq!(
             classify(&input("AXMenuItem", "New Window", &a)),
-            Risk::Compensable
+            Risk::Unknown
         );
     }
 
@@ -606,9 +705,12 @@ mod tests {
     }
 
     #[test]
-    fn a_text_field_is_compensable() {
+    fn a_text_field_is_compensable_only_with_undo() {
         let a = Vec::new();
-        assert_eq!(classify(&input("AXTextField", "", &a)), Risk::Compensable);
+        let mut i = input("AXTextField", "", &a);
+        assert_eq!(classify(&i), Risk::Unknown);
+        i.undo_available = true;
+        assert_eq!(classify(&i), Risk::Compensable);
     }
 
     #[test]
@@ -645,16 +747,42 @@ mod tests {
     }
 
     #[test]
-    fn a_labeled_button_without_a_danger_word_is_compensable() {
-        // The most common case in the world: "New Document" in TextEdit. The
-        // effect stands in the label, it can be undone, and no danger word
-        // matches. Previously that was `unknown` and with it a veto against
-        // everyday work.
+    fn a_labeled_button_without_a_danger_word_is_a_question() {
+        // Fail closed: an unrecognised label is not assumed harmless.
         let a = press();
         let r = classify(&input("AXButton", "Neues Dokument", &a));
-        assert_eq!(r, Risk::Compensable);
-        assert!(may_speculate(r));
-        assert_eq!(decide(r), Decision::AllowWithUndo);
+        assert_eq!(r, Risk::Unknown);
+        assert!(!may_speculate(r));
+        assert_eq!(decide(r), Decision::Ask);
+    }
+
+    #[test]
+    fn substring_danger_words_do_not_match_inside_words() {
+        let a = press();
+        assert_eq!(
+            classify(&input("AXButton", "Posteingang", &a)),
+            Risk::Unknown
+        );
+        // AXConfirm is a generic trigger, not the dangerous word "confirm".
+        let confirm = vec!["AXConfirm".to_string()];
+        assert_eq!(
+            classify(&input("AXButton", "Weiter", &confirm)),
+            Risk::Unknown
+        );
+        // A destructive custom action still counts.
+        let delete = vec!["AXDelete".to_string()];
+        assert_eq!(
+            classify(&input("AXButton", "Bericht", &delete)),
+            Risk::Irreversible
+        );
+    }
+
+    #[test]
+    fn a_long_dialog_label_is_still_suspect() {
+        let a = press();
+        let mut i = input("AXButton", "Continue with this operation", &a);
+        i.dialog_open = true;
+        assert_eq!(classify(&i), Risk::Unknown);
     }
 
     #[test]
@@ -719,6 +847,47 @@ mod tests {
         assert_ne!(Decision::Ask, Decision::Allow);
         assert_ne!(Decision::Ask, Decision::AllowWithUndo);
     }
+
+    #[test]
+    fn exactly_two_decisions_stop_and_ask() {
+        // The list the press path, the chain and `run` all consult. A third
+        // variant added later has to be decided about here, not discovered by a
+        // press that went through.
+        let asking: Vec<&str> = [
+            Decision::Allow,
+            Decision::AllowWithUndo,
+            Decision::Preview,
+            Decision::Ask,
+        ]
+        .iter()
+        .filter(|d| d.asks_a_human())
+        .map(|d| d.tag())
+        .collect();
+        assert_eq!(asking, vec!["preview", "ask"]);
+    }
+
+    /// The owner's decision, as a table: an irreversible action becomes possible
+    /// through a person's second decision, an unknown one never does.
+    #[test]
+    fn an_approval_lifts_preview_and_never_ask() {
+        // `Preview`: liftable, but only with the irreversible flag in its own
+        // field. The `Some(true)` is the whole reason the approve request has a
+        // `confirm_irreversible` member.
+        assert_eq!(Decision::Preview.liftable(), Some(true));
+        // `Ask`: not liftable, not even with the flag. An approval is a decision
+        // about a known action; this one was not understood, so there is nothing
+        // to describe and nothing to approve.
+        assert_eq!(Decision::Ask.liftable(), None);
+        // Nothing to lift where the gate already allows.
+        assert_eq!(Decision::Allow.liftable(), Some(false));
+        assert_eq!(Decision::AllowWithUndo.liftable(), Some(false));
+        // And the rule lines up with the gate: the one decision that stops and
+        // can be resolved by agreeing is the one that has a price attached.
+        for d in [Decision::Preview, Decision::Ask] {
+            assert!(d.asks_a_human());
+        }
+        assert!(Decision::Ask.asks_a_human() && Decision::Ask.liftable().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -779,12 +948,11 @@ mod navigation_tests {
     }
 
     #[test]
-    fn a_button_without_a_navigation_role_is_compensable_but_not_reversible() {
+    fn a_button_without_a_navigation_role_is_not_reversible() {
         // The view-role rule only applies to view roles. An AXButton with AXOpen
-        // is no folder, so not `Reversible` ("without asking") — but as a
-        // labeled, pressable node without a danger word it is `Compensable`.
+        // is no folder, so fail closed to Unknown.
         let knopf = node_with("AXButton", "Bericht", &["AXOpen"]);
-        assert_eq!(risiko(&knopf), Risk::Compensable);
+        assert_eq!(risiko(&knopf), Risk::Unknown);
         assert_ne!(risiko(&knopf), Risk::Reversible);
     }
 
@@ -915,8 +1083,8 @@ mod context_tests {
         assert!(mit.dialog_open);
         assert_eq!(
             classify(&risk_input(&lang, mit)),
-            Risk::Reversible,
-            "long labels bypass the dialog check — a known limit"
+            Risk::Unknown,
+            "dialog controls are suspect regardless of label length"
         );
     }
 
@@ -947,7 +1115,7 @@ mod context_tests {
             "Name:Aus Symbolleiste entfernen\nTarget:0x0\nSelector:(null)".to_string(),
         ];
         let c = tree_context(std::slice::from_ref(&b));
-        assert_eq!(classify(&risk_input(&b, c)), Risk::Compensable);
+        assert_eq!(classify(&risk_input(&b, c)), Risk::Unknown);
     }
 
     #[test]

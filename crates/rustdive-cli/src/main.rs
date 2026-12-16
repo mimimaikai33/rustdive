@@ -81,7 +81,7 @@ USAGE
                                  per-stage percentiles. --cold is the control that
                                  drops the tree generation, --no-act presses nothing
     rustdive bench --pid P GOAL  Measure: stages, percentiles, control with --no-act
-    rustdive type --pid P --text TEXT  Type, only into that app, only if it is in front
+    rustdive type --pid P --confirm --text TEXT  Type, only into that app, only if in front
     rustdive type --pid P --key NAME   One key: return, tab, escape, backspace, arrows
     rustdive type --pid P --field NAME --text TEXT  Resolve the field by name, focus
                                  it, type, and read the value back with --verify
@@ -419,6 +419,10 @@ fn main() -> ExitCode {
             }
             let text = flag_value(&args, "--text");
             let key = flag_value(&args, "--key");
+            if !args.iter().any(|a| a == "--confirm") {
+                eprintln!("Typing is an un-undoable change. Add --confirm to type or press a key.");
+                return ExitCode::from(64);
+            }
 
             // A field by name instead of by focus. The resolution, the focus and
             // the read-back live in `text`; the keystroke still goes through the

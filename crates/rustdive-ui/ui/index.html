@@ -15,24 +15,20 @@
   body{
     margin:0; background:var(--bg); color:var(--text);
     font:13px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
-    display:grid; grid-template-columns:212px 1fr 272px; overflow:hidden;
+    display:grid; grid-template-columns:212px 1fr 300px; overflow:hidden;
     -webkit-font-smoothing:antialiased;
   }
   .mono{font-family:"SF Mono",ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
-
-  /* ---- rail ---- */
+  button,input,select,textarea{font:inherit}
+  button{cursor:pointer}
   .rail{background:var(--panel2);border-right:1px solid var(--line);display:flex;flex-direction:column;padding:14px 10px}
   .logo{display:flex;align-items:center;gap:8px;padding:2px 8px 18px;font-weight:600;letter-spacing:.2px}
-  .logo b{font-weight:600}
   .dot{width:9px;height:9px;border-radius:3px;background:var(--accent);box-shadow:0 0 14px var(--accent)}
   .nav{display:flex;flex-direction:column;gap:2px}
-  .nav a{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;color:var(--muted);text-decoration:none}
-  .nav a.on{background:#161b22;color:var(--text)}
-  .nav a.off{opacity:.45}
-  .nav .k{font-size:10px;color:var(--dim);margin-left:auto}
+  .nav button{display:flex;align-items:center;gap:8px;padding:7px 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);text-align:left;width:100%}
+  .nav button.on{background:#161b22;color:var(--text)}
+  .nav .badge{margin-left:auto;font-size:10px;color:var(--warn);border:1px solid #4a3b16;border-radius:999px;padding:0 6px}
   .rail .foot{margin-top:auto;padding:8px;color:var(--dim);font-size:11px;display:flex;justify-content:space-between}
-
-  /* ---- main ---- */
   .main{display:flex;flex-direction:column;min-width:0}
   .bar{display:flex;align-items:center;gap:8px;padding:12px 18px;border-bottom:1px solid var(--line)}
   .pill{white-space:nowrap;display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;color:var(--muted);font-size:11.5px}
@@ -40,60 +36,54 @@
   .pill.ok i{background:var(--ok)} .pill.warn i{background:var(--warn)} .pill.bad i{background:var(--bad)}
   .pill b{color:var(--text);font-weight:500}
   .spacer{flex:1}
-
-  .body{padding:18px;overflow:auto;display:flex;flex-direction:column;gap:16px}
+  .body{padding:18px;overflow:auto;flex:1;display:flex;flex-direction:column;gap:16px}
+  .view{display:none;flex-direction:column;gap:16px}
+  .view.on{display:flex}
   h2{margin:0 0 8px;font-size:11px;letter-spacing:.9px;text-transform:uppercase;color:var(--dim);font-weight:600}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
-  .goal{padding:12px}
-  .goal .row{display:flex;gap:8px}
-  .goal .row2{display:flex;gap:8px;margin-top:8px;align-items:center}
-  .goal input{flex:1;background:var(--panel2);border:1px solid var(--line);color:var(--text);
-    padding:9px 11px;border-radius:8px;font-size:13px;outline:none}
-  .goal input:focus{border-color:#2a3644}
-  .goal select{background:var(--panel2);border:1px solid var(--line);color:var(--text);
-    padding:7px 9px;border-radius:8px;font-size:12px;outline:none;max-width:220px}
-  .goal button{background:#1f2b3d;color:var(--text);border:1px solid #2b3a52;
-    padding:9px 16px;border-radius:8px;font-size:13px;cursor:pointer}
-  .goal button:hover{background:#243349}
-  .goal button:disabled{background:#141922;color:var(--dim);border-color:var(--line);cursor:not-allowed}
-  .goal .hint{margin-top:8px;color:var(--dim);font-size:11.5px}
-  .goal .report{margin-top:8px;font-size:11.5px;color:var(--muted);white-space:pre-wrap}
-
+  .chat{padding:12px;display:flex;flex-direction:column;gap:10px;min-height:420px}
+  .messages{display:flex;flex-direction:column;gap:8px;overflow:auto;max-height:360px;padding-right:4px}
+  .msg{max-width:86%;padding:8px 10px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);white-space:pre-wrap;word-break:break-word}
+  .msg.user{align-self:flex-end;background:#182435;border-color:#26374e}
+  .msg.system{opacity:.8;border-style:dashed}
+  .msg .k{font-size:10px;color:var(--dim);text-transform:uppercase;letter-spacing:.5px;margin-bottom:3px}
+  .composer{display:flex;gap:8px;align-items:flex-end;margin-top:auto;padding-top:8px;border-top:1px solid var(--line)}
+  .composer textarea{flex:1;resize:vertical;min-height:44px;max-height:140px;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:9px 11px;border-radius:8px;outline:none}
+  .composer textarea:focus,input:focus,select:focus{border-color:#2a3644}
+  .composer button,.btn{background:#1f2b3d;color:var(--text);border:1px solid #2b3a52;padding:8px 13px;border-radius:8px}
+  .composer button:hover,.btn:hover{background:#243349}
+  button:disabled{background:#141922;color:var(--dim);border-color:var(--line);cursor:not-allowed}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .row input,.row select,.field input,.field select{background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:7px 9px;border-radius:8px;outline:none}
+  .field{display:flex;flex-direction:column;gap:4px}
+  .field label{color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.6px}
+  .hint{color:var(--dim);font-size:11.5px}
+  .plan{padding:12px;display:flex;flex-direction:column;gap:8px}
+  .plan-step{display:grid;grid-template-columns:24px 1fr auto;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
+  .plan-step .role{color:var(--dim);font-size:11px}
+  .plan-step .name{color:var(--text)}
+  .plan-step .val{color:var(--muted);font-size:11px}
+  .approval{padding:12px;border-color:#5a4318;background:#17130b;display:flex;flex-direction:column;gap:8px}
+  .approval .target{font-size:12px;color:var(--muted)}
+  .approval .risk{color:var(--warn);font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  .approval button.allow{background:#163326;border-color:#265c43;color:#a9f3cd}
+  .approval button.deny{background:#31191b;border-color:#5e2a2e;color:#ffb4b4}
   .stat{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--line);border-radius:10px;overflow:hidden}
   .stat div{background:var(--panel);padding:11px 12px}
   .stat .v{font-size:17px;letter-spacing:-.2px}
   .stat .l{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.7px;margin-top:2px}
-
-  .log{padding:4px 0;max-height:none}
+  .log{padding:4px 0;max-height:520px;overflow:auto}
   .log .e{display:grid;grid-template-columns:92px 1fr;gap:10px;padding:7px 14px;border-top:1px solid #151a21}
   .log .e:first-child{border-top:none}
   .log .e .t{color:var(--dim);font-size:11px}
   .log .e .n{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .log .e .n b{color:var(--text);font-weight:500}
   .empty{padding:14px;color:var(--dim)}
-
-  /* ---- changes: the live stream of the app in the picker ---- */
-  .chg{padding:0;overflow:hidden}
-  .chg .head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #151a21}
-  .chg .head .sub{color:var(--dim);font-size:11px}
-  .chg .list{max-height:246px;overflow:auto}
-  .chg .e{display:grid;grid-template-columns:64px 1fr 52px;gap:10px;padding:5px 12px;
-    border-top:1px solid #151a21;align-items:baseline}
-  .chg .e:first-child{border-top:none}
-  .chg .e .t{color:var(--dim);font-size:11px}
-  .chg .e .m{color:var(--dim);font-size:11px;text-align:right}
-  .chg .e .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
-  .chg .e .n .a{color:var(--ok)}
-  .chg .e .n .r{color:var(--bad)}
-  .chg .stop{display:flex;gap:7px;align-items:flex-start;padding:9px 12px;background:var(--panel2);
-    border-bottom:1px solid #151a21;color:var(--warn);font-size:11.5px}
-  .chg .stop i{width:6px;height:6px;border-radius:50%;background:var(--warn);margin-top:5px;flex:none}
-  .chg .stop.off{color:var(--dim)} .chg .stop.off i{background:var(--dim)}
-  /* A stopped stream keeps its history — the times in it are still true — but it
-     must not read as live: the banner above says why and the list steps back. */
-  .chg.stale .list{opacity:.5}
-
-  /* ---- facts ---- */
+  .settings{padding:12px;display:flex;flex-direction:column;gap:12px}
+  .settings .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .settings .full{grid-column:1/-1}
+  .permission{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #151a21}
+  .permission:last-child{border-bottom:none}
   .side{border-left:1px solid var(--line);background:var(--panel2);padding:14px;display:flex;flex-direction:column;gap:14px;overflow:auto}
   .fact{display:flex;flex-direction:column;gap:3px;padding-bottom:12px;border-bottom:1px solid #151a21}
   .fact:last-child{border-bottom:none}
@@ -104,20 +94,22 @@
   .brake .big{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
   .brake .big i{width:8px;height:8px;border-radius:50%;background:var(--ok)}
   .brake.on .big i{background:var(--bad)}
-  .brake .cmd{margin-top:6px;color:var(--dim);font-size:11px}
+  .brake .row{margin-top:8px}
+  .brake button{flex:1}
 </style>
 </head>
 <body>
   <aside class="rail">
     <div class="logo"><span class="dot"></span><b>RustDive</b></div>
-    <nav class="nav">
-      <a class="on" href="#">Overview</a>
-      <a class="off" href="#">Journal</a>
-      <a class="off" href="#">Models</a>
-      <a class="off" href="#">Permissions</a>
-      <a class="off" href="#">Settings</a>
+    <nav class="nav" id="nav">
+      <button data-view="chat" class="on">Chat</button>
+      <button data-view="plan">Plan</button>
+      <button data-view="approvals">Approvals <span class="badge" id="approval-badge" style="display:none">0</span></button>
+      <button data-view="history">History</button>
+      <button data-view="settings">Settings</button>
+      <button data-view="permissions">Permissions</button>
     </nav>
-    <div class="foot"><span id="ver">0.0.6</span><span>local</span></div>
+    <div class="foot"><span id="ver">0.0.14</span><span>local</span></div>
   </aside>
 
   <main class="main">
@@ -131,48 +123,57 @@
     </div>
 
     <div class="body">
-      <section>
-        <h2>Goal</h2>
-        <div class="card goal">
-          <div class="row">
-            <input id="goal" placeholder="&ldquo;open a new window&rdquo; &mdash; or press &#8963;&#8997;Space and speak">
-            <button id="run">Run</button>
+      <section class="view on" data-view="chat">
+        <div class="row">
+          <span class="hint">Acts on</span>
+          <select id="app"><option value="">reading apps…</option></select>
+          <span class="hint" id="brakenote"></span>
+        </div>
+        <div class="card chat">
+          <div class="messages" id="messages"><div class="empty">Ask RustDive or describe an action. Plans are previewed before anything is pressed.</div></div>
+          <div class="composer">
+            <textarea id="goal" placeholder="e.g. open a new window in Notes — or ask a question"></textarea>
+            <button id="run">Plan</button>
+            <button id="ask">Ask</button>
+            <button id="stop-now" class="btn" style="border-color:#5e2a2e;background:#31191b;color:#ffb4b4">Stop</button>
           </div>
-          <div class="row2">
-            <label for="app" class="hint" style="margin:0">Acts on</label>
-            <select id="app"><option value="">reading apps…</option></select>
-            <span class="spacer"></span>
-            <span class="hint" id="brakenote" style="margin:0"></span>
-          </div>
-          <div class="hint">The gate decides: reversible acts run, a delete or a send does not. Everything lands in the journal below.</div>
-          <div class="report" id="report"></div>
         </div>
       </section>
 
-      <section>
-        <h2>Changes</h2>
-        <div class="card chg" id="chg">
-          <div class="head">
-            <span class="pill" id="p-live"><i></i><b id="live-state">–</b></span>
-            <span class="sub mono" id="live-sub"></span>
-            <span class="spacer"></span>
-            <span class="sub mono" id="live-count"></span>
-          </div>
-          <div class="stop off" id="live-stop" style="display:none"><i></i><span id="live-why"></span></div>
-          <div class="list" id="changes"><div class="empty">Waiting for the app in the picker…</div></div>
-        </div>
+      <section class="view" data-view="plan">
+        <h2>Plan preview</h2>
+        <div class="card plan" id="plan"><div class="empty">No plan yet. Describe an action in Chat to preview it.</div></div>
       </section>
 
-      <section class="stat card" style="border:none">
-        <div><div class="v mono" id="captures">0</div><div class="l">Captures</div></div>
-        <div><div class="v mono" id="jcount">0</div><div class="l">Entries shown</div></div>
-        <div><div class="v mono" id="jkind">–</div><div class="l">Last kind</div></div>
-        <div><div class="v mono" id="round2">–</div><div class="l">Service</div></div>
+      <section class="view" data-view="approvals">
+        <h2>Confirmations</h2>
+        <div id="approvals"></div>
       </section>
 
-      <section>
-        <h2>Journal</h2>
+      <section class="view" data-view="history">
+        <h2>History</h2>
         <div class="card log" id="log"><div class="empty">Reading the journal…</div></div>
+      </section>
+
+      <section class="view" data-view="settings">
+        <h2>Settings</h2>
+        <div class="card settings" id="settings">
+          <div class="hint">Settings are read from the service/config on this Mac. Edit with <span class="mono">rustdive config set</span>; no key is ever shown in full.</div>
+          <div class="grid" id="settings-grid"></div>
+        </div>
+      </section>
+
+      <section class="view" data-view="permissions">
+        <h2>Permissions onboarding</h2>
+        <div class="card settings">
+          <div class="hint">RustDive needs Accessibility to read and press controls. Screen Recording is optional and is only used when you ask for visual fallback.</div>
+          <div id="permissions"></div>
+          <div class="row">
+            <button class="btn" id="ask-accessibility">Ask for accessibility</button>
+            <button class="btn" id="ask-screen">Ask for screen recording</button>
+            <button class="btn" id="refresh-permissions">Refresh</button>
+          </div>
+        </div>
       </section>
     </div>
   </main>
@@ -184,12 +185,18 @@
     <div class="fact"><div class="l">Version</div><div class="v mono" id="version">–</div></div>
     <div class="brake" id="brake-card">
       <div class="big"><i></i><span id="brake-text">Running</span></div>
-      <div class="cmd mono" id="brake-cmd">rustdive stop</div>
+      <div class="row">
+        <button id="brake-btn">Stop</button>
+        <button id="resume-btn">Resume</button>
+      </div>
     </div>
   </aside>
 
 <script>
 const $ = (id) => document.getElementById(id);
+let appState = null;
+let currentView = "chat";
+const sentCmds = new Set();
 
 function setPill(pill, state, text) {
   const el = $(pill);
@@ -197,133 +204,183 @@ function setPill(pill, state, text) {
   el.querySelector("b").textContent = text;
 }
 
-function row(kind, note, seq) {
-  const e = document.createElement("div");
-  e.className = "e";
-  const t = document.createElement("div");
-  t.className = "t mono";
-  t.textContent = "#" + seq;
-  const n = document.createElement("div");
-  n.className = "n";
-  const b = document.createElement("b");
-  b.textContent = kind;
-  n.appendChild(b);
-  n.appendChild(document.createTextNode(note ? "  " + note : ""));
-  e.appendChild(t);
-  e.appendChild(n);
-  return e;
+function sendCmd(obj) {
+  const payload = "rd-cmd:" + encodeURIComponent(JSON.stringify(obj));
+  const key = payload + "|" + Date.now() + "|" + Math.random();
+  sentCmds.add(key);
+  location.hash = payload;
 }
 
-// One change: the time it arrived, what appeared, what left, what it cost.
-function changeRow(c) {
-  const e = document.createElement("div");
-  e.className = "e";
-  const t = document.createElement("div");
-  t.className = "t mono";
-  t.textContent = c.at;
-  const ms = document.createElement("div");
-  ms.className = "m mono";
-  ms.textContent = c.ms ? Math.round(c.ms) + " ms" : "";
-  const n = document.createElement("div");
-  n.className = "n mono";
-  // The whole line, because the panel cuts a long label at one row.
-  n.title = c.text || "";
-  const part = (sign, label, cls) => {
-    if (n.childNodes.length) n.appendChild(document.createTextNode(" "));
-    const s = document.createElement("span");
-    s.className = cls;
-    s.textContent = sign + label;
-    n.appendChild(s);
-  };
-  for (const a of c.add || []) part("+", a, "a");
-  for (const r of c.rm || []) part("-", r, "r");
-  e.appendChild(t);
-  e.appendChild(n);
-  e.appendChild(ms);
-  return e;
+function switchView(view) {
+  currentView = view;
+  document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.view === view));
+  document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.dataset.view === view));
+  if (view === "approvals") markApprovalsSeen();
 }
 
-// The stream panel. Live means a producer is reading that app right now; anything
-// else says why not, because a list that simply stops growing looks like an app
-// that stopped changing.
-function drawStream(s) {
-  const st = s.stream;
-  if (!st) return;
-  // The name from the window list, or — when that list is momentarily empty, as
-  // it is while this window is in front — the text the picker already shows, so
-  // the panel does not fall back to a bare pid for no reason a person can see.
-  const picked = $("app").selectedOptions && $("app").selectedOptions[0];
-  const label = picked ? picked.textContent.replace(/\s*\(front\)$/, "") : "";
-  const where = st.app || label || (st.pid ? "pid " + st.pid : "no app");
-  const list = $("changes");
-  const card = $("chg");
-  const stop = $("live-stop");
-  const plural = (n) => n + (n === 1 ? " change" : " changes");
+function markApprovalsSeen() {
+  const pending = appState && appState.workspace ? appState.workspace.pending || [] : [];
+  $("approval-badge").style.display = currentView === "approvals" || !pending.length ? "none" : "";
+}
 
-  if (st.state === "running") {
-    setPill("p-live", "ok", "streaming " + where);
-    const age = Math.round(st.age_s || 0);
-    // A producer that has not seen a change yet is watching, not idle: the
-    // difference matters when a person wonders whether anything is listening.
-    const quiet = !st.changes ? "watching for " + age + " s" : age >= 1 ? "last change " + age + " s ago" : "just now";
-    $("live-sub").textContent = "pid " + st.pid + " · " + quiet;
-    $("live-count").textContent = plural(st.changes);
-    stop.style.display = "none";
-    card.className = "card chg";
-  } else if (st.state === "starting") {
-    setPill("p-live", "warn", "starting " + where);
-    $("live-sub").textContent = "pid " + st.pid;
-    $("live-count").textContent = "";
-    stop.style.display = "flex";
-    stop.className = "stop off";
-    $("live-why").textContent = "Connecting to " + where + "…";
-    card.className = "card chg stale";
-  } else if (st.state === "stopped") {
-    setPill("p-live", "bad", "stopped");
-    $("live-sub").textContent = st.pid ? "pid " + st.pid : "";
-    $("live-count").textContent = st.count ? plural(st.count) + ", no longer updated" : "";
-    stop.style.display = "flex";
-    stop.className = "stop";
-    // The reason in the producer's own words where it had any, otherwise what
-    // the window saw happen — never a list that just stops growing.
-    $("live-why").textContent = st.note || "the producer stopped — nothing is being read";
-    card.className = "card chg stale";
-  } else {
-    setPill("p-live", "", "no stream");
-    $("live-sub").textContent = "";
-    $("live-count").textContent = "";
-    stop.style.display = "none";
-    card.className = "card chg";
-  }
+function currentPid() {
+  return Number(appState && appState.workspace && appState.workspace.last_plan ? appState.workspace.last_plan.pid : 0)
+    || Number($("app").value || 0);
+}
 
-  // Rebuilt only when the stream moved: a rebuild every 500 ms would fight the
-  // list's own scroll position for nothing.
-  const sig = st.state + "|" + st.changes + "|" + st.count + "|" + (st.pid || "");
-  if (list.dataset.sig === sig) return;
-  list.dataset.sig = sig;
-  list.textContent = "";
-  const entries = st.entries || [];
-  if (!entries.length) {
-    const e = document.createElement("div");
-    e.className = "empty";
-    e.textContent = st.state === "running"
-      ? "Nothing changed yet — this app is quiet."
-      : st.state === "stopped" ? "Nothing was captured before the stream stopped." : "No app chosen yet.";
-    list.appendChild(e);
+function renderMessages(ws) {
+  const box = $("messages");
+  const msgs = (ws && ws.messages) || [];
+  if (!msgs.length) {
+    box.innerHTML = '<div class="empty">Ask RustDive or describe an action. Plans are previewed before anything is pressed.</div>';
     return;
   }
-  for (const c of entries) list.appendChild(changeRow(c));
+  box.textContent = "";
+  for (const m of msgs) {
+    const d = document.createElement("div");
+    d.className = "msg " + (m.role || "assistant");
+    const k = document.createElement("div");
+    k.className = "k";
+    k.textContent = (m.role || "assistant") + (m.kind ? " · " + m.kind : "");
+    const t = document.createElement("div");
+    t.textContent = m.text || "";
+    d.appendChild(k); d.appendChild(t); box.appendChild(d);
+  }
+  box.scrollTop = box.scrollHeight;
 }
 
-// What the picker's pid was last sent to Rust. Not `location.hash`, which the host
-// clears as soon as it has read it: comparing against that would re-announce every
-// 500 ms and would overwrite a goal submitted a moment earlier.
-let announced = null;
+function renderPlan(plan) {
+  const box = $("plan");
+  if (!plan) {
+    box.innerHTML = '<div class="empty">No plan yet. Describe an action in Chat to preview it.</div>';
+    return;
+  }
+  box.textContent = "";
+  const head = document.createElement("div");
+  head.className = "row";
+  const title = document.createElement("div");
+  title.innerHTML = "<b></b>";
+  title.querySelector("b").textContent = plan.goal || "Plan";
+  const note = document.createElement("span");
+  note.className = "hint";
+  note.textContent = plan.note || "";
+  head.appendChild(title); head.appendChild(note); box.appendChild(head);
+  const steps = plan.steps || [];
+  if (!steps.length) {
+    const e = document.createElement("div"); e.className = "empty"; e.textContent = "Nothing matched on the current screen."; box.appendChild(e);
+    return;
+  }
+  const pid = Number(plan.pid || 0);
+  steps.forEach((s) => {
+    const row = document.createElement("div"); row.className = "plan-step";
+    const role = document.createElement("div"); role.className = "role"; role.textContent = s.role || "";
+    const name = document.createElement("div");
+    const n = document.createElement("div"); n.className = "name"; n.textContent = s.label || s.value || "(unnamed)";
+    const v = document.createElement("div"); v.className = "val"; v.textContent = s.value && s.value !== s.label ? s.value : "";
+    name.appendChild(n); name.appendChild(v);
+    const btn = document.createElement("button"); btn.className = "btn"; btn.textContent = "Press";
+    btn.disabled = !pid || !s.id || s.enabled === false;
+    btn.onclick = () => {
+      sendCmd({op: "press", pid: pid, id: Number(s.id)});
+      switchView("chat");
+    };
+    row.appendChild(role); row.appendChild(name); row.appendChild(btn);
+    box.appendChild(row);
+  });
+}
 
-function announce(pid) {
-  if (!pid) return;
-  announced = "rd-live:" + pid;
-  location.hash = announced;
+function renderApprovals(ws) {
+  const box = $("approvals");
+  const pending = (ws && ws.pending) || [];
+  box.textContent = "";
+  if (!pending.length) {
+    const e = document.createElement("div"); e.className = "empty"; e.textContent = "No pending confirmations."; box.appendChild(e);
+    return;
+  }
+  for (const p of pending) {
+    const card = document.createElement("div"); card.className = "card approval";
+    const title = document.createElement("div");
+    title.innerHTML = "<b></b>";
+    title.querySelector("b").textContent = "Confirm action";
+    const target = p.target || {};
+    const risk = document.createElement("div"); risk.className = "risk"; risk.textContent = (p.decision || p.risk || "") + " · " + (p.risk || "");
+    const t = document.createElement("div"); t.className = "target";
+    t.textContent = (target.role || "control") + " " + (target.label || "(unnamed)") + " · pid " + (target.pid || "?");
+    const err = document.createElement("div"); err.className = "hint"; err.textContent = p.error || ("expires in " + (p.expires_in_s || "?") + " s");
+    const row = document.createElement("div"); row.className = "row";
+    const allow = document.createElement("button"); allow.className = "allow"; allow.textContent = "Allow once";
+    const deny = document.createElement("button"); deny.className = "deny"; deny.textContent = "Deny";
+    allow.onclick = () => sendCmd({op: "approve", nonce: p.nonce, allow: true, confirm_irreversible: p.decision === "preview"});
+    deny.onclick = () => sendCmd({op: "approve", nonce: p.nonce, allow: false});
+    row.appendChild(allow); row.appendChild(deny);
+    card.appendChild(title); card.appendChild(risk); card.appendChild(t); card.appendChild(err); card.appendChild(row);
+    box.appendChild(card);
+  }
+}
+
+function renderHistory(journal) {
+  const log = $("log");
+  const entries = (journal || []).slice().reverse();
+  if (!entries.length) {
+    log.innerHTML = '<div class="empty">No entries yet. The first action writes the first line.</div>';
+    return;
+  }
+  log.textContent = "";
+  for (const e of entries) {
+    const row = document.createElement("div"); row.className = "e";
+    const t = document.createElement("div"); t.className = "t mono"; t.textContent = "#" + (e.seq || 0);
+    const n = document.createElement("div"); n.className = "n";
+    const b = document.createElement("b"); b.textContent = e.kind || "?";
+    n.appendChild(b); n.appendChild(document.createTextNode("  " + (e.note || "")));
+    row.appendChild(t); row.appendChild(n); log.appendChild(row);
+  }
+}
+
+function renderSettings(s) {
+  const grid = $("settings-grid");
+  grid.textContent = "";
+  if (!s) return;
+  const add = (label, value, full) => {
+    const wrap = document.createElement("div"); wrap.className = "field" + (full ? " full" : "");
+    const l = document.createElement("label"); l.textContent = label;
+    const v = document.createElement("div"); v.className = "hint"; v.style.whiteSpace = "pre-wrap"; v.textContent = value || "–";
+    wrap.appendChild(l); wrap.appendChild(v); grid.appendChild(wrap);
+  };
+  const model = (m, resolved) => m ? `${m.url || (resolved ? resolved.host + ":" + resolved.port : "")} · ${m.model || (resolved ? resolved.model : "")}\n${m.enabled === false ? "disabled" : "enabled"} · key ${m.has_key ? "present" : "none"}${m.error ? "\n" + m.error : ""}` : (resolved ? `${resolved.url || resolved.host + ":" + resolved.port} · ${resolved.model}` : "not configured");
+  add("Ranking model", model(s.embed, s.resolved_embed), true);
+  add("Chat model", model(s.llm, s.resolved_llm), true);
+  add("Vision model", model(s.vision, null), true);
+  if (s.error) add("Configuration warning", s.error, true);
+}
+
+function renderPermissions(p) {
+  const box = $("permissions");
+  box.textContent = "";
+  const rows = [
+    ["Accessibility", p.accessibility ? "granted" : "missing", "Read and press controls in other apps."],
+    ["Screen recording", p.screen ? "granted" : "not granted", "Optional visual fallback when the tree has no candidate."],
+  ];
+  for (const [name, state, desc] of rows) {
+    const r = document.createElement("div"); r.className = "permission";
+    const left = document.createElement("div");
+    const b = document.createElement("div"); b.textContent = name;
+    const h = document.createElement("div"); h.className = "hint"; h.textContent = desc;
+    left.appendChild(b); left.appendChild(h);
+    const st = document.createElement("span"); st.className = "pill " + (state === "granted" ? "ok" : "bad"); st.innerHTML = "<i></i>";
+    const sb = document.createElement("b"); sb.textContent = state; st.appendChild(sb);
+    r.appendChild(left); r.appendChild(st); box.appendChild(r);
+  }
+}
+
+function drawStream(s) {
+  if (!s || !s.stream) return;
+  const st = s.stream;
+  // The side panel shows stream state only as a fact; the changes list lives in
+  // the old overview and is not part of this workspace.
+  const el = $("live-state");
+  if (el) {
+    el.textContent = st.state || "off";
+  }
 }
 
 window.rd = {
@@ -331,31 +388,26 @@ window.rd = {
     setPill("p-service", "", "reading");
   },
   update(s) {
+    appState = s;
     setPill("p-service", s.reachable ? "ok" : "bad", s.reachable ? "running" : "not running");
     setPill("p-round", s.reachable && s.round_ms < 50 ? "ok" : s.reachable ? "warn" : "", s.round_ms ? s.round_ms + " ms" : "–");
     setPill("p-ax", s.permissions.accessibility ? "ok" : "bad", s.permissions.accessibility ? "granted" : "missing");
     setPill("p-brake", s.brake ? "bad" : "ok", s.brake ? "stopped" : "off");
-
-    $("captures").textContent = s.captures;
-    $("jcount").textContent = (s.journal || []).length;
-    $("jkind").textContent = s.journal && s.journal.length ? s.journal[s.journal.length - 1].kind : "–";
-    $("round2").textContent = s.reachable ? s.round_ms + " ms" : "down";
     $("version").textContent = s.version;
     $("ver").textContent = s.version;
-    $("screen").textContent = s.permissions.screen ? "granted (unused)" : "not granted";
-
+    $("screen").textContent = s.permissions.screen ? "granted" : "not granted";
     $("embed").textContent = s.embed.label;
     $("embed-s").textContent = "from " + s.embed.source;
-    if (s.llm) {
-      $("llm").textContent = s.llm.label;
-      $("llm-s").textContent = "from " + s.llm.source;
-    } else {
-      $("llm").textContent = "not configured";
-      $("llm-s").textContent = "rustdive config set --role llm …";
-    }
+    if (s.llm) { $("llm").textContent = s.llm.label; $("llm-s").textContent = "from " + s.llm.source; }
+    else { $("llm").textContent = "not configured"; $("llm-s").textContent = "rustdive config set --role llm …"; }
+    $("brakenote").textContent = s.brake ? "stopped — nothing is pressed" : "";
+    $("run").disabled = !s.reachable || s.brake || !$("app").value;
+    $("ask").disabled = !s.reachable || s.brake || !$("app").value;
+    $("brake-text").textContent = s.brake ? "Stopped" : "Running";
+    $("brake-card").className = s.brake ? "brake on" : "brake";
+    $("brake-btn").textContent = s.brake ? "Stopped" : "Stop";
+    $("resume-btn").disabled = !s.brake;
 
-    // The picker keeps what the person chose. Rebuilding the options every 500 ms
-    // would otherwise reset the selection to the frontmost app while they type.
     const picker = $("app");
     const wanted = picker.value;
     const apps = s.apps || [];
@@ -363,62 +415,49 @@ window.rd = {
       picker.dataset.sig = apps.map(a => a.pid + a.name).join("|");
       picker.textContent = "";
       apps.forEach((a, i) => {
-        const o = document.createElement("option");
-        o.value = String(a.pid);
+        const o = document.createElement("option"); o.value = String(a.pid);
         o.textContent = a.name + (i === 0 ? "  (front)" : "");
         picker.appendChild(o);
       });
       picker.value = apps.some(a => String(a.pid) === wanted) ? wanted : String(apps[0].pid);
     }
-    // The stream follows the picker, through the same fragment the goal uses. Sent
-    // when the value differs from what was last sent, so the poll cannot overwrite
-    // a goal submitted in the last half second.
-    const chosen = picker.value ? "rd-live:" + picker.value : null;
-    if (chosen && chosen !== announced) announce(picker.value);
+    const ws = s.workspace || {};
+    renderMessages(ws);
+    renderPlan(ws.last_plan);
+    renderApprovals(ws);
+    renderHistory(s.journal || []);
+    renderSettings(ws.settings);
+    renderPermissions(s.permissions);
+    const pending = ws.pending || [];
+    $("approval-badge").textContent = String(pending.length);
+    markApprovalsSeen();
     drawStream(s);
-    $("brakenote").textContent = s.brake ? "stopped — nothing is pressed" : "";
-    $("report").textContent = s.report || "";
-    $("run").disabled = !s.reachable || s.brake || !picker.value;
-
-    const card = $("brake-card");
-    card.className = s.brake ? "brake on" : "brake";
-    $("brake-text").textContent = s.brake ? "Stopped" : "Running";
-    $("brake-cmd").textContent = s.brake ? "rustdive stop --clear" : "rustdive stop";
-
-    const log = $("log");
-    if (!s.journal || s.journal.length === 0) {
-      log.innerHTML = '<div class="empty">No entries yet. The first action writes the first line.</div>';
-    } else {
-      log.textContent = "";
-      for (const e of s.journal) log.appendChild(row(e.kind, e.note, e.seq));
-    }
   }
 };
-// The bridge into Rust. A fragment and not a script message handler: the handler
-// needs a WKScriptMessageHandler class built at runtime with class_addMethod and
-// a C function pointer, and a wrong signature there does not fail — it returns
-// nonsense. A hash change is a document-level navigation the host reads from the
-// webview's URL, costs nothing and cannot corrupt memory. The host clears it as
-// soon as it has been read, so no goal runs twice.
-function submit() {
+
+function submit(action) {
   const goal = $("goal").value.trim();
-  const pid = $("app").value;
+  const pid = Number($("app").value || 0);
   if (!goal || !pid) return;
-  $("report").textContent = "sent …";
-  announced = "rd-run:" + encodeURIComponent(JSON.stringify({ pid: Number(pid), goal: goal }));
-  location.hash = announced;
+  if (action === "run") {
+    sendCmd({op: "run", pid: pid, goal: goal});
+  } else {
+    sendCmd({op: "plan", pid: pid, goal: goal});
+    switchView("plan");
+  }
+  $("goal").value = "";
 }
 
-$("run").addEventListener("click", submit);
-$("goal").addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
-
-// A switch reaches Rust on the next state push anyway (inside `update` above); this
-// only makes it instant. `announced` is cleared first so the new pid is sent even
-// if the same string were written twice.
-$("app").addEventListener("change", () => {
-  announced = null;
-  announce($("app").value);
-});
+document.querySelectorAll("#nav button").forEach(b => b.addEventListener("click", () => switchView(b.dataset.view)));
+$("run").addEventListener("click", () => submit("plan"));
+$("ask").addEventListener("click", () => submit("plan"));
+$("goal").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("plan"); } });
+$("stop-now").addEventListener("click", () => sendCmd({op: "stop", clear: false}));
+$("brake-btn").addEventListener("click", () => sendCmd({op: "stop", clear: false}));
+$("resume-btn").addEventListener("click", () => sendCmd({op: "stop", clear: true}));
+$("ask-accessibility").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
+$("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
+$("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
 </script>
 </body>
 </html>

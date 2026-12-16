@@ -550,16 +550,27 @@ pub fn semantic_scan_with(
 
 // ------------------------------------------------------------------ Path 1
 
+/// Does token occur in the lowercased text? Short tokens (up to 3 chars) must
+/// match a whole word/number token, avoiding false positives like "in" inside
+/// "Fenster". Longer tokens keep substring matching for compound labels.
+fn text_matches(low: &str, token: &str) -> bool {
+    if token.chars().count() <= 3 {
+        low.split(|c: char| !c.is_alphanumeric() && c != '-')
+            .any(|w| w == token)
+    } else {
+        low.contains(token)
+    }
+}
+
 /// Ranks the nodes against the goal. No model, no random numbers.
 pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
     let tokens: Vec<String> = goal
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-')
-        // A word of two letters is a stop word in every language this tool
-        // meets. A word of two characters that holds a digit is a name — `f1`,
-        // `A4`, `4K` — and dropping it turns the goal "f1.txt" into a search for
-        // "txt", which every file in the folder answers to.
-        .filter(|t| t.chars().count() > 2 || t.chars().any(|c| c.is_numeric()))
+        // Keep two-character words too: in German ("zu", "im", "an"), French
+        // ("le", "la") and many file names they carry meaning. Very short
+        // matching uses whole-word boundaries below so "in" is not "Fenster".
+        .filter(|t| !t.is_empty() && (t.chars().count() >= 2 || t.chars().any(|c| c.is_numeric())))
         .map(|t| t.to_string())
         .collect();
     let wanted = goal.trim().to_lowercase();
@@ -591,10 +602,19 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
                 continue;
             }
             let low = text.to_lowercase();
+            let matched = |t: &String| {
+                if source == Source::Subrole {
+                    // Subrole names are camel-case identifiers (AXOutlineRow),
+                    // not prose: a short token like "row" is meant to match it.
+                    low.contains(t.as_str())
+                } else {
+                    text_matches(&low, t)
+                }
+            };
             let words = if source.per_word() {
-                tokens.iter().filter(|t| low.contains(t.as_str())).count()
+                tokens.iter().filter(|t| matched(t)).count()
             } else {
-                usize::from(tokens.iter().any(|t| low.contains(t.as_str())))
+                usize::from(tokens.iter().any(matched))
             };
             if words > 0 {
                 score += source.weight() * words as i32;

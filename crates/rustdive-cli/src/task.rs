@@ -126,10 +126,43 @@ pub trait Host {
     fn menus(&mut self) -> Vec<Node> {
         Vec::new()
     }
+
+    /// Type text into the focused field. Default refuses: a stub host must not
+    /// silently pretend typing happened.
+    fn type_text(&mut self, _text: &str) -> Result<Press, String> {
+        Err("this host cannot type".into())
+    }
+
+    /// Press one named key.
+    fn press_key(&mut self, _key: &str) -> Result<Press, String> {
+        Err("this host cannot press keys".into())
+    }
+
+    /// Click the centre of a resolved node's frame.
+    fn click(&mut self, _id: NodeId) -> Result<Press, String> {
+        Err("this host cannot click".into())
+    }
+
+    /// Scroll at the centre of a resolved node's frame.
+    fn scroll(&mut self, _id: NodeId, _dx: i32, _dy: i32) -> Result<Press, String> {
+        Err("this host cannot scroll".into())
+    }
+
+    /// Drag from one resolved node's centre to another's.
+    fn drag(&mut self, _from: NodeId, _to: NodeId) -> Result<Press, String> {
+        Err("this host cannot drag".into())
+    }
+
+    /// Launch or switch to an app by name (no shell, arguments passed directly).
+    fn launch(&mut self, _app: &str) -> Result<Press, String> {
+        Err("this host cannot launch apps".into())
+    }
 }
 
 /// The real host: one opened connection to the app.
 pub struct MacHost {
+    pid: i32,
+    scale: rustdive_core::Scale,
     handle: AppHandle,
     /// The tree of the last access.
     ///
@@ -145,9 +178,33 @@ pub struct MacHost {
 }
 
 impl MacHost {
+    /// What the blind-post gate needs to know about the machine, read now.
+    ///
+    /// Read at the moment of the post and not at the start of the step: the
+    /// window can have moved and another app can have come to the front while the
+    /// tree was being ranked, and the point was computed from that tree.
+    ///
+    /// The window lookup is `CGWindowListCopyWindowInfo` — geometry only, no
+    /// Screen Recording grant needed for a frame, and one list read that is
+    /// measured in `docs/measurements/approvals.md`. Without it there is no
+    /// rectangle to test against, so an unreadable window refuses the post
+    /// instead of aiming blind.
+    fn reach(&self) -> rustdive_mac::input::Reach {
+        rustdive_mac::input::Reach {
+            pid: self.pid,
+            frontmost: rustdive_mac::ax::frontmost_pid(),
+            braked: crate::serve::brake_is_set(),
+            window: rustdive_mac::screen::focused_window(self.pid)
+                .ok()
+                .map(|w| rustdive_core::Rect::new(w.origin.x, w.origin.y, w.size.0, w.size.1)),
+        }
+    }
+
     pub fn attach(pid: i32, scale: rustdive_core::Scale) -> Result<MacHost, String> {
         AppHandle::attach(pid, scale)
             .map(|handle| MacHost {
+                pid,
+                scale,
                 handle,
                 tree: None,
                 menus: Vec::new(),
@@ -233,6 +290,164 @@ impl Host for MacHost {
     ) -> Result<Verdict, String> {
         postcondition::check(&self.handle, before, node, front_before, budget_ms, expect)
     }
+
+    fn type_text(&mut self, text: &str) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        if text.is_empty() || text.chars().count() > 4096 {
+            return Err("text must contain 1..4096 characters".into());
+        }
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — nothing typed".into());
+        }
+        let ok = rustdive_mac::input::type_text(text);
+        Ok(Press {
+            action: format!("type {} chars", text.chars().count()),
+            performed: ok,
+        })
+    }
+
+    fn press_key(&mut self, key: &str) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let Some(k) = rustdive_mac::input::Key::from_name(key) else {
+            return Err(format!("unknown key: {key}"));
+        };
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — no key pressed".into());
+        }
+        let ok = rustdive_mac::input::press_key(k);
+        Ok(Press {
+            action: format!("key {key}"),
+            performed: ok,
+        })
+    }
+
+    fn click(&mut self, id: NodeId) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let node = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.nodes.iter().find(|n| n.id == id))
+            .or_else(|| self.menus.iter().find(|n| n.id == id))
+            .ok_or_else(|| "node not in the tree of this step — nothing clicked".to_string())?
+            .clone();
+        if !node.bounds.area().is_finite() || node.bounds.area() <= 0.0 {
+            return Err("node has no clickable frame".into());
+        }
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — nothing clicked".into());
+        }
+        let factor = if self.scale.factor > 0.0 {
+            self.scale.factor
+        } else {
+            1.0
+        };
+        let c = node.bounds.center();
+        let ok = rustdive_mac::input::click_at(c.x / factor, c.y / factor);
+        Ok(Press {
+            action: format!("click {:.0},{:.0} pt", c.x / factor, c.y / factor),
+            performed: ok,
+        })
+    }
+
+    fn scroll(&mut self, id: NodeId, dx: i32, dy: i32) -> Result<Press, String> {
+        let c = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.nodes.iter().find(|n| n.id == id))
+            .map(|n| n.bounds.center())
+            .ok_or_else(|| "node not in the tree of this step — nothing scrolled".to_string())?;
+        let factor = if self.scale.factor > 0.0 {
+            self.scale.factor
+        } else {
+            1.0
+        };
+        // The decision and the post in one call: brake, frontmost app, a window
+        // that can be named, and the point inside it. A refusal is the reason,
+        // not a `false` the caller has to translate.
+        rustdive_mac::input::scroll_at(self.reach(), c.x / factor, c.y / factor, dx, dy)
+            .map_err(|r| format!("{} — nothing scrolled", r.message()))?;
+        Ok(Press {
+            action: format!("scroll {dx},{dy}"),
+            performed: true,
+        })
+    }
+
+    fn drag(&mut self, from: NodeId, to: NodeId) -> Result<Press, String> {
+        // Both centres first, from one borrow of the tree — the tree used to be
+        // cloned here, which is a whole window's nodes copied to read two
+        // rectangles.
+        let (ca, cb) = {
+            let tree = self
+                .tree
+                .as_ref()
+                .ok_or_else(|| "no tree read — nothing dragged".to_string())?;
+            let a = tree
+                .nodes
+                .iter()
+                .find(|n| n.id == from)
+                .ok_or_else(|| "drag start not in tree".to_string())?;
+            let b = tree
+                .nodes
+                .iter()
+                .find(|n| n.id == to)
+                .ok_or_else(|| "drag end not in tree".to_string())?;
+            (a.bounds.center(), b.bounds.center())
+        };
+        let factor = if self.scale.factor > 0.0 {
+            self.scale.factor
+        } else {
+            1.0
+        };
+        // Both ends in the same window, and no third case: a drag that ends over
+        // another app is a drop into an app the person did not name.
+        rustdive_mac::input::drag(
+            self.reach(),
+            ca.x / factor,
+            ca.y / factor,
+            cb.x / factor,
+            cb.y / factor,
+        )
+        .map_err(|r| format!("{} — nothing dragged", r.message()))?;
+        Ok(Press {
+            action: format!(
+                "drag {:.0},{:.0} -> {:.0},{:.0}",
+                ca.x / factor,
+                ca.y / factor,
+                cb.x / factor,
+                cb.y / factor
+            ),
+            performed: true,
+        })
+    }
+
+    fn launch(&mut self, app: &str) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let app = app.trim();
+        if app.is_empty()
+            || app.len() > 80
+            || app.starts_with('-')
+            || app.chars().any(|c| c.is_control() || c == '/' || c == '\0')
+        {
+            return Err("invalid app name".into());
+        }
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(app)
+            .status()
+            .map_err(|e| format!("open failed: {e}"))?;
+        Ok(Press {
+            action: format!("launch {app}"),
+            performed: status.success(),
+        })
+    }
 }
 
 /// What the chain has to know without it standing in the code.
@@ -263,6 +478,47 @@ pub struct Settings<'a> {
     /// Where the chain writes. As a parameter, so that a test does not
     /// write into the user's journal.
     pub journal: &'a Path,
+}
+
+/// What the chain does about a decision that asks a person, and why it never
+/// lifts one itself.
+///
+/// The owner's decision is that this tool may do everything a computer-use agent
+/// may do — through a person's explicit second decision, never through the same
+/// request that presses and never silently. In the service that second decision
+/// exists: the gate mints a nonce, the window asks, a person answers, and the
+/// press spends it. A chain cannot present one, and must not mint one for
+/// itself, because an approval is bound to one `(pid, node, risk, decision)`
+/// that a person saw *named*: a chain step's target is picked by the ranker
+/// after the person's yes, so there is nothing they agreed to yet. A nonce the
+/// chain minted would be the chain approving itself, which is exactly the shape
+/// the decision rules out.
+///
+/// `Decision::liftable` is the shared rule: `Preview` can be lifted (by the
+/// service, with the irreversible flag), `Ask` never. If that ever changes, the
+/// chain follows it here instead of keeping its own copy of the rule — which is
+/// what `Preview || Ask` inline used to be.
+///
+/// `Ok(())` means the gate allows the step. `Err(sentence)` means the step
+/// stops, and the sentence names the one press a person can actually approve.
+fn chain_gate(decision: Decision, node: &Node) -> Result<(), String> {
+    if !decision.asks_a_human() {
+        return Ok(());
+    }
+    Err(match decision.liftable() {
+        Some(true) => format!(
+            "an irreversible press needs a person's approval, and a chain cannot present \
+             one. Press this element alone: node {} is one press someone can see named \
+             before it happens, and that is what an approval is bound to.",
+            node.id.0
+        ),
+        _ => format!(
+            "the gate could not describe this element (node {}), so there is nothing a \
+             person could approve. Give it a name or open its dialog first — an approval \
+             is a decision about a known action.",
+            node.id.0
+        ),
+    })
 }
 
 /// Why the chain has ended.
@@ -481,6 +737,7 @@ pub fn settle_in_pieces(
         exact_changed: false,
         node_gone: false,
         focus_changed: false,
+        target_changed: false,
         expect_met: None,
         attempts: 0,
         read_ms: 0.0,
@@ -904,8 +1161,9 @@ fn one_step(
     // presses exactly what the heuristic does not understand — a license by
     // omission. In the chain both are an abort, not a skip:
     // the next step would build on a state that was never reached.
-    if choice.decision == Decision::Preview || choice.decision == Decision::Ask {
+    if let Err(why) = chain_gate(choice.decision, choice.node) {
         println!("  Gate     stops: {}", choice.risk.tag());
+        println!("  {why}");
         return Ok(StepEnd::Done(Report {
             index: n,
             goal: goal.to_string(),
@@ -946,6 +1204,18 @@ fn one_step(
         return Ok(StepEnd::Interrupted(why));
     }
 
+    // Fail closed: the confirmed intent must be in the verifiable journal
+    // before the action is posted. A write failure aborts the step.
+    record(
+        journal,
+        settings.journal,
+        Kind::Decide,
+        format!(
+            "intent step={n}/{total} goal={goal:?} id={} risk={} confirm=true",
+            choice.node.id.0,
+            choice.risk.tag()
+        ),
+    )?;
     let pressed = host.press(choice.node.id)?;
     record(
         journal,
@@ -1821,7 +2091,7 @@ fn miss_line(miss: &Miss, goal: &str) -> String {
 /// Reads the chain from disk, or starts an empty one.
 fn open_journal(path: &Path) -> Result<Journal, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Journal::from_jsonl(&text)
+        Ok(text) => Journal::from_jsonl_verified(&text)
             .map_err(|e| format!("Journal {} not readable: {e}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::new()),
         Err(e) => Err(format!("Journal {} not readable: {e}", path.display())),
@@ -1902,8 +2172,8 @@ mod tests {
 
     fn knopf(label: &str) -> Node {
         Node {
-            id: NodeId::derive("app", "win", "AXButton", label, &[0]),
-            role: "AXButton".into(),
+            id: NodeId::derive("app", "win", "AXTab", label, &[0]),
+            role: "AXTab".into(),
             subrole: String::new(),
             label: label.into(),
             value: String::new(),
@@ -1933,6 +2203,7 @@ mod tests {
             exact_changed: false,
             node_gone: false,
             focus_changed: false,
+            target_changed: gruen,
             expect_met: None,
             attempts: 1,
             read_ms: 1.0,
@@ -2030,6 +2301,78 @@ mod tests {
     /// tests cannot see each other's interrupts and none of them sees the user's.
     fn marker_path(path: &Path) -> PathBuf {
         path.with_extension("interrupt")
+    }
+
+    /// A button the gate rates irreversible, in the shape the stub needs. Its
+    /// label goes through the real lexicon — a fixture that only *looked*
+    /// dangerous would let these tests pass while the gate changed underneath.
+    fn loeschknopf() -> Node {
+        let mut n = knopf("Löschen");
+        n.role = "AXButton".into();
+        n
+    }
+
+    /// The owner's decision, on the chain's side: an irreversible step stops,
+    /// `--confirm` does not lift it, and nothing is pressed.
+    ///
+    /// This is the whole "never through the same request that presses" rule seen
+    /// from the chain: the chain is the request that presses, so it can never be
+    /// the one that approves too.
+    #[test]
+    fn a_chain_never_lifts_an_irreversible_step_by_itself() {
+        let path = journal("gate-irreversible");
+        let node = loeschknopf();
+        let (risk, decision) = assess(&node, std::slice::from_ref(&node));
+        assert_eq!(
+            risk,
+            Risk::Irreversible,
+            "the fixture must be the dangerous case"
+        );
+        assert_eq!(decision, Decision::Preview);
+
+        let mut host = Attrappe::neu(vec![node], vec![true]);
+        let goals = vec!["löschen".to_string()];
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::Rot);
+        assert_eq!(summary.stopped_at, Some(1));
+        assert!(host.gedrueckt.is_empty(), "confirm must not lift the gate");
+        let text = std::fs::read_to_string(&path).expect("journal must be there");
+        assert!(text.contains("abort=gate"), "{text}");
+    }
+
+    /// The two questions the gate asks lead to two different sentences, and the
+    /// chain only lets a decision through that was never a question.
+    #[test]
+    fn the_chain_gate_separates_what_may_be_approved_from_what_may_not() {
+        let node = knopf("next");
+        for allowed in [Decision::Allow, Decision::AllowWithUndo] {
+            assert_eq!(chain_gate(allowed, &node), Ok(()), "{allowed:?}");
+        }
+        for asked in [Decision::Preview, Decision::Ask] {
+            assert!(chain_gate(asked, &node).is_err(), "{asked:?}");
+        }
+        // Different words, because the person has to do different things about
+        // them: one is an element to approve, the other is an element to name.
+        let irreversible = chain_gate(Decision::Preview, &node).unwrap_err();
+        let unknown = chain_gate(Decision::Ask, &node).unwrap_err();
+        assert_ne!(irreversible, unknown);
+        assert!(
+            irreversible.contains("cannot present one"),
+            "{irreversible}"
+        );
+        assert!(
+            unknown.contains("nothing a person could approve"),
+            "{unknown}"
+        );
+        // Both name the element, because "one press, named" is the whole point of
+        // an approval and a sentence without the node names nothing.
+        for sentence in [&irreversible, &unknown] {
+            assert!(
+                sentence.contains(&node.id.0.to_string()),
+                "the node id is missing: {sentence}"
+            );
+        }
     }
 
     /// The core requirement: after the first red step nothing happens anymore.
@@ -2463,7 +2806,7 @@ mod tests {
                 assert!(tie.same_name(), "one name, two elements");
                 assert_eq!(
                     tie.named_line(),
-                    "2 element(s), all called Button \"Sichern\"",
+                    "2 element(s), all called Tab \"Sichern\"",
                     "naming it twice would read like a mistake"
                 );
             }
@@ -2572,7 +2915,7 @@ mod tests {
 
         let text = std::fs::read_to_string(&path).expect("journal must be there");
         assert!(text.contains("abort=ambiguous"), "{text}");
-        assert!(text.contains("Button"), "the candidate is named: {text}");
+        assert!(text.contains("Tab"), "the candidate is named: {text}");
     }
 
     /// The service's road, which is `resolve_deep`: `choice` is the only field it

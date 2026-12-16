@@ -490,6 +490,8 @@ mod imp {
     msg!(m_rect, () -> CGRect);
     msg!(m_str, () -> Id);
     msg!(m_f32, () -> f32);
+    msg!(m_void_id, (value: Id) -> ());
+    msg!(m_class_str, (value: *const c_char) -> Id);
 
     unsafe fn sel(name: &str) -> Sel {
         let Ok(c) = CString::new(name) else {
@@ -866,6 +868,10 @@ mod imp {
         // Clipped, not just multiplied: a normalized box on the edge comes out
         // as 1e-13 instead of 0, and one that hangs over the edge comes out
         // negative. Both would become a click next to the window.
+        let values = [bb.0, bb.1, bb.2, bb.3, x, y, bw, bh];
+        if values.iter().any(|v| !v.is_finite()) {
+            return Rect::new(0.0, 0.0, 0.0, 0.0);
+        }
         clip_to_image(pixels, Rect::new(x * w, (1.0 - y - bh) * h, bw * w, bh * h))
     }
 
@@ -973,6 +979,21 @@ mod imp {
             // screen full of file names that is a small win and on prose it is a
             // large one; measured, it costs nothing noticeable.
             m_void_bool(request, "setUsesLanguageCorrection:", true);
+            // Restrict recognition to the session locale instead of guessing
+            // across every installed language. Environment override wins.
+            if let Some(locale) = ocr_locale()
+                && let Ok(c) = CString::new(locale)
+            {
+                let ns = class("NSString");
+                if !ns.is_null() {
+                    let lang = m_class_str(ns, "stringWithUTF8String:", c.as_ptr());
+                    if !lang.is_null()
+                        && let Some(arr) = array_of(lang)
+                    {
+                        m_void_id(request, "setRecognitionLanguages:", arr);
+                    }
+                }
+            }
 
             // One request in an array. `arrayWithObject:` and not
             // `initWithObjects:`: the latter is variadic and needs a nil
@@ -1043,21 +1064,59 @@ mod imp {
             if text.is_empty() {
                 return None;
             }
+            let rect = {
+                let bb = m_rect(obs, "boundingBox");
+                box_to_pixels(
+                    (bb.origin.x, bb.origin.y, bb.size.width, bb.size.height),
+                    pixels,
+                )
+            };
+            if !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || !rect.w.is_finite()
+                || !rect.h.is_finite()
+                || rect.w <= 0.0
+                || rect.h <= 0.0
+            {
+                return None;
+            }
+            let confidence = m_f32(first, "confidence") as f64;
+            if !confidence.is_finite() {
+                return None;
+            }
             Some(TextLine {
                 text,
-                confidence: m_f32(first, "confidence") as f64,
-                rect: {
-                    let bb = m_rect(obs, "boundingBox");
-                    box_to_pixels(
-                        (bb.origin.x, bb.origin.y, bb.size.width, bb.size.height),
-                        pixels,
-                    )
-                },
+                confidence,
+                rect,
             })
         }
     }
 
     /// `[NSArray arrayWithObject:object]`, autoreleased.
+    fn ocr_locale() -> Option<String> {
+        let raw = std::env::var("RUSTDIVE_LOCALE")
+            .ok()
+            .or_else(|| std::env::var("LANG").ok())
+            .or_else(|| std::env::var("LC_ALL").ok())?;
+        let cleaned = raw.split(['.', '@']).next()?.replace('_', "-");
+        let parts: Vec<&str> = cleaned.split('-').collect();
+        if parts.is_empty() || parts[0].len() < 2 || parts[0].len() > 3 {
+            return None;
+        }
+        if !parts[0].chars().all(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        if parts.len() == 1 {
+            Some(parts[0].to_lowercase())
+        } else {
+            Some(format!(
+                "{}-{}",
+                parts[0].to_lowercase(),
+                parts[1].to_uppercase()
+            ))
+        }
+    }
+
     unsafe fn array_of(object: Id) -> Option<Id> {
         // SAFETY: the class is looked up by name and the call is a class method.
         unsafe {
