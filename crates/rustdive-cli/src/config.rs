@@ -1,11 +1,14 @@
 //! Where the models come from.
 //!
-//! Two roles, and they are not interchangeable:
+//! Three roles, and they are not interchangeable:
 //!
 //! * `embed` ranks the tree. It is the ranking itself — path 2 in `task`.
 //! * `llm` is a large chat model. It is asked for words, not for a decision:
 //!   which other phrasings a goal could have. That answers a different question
 //!   than an embedding does, and it is the only place a 35B model helps here.
+//! * `vision` reads the screen when the tree has nothing to rank: a
+//!   vision-language model that names elements, or a multimodal embedder that
+//!   compares a crop against the goal. `kind` says which of the two answers.
 //!
 //! Configuration is a file, so it survives a restart and needs no shell
 //! profile, plus environment variables for the cases where a file is in the way
@@ -33,6 +36,11 @@ pub struct Model {
     /// May this role be used at all? A configured endpoint that is unplugged
     /// should not slow every command down.
     pub enabled: bool,
+    /// What the endpoint answers: `caption` (a vision-language model that names
+    /// elements) or `embed` (a multimodal embedder that compares crops).
+    ///
+    /// Empty means `caption` — the mode that needs nothing but a chat model.
+    pub kind: String,
 }
 
 impl Model {
@@ -47,6 +55,7 @@ impl Model {
 pub struct Config {
     pub embed: Option<Model>,
     pub llm: Option<Model>,
+    pub vision: Option<Model>,
 }
 
 /// Where the file lives. Same directory as the journal and the brake, which is
@@ -105,6 +114,7 @@ impl Config {
         Config {
             embed: v.get("embed").and_then(Model::from_json),
             llm: v.get("llm").and_then(Model::from_json),
+            vision: v.get("vision").and_then(Model::from_json),
         }
     }
 
@@ -115,6 +125,9 @@ impl Config {
         }
         if let Some(m) = &self.llm {
             out["llm"] = m.to_json();
+        }
+        if let Some(m) = &self.vision {
+            out["vision"] = m.to_json();
         }
         out
     }
@@ -150,6 +163,11 @@ impl Model {
                 .filter(|k| !k.is_empty())
                 .map(str::to_string),
             enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            kind: v
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         })
     }
 
@@ -159,6 +177,7 @@ impl Model {
             "model": self.model,
             "api_key": self.api_key,
             "enabled": self.enabled,
+            "kind": self.kind,
         })
     }
 
@@ -212,25 +231,25 @@ pub fn resolve_embed() -> (Endpoint, &'static str, Option<String>) {
         }
         source = "config";
     }
-    if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL") {
-        if !url.trim().is_empty() {
-            let (host, port) = split_url(&url);
-            ep.host = host;
-            ep.port = port;
-            source = "environment";
-        }
+    if let Ok(url) = std::env::var("RUSTDIVE_EMBED_URL")
+        && !url.trim().is_empty()
+    {
+        let (host, port) = split_url(&url);
+        ep.host = host;
+        ep.port = port;
+        source = "environment";
     }
-    if let Ok(model) = std::env::var("RUSTDIVE_EMBED_MODEL") {
-        if !model.trim().is_empty() {
-            ep.model = model.trim().to_string();
-            source = "environment";
-        }
+    if let Ok(model) = std::env::var("RUSTDIVE_EMBED_MODEL")
+        && !model.trim().is_empty()
+    {
+        ep.model = model.trim().to_string();
+        source = "environment";
     }
-    if let Ok(key) = std::env::var("RUSTDIVE_EMBED_KEY") {
-        if !key.trim().is_empty() {
-            ep.api_key = Some(key);
-            source = "environment";
-        }
+    if let Ok(key) = std::env::var("RUSTDIVE_EMBED_KEY")
+        && !key.trim().is_empty()
+    {
+        ep.api_key = Some(key);
+        source = "environment";
     }
     (ep, source, warning)
 }
@@ -242,32 +261,74 @@ pub fn resolve_llm() -> (Option<Model>, &'static str, Option<String>) {
     let mut model = cfg.llm.filter(|m| m.enabled);
     let mut source = if model.is_some() { "config" } else { "none" };
 
-    if let Ok(url) = std::env::var("RUSTDIVE_LLM_URL") {
-        if !url.trim().is_empty() {
-            let entry = model.get_or_insert_with(Model::default);
-            entry.url = url;
-            entry.enabled = true;
-            source = "environment";
-        }
+    if let Ok(url) = std::env::var("RUSTDIVE_LLM_URL")
+        && !url.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.url = url;
+        entry.enabled = true;
+        source = "environment";
     }
-    if let Ok(name) = std::env::var("RUSTDIVE_LLM_MODEL") {
-        if !name.trim().is_empty() {
-            let entry = model.get_or_insert_with(Model::default);
-            entry.model = name;
-            source = "environment";
-        }
+    if let Ok(name) = std::env::var("RUSTDIVE_LLM_MODEL")
+        && !name.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.model = name;
+        source = "environment";
     }
-    if let Ok(key) = std::env::var("RUSTDIVE_LLM_KEY") {
-        if !key.trim().is_empty() {
-            let entry = model.get_or_insert_with(Model::default);
-            entry.api_key = Some(key);
-            source = "environment";
-        }
+    if let Ok(key) = std::env::var("RUSTDIVE_LLM_KEY")
+        && !key.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.api_key = Some(key);
+        source = "environment";
     }
     (model, source, warning)
 }
 
 // ---------------------------------------------------------------- Command
+
+/// The vision role as configured. `None` means: none was set up.
+///
+/// Deliberately without a local default, unlike `embed`. A model endpoint that
+/// exists is not a vision model, and a silent default would send screenshots of
+/// the user's screen to whatever happens to listen on that port.
+pub fn resolve_vision() -> (Option<Model>, &'static str, Option<String>) {
+    let (cfg, warning) = Config::load();
+    let mut model = cfg.vision.filter(|m| m.enabled);
+    let mut source = if model.is_some() { "config" } else { "none" };
+
+    if let Ok(url) = std::env::var("RUSTDIVE_VISION_URL")
+        && !url.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.url = url;
+        entry.enabled = true;
+        source = "environment";
+    }
+    if let Ok(name) = std::env::var("RUSTDIVE_VISION_MODEL")
+        && !name.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.model = name;
+        source = "environment";
+    }
+    if let Ok(kind) = std::env::var("RUSTDIVE_VISION_KIND")
+        && !kind.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.kind = kind;
+        source = "environment";
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_VISION_KEY")
+        && !key.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.api_key = Some(key);
+        source = "environment";
+    }
+    (model, source, warning)
+}
 
 /// `rustdive config` — show what is set, set it, unset it.
 pub fn cmd(args: &[String]) -> bool {
@@ -279,9 +340,10 @@ pub fn cmd(args: &[String]) -> bool {
             eprintln!("unknown: rustdive config {other}");
             eprintln!("    rustdive config [show]");
             eprintln!(
-                "    rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]"
+                "    rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
+                 [--key K] [--kind caption|embed]"
             );
-            eprintln!("    rustdive config unset --role embed|llm");
+            eprintln!("    rustdive config unset --role embed|llm|vision");
             false
         }
     }
@@ -296,6 +358,7 @@ fn role(args: &[String]) -> Option<&'static str> {
     match flag(args, "--role").as_deref() {
         Some("embed") => Some("embed"),
         Some("llm") => Some("llm"),
+        Some("vision") => Some("vision"),
         _ => None,
     }
 }
@@ -318,39 +381,49 @@ fn show() -> bool {
             .unwrap_or_else(|| "none".into())
     );
 
-    match resolve_llm() {
+    match resolve_vision() {
         (Some(m), source, _) => {
-            println!("llm       {} · {} · {}", m.url, m.model, source);
+            println!(
+                "vision    {} · {} · {} · {}",
+                m.url,
+                m.model,
+                crate::see::Kind::of(&m).tag(),
+                source
+            );
             println!("          key {}", m.shown_key());
             if let Err(e) = m.check() {
-                eprintln!("Warning   llm: {e}");
+                eprintln!("Warning   vision: {e}");
             }
         }
         (None, _, _) => {
-            println!("llm       not configured");
-            println!("          A chat model is optional: without one, a goal that");
-            println!("          misses literally stays a miss.");
+            println!("vision    not configured");
+            println!("          Only the pixel path needs one: `rustdive see`, `run --pixels`.");
+            println!("          {}", crate::see::CONFIG_LINE);
         }
     }
     println!();
-    println!("Both roles are optional. Path 1 needs no model at all.");
+    println!("All three roles are optional. Path 1 needs no model at all, and the");
+    println!("OCR stage of the pixel path needs none either.");
     println!("Try it:   rustdive models");
     true
 }
 
 fn set(args: &[String]) -> bool {
     let Some(role) = role(args) else {
-        eprintln!("Which role? --role embed (ranks the tree) or --role llm (chat model).");
+        eprintln!(
+            "Which role? --role embed (ranks the tree), --role llm (chat model) or \
+             --role vision (reads the screen)."
+        );
         return false;
     };
     let (mut cfg, _) = Config::load();
     // The values are copied out before the save: a borrow that lives past the
     // write would keep the whole config borrowed for a print.
-    let (url, model) = {
-        let slot = if role == "embed" {
-            cfg.embed.get_or_insert_with(Model::default)
-        } else {
-            cfg.llm.get_or_insert_with(Model::default)
+    let (url, model, kind) = {
+        let slot = match role {
+            "embed" => cfg.embed.get_or_insert_with(Model::default),
+            "vision" => cfg.vision.get_or_insert_with(Model::default),
+            _ => cfg.llm.get_or_insert_with(Model::default),
         };
 
         if let Some(url) = flag(args, "--url") {
@@ -364,6 +437,15 @@ fn set(args: &[String]) -> bool {
         if let Some(key) = flag(args, "--key") {
             slot.api_key = if key == "-" { None } else { Some(key) };
         }
+        if let Some(kind) = flag(args, "--kind") {
+            if !matches!(kind.as_str(), "caption" | "embed") {
+                eprintln!(
+                    "--kind is caption (a vision-language model) or embed (a multimodal one)."
+                );
+                return false;
+            }
+            slot.kind = kind;
+        }
         slot.enabled = true;
 
         if slot.url.trim().is_empty() || slot.model.trim().is_empty() {
@@ -371,18 +453,31 @@ fn set(args: &[String]) -> bool {
             eprintln!(
                 "Example: rustdive config set --role llm --url 100.64.0.2:8000 --model Qwen4-35B-A3B"
             );
+            if role == "vision" {
+                eprintln!(
+                    "         rustdive config set --role vision --url 127.0.0.1:8080 \
+                     --model qwen2.5vl:7b --kind caption"
+                );
+            }
             return false;
         }
         if let Err(e) = slot.check() {
             eprintln!("Not accepted: {e}");
             return false;
         }
-        (slot.url.clone(), slot.model.clone())
+        (slot.url.clone(), slot.model.clone(), slot.kind.clone())
     };
 
     match cfg.save() {
         Ok(path) => {
-            println!("Set {role} to {url} · {model}");
+            println!(
+                "Set {role} to {url} · {model}{}",
+                if kind.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {kind}")
+                }
+            );
             println!("Saved in {}", path.display());
             println!("This overrides the default. Environment variables still win.");
             true
@@ -396,14 +491,14 @@ fn set(args: &[String]) -> bool {
 
 fn unset(args: &[String]) -> bool {
     let Some(role) = role(args) else {
-        eprintln!("Which role? --role embed or --role llm.");
+        eprintln!("Which role? --role embed, --role llm or --role vision.");
         return false;
     };
     let (mut cfg, _) = Config::load();
-    let existed = if role == "embed" {
-        cfg.embed.take().is_some()
-    } else {
-        cfg.llm.take().is_some()
+    let existed = match role {
+        "embed" => cfg.embed.take().is_some(),
+        "vision" => cfg.vision.take().is_some(),
+        _ => cfg.llm.take().is_some(),
     };
     match cfg.save() {
         Ok(_) => {
@@ -453,6 +548,7 @@ mod tests {
             model: "embeddinggemma:300m".into(),
             api_key: Some("secret".into()),
             enabled: true,
+            kind: "caption".into(),
         };
         let back = Model::from_json(&m.to_json()).expect("parsed");
         assert_eq!(m, back);
@@ -465,6 +561,7 @@ mod tests {
             model: "m".into(),
             api_key: Some("abcdefghijklmnop".into()),
             enabled: true,
+            ..Model::default()
         };
         let shown = m.shown_key();
         assert!(!shown.contains("efghijk"), "{shown}");
@@ -506,10 +603,41 @@ mod tests {
                 ..Model::default()
             }),
             llm: None,
+            vision: None,
         };
         let v = cfg.to_json();
         assert_eq!(v["version"], json!(1));
         assert!(v.get("embed").is_some());
         assert!(v.get("llm").is_none());
+        assert!(v.get("vision").is_none());
+    }
+
+    #[test]
+    fn the_vision_role_carries_its_kind_through_the_file() {
+        let vision = Model {
+            url: "127.0.0.1:8080".into(),
+            model: "qwen2.5vl:7b".into(),
+            kind: "embed".into(),
+            enabled: true,
+            ..Model::default()
+        };
+        let cfg = Config {
+            vision: Some(vision.clone()),
+            ..Config::default()
+        };
+        let back = Config::from_json(&cfg.to_json());
+        assert_eq!(back.vision, Some(vision));
+        // A file written before the field existed reads as the default mode.
+        let older = Config::from_json(&json!({"vision": {"url": "h:1", "model": "m"}}));
+        assert_eq!(older.vision.map(|m| m.kind), Some(String::new()));
+    }
+
+    #[test]
+    fn the_third_role_is_recognised_and_nothing_else_is() {
+        let args = |role: &str| vec!["set".to_string(), "--role".to_string(), role.to_string()];
+        assert_eq!(role(&args("embed")), Some("embed"));
+        assert_eq!(role(&args("llm")), Some("llm"));
+        assert_eq!(role(&args("vision")), Some("vision"));
+        assert_eq!(role(&args("llmm")), None);
     }
 }

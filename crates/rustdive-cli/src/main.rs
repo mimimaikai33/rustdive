@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use rustdive::{
-    bench, config, doctor, dump, latency, live, models, plan, press, replay, run, serve, task,
+    bench, config, doctor, dump, latency, live, models, plan, press, replay, run, see, serve, task,
     watch,
 };
 
@@ -23,6 +23,9 @@ USAGE
     rustdive doctor [--fix]      Environment, permissions, inference, signature
     rustdive dump [--pid P]      Accessibility tree as JSONL; --all reads every
                                  window, the default is the focused one
+    rustdive text [--pid P]      What the window says: one line per thing a person
+                                 can read; --focus names the element that takes the
+                                 next keystroke, --json gives one object per line
     rustdive watch [--pid P]     Long run over one connection, with percentiles
     rustdive live --pid P        The stream, not the step: one connection, the
                                  tree read continuously, one JSON line per change
@@ -36,8 +39,13 @@ USAGE
                                  --file the microphone; --pid acts on the final
                                  result, and only with --confirm. --json prints
                                  one event per line, for a surface that draws it;
-                                 --follow keeps one stream open across sentences
-    rustdive stop [--clear]      The brake: nothing is pressed until --clear
+                                 --follow keeps one stream open across sentences;
+                                 with --interrupt a sentence ends the step in
+                                 flight instead of naming a goal
+    rustdive stop [--clear]      The brake: nothing is pressed until --clear.
+                                 --once ends the step in flight and nothing else
+    rustdive mark --pid P        A highlight on the screen: --label what to look
+                                 at, --seconds how long. Presses nothing
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
@@ -45,15 +53,38 @@ USAGE
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
-    rustdive config set --role embed|llm --url HOST:PORT --model NAME [--key K]
-    rustdive config unset --role embed|llm
+    rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
+                                 [--key K] [--kind caption|embed]
+    rustdive config unset --role embed|llm|vision
+    rustdive see --pid P         What the pixels show: one JSON object per line,
+                                 like dump. OCR first (no model), then the vision
+                                 role for what has no text. --json gives one
+                                 object with the measurements, --save FILE keeps
+                                 the PNG, --goal TEXT focuses the question
     rustdive plan --pid P GOAL   Rank candidates; --semantic takes path 2
-    rustdive press --pid P ID    Preview an action; with --confirm run it
-    rustdive run --pid P GOAL    See, rank, check, act, verify
-    rustdive task --pid P G1 G2  Several acts, each with its own postcondition
+    rustdive press --pid P ID    Preview an action; with --confirm run it, unless
+                                 the gate asks a human or the target is irreversible
+    rustdive run --pid P GOAL    See, rank, check, act, verify. When several
+                                 elements score the same it names them and presses
+                                 nothing. --pixels falls back to the screen when the
+                                 tree has nothing, and clicks the rectangle's centre
+    rustdive task --pid P G1 G2  Several acts, each with its own postcondition.
+                                 A goal that scores the same on several elements
+                                 ends the chain. --yield-ms MS (or --yield-ms=MS)
+                                 is how recent a human keystroke has to be for the
+                                 chain to stand back (default 1500)
+    rustdive do --pid P GOAL     The chat model plans the steps; --confirm presses,
+                                 --dry-run plans only, --json one object per step.
+                                 A step whose goal names several elements is
+                                 refused, not guessed
+    rustdive rate --pid P GOAL   Clicks per minute: resolve, press, verdict, with
+                                 per-stage percentiles. --cold is the control that
+                                 drops the tree generation, --no-act presses nothing
     rustdive bench --pid P GOAL  Measure: stages, percentiles, control with --no-act
     rustdive type --pid P --text TEXT  Type, only into that app, only if it is in front
     rustdive type --pid P --key NAME   One key: return, tab, escape, backspace, arrows
+    rustdive type --pid P --field NAME --text TEXT  Resolve the field by name, focus
+                                 it, type, and read the value back with --verify
     rustdive --version | --help
 
 LANGUAGE
@@ -62,11 +93,13 @@ LANGUAGE
     or --locale overrides it, and without either the fallback is en-US.
 
 MODELS
-    Two roles, both configurable: `embed` ranks the tree (default: local Ollama
+    Three roles, all configurable: `embed` ranks the tree (default: local Ollama
     with embeddinggemma), `llm` is a large chat model that names other phrasings
-    for a goal (default: none). Order: environment, then
+    for a goal (default: none), `vision` reads the screen for the pixel path
+    (default: none, and no default endpoint on purpose). Order: environment, then
     ~/Library/Application Support/rustdive/config.json, then local.
-    RUSTDIVE_EMBED_URL / _MODEL / _KEY and RUSTDIVE_LLM_URL / _MODEL / _KEY.
+    RUSTDIVE_EMBED_URL / _MODEL / _KEY, RUSTDIVE_LLM_URL / _MODEL / _KEY and
+    RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND.
 
 NOT BUILT YET
     menubar, policy compiler
@@ -161,20 +194,66 @@ fn main() -> ExitCode {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(180);
             let confirm = args.iter().any(|a| a == "--confirm");
+            let pixels = args.iter().any(|a| a == "--pixels");
             let goal = positional(&args, &["--pid", "--settle"])
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
             match pid {
                 Some(p) if !goal.trim().is_empty() => {
-                    if run::run(p, goal.trim(), confirm, settle) {
+                    if run::run_with(p, goal.trim(), confirm, settle, pixels) {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(1)
                     }
                 }
                 _ => {
-                    eprintln!("Usage: rustdive run --pid N GOAL [--confirm] [--settle 180]");
+                    eprintln!(
+                        "Usage: rustdive run --pid N GOAL [--confirm] [--settle 180] [--pixels]"
+                    );
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("do") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let confirm = args.iter().any(|a| a == "--confirm");
+            // Plan and rank, press nothing. Separate from the missing
+            // --confirm, because a dry run says so before anything is read.
+            let dry = args.iter().any(|a| a == "--dry-run");
+            let json = args.iter().any(|a| a == "--json");
+            let settle = flag_value(&args, "--settle")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(180);
+            let max_steps = flag_value(&args, "--max-steps")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(rustdive::planner::DEFAULT_STEPS);
+            // One goal, glued together: `do` breaks it down itself, so the
+            // words belong to the same sentence.
+            let goal = positional(&args, &["--pid", "--settle", "--max-steps"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    let options = rustdive::planner::Options {
+                        confirm,
+                        dry,
+                        json,
+                        budget_ms: settle,
+                        max_steps,
+                    };
+                    if rustdive::planner::run(p, goal.trim(), &options) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
+                         [--max-steps 6] [--settle 180]"
+                    );
                     ExitCode::from(64)
                 }
             }
@@ -185,7 +264,13 @@ fn main() -> ExitCode {
             // Every free argument is a step. Unlike `run`, nothing is glued
             // together here: "Save as" would otherwise be one goal made of
             // two steps.
-            let goals: Vec<String> = positional(&args, &["--pid"]).cloned().collect();
+            //
+            // `--yield-ms` is named with its value, so `--yield-ms 400` cannot
+            // turn `400` into a step of its own. A bare number no flag precedes
+            // stays a goal: only the token right behind the flag is taken.
+            let goals: Vec<String> = positional(&args, &["--pid", "--yield-ms"])
+                .cloned()
+                .collect();
             match pid {
                 Some(p) if !goals.is_empty() => {
                     if task::run(p, &goals, confirm) {
@@ -196,6 +281,44 @@ fn main() -> ExitCode {
                 }
                 _ => {
                     eprintln!("Usage: rustdive task --pid N GOAL [GOAL ...] [--confirm]");
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("rate") => {
+            // The rate is the other axis to `bench`: same step, repeated, and
+            // measured through the service because that is the path a product
+            // takes. `--cold` is the control — it drops the tree generation, so
+            // the press walks the tree again as it did before the cache.
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let runs = flag_value(&args, "--runs")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(5);
+            let settings = rustdive::rate::Settings {
+                runs,
+                confirm: args.iter().any(|a| a == "--confirm"),
+                no_act: args.iter().any(|a| a == "--no-act"),
+                cold: args.iter().any(|a| a == "--cold"),
+                a11y: args.iter().any(|a| a == "--a11y"),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            let goal = positional(&args, &["--pid", "--runs"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if !goal.trim().is_empty() => {
+                    if rustdive::rate::run(p, goal.trim(), &settings) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Usage: rustdive rate --pid N GOAL [--runs 5] [--confirm] [--no-act] \
+                         [--cold] [--a11y] [--json]"
+                    );
                     ExitCode::from(64)
                 }
             }
@@ -297,7 +420,42 @@ fn main() -> ExitCode {
             let text = flag_value(&args, "--text");
             let key = flag_value(&args, "--key");
 
-            match (text, key) {
+            // A field by name instead of by focus. The resolution, the focus and
+            // the read-back live in `text`; the keystroke still goes through the
+            // service, for the same reason as below.
+            if let Some(field) = flag_value(&args, "--field") {
+                let Some(t) = text.clone() else {
+                    eprintln!("Usage: rustdive type --pid P --field NAME --text TEXT [--verify]");
+                    eprintln!("--field needs --text: a field is typed into, not pressed.");
+                    return ExitCode::from(64);
+                };
+                // Text and key together would otherwise drop the key in silence,
+                // and a caller who asked for both believes both happened.
+                if key.is_some() {
+                    eprintln!("--text and --key are two commands: type the text, then the key.");
+                    return ExitCode::from(64);
+                }
+                let verify = args.iter().any(|a| a == "--verify");
+                return if rustdive::text::type_into_field(pid, &field, &t, verify) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+
+            // Without a name the focused element is the target, and then
+            // --verify has to read its value before the first keystroke: after
+            // the fact there is nothing left to compare with.
+            let verify = args.iter().any(|a| a == "--verify") && text.is_some();
+            if args.iter().any(|a| a == "--verify") && !verify {
+                // A key is not a text: there is no value to compare it with, and
+                // a flag that is ignored in silence looks like one that worked.
+                eprintln!("--verify needs --text: a key has no value to read back.");
+            }
+            let typed = text.clone();
+            let before = verify.then(|| rustdive::text::read_focus(pid));
+
+            let code = match (text, key) {
                 // Via the service, not from this process: an event needs the
                 // permission of the program that posts it, and that is the
                 // bundle. Without a service the direct path stays as a
@@ -407,6 +565,32 @@ fn main() -> ExitCode {
                     eprintln!("would go into whichever app holds the focus.");
                     ExitCode::from(64)
                 }
+            };
+
+            match (before, typed) {
+                (Some(before), Some(t)) => {
+                    // A comparison that fails is a failed step: the text may be
+                    // nowhere, and the exit code is where a script reads that.
+                    if rustdive::text::report_focus(pid, &before, &t) {
+                        code
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => code,
+            }
+        }
+        Some("text") => {
+            // Reading text has no consequence, so --pid may be left out and the
+            // frontmost app is read, as `dump` does. Typing never may be.
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let focus = args.iter().any(|a| a == "--focus");
+            let json = args.iter().any(|a| a == "--json");
+            let limit = flag_value(&args, "--limit").and_then(|v| v.parse::<usize>().ok());
+            if rustdive::text::run(pid, focus, json, limit) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         Some("speech") => {
@@ -431,6 +615,30 @@ fn main() -> ExitCode {
         }
         Some("stop") => {
             let clear = args.iter().any(|a| a == "--clear");
+            // `--once` is the ephemeral half: it ends the step in flight and is
+            // used up by whoever sees it. It is never sent to the service as a
+            // stop request, because a service that does not know the flag would
+            // answer it by latching — and a one-shot that latches is the exact
+            // failure this command exists to avoid. The marker is the state, and
+            // every chain reads it with or without a service.
+            if args.iter().any(|a| a == "--once") {
+                if clear {
+                    eprintln!("--once ends one step, --clear releases the brake. Not both.");
+                    return ExitCode::from(64);
+                }
+                return match serve::stop_once() {
+                    Ok(()) => {
+                        println!(
+                            "Interrupted. The step in flight ends at its next look; no brake was set, nothing stays blocked."
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("The interrupt could not be written: {e}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if serve::stop_cmd(clear) {
                 ExitCode::SUCCESS
             } else {
@@ -449,6 +657,15 @@ fn main() -> ExitCode {
             // `--follow` keeps one stream open across utterances: a live session
             // instead of one sentence per call.
             let follow = args.iter().any(|a| a == "--follow");
+            // `--interrupt` makes a sentence in that live session end the step in
+            // flight instead of naming a goal. Acting on a goal said into a chain
+            // would press things on a screen the chain has already changed; "stop"
+            // is the one instruction that is valid at any moment of any run.
+            let interrupt = args.iter().any(|a| a == "--interrupt");
+            if interrupt && !follow {
+                eprintln!("--interrupt belongs to --follow: a single sentence is `rustdive run`.");
+                return ExitCode::from(64);
+            }
             // Speech only works through the service, which is the program holding
             // the microphone permission. Saying that with 69 lets a script tell
             // "start the app" from "the recognizer heard nothing".
@@ -477,7 +694,15 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(64);
             }
-            if serve::listen(file.as_deref(), &locale, pid, confirm, json, follow) {
+            if serve::listen(
+                file.as_deref(),
+                &locale,
+                pid,
+                confirm,
+                json,
+                follow,
+                interrupt,
+            ) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -588,6 +813,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("see") => {
+            if see::cmd(&args[1..]) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
         Some("ui") => {
             // The window is a program of its own in the bundle. This command only
             // finds it: a CLI that grew its own event loop would be a second app.
@@ -613,6 +845,29 @@ fn main() -> ExitCode {
         }
         Some("config") => {
             if config::cmd(&args[1..]) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("mark") => {
+            // A highlight on the screen and nothing else: no gate, no keystroke,
+            // no journal entry. The overlay draws it and fades it out; a person
+            // is the only thing that can act on it.
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let label = flag_value(&args, "--label").unwrap_or_default();
+            let seconds = flag_value(&args, "--seconds")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(serve::MARK_HOLD);
+            let Some(p) = pid else {
+                eprintln!("Usage: rustdive mark --pid N --label \"what to look at\" [--seconds 3]");
+                return ExitCode::from(64);
+            };
+            if label.trim().is_empty() {
+                eprintln!("Usage: rustdive mark --pid N --label \"what to look at\" [--seconds 3]");
+                return ExitCode::from(64);
+            }
+            if serve::mark(p, &label, seconds) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

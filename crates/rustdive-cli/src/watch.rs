@@ -84,15 +84,15 @@ pub fn run(pid: Option<i32>, seconds: f64) -> bool {
                 nodes.push(s.nodes.len() as f64);
                 captures += 1;
 
-                if let Some(prev) = last_hash {
-                    if prev != s.hash {
-                        hash_changes += 1;
-                    }
+                if let Some(prev) = last_hash
+                    && prev != s.hash
+                {
+                    hash_changes += 1;
                 }
-                if let Some(prev) = last_intent {
-                    if prev != s.intent {
-                        intent_changes += 1;
-                    }
+                if let Some(prev) = last_intent
+                    && prev != s.intent
+                {
+                    intent_changes += 1;
                 }
                 last_hash = Some(s.hash);
                 last_intent = Some(s.intent);

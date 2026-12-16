@@ -34,9 +34,34 @@
 //! without a machine — and exactly the two properties that matter ("stops
 //! at the first red step", "keeps the upper bound") can be proven with it
 //! instead of asserted.
+//!
+//! And one thing that is checked rather than assumed: a run can end without
+//! anything going wrong. `rustdive stop --once` writes a marker that the first
+//! look consumes, and a person who types or moves the mouse while the chain runs
+//! ends it too. Both are looked at before every step, immediately before the press
+//! and between the pieces of the postcondition wait — and both end the chain with a
+//! name (`barge-in`, `human-input`) instead of a red step that would blame an app
+//! which answered exactly as it should. Why the press has to wait for the look:
+//! an interrupt that arrives after the press has had no effect at all.
+//!
+//! And one decision that is not a miss and not a failure: a goal that scores the
+//! same on more than one element names none of them. `outcome` says so, every
+//! caller reports it and presses nothing, and the sentence names two or three of
+//! the candidates and counts the rest. It is the one refusal that got *more*
+//! likely when the ranker learned to read `value`: measured, a Finder window with
+//! 1200 files offers 291 rows at 45 points for a goal naming a file that is not in
+//! it, and before this the first of them was pressed. What separates a tie from
+//! one element delivered three times is `same_element` — same role, name, value,
+//! identifier and rectangle — which the platform produces and a person does not.
+//!
+//! The same refusal covers the menu bar, for a different reason: equality beats
+//! closeness there (a prefix is a different command), and `menu_nodes` hands over
+//! every menu of the bar as one list — so one title on two items, which is the
+//! everyday case of View and Window, names neither of them. The two kinds need
+//! different advice, so `Tie` carries which one it is: a longer name separates rows
+//! at one score, while nothing but the id separates two menu items with one title.
 
-use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustdive_core::{
@@ -218,6 +243,23 @@ pub struct Settings<'a> {
     /// Consult path 2 when path 1 finds nothing. Off in the test, because it
     /// needs a local embedding service, and a test without one checks nothing.
     pub semantic: bool,
+    /// How recent a human's own input has to be to end the chain, in
+    /// milliseconds. See [`YIELD_MS`] for the default and why it is that number.
+    pub yield_ms: u64,
+    /// Where a one-shot interrupt waits for this run.
+    ///
+    /// Owned and derived from the journal's directory rather than read from
+    /// `serve`, for the same reason `journal` is a parameter: a test that looks at
+    /// the user's marker would stop or not stop for reasons nobody wrote down.
+    pub barge_in: PathBuf,
+    /// How the chain asks whether the person is at the machine.
+    ///
+    /// A seam and not a direct call, like [`Host`]: the answer comes from the
+    /// system, and a test that needs "the person just typed" cannot produce that
+    /// with a keyboard. The real chain passes
+    /// [`rustdive_mac::input::seconds_since_last_human_input`], which reads the HID
+    /// event state once and needs no permission.
+    pub human_input: fn() -> Option<f64>,
     /// Where the chain writes. As a parameter, so that a test does not
     /// write into the user's journal.
     pub journal: &'a Path,
@@ -234,6 +276,228 @@ pub enum Stop {
     ZuVieleSchritte,
     /// The journal could not be read or written.
     KeinJournal,
+    /// Somebody asked for the step in flight to end (`rustdive stop --once`).
+    BargeIn,
+    /// The person used the machine themselves while the chain ran.
+    HumanInput,
+    /// The goal scored the same on more than one element, so it names none of
+    /// them. Not red: nothing was pressed and nothing answered wrong.
+    Ambiguous,
+}
+
+impl Stop {
+    /// The reason in the journal's spelling. `None` for the ends that have their
+    /// own sentence at the step that caused them.
+    fn interrupt_tag(self) -> Option<&'static str> {
+        match self {
+            Stop::BargeIn => Some(rustdive_core::kill::BARGE_IN),
+            Stop::HumanInput => Some(rustdive_core::StopReason::HumanInput.tag()),
+            Stop::Ambiguous => Some("ambiguous"),
+            _ => None,
+        }
+    }
+}
+
+/// Why the chain is about to end, when it is not the app's fault.
+///
+/// Two different facts that both mean "not this step, not now": somebody asked
+/// for the step in flight to end, or somebody used the machine themselves. They
+/// are not merged into one flag because the message and the journal have to say
+/// which it was — a person who interrupted is not the same as a person who typed
+/// somewhere else by accident, and blaming the app for either would send the
+/// wrong person looking in the wrong place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Interruption {
+    /// Written by `rustdive stop --once` (or the same marker by hand), consumed
+    /// by this look. `age_ms` is how long it waited for somebody to notice it.
+    BargeIn { age_ms: f64 },
+    /// The person typed, clicked or moved the mouse `ago_ms` ago.
+    Human { ago_ms: f64 },
+}
+
+impl Interruption {
+    /// The word that stands in the journal and in the summary.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Interruption::BargeIn { .. } => rustdive_core::kill::BARGE_IN,
+            Interruption::Human { .. } => rustdive_core::StopReason::HumanInput.tag(),
+        }
+    }
+
+    /// The measurement that belongs in the journal, so that a later reader can
+    /// tell "interrupted within a step" from "noticed a second late".
+    pub fn detail(self) -> String {
+        match self {
+            Interruption::BargeIn { age_ms } => format!("age={age_ms:.1}ms"),
+            Interruption::Human { ago_ms } => format!("ago={ago_ms:.0}ms"),
+        }
+    }
+
+    /// The sentence a person reads, without a blame it cannot check.
+    pub fn line(self) -> String {
+        match self {
+            Interruption::BargeIn { age_ms } => format!(
+                "  Interrupted ({}, {:.1} ms old) — nothing further.",
+                rustdive_core::kill::BARGE_IN,
+                age_ms
+            ),
+            Interruption::Human { ago_ms } => format!(
+                "  The person used the machine {:.0} ms ago — nothing further.",
+                ago_ms
+            ),
+        }
+    }
+}
+
+/// The window in which the person's own input ends the chain, in milliseconds.
+///
+/// The number comes from the longest stretch the chain can spend without looking,
+/// not from taste. Two measured parts stack up in one step: a tree read of a large
+/// window (619 ms on a Finder window with 685 nodes) and, when a goal misses the
+/// fast path, a model roundtrip for other phrasings (417–638 ms). That is about
+/// 1.26 s, so 1.5 s is above the worst look the chain can take and still short
+/// enough that "the person touched the machine" keeps meaning *now* rather than
+/// *earlier*. The postcondition wait is looked at in pieces of
+/// `SETTLE_CHUNK_MS`, so it is not part of that stretch.
+///
+/// What the window does *not* cover is the keystroke that started the chain. That
+/// one is the command, not an intervention, and the chain ignores it by comparing
+/// against the moment it started rather than by making the window shorter — see
+/// `interruption`.
+pub const YIELD_MS: u64 = 1500;
+
+// The two windows have to stay ordered: an echo window at or above the yield
+// window would hide the person behind our own press for the whole of it, and a
+// yield window of zero would switch the rule off while looking configured. As a
+// compile-time assertion and not a test: a test that checks two constants checks
+// yesterday's source.
+const _: () = assert!(rustdive_core::kill::ECHO_WINDOW * 1000.0 < YIELD_MS as f64);
+
+/// How long one piece of the postcondition wait may last, in milliseconds.
+///
+/// The wait is the longest stretch between two looks at the interrupt marker, so
+/// it is taken in pieces. Forty is five times the pause the check itself uses
+/// between two reads (8 ms), which keeps the extra cost at about one tree read per
+/// piece, and short enough that a person who interrupts a step with the default
+/// 180 ms budget is answered within a fiftieth of a second.
+pub const SETTLE_CHUNK_MS: u64 = 40;
+
+/// Looks for a reason to end the chain that has nothing to do with the app.
+///
+/// `since_start` is how long this chain has been running, in seconds, and it is
+/// the half of the rule that keeps a chain from aborting itself: whoever typed the
+/// command and pressed Return produced the most recent input event there is, and
+/// an event *before* the chain started is the command, not an intervention. The
+/// other half is [`YIELD_MS`]: an event older than that window is not about this
+/// run either, whatever it was.
+///
+/// The one-shot is consumed here and not merely read, so exactly one look reports
+/// it — a chain that looks five times must not report the same interrupt five
+/// times, and the press that follows must not meet a marker it has already been
+/// told about.
+///
+/// The three inputs are passed rather than a `Settings`, because `do` has a
+/// `Settings` of its own and both chains have to answer this the same way: an
+/// interrupt one command honours and the next ignores is not a rule. Only the
+/// chain that owns the marker may call it — the look consumes what it finds.
+pub fn interruption(
+    barge_in: &Path,
+    human_input: fn() -> Option<f64>,
+    yield_ms: u64,
+    since_start: f64,
+) -> Option<Interruption> {
+    let now = wall_now();
+    if let Some(at) = rustdive_core::kill::take_barge_in_at(barge_in, now) {
+        return Some(Interruption::BargeIn {
+            age_ms: (now - at).max(0.0) * 1000.0,
+        });
+    }
+    let ago = human_input()?;
+    let ago_ms = ago * 1000.0;
+    if ago_ms > yield_ms as f64 || ago >= since_start {
+        return None;
+    }
+    Some(Interruption::Human { ago_ms })
+}
+
+/// One postcondition wait, or the interruption that ended it early.
+pub enum Settled {
+    /// The wait ran out, or the verdict came good. Either way, a verdict.
+    Verdict(Verdict),
+    /// Somebody ended the step while the wait was running.
+    Interrupted(Interruption),
+}
+
+/// The postcondition wait, taken in pieces.
+///
+/// The wait is the longest stretch in which a chain looks at nothing, so it is
+/// cut into [`SETTLE_CHUNK_MS`] pieces and `check` is asked between them. An
+/// interrupt that only landed after the whole budget would arrive exactly when it
+/// is worth nothing.
+///
+/// The pieces add up to the same budget, and the numbers a person reads are
+/// summed, so the display keeps describing the whole wait rather than its last
+/// piece. The flags of the verdict — did the intent change, did the node vanish —
+/// are the last piece's, because that is the piece that decided `ok()`.
+///
+/// A function and not a loop in each caller: `task` and `do` both wait, and two
+/// waits that answer an interrupt differently are two rules.
+pub fn settle_in_pieces(
+    host: &mut dyn Host,
+    before: &SceneSnapshot,
+    node: NodeId,
+    front_before: Option<i32>,
+    budget_ms: u64,
+    expect: Option<&Expect>,
+    check: &mut dyn FnMut() -> Option<Interruption>,
+) -> Result<Settled, String> {
+    let mut verdict: Option<Verdict> = None;
+    let mut waited: u64 = 0;
+    while waited < budget_ms.max(1) {
+        let piece = budget_ms.saturating_sub(waited).clamp(1, SETTLE_CHUNK_MS);
+        let piece_verdict = host.settle(before, node, front_before, piece, expect)?;
+        verdict = Some(match verdict {
+            None => piece_verdict,
+            Some(prev) => Verdict {
+                attempts: prev.attempts + piece_verdict.attempts,
+                read_ms: prev.read_ms + piece_verdict.read_ms,
+                waited_ms: prev.waited_ms + piece_verdict.waited_ms,
+                ..piece_verdict
+            },
+        });
+        waited += piece;
+        if verdict.as_ref().is_some_and(|v| v.ok()) {
+            break;
+        }
+        if let Some(why) = check() {
+            return Ok(Settled::Interrupted(why));
+        }
+    }
+    // The loop runs at least once, so a verdict is there. The fallback is the
+    // empty one rather than an `expect`: an `expect` would turn a future change of
+    // that loop into a panic inside a chain, and this branch is unreachable.
+    Ok(Settled::Verdict(verdict.unwrap_or(Verdict {
+        intent_changed: false,
+        exact_changed: false,
+        node_gone: false,
+        focus_changed: false,
+        expect_met: None,
+        attempts: 0,
+        read_ms: 0.0,
+        waited_ms: 0.0,
+    })))
+}
+
+/// Seconds since the epoch — the base the interrupt marker is written in.
+///
+/// The chain reads and consumes the marker itself, so it needs the same clock the
+/// writer used. Not `Instant`: two processes have no common monotonic origin, and
+/// the age in the file has to mean the same thing to both.
+fn wall_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 /// The result of one step.
@@ -281,12 +545,59 @@ pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
     let path = crate::serve::journal_path();
     let settings = Settings {
         confirm,
+        barge_in: crate::serve::barge_in_path(),
+        human_input: rustdive_mac::input::seconds_since_last_human_input,
         budget_ms: 180,
         semantic: true,
+        yield_ms: yield_window(),
         journal: &path,
     };
 
     run_chain(&mut host, goals, &settings).ok()
+}
+
+/// The yield window from the command line, or [`YIELD_MS`].
+///
+/// Read from the process arguments instead of a parameter because it configures
+/// the chain and nothing else: `rustdive task` passes pid, goals and `--confirm`,
+/// and that arm belongs to the command dispatch. Both spellings count —
+/// `--yield-ms=400` and `--yield-ms 400` — because the one the help text shows is
+/// the one a person types, and refusing it as a goal word was the tool's problem
+/// and not theirs. A bare number that no `--yield-ms` precedes stays a goal: the
+/// command line is asked for the value, this is not a scan for digits.
+/// `RUSTDIVE_YIELD_MS` does the same without touching the arguments at all.
+fn yield_window() -> u64 {
+    let args: Vec<String> = std::env::args().collect();
+    let env = std::env::var("RUSTDIVE_YIELD_MS").ok();
+    yield_ms(&args, env.as_deref())
+}
+
+/// [`yield_window`] without the process: arguments in, milliseconds out.
+///
+/// The arguments are handed in so that the two spellings can be proven instead of
+/// argued about; the environment value is the fallback, and [`YIELD_MS`] the
+/// default.
+fn yield_ms(args: &[String], env: Option<&str>) -> u64 {
+    let flag = "--yield-ms";
+    let mut spelled = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == flag {
+            spelled = it.next().and_then(|v| v.parse::<u64>().ok());
+            break;
+        }
+        if let Some(rest) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            spelled = rest.parse::<u64>().ok();
+            break;
+        }
+    }
+    let mut ms = spelled
+        .or_else(|| env.and_then(|v| v.parse::<u64>().ok()))
+        .unwrap_or(YIELD_MS);
+    // Zero would switch the rule off while looking like a setting, and a value
+    // beyond a minute would stop every chain a person has typed near.
+    ms = ms.clamp(1, 60_000);
+    ms
 }
 
 /// Runs the chain. Stops at the first red step.
@@ -336,6 +647,30 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
     for (i, goal) in goals.iter().enumerate() {
         let n = i + 1;
 
+        // Before the brake and before the step: the two ways a person ends a run
+        // without pressing Escape. The one-shot is consumed here, so neither the
+        // press of this step nor a later step can find it again.
+        if let Some(why) = interruption(
+            &settings.barge_in,
+            settings.human_input,
+            settings.yield_ms,
+            t0.elapsed().as_secs_f64(),
+        ) {
+            let _ = record(
+                &mut journal,
+                settings.journal,
+                Kind::Decide,
+                format!("step={n}/{total} abort={} {}", why.tag(), why.detail()),
+            );
+            println!("{}", why.line());
+            stop = match why {
+                Interruption::BargeIn { .. } => Stop::BargeIn,
+                Interruption::Human { .. } => Stop::HumanInput,
+            };
+            stopped_at = Some(n);
+            break;
+        }
+
         // A brake that only exists between commands is none: the chain asks
         // before every step, so a stop that arrives mid-run lands before the
         // next action and not after the last one. Without a service there is
@@ -362,8 +697,8 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
 
         println!("Step {n}/{total}  {goal:?}");
 
-        let report = match one_step(host, &mut journal, settings, n, total, goal) {
-            Ok(r) => r,
+        let end = match one_step(host, &mut journal, settings, n, total, goal, t0) {
+            Ok(e) => e,
             Err(e) => {
                 // An abort without a verdict also belongs in the journal: otherwise
                 // the chain later reads like one that simply stopped here,
@@ -376,6 +711,47 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
                 );
                 println!("  Abort: {e}");
                 stop = Stop::Rot;
+                stopped_at = Some(n);
+                break;
+            }
+        };
+
+        // An interruption inside the step is not a red step: nothing about the app
+        // failed, and reporting it as one would send the next person looking for a
+        // bug in a target that answered exactly as it should. It ends the chain the
+        // same way, and it says why.
+        let report = match end {
+            StepEnd::Done(report) => report,
+            // A goal the tree scores on several elements at once. Not red either:
+            // nothing was pressed and nothing failed — the goal was too wide for
+            // the screen, and the message says which elements share the score.
+            StepEnd::Shared(tie) => {
+                let _ = record(
+                    &mut journal,
+                    settings.journal,
+                    Kind::Decide,
+                    format!("step={n}/{total} abort=ambiguous {}", tie.sentence()),
+                );
+                println!("  Goal     {}", tie.headline());
+                println!("  Among    {}", tie.named_line());
+                println!("  Do       {}", tie.advice());
+                println!("  Chain stops at step {n} of {total}.");
+                stop = Stop::Ambiguous;
+                stopped_at = Some(n);
+                break;
+            }
+            StepEnd::Interrupted(why) => {
+                let _ = record(
+                    &mut journal,
+                    settings.journal,
+                    Kind::Decide,
+                    format!("step={n}/{total} abort={} {}", why.tag(), why.detail()),
+                );
+                println!("{}", why.line());
+                stop = match why {
+                    Interruption::BargeIn { .. } => Stop::BargeIn,
+                    Interruption::Human { .. } => Stop::HumanInput,
+                };
                 stopped_at = Some(n);
                 break;
             }
@@ -422,6 +798,20 @@ pub fn run_chain(host: &mut dyn Host, goals: &[String], settings: &Settings) -> 
     }
 }
 
+/// What became of one step.
+///
+/// A third outcome next to "done" and "broken", because an interruption is
+/// neither: the app answered as it should, and the step simply never got to its
+/// verdict. Whoever folds it into either of the two ends up with a red step that
+/// blames a target nobody touched, or with an abort message that reads like a bug.
+enum StepEnd {
+    Done(Report),
+    Interrupted(Interruption),
+    /// The goal scored the same on more than one element. Nothing was pressed and
+    /// nothing failed: the chain ends because the words do not name one node.
+    Shared(Tie),
+}
+
 /// One step: see, decide, act, look.
 ///
 /// `Err` means infrastructure broken (tree not readable, journal not
@@ -434,7 +824,22 @@ fn one_step(
     n: usize,
     total: usize,
     goal: &str,
-) -> Result<Report, String> {
+    t0: Instant,
+) -> Result<StepEnd, String> {
+    // The same look the loop takes before every step. Repeated here because the
+    // capture below can take half a second on a large window: a person who speaks
+    // or types during it would otherwise be ignored until the step is over.
+    let mut check = || {
+        interruption(
+            &settings.barge_in,
+            settings.human_input,
+            settings.yield_ms,
+            t0.elapsed().as_secs_f64(),
+        )
+    };
+    if let Some(why) = check() {
+        return Ok(StepEnd::Interrupted(why));
+    }
     let before = host
         .capture()
         .map_err(|e| format!("Tree not readable: {e}"))?;
@@ -447,44 +852,45 @@ fn one_step(
     // Literal first, and the menu bar before the model — same reason as in
     // `run`: an exact menu title beats a cosine score, and the bar is only read
     // once the tree has nothing to say.
-    let choice = match resolve(&before.nodes, goal, false) {
-        Ok(c) => c,
-        Err(miss) => {
+    let choice = match outcome(&before.nodes, goal, false) {
+        Outcome::One(c) => c,
+        // A tie is not a miss: the bar cannot separate two rows that both scored
+        // what the goal scored, and reading it would only add a second surface
+        // to the same question. It ends the chain with a name and a list.
+        Outcome::Shared(tie) => return Ok(StepEnd::Shared(tie)),
+        Outcome::Missed(miss) => {
             let menus = host.menus();
             if menus.is_empty() {
                 println!("  {}", miss_line(&miss, goal));
-                return Ok(Report {
+                return Ok(StepEnd::Done(Report {
                     index: n,
                     goal: goal.to_string(),
                     green: false,
                     dry: false,
                     reason: "goal",
-                });
+                }));
             }
             println!("  Menu     {} items read", menus.len());
             erweitert = before.nodes.clone();
             erweitert.extend(menus);
-            match resolve(&erweitert, goal, settings.semantic) {
-                Ok(c) => c,
-                Err(zweit) => {
+            match outcome(&erweitert, goal, settings.semantic) {
+                Outcome::One(c) => c,
+                Outcome::Shared(tie) => return Ok(StepEnd::Shared(tie)),
+                Outcome::Missed(zweit) => {
                     println!("  {}", miss_line(&zweit, goal));
-                    return Ok(Report {
+                    return Ok(StepEnd::Done(Report {
                         index: n,
                         goal: goal.to_string(),
                         green: false,
                         dry: false,
                         reason: "goal",
-                    });
+                    }));
                 }
             }
         }
     };
 
-    println!(
-        "  Goal     {} {:?}",
-        choice.node.role_short(),
-        choice.node.label
-    );
+    println!("  Goal     {}", choice.named());
     println!("  Source   {}", choice.source());
     println!(
         "  Risk     {} -> {}",
@@ -500,13 +906,13 @@ fn one_step(
     // the next step would build on a state that was never reached.
     if choice.decision == Decision::Preview || choice.decision == Decision::Ask {
         println!("  Gate     stops: {}", choice.risk.tag());
-        return Ok(Report {
+        return Ok(StepEnd::Done(Report {
             index: n,
             goal: goal.to_string(),
             green: false,
             dry: false,
             reason: "gate",
-        });
+        }));
     }
 
     if !settings.confirm {
@@ -521,16 +927,24 @@ fn one_step(
             ),
         )?;
         println!("  Dry run: nothing pressed");
-        return Ok(Report {
+        return Ok(StepEnd::Done(Report {
             index: n,
             goal: goal.to_string(),
             green: true,
             dry: true,
             reason: "dry",
-        });
+        }));
     }
 
     let front_before = host.front();
+
+    // Immediately before the press, and not only at the top of the step: a person
+    // who interrupts while the tree is being ranked has to be answered before the
+    // next thing is pressed, not after it. The alternative — pressing and then
+    // reporting the interrupt — would mean the interrupt had no effect at all.
+    if let Some(why) = check() {
+        return Ok(StepEnd::Interrupted(why));
+    }
 
     let pressed = host.press(choice.node.id)?;
     record(
@@ -545,22 +959,28 @@ fn one_step(
 
     println!("  Action   {} · sent {}", pressed.action, pressed.performed);
     if !pressed.performed {
-        return Ok(Report {
+        return Ok(StepEnd::Done(Report {
             index: n,
             goal: goal.to_string(),
             green: false,
             dry: false,
             reason: "sent",
-        });
+        }));
     }
 
-    let verdict = host.settle(
+    // The postcondition wait, in pieces, for the reason `settle_in_pieces` gives.
+    let verdict = match settle_in_pieces(
+        host,
         &before,
         choice.node.id,
         front_before,
         settings.budget_ms,
         None,
-    )?;
+        &mut check,
+    )? {
+        Settled::Verdict(v) => v,
+        Settled::Interrupted(why) => return Ok(StepEnd::Interrupted(why)),
+    };
 
     record(
         journal,
@@ -581,13 +1001,13 @@ fn one_step(
         verdict.read_ms
     );
 
-    Ok(Report {
+    Ok(StepEnd::Done(Report {
         index: n,
         goal: goal.to_string(),
         green: verdict.ok(),
         dry: false,
         reason: if verdict.ok() { "green" } else { "red" },
-    })
+    }))
 }
 
 /// How the goal was found.
@@ -615,15 +1035,28 @@ pub enum Found {
 
 /// What became of a goal in the tree: a node, its risk, the
 /// verdict of the gate.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Choice<'a> {
     pub node: &'a Node,
+    /// The name the ranker matched, not `node.label`.
+    ///
+    /// On this platform the label is empty for every element named by its value:
+    /// measured, a Finder window with 1200 files carries 3 labels and 291 file
+    /// names in `value`, so a report that printed the label showed `""` for a
+    /// file that had been found correctly (docs/measurements/text.md).
+    pub name: &'a str,
     pub risk: Risk,
     pub decision: Decision,
     pub how: Found,
 }
 
 impl Choice<'_> {
+    /// The line every caller prints under "Goal": the role and the name that
+    /// matched, in the shape the `plan` command prints.
+    pub fn named(&self) -> String {
+        format!("{} {:?}", self.node.role_short(), self.name)
+    }
+
     /// The origin as one line.
     ///
     /// Exactly this line stands under "Source" for every caller. Building
@@ -651,7 +1084,7 @@ impl Choice<'_> {
 }
 
 /// Why no node was chosen.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Miss {
     /// Path 2 was not asked.
     NotAsked,
@@ -683,6 +1116,158 @@ impl std::fmt::Display for Miss {
                 f,
                 "path 2 found {best:?} with {score:.3}, margin only {margin:.3} — too close, I do not act"
             ),
+        }
+    }
+}
+
+/// How many of the tied elements a report names before it counts the rest.
+///
+/// Three, because the sentence has to fit beside the goal it belongs to and
+/// because a person reads three names to see whether it is the same name three
+/// times or three different ones. The count is in the sentence either way.
+pub const MAX_NAMED: usize = 3;
+
+/// What a person can do about several elements at one score.
+pub const TIE_ADVICE: &str =
+    "name one of them by something only one of them carries, or run `rustdive plan` to look";
+
+/// What a person can do about one menu title on two items.
+///
+/// A longer name cannot help here — both items *are* called that, and the words
+/// are all the bar has. The id can, so the advice is the one command that takes
+/// an id and still asks the gate.
+pub const TITLE_ADVICE: &str =
+    "run `rustdive plan` and press the one you mean by id: `rustdive press --pid P ID`";
+
+/// What the elements of a tie have in common.
+///
+/// Two kinds and not one number, because they need different advice: several
+/// elements at one score can be told apart by a longer name, while one menu title
+/// on two items cannot — both titles are the same, and only the id separates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TieKind {
+    /// Every element scored this.
+    Score(i32),
+    /// Every item carried this title, exactly.
+    Title(String),
+}
+
+/// The elements that share the best score, or the items that share one title.
+///
+/// A finding, not a near miss: the margin rules say what is *close*, this says
+/// what is *equal*. Candidates at one score are not a narrow decision — the tree
+/// has nothing left to decide with, and `plan` prints the count for the same
+/// reason. Measured on this machine: the goal `row` in a Finder window scored 20
+/// for 311 rows, and a goal naming a file that is not in the window scored 45 for
+/// 291 rows (docs/measurements/text.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tie {
+    /// What they have in common.
+    pub kind: TieKind,
+    /// Role and name, as they are read on the screen, for the first few.
+    pub named: Vec<(String, String)>,
+    /// How many distinct elements there are — all of them, not the named ones. A
+    /// sentence that names 291 rows is not a sentence.
+    pub total: usize,
+}
+
+impl Tie {
+    /// Do all of them carry the same name?
+    ///
+    /// The case the tree cannot separate by any wording: two identical buttons
+    /// in one dialog. Naming them three times would read like a mistake, so the
+    /// sentence says it once and counts.
+    pub fn same_name(&self) -> bool {
+        let Some((role, name)) = self.named.first() else {
+            return false;
+        };
+        self.named.iter().all(|(r, n)| r == role && n == name)
+    }
+
+    /// What a person can do about it, chosen by kind.
+    pub fn advice(&self) -> &'static str {
+        match self.kind {
+            TieKind::Score(_) => TIE_ADVICE,
+            TieKind::Title(_) => TITLE_ADVICE,
+        }
+    }
+
+    /// What was found, for the line beside the goal.
+    pub fn headline(&self) -> String {
+        match &self.kind {
+            TieKind::Score(score) => format!(
+                "{} element(s) score {score} alike — that is not one answer",
+                self.total
+            ),
+            // The everyday case: one word that two menus both carry, View and
+            // Window being the pair everyone has met.
+            TieKind::Title(title) => format!(
+                "{} menu item(s) carry the title {title:?} — that is not one answer",
+                self.total
+            ),
+        }
+    }
+
+    /// Two or three of them, then how many are left out.
+    pub fn named_line(&self) -> String {
+        if self.same_name()
+            && let Some((role, name)) = self.named.first()
+        {
+            return format!("{} element(s), all called {role} {name:?}", self.total);
+        }
+        let names: Vec<String> = self
+            .named
+            .iter()
+            .map(|(role, name)| format!("{role} {name:?}"))
+            .collect();
+        let rest = self.total.saturating_sub(names.len());
+        if rest == 0 {
+            names.join(", ")
+        } else {
+            format!("{} and {rest} more", names.join(", "))
+        }
+    }
+
+    /// The whole finding as one line, for a report that has room for one.
+    pub fn sentence(&self) -> String {
+        format!(
+            "{}: {} · {}",
+            self.headline(),
+            self.named_line(),
+            self.advice()
+        )
+    }
+}
+
+/// What one goal in one tree came to.
+///
+/// Three answers and not two, because "there is nothing here" and "there are
+/// several of them and the screen does not say which" are different sentences to
+/// the person reading them — and because the second one is why `run` used to
+/// press the first of 291 equally ranked rows.
+#[derive(Debug, Clone)]
+pub enum Outcome<'a> {
+    /// Exactly one element carries the best score.
+    One(Choice<'a>),
+    /// Several distinct elements carry it. A refusal.
+    Shared(Tie),
+    /// Nothing matched, and where the search ended.
+    Missed(Miss),
+}
+
+impl<'a> Outcome<'a> {
+    /// The two-way shape: one element, or the reason there is none.
+    ///
+    /// A tie is a refusal here, so a caller that only asks "may I press?"
+    /// presses nothing. The tie itself is carried in
+    /// [`Resolution::tie`] and reported by the callers that print what they
+    /// found; the `Miss` it becomes is `NotAsked` because a tie never asks
+    /// path 2 — which is also the only honest word the two-way shape has.
+    pub fn into_result(self) -> Result<Choice<'a>, Miss> {
+        match self {
+            Outcome::One(choice) => Ok(choice),
+            Outcome::Shared(_) => Err(Miss::NotAsked),
+            Outcome::Missed(miss) => Err(miss),
         }
     }
 }
@@ -722,17 +1307,22 @@ fn menu_title(label: &str) -> &str {
         .trim_end()
 }
 
-/// The menu item whose title is exactly the goal.
+/// Every menu item whose title is exactly the goal, in bar order.
 ///
-/// An active exact hit beats a greyed-out one; a greyed-out one
-/// is returned when there is no active one, so that the caller can report it
-/// as "reachable, not triggerable" instead of skipping it.
-pub(crate) fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
+/// An active exact hit beats a greyed-out one; the greyed-out ones are returned
+/// when there is no active one, so that a caller can report them as "reachable,
+/// not triggerable" instead of skipping them. More than one element in the answer
+/// is a real ambiguity: `menu_nodes` reads every menu of the bar at once, so two
+/// commands of two different menus share one list, and nothing in that list says
+/// which menu the person meant. One *element* delivered twice is not that, and is
+/// collapsed.
+pub(crate) fn exact_menus<'a>(nodes: &'a [Node], goal: &str) -> Vec<&'a Node> {
     let gesucht = menu_title(goal).to_lowercase();
     if gesucht.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let mut ausgegraut: Option<&'a Node> = None;
+    let mut aktiv: Vec<&'a Node> = Vec::new();
+    let mut ausgegraut: Vec<&'a Node> = Vec::new();
     for n in nodes {
         if n.role != "AXMenuItem" {
             continue;
@@ -741,13 +1331,56 @@ pub(crate) fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> 
             continue;
         }
         if n.enabled {
-            return Some(n);
-        }
-        if ausgegraut.is_none() {
-            ausgegraut = Some(n);
+            aktiv.push(n);
+        } else {
+            ausgegraut.push(n);
         }
     }
-    ausgegraut
+    // One item per element: the bar delivers the same item twice now and then,
+    // with one rectangle and two ids, exactly like a WebKit button. Counting that
+    // as two items would refuse a title that names one command.
+    if aktiv.is_empty() {
+        distinct(ausgegraut)
+    } else {
+        distinct(aktiv)
+    }
+}
+
+/// One entry per element, in order.
+///
+/// The platform's duplicate deliveries are one element and not two answers — see
+/// [`same_element`]. The rule is the same one the ranking uses, because it is the
+/// same fact about the same screen.
+fn distinct<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<&'a Node> {
+    let mut out: Vec<&'a Node> = Vec::new();
+    for n in nodes {
+        if !out.iter().any(|held| same_element(held, n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The first of [`exact_menus`] — the shape the two previews read.
+///
+/// `plan` and the service's plan answer show one candidate, and both are older
+/// than the tie; they still get the old answer, while every caller that may press
+/// asks [`outcome`], which refuses when there are two.
+pub(crate) fn exact_menu<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
+    exact_menus(nodes, goal).into_iter().next()
+}
+
+/// The tie of one menu title on several items.
+fn menu_tie(items: &[&Node], goal: &str) -> Tie {
+    Tie {
+        kind: TieKind::Title(menu_title(goal).to_string()),
+        named: items
+            .iter()
+            .take(MAX_NAMED)
+            .map(|n| (n.role_short().to_string(), n.label.clone()))
+            .collect(),
+        total: items.len(),
+    }
 }
 
 /// Path 1 first, path 2 only when path 1 finds nothing and is sure.
@@ -789,6 +1422,13 @@ pub fn candidates(
 /// looks exactly like a lucky hit.
 pub struct Resolution<'a> {
     pub choice: Result<Choice<'a>, Miss>,
+    /// The elements that shared the best score, when that is what happened.
+    ///
+    /// A field of its own beside `choice`, because `choice` answers "may I
+    /// press?" and a tie is a no to that question with a finding attached. A
+    /// caller that prints what it found reads [`Resolution::verdict`]; one that
+    /// only presses sees `Err` either way.
+    pub tie: Option<Tie>,
     /// The phrasings the model named. Empty when it was not asked or failed.
     pub phrases: Vec<String>,
     /// `model · ms`, when the model was asked.
@@ -799,6 +1439,21 @@ pub struct Resolution<'a> {
     /// Without this the model's 370 ms land in the number that says how fast the
     /// tree was read — a measurement that flatters nothing and explains nothing.
     pub expand_ms: Option<f64>,
+}
+
+impl<'a> Resolution<'a> {
+    /// The three-way answer: one element, a tie, or a miss.
+    ///
+    /// The one place a caller learns *why* there is nothing to press. Built from
+    /// the two fields rather than stored twice, so a `Resolution` cannot carry a
+    /// tie next to a choice — which would be two answers to one question.
+    pub fn verdict(&self) -> Outcome<'_> {
+        match (&self.choice, &self.tie) {
+            (_, Some(tie)) => Outcome::Shared(tie.clone()),
+            (Ok(choice), None) => Outcome::One(choice.clone()),
+            (Err(miss), None) => Outcome::Missed(miss.clone()),
+        }
+    }
 }
 
 /// The phrasings a goal has to be translated into, when nothing matched.
@@ -850,11 +1505,14 @@ pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>, Option<String>) 
 /// `resolve`, and when it misses, the same resolve over the model's phrasings.
 ///
 /// A miss is the only case worth a round trip: a goal that already matched
-/// literally is not sent anywhere.
+/// literally is not sent anywhere — and neither is a tie. A tie means the words
+/// of the goal fit more elements than one, so a model asked for another wording
+/// would be asked to pick one of them while sounding like a different goal. That
+/// is the press the tie exists to prevent.
 pub fn resolve_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolution<'a> {
-    let first = resolve(nodes, goal, semantic);
-    if first.is_ok() {
-        return missed_without_model(first);
+    let first = outcome(nodes, goal, semantic);
+    if !matches!(first, Outcome::Missed(_)) {
+        return first.into_resolution();
     }
     let asked = std::time::Instant::now();
     let (phrases, label, note) = expand_goal(goal);
@@ -891,28 +1549,36 @@ pub fn resolve_deep_with<'a>(
     note: Option<String>,
     expand_ms: Option<f64>,
 ) -> Resolution<'a> {
-    let first = resolve(nodes, goal, semantic);
-    if first.is_ok() {
-        return missed_without_model(first);
+    let first = outcome(nodes, goal, semantic);
+    if !matches!(first, Outcome::Missed(_)) {
+        return first.into_resolution();
     }
     retry_with(nodes, first, semantic, phrases, label, note, expand_ms)
 }
 
-/// The answer when the deterministic pass already found it: no model involved,
-/// and nothing that says one was.
-fn missed_without_model(choice: Result<Choice<'_>, Miss>) -> Resolution<'_> {
-    Resolution {
-        choice,
-        phrases: Vec::new(),
-        label: None,
-        note: None,
-        expand_ms: None,
+impl<'a> Outcome<'a> {
+    /// This outcome in the `Resolution` shape: no model involved, and nothing
+    /// that says one was.
+    fn into_resolution(self) -> Resolution<'a> {
+        let (choice, tie) = match self {
+            Outcome::One(choice) => (Ok(choice), None),
+            Outcome::Shared(tie) => (Err(Miss::NotAsked), Some(tie)),
+            Outcome::Missed(miss) => (Err(miss), None),
+        };
+        Resolution {
+            choice,
+            tie,
+            phrases: Vec::new(),
+            label: None,
+            note: None,
+            expand_ms: None,
+        }
     }
 }
 
 fn retry_with<'a>(
     nodes: &'a [Node],
-    first: Result<Choice<'a>, Miss>,
+    first: Outcome<'a>,
     semantic: bool,
     phrases: Vec<String>,
     label: Option<String>,
@@ -920,9 +1586,12 @@ fn retry_with<'a>(
     expand_ms: Option<f64>,
 ) -> Resolution<'a> {
     for phrase in &phrases {
-        if let Ok(choice) = resolve(nodes, phrase, semantic) {
+        // A phrasing that ties is not an answer either: the loop keeps looking
+        // and, if no other wording separates them, ends where the goal ended.
+        if let Outcome::One(choice) = outcome(nodes, phrase, semantic) {
             return Resolution {
                 choice: Ok(choice),
+                tie: None,
                 phrases,
                 label,
                 note,
@@ -930,21 +1599,21 @@ fn retry_with<'a>(
             };
         }
     }
-    Resolution {
-        choice: first,
-        phrases,
-        label,
-        note,
-        expand_ms,
-    }
+    let mut resolution = first.into_resolution();
+    resolution.phrases = phrases;
+    resolution.label = label;
+    resolution.note = note;
+    resolution.expand_ms = expand_ms;
+    resolution
 }
 
 /// `resolve_deep`, with the expansion printed — the shape the command line uses.
-pub fn resolve_expanded<'a>(
-    nodes: &'a [Node],
-    goal: &str,
-    semantic: bool,
-) -> Result<Choice<'a>, Miss> {
+///
+/// The whole resolution and not only `choice`: a tie is a finding with names in
+/// it, and `choice` can only say "no" — so `run`, `task` and `do` read this and
+/// report what they were told. `resolve_expanded` below is the same call for
+/// callers that only press.
+pub fn resolve_expanded_deep<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Resolution<'a> {
     let deep = resolve_deep(nodes, goal, semantic);
     if let Some(note) = &deep.note {
         eprintln!("Expand failed — {note}");
@@ -956,38 +1625,77 @@ pub fn resolve_expanded<'a>(
             deep.phrases.join(" / ")
         );
     }
+    deep
+}
+
+/// `resolve_expanded_deep`, cut down to the two-way answer.
+pub fn resolve_expanded<'a>(
+    nodes: &'a [Node],
+    goal: &str,
+    semantic: bool,
+) -> Result<Choice<'a>, Miss> {
+    let deep = resolve_expanded_deep(nodes, goal, semantic);
+    // A caller of this shape has no third answer to print: it presses or it
+    // reports a miss. A tie is announced here, so that "goal not found" is never
+    // the whole story for a goal the tree found nine hundred times.
+    if let Some(tie) = &deep.tie {
+        eprintln!("Not one element — {}", tie.sentence());
+    }
     deep.choice
 }
 
-pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
+/// What one goal in one tree comes to. The one place a tie is decided.
+///
+/// A tie is not a second opinion on a near miss: the margin rules of path 2 say
+/// how *close* two candidates are, this says how *equal* two candidates are. The
+/// test is `==` on the integer score and nothing else, so a single candidate with
+/// the best score resolves exactly as it did before — including every goal the
+/// measured tables of `docs/measurements/text.md` resolve today.
+pub fn outcome<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Outcome<'a> {
     // Menu items first, but only on exact equality. A menu is a
     // list of commands, and "Save" next to "Save as ..." is the case
     // where any similarity grabs the wrong one: a prefix is a different
     // command with different consequences. So equality decides here, not
     // closeness — and a greyed-out item still wins against the prefix,
     // so that "Save as ..." is not pressed because "Save" is grey.
-    if let Some(node) = exact_menu(nodes, goal) {
-        let (risk, decision) = assess(node, nodes);
-        return Ok(Choice {
-            node,
-            risk,
-            // A disabled item is a silent no-op: `AXPress` reports
-            // success and does nothing. It is found and then stopped,
-            // not pressed and counted as success.
-            decision: if node.enabled {
-                decision
-            } else {
-                Decision::Ask
-            },
-            how: Found::Menu {
-                disabled: !node.enabled,
-            },
-        });
+    //
+    // Exact equality has an ambiguity of its own, though: the bar is one pool for
+    // every menu, so two menus can carry the same word — View and Window being
+    // the pair everyone has met — and then the title names neither of them. The
+    // first in bar order is not an answer to that; it is a coin flip with a
+    // document-scope command on the far side of it.
+    match exact_menus(nodes, goal).as_slice() {
+        [] => {}
+        [node] => {
+            let (risk, decision) = assess(node, nodes);
+            return Outcome::One(Choice {
+                node,
+                name: &node.label,
+                risk,
+                // A disabled item is a silent no-op: `AXPress` reports
+                // success and does nothing. It is found and then stopped,
+                // not pressed and counted as success.
+                decision: if node.enabled {
+                    decision
+                } else {
+                    Decision::Ask
+                },
+                how: Found::Menu {
+                    disabled: !node.enabled,
+                },
+            });
+        }
+        items => return Outcome::Shared(menu_tie(items, goal)),
     }
 
-    if let Some(c) = plan::rank(nodes, goal).first() {
-        return Ok(Choice {
+    let ranked = plan::rank(nodes, goal);
+    if let Some(tie) = shared(&ranked) {
+        return Outcome::Shared(tie);
+    }
+    if let Some(c) = ranked.first() {
+        return Outcome::One(Choice {
             node: c.node,
+            name: c.name,
             risk: c.risk,
             decision: decide(c.risk),
             how: Found::Heuristic {
@@ -998,7 +1706,7 @@ pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choi
     }
 
     if !semantic {
-        return Err(Miss::NotAsked);
+        return Outcome::Missed(Miss::NotAsked);
     }
 
     match plan::semantic_scan(nodes, goal, 3) {
@@ -1006,8 +1714,9 @@ pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choi
             Some(hit) if scan.confidence.confident => {
                 let node = &nodes[hit.node_index];
                 let (risk, decision) = assess(node, nodes);
-                Ok(Choice {
+                Outcome::One(Choice {
                     node,
+                    name: on_screen(node),
                     risk,
                     decision,
                     how: Found::Semantic {
@@ -1017,20 +1726,83 @@ pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choi
                     },
                 })
             }
-            Some(hit) => Err(Miss::Insecure {
-                best: nodes[hit.node_index].label.clone(),
+            Some(hit) => Outcome::Missed(Miss::Insecure {
+                best: on_screen(&nodes[hit.node_index]).to_string(),
                 score: hit.score,
                 margin: scan.confidence.margin,
                 hits: scan
                     .hits
                     .iter()
-                    .map(|h| (nodes[h.node_index].label.clone(), h.score))
+                    .map(|h| (on_screen(&nodes[h.node_index]).to_string(), h.score))
                     .collect(),
             }),
-            None => Err(Miss::Nothing),
+            None => Outcome::Missed(Miss::Nothing),
         },
-        Err(e) => Err(Miss::Unavailable(e.to_string())),
+        Err(e) => Outcome::Missed(Miss::Unavailable(e.to_string())),
     }
+}
+
+/// The elements that share the best score, when more than one does.
+///
+/// `rank` sorts by score and then by the length of the name, so everything at
+/// the best score stands at the front of the list, in an order that is stable and
+/// arbitrary. Stable enough to print; not a reason to press. Measured on this
+/// machine: 291 rows of a Finder window scored 45 for a goal naming a file that
+/// is not in the window, and 311 rows scored 20 for `row` (docs/measurements/text.md).
+fn shared(ranked: &[plan::Candidate<'_>]) -> Option<Tie> {
+    let best = ranked.first()?.score;
+    let mut distinct: Vec<&plan::Candidate<'_>> = Vec::new();
+    for c in ranked.iter().take_while(|c| c.score == best) {
+        // One element delivered twice is one element, not two answers.
+        if distinct.iter().any(|held| same_element(held.node, c.node)) {
+            continue;
+        }
+        distinct.push(c);
+    }
+    if distinct.len() < 2 {
+        return None;
+    }
+    Some(Tie {
+        kind: TieKind::Score(best),
+        named: distinct
+            .iter()
+            .take(MAX_NAMED)
+            .map(|c| (c.node.role_short().to_string(), c.name.to_string()))
+            .collect(),
+        total: distinct.len(),
+    })
+}
+
+/// Two nodes that are the same element, delivered twice.
+///
+/// Not "the same name": two buttons of one dialog can both be called "OK", and
+/// that is the ambiguity this refuses. The platform's duplicates agree in
+/// everything — role, label, value, identifier and rectangle — and differ only in
+/// the node id, which is derived from the position in the walk (measured on a
+/// WebKit button: three nodes, one label, one rectangle). The rule is the one
+/// `text` uses for a field, spelled out here because a tie in `task` may not hang
+/// on a module that is about typing.
+fn same_element(a: &Node, b: &Node) -> bool {
+    a.role == b.role
+        && a.label == b.label
+        && a.value == b.value
+        && a.identifier == b.identifier
+        && a.bounds == b.bounds
+}
+
+/// What a person reads on an element, for the paths that have no `Candidate`.
+///
+/// The ranking answers this itself (`Candidate::name`); path 1's menu arm and
+/// path 2 need the same order without a ranking, and `plan::name_of` is that
+/// order — label, then value, then identifier, then subrole.
+fn on_screen(node: &Node) -> &str {
+    plan::name_of(node)
+        .map(|(_, text)| text)
+        .unwrap_or(&node.label)
+}
+
+pub fn resolve<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Result<Choice<'a>, Miss> {
+    outcome(nodes, goal, semantic).into_result()
 }
 
 /// The reason in the wording that the chain shows.
@@ -1056,30 +1828,21 @@ fn open_journal(path: &Path) -> Result<Journal, String> {
     }
 }
 
-/// Appends an entry to the chain and to the file.
+/// Appends an entry to the chain in the file, under the writer lock.
 ///
 /// The file is only appended to, never rewritten: a file that is replaced
 /// on every step is half written exactly when the power goes out. Unlike in
 /// the service, an error is not swallowed here — the chain stops, because a
 /// step without an entry cannot be attested later.
 ///
-/// This is the second writer on the same file. `serve::record` and this
-/// function belong together as soon as the two orchestrators are
-/// merged; today they are connected by the file name and not by code.
+/// The write itself lives in `rustdive_core::journal` and is the same one the
+/// service and `do` use: one lock, a read of the chain under it, one line. The
+/// caller's copy is replaced with what the file holds afterwards — a chain kept
+/// from an earlier read is stale the moment another process appends, and writing
+/// from it is what forked the file into two chains.
 fn record(journal: &mut Journal, path: &Path, kind: Kind, payload: String) -> Result<(), String> {
-    let entry = journal
-        .append(kind, payload)
-        .map_err(|b| format!("Journal refused the entry: {b}"))?;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| format!("Journal {} not writable: {e}", path.display()))?;
-
-    let line = serde_json::to_string(&entry).map_err(|e| format!("entry not serializable: {e}"))?;
-
-    writeln!(file, "{line}").map_err(|e| format!("entry not writable: {e}"))
+    *journal = rustdive_core::journal::append_to(path, kind, payload)?;
+    Ok(())
 }
 
 fn print_summary(
@@ -1097,15 +1860,30 @@ fn print_summary(
         (_, Stop::Rot) => format!("{green} of {total} green"),
         (_, Stop::ZuVieleSchritte) => "nothing executed".to_string(),
         (_, Stop::KeinJournal) => "nothing executed, journal not available".to_string(),
+        // Not a failure and not a completion: the run was cut short on purpose,
+        // and the sentence says so instead of counting the remaining steps as
+        // missing.
+        (_, Stop::BargeIn) => format!("{green} of {total} green, interrupted"),
+        (_, Stop::HumanInput) => format!("{green} of {total} green, the person was at the machine"),
+        // Neither a failure nor a completion: the goal named several elements, and
+        // the count of them stands in the step above this line.
+        (_, Stop::Ambiguous) => format!("{green} of {total} green, not one element"),
         _ => format!("{green} of {total} green, complete"),
     };
 
     // The reason stands at the last report. If the chain aborts earlier (tree
     // not readable), there is none — then the step stays without a bracket,
-    // instead of showing a question mark that looks like an error.
+    // instead of showing a question mark that looks like an error. An
+    // interruption has no report to read it from, so the reason is the
+    // interruption itself; without that the line would name the step and not say
+    // what happened to it.
     let wo = match stopped_at {
-        Some(n) => match reports.last() {
-            Some(r) => format!(" · stopped at step {n} ({})", r.reason),
+        Some(n) => match stop
+            .interrupt_tag()
+            .map(str::to_string)
+            .or_else(|| reports.last().map(|r| r.reason.to_string()))
+        {
+            Some(reason) => format!(" · stopped at step {n} ({reason})"),
             None => format!(" · stopped at step {n}"),
         },
         None => String::new(),
@@ -1121,7 +1899,6 @@ fn print_summary(
 mod tests {
     use super::*;
     use rustdive_core::{DisplayInfo, Rect, Scale};
-    use std::path::PathBuf;
 
     fn knopf(label: &str) -> Node {
         Node {
@@ -1186,6 +1963,12 @@ mod tests {
 
     impl Host for Attrappe {
         fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            // One capture per step, so the counter is the step number — and the
+            // verdict below belongs to the step, not to the look. A stub that
+            // answered per `settle` call would now answer twice on a red step,
+            // because the chain asks for the postcondition in pieces so that an
+            // interrupt does not have to wait for the whole budget.
+            self.gelesen += 1;
             Ok(snapshot(self.nodes.clone()))
         }
 
@@ -1209,8 +1992,8 @@ mod tests {
             _budget_ms: u64,
             _expect: Option<&Expect>,
         ) -> Result<Verdict, String> {
-            let gruen = self.urteil.get(self.gelesen).copied().unwrap_or(true);
-            self.gelesen += 1;
+            let step = self.gelesen.saturating_sub(1);
+            let gruen = self.urteil.get(step).copied().unwrap_or(true);
             Ok(verdict(gruen))
         }
     }
@@ -1229,8 +2012,24 @@ mod tests {
             confirm,
             budget_ms: 50,
             semantic: false,
+            // The tests run on a machine where somebody (or the test harness) may
+            // have touched the keyboard a moment ago. A window of one millisecond
+            // makes the person-rule effectively silent in every test that is not
+            // about it, so its own tests set it explicitly.
+            yield_ms: 1,
+            barge_in: marker_path(path),
+            // And the person-rule itself is a stub here: a test cannot produce a
+            // keystroke, and a chain that asked the real system would decide by
+            // what the machine happened to be doing.
+            human_input: || None,
             journal: path,
         }
+    }
+
+    /// The interrupt marker that belongs to a test: beside its journal, so that two
+    /// tests cannot see each other's interrupts and none of them sees the user's.
+    fn marker_path(path: &Path) -> PathBuf {
+        path.with_extension("interrupt")
     }
 
     /// The core requirement: after the first red step nothing happens anymore.
@@ -1417,6 +2216,73 @@ mod tests {
         );
     }
 
+    /// Two menus can carry one word, and the bar is one pool.
+    ///
+    /// `menu_nodes` reads every menu of the bar at once, so the same title under
+    /// Ablage and under Fenster arrives as two items and nothing in the list says
+    /// which menu the person meant. The first in bar order is not an answer to
+    /// that: `Sichern` under Ablage saves the document, the same word under Fenster
+    /// is a different command. This is the everyday case, not a corner.
+    #[test]
+    fn one_title_on_two_menu_items_is_a_tie() {
+        let mut ablage = menue("Sichern  Cmd-S", true);
+        ablage.bounds = Rect::new(120.0, 40.0, 200.0, 22.0);
+        // The second item carries its shortcut after a tab, so the two labels
+        // differ while the title does not — exactly how a bar delivers them.
+        let mut fenster = menue("Sichern\tAlt-Cmd-S", true);
+        fenster.id = NodeId::derive("app", "menubar", "AXMenuItem", "Sichern", &[0, 1, 0]);
+        fenster.bounds = Rect::new(420.0, 40.0, 200.0, 22.0);
+
+        match outcome(&[ablage.clone(), fenster.clone()], "Sichern", false) {
+            Outcome::Shared(tie) => {
+                assert_eq!(tie.kind, TieKind::Title("Sichern".to_string()));
+                assert_eq!(tie.total, 2);
+                assert_eq!(tie.named.len(), 2, "both items are named");
+                assert!(
+                    tie.headline().contains("2 menu item(s)"),
+                    "{}",
+                    tie.headline()
+                );
+                assert!(
+                    tie.advice().contains("rustdive press"),
+                    "a longer name cannot help here: {}",
+                    tie.advice()
+                );
+            }
+            other => panic!("one title on two items names neither: {other:?}"),
+        }
+        // The two-way shape presses nothing.
+        assert!(
+            outcome(&[ablage, fenster], "Sichern", false)
+                .into_result()
+                .is_err()
+        );
+    }
+
+    /// One delivered item twice is still one item, and one of two greyed-out
+    /// items is still one answer to the goal.
+    #[test]
+    fn the_menu_tie_is_not_made_of_duplicates() {
+        let a = menue("Sichern  Cmd-S", true);
+        // The same element, delivered again: same label, same rectangle.
+        let mut b = a.clone();
+        b.id = NodeId::derive("app", "menubar", "AXMenuItem", "Sichern", &[9, 9]);
+        match outcome(&[a, b], "Sichern", false) {
+            Outcome::One(choice) => assert_eq!(choice.node.label, "Sichern  Cmd-S"),
+            other => panic!("one item delivered twice is one item: {other:?}"),
+        }
+
+        // One enabled and one greyed-out: the enabled one wins, as it always did.
+        let mut grau = menue("Sichern  Cmd-S", false);
+        grau.id = NodeId::derive("app", "menubar", "AXMenuItem", "Sichern", &[0, 2, 0]);
+        grau.bounds = Rect::new(700.0, 40.0, 200.0, 22.0);
+        let gruen = menue("Sichern  Cmd-S", true);
+        match outcome(&[grau, gruen], "Sichern", false) {
+            Outcome::One(choice) => assert!(choice.node.enabled, "the active one wins"),
+            other => panic!("greyed-out loses to active: {other:?}"),
+        }
+    }
+
     /// The shortcut often stands in the same field. It is display, not name.
     #[test]
     fn menue_titel_haelt_ein_kuerzel_aus() {
@@ -1527,6 +2393,257 @@ mod tests {
         assert!(matches!(miss, Miss::NotAsked));
     }
 
+    // ------------------------------------------------- ties, and what is no tie
+
+    /// A Finder list row, as the tree delivers it.
+    ///
+    /// The measured shape (`docs/measurements/text.md`): the file name stands in
+    /// `value`, the label is empty, and the actions are `AXOpen`, `AXShowMenu`,
+    /// `AXConfirm` — no `AXPress`. The rectangle is per row, which is what tells
+    /// two rows apart from one row delivered twice.
+    fn zeile(name: &str, y: f64) -> Node {
+        let mut n = knopf("");
+        n.role = "AXTextField".into();
+        n.subrole = "AXOutlineRow".into();
+        n.value = name.into();
+        n.actions = vec!["AXOpen".into(), "AXShowMenu".into(), "AXConfirm".into()];
+        n.bounds = Rect::new(60.0, y, 300.0, 20.0);
+        n.id = NodeId::derive("app", "win", "AXTextField", "", &[y as u32]);
+        n
+    }
+
+    /// Several elements at one score: the ranker does not choose, and neither
+    /// does this. The message names what is there and what a person can do.
+    #[test]
+    fn a_tie_refuses_and_names_what_it_saw() {
+        // A goal naming a file that is not in the window: every row answers to
+        // `.txt`, which is the hazard measured on a real Finder window (291 rows
+        // at 45 points for a file that was not there).
+        let nodes = vec![
+            zeile("f1.txt", 100.0),
+            zeile("f77.txt", 120.0),
+            zeile("Rechnung.txt", 140.0),
+            zeile("notiz.txt", 160.0),
+        ];
+        match outcome(&nodes, "f999.txt", false) {
+            Outcome::Shared(tie) => {
+                assert_eq!(tie.total, 4, "all four rows answer to `.txt`");
+                assert_eq!(
+                    tie.kind,
+                    TieKind::Score(45),
+                    "value 35 + target role 10, no AXPress"
+                );
+                assert_eq!(tie.named.len(), MAX_NAMED, "three named, then the count");
+                assert!(!tie.same_name(), "four different files");
+                let line = tie.named_line();
+                assert!(line.contains("f1.txt"), "{line}");
+                assert!(line.ends_with("and 1 more"), "{line}");
+                let sentence = tie.sentence();
+                assert!(sentence.contains("4 element(s) score 45"), "{sentence}");
+                assert!(sentence.contains("rustdive plan"), "{sentence}");
+            }
+            other => panic!("a shared best score is a tie: {other:?}"),
+        }
+        // And the two-way shape presses nothing: `run`'s `--pixels` branch and
+        // every caller that only asks "may I press?" read this.
+        assert!(outcome(&nodes, "f999.txt", false).into_result().is_err());
+    }
+
+    /// Two identical buttons of one dialog are the ambiguity this refuses.
+    #[test]
+    fn two_elements_with_one_name_are_a_real_ambiguity() {
+        let a = knopf("Sichern");
+        let mut b = knopf("Sichern");
+        b.id = NodeId::derive("app", "win", "AXButton", "Sichern", &[1]);
+        b.bounds = Rect::new(120.0, 100.0, 80.0, 24.0);
+
+        match outcome(&[a, b], "Sichern", false) {
+            Outcome::Shared(tie) => {
+                assert_eq!(tie.total, 2);
+                assert!(tie.same_name(), "one name, two elements");
+                assert_eq!(
+                    tie.named_line(),
+                    "2 element(s), all called Button \"Sichern\"",
+                    "naming it twice would read like a mistake"
+                );
+            }
+            other => panic!("two buttons called Sichern are two answers: {other:?}"),
+        }
+    }
+
+    /// The platform delivers one control more than once. That is not a tie.
+    ///
+    /// Measured on a WebKit button: three nodes, one label, one rectangle, three
+    /// ids — the id comes from the position in the walk. Counting those as two
+    /// answers refused a goal that was unambiguous to anyone looking at the screen.
+    #[test]
+    fn a_duplicate_delivery_is_not_a_tie() {
+        let a = knopf("Save");
+        let mut b = a.clone();
+        b.id = NodeId::derive("app", "win", "AXButton", "Save", &[1]);
+        // Same role, label, value, identifier and rectangle — only the id differs.
+
+        match outcome(&[a.clone(), b], "Save", false) {
+            Outcome::One(choice) => assert_eq!(choice.node.label, "Save"),
+            other => panic!("one element delivered twice is one element: {other:?}"),
+        }
+
+        // The control: move the second one and it becomes a second element — and
+        // then the two are a tie, because nothing else separates them.
+        let mut moved = a.clone();
+        moved.id = NodeId::derive("app", "win", "AXButton", "Save", &[1]);
+        moved.bounds = Rect::new(10.0, 140.0, 80.0, 24.0);
+        assert!(matches!(
+            outcome(&[a, moved], "Save", false),
+            Outcome::Shared(_)
+        ));
+    }
+
+    /// A single candidate resolves exactly as before — and a near miss is not a
+    /// tie: the margin rules of path 2 decide what is close, this decides only
+    /// what is equal.
+    #[test]
+    fn a_single_candidate_still_resolves() {
+        let nodes = vec![
+            zeile("f77.txt", 100.0),
+            zeile("f1.txt", 120.0),
+            zeile("Rechnung.PNG", 140.0),
+        ];
+        match outcome(&nodes, "f77.txt", false) {
+            Outcome::One(choice) => {
+                assert_eq!(choice.node.value, "f77.txt");
+                assert_eq!(choice.name, "f77.txt");
+                assert!(
+                    choice.source().contains("name is exact"),
+                    "the name is the whole goal: {}",
+                    choice.source()
+                );
+            }
+            other => panic!("one row carries this name: {other:?}"),
+        }
+
+        // A near miss is not a tie: two candidates at *different* scores are
+        // decided by the scores, as they always were. Only equality is a refusal.
+        let rows = vec![
+            zeile("Rechnung.txt", 100.0),
+            zeile("Rechnung 2026.txt", 120.0),
+        ];
+        match outcome(&rows, "Rechnung 2026", false) {
+            Outcome::One(choice) => assert_eq!(choice.name, "Rechnung 2026.txt"),
+            other => panic!("the fuller name wins by its words: {other:?}"),
+        }
+    }
+
+    /// The line under "Goal" carries the name that matched, not the label.
+    ///
+    /// Measured: for a Finder row the label is empty and the file name stands in
+    /// `value`, so the report used to print `TextField ""` for a file it had found
+    /// correctly.
+    #[test]
+    fn the_name_that_matched_is_printed_not_the_label() {
+        let nodes = vec![zeile("f145.txt", 100.0)];
+        let choice = resolve(&nodes, "f145.txt", false).expect("the row is there");
+        assert_eq!(choice.node.label, "", "the trap: the label says nothing");
+        assert_eq!(choice.named(), "TextField \"f145.txt\"");
+    }
+
+    /// The chain ends on a tie and presses nothing: nothing failed, and nothing
+    /// may be guessed. The journal says `ambiguous` and carries the candidates.
+    #[test]
+    fn a_tie_ends_the_chain_without_a_press() {
+        let path = journal("tie");
+        let a = knopf("Sichern");
+        let mut b = knopf("Sichern");
+        b.id = NodeId::derive("app", "win", "AXButton", "Sichern", &[1]);
+        b.bounds = Rect::new(120.0, 100.0, 80.0, 24.0);
+        let mut host = Attrappe::neu(vec![a, b], Vec::new());
+        let goals = vec!["Sichern".to_string(), "Sichern".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::Ambiguous);
+        assert_eq!(summary.stopped_at, Some(1));
+        assert!(host.gedrueckt.is_empty(), "nothing is pressed on a tie");
+        assert!(!summary.ok());
+        assert!(
+            summary.reports.is_empty(),
+            "a step that never chose has no verdict — and therefore no report"
+        );
+
+        let text = std::fs::read_to_string(&path).expect("journal must be there");
+        assert!(text.contains("abort=ambiguous"), "{text}");
+        assert!(text.contains("Button"), "the candidate is named: {text}");
+    }
+
+    /// The service's road, which is `resolve_deep`: `choice` is the only field it
+    /// reads before it publishes a target, so a tie has to land there as "there is
+    /// nothing to press" — and the finding travels beside it.
+    #[test]
+    fn the_service_path_carries_the_tie_and_no_target() {
+        let a = knopf("Sichern");
+        let mut b = knopf("Sichern");
+        b.id = NodeId::derive("app", "win", "AXButton", "Sichern", &[1]);
+        b.bounds = Rect::new(120.0, 100.0, 80.0, 24.0);
+        let nodes = vec![a, b];
+
+        let deep = resolve_deep(&nodes, "Sichern", false);
+        assert!(
+            deep.choice.is_err(),
+            "no target, so the service publishes none"
+        );
+        let tie = deep.tie.as_ref().expect("the finding is carried");
+        assert_eq!(tie.total, 2);
+        assert!(deep.phrases.is_empty(), "a tie buys no model round trip");
+        assert!(deep.expand_ms.is_none(), "and claims none");
+        assert!(matches!(deep.verdict(), Outcome::Shared(_)));
+    }
+
+    // ------------------------------------------------------- the yield window
+
+    /// Both spellings of the setting, and a bare number that is not it.
+    ///
+    /// `--yield-ms 400` was refused as a goal word until now: the command line's
+    /// positional parser dropped the flag and left `400` behind as a step. The
+    /// value is read here, so `400` never becomes a step — and a `400` that no
+    /// flag precedes stays a goal, because this is not a scan for digits.
+    #[test]
+    fn both_spellings_of_the_yield_window_count() {
+        let args = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+
+        assert_eq!(
+            yield_ms(&args("rustdive task --pid 679 --yield-ms=400 next"), None),
+            400,
+            "the = spelling"
+        );
+        assert_eq!(
+            yield_ms(&args("rustdive task --pid 679 --yield-ms 400 next"), None),
+            400,
+            "the spaced spelling"
+        );
+        assert_eq!(
+            yield_ms(&args("rustdive task --pid 679 next"), None),
+            YIELD_MS,
+            "no flag, no setting"
+        );
+        assert_eq!(
+            yield_ms(&args("rustdive task --pid 679 next 400"), None),
+            YIELD_MS,
+            "a bare number is a goal, not the window"
+        );
+        assert_eq!(
+            yield_ms(&args("rustdive task next"), Some("250")),
+            250,
+            "the environment is the fallback"
+        );
+        // Zero would switch the rule off while looking like a setting.
+        assert_eq!(yield_ms(&args("rustdive task --yield-ms 0 next"), None), 1);
+        assert_eq!(
+            yield_ms(&args("rustdive task --yield-ms=999999 next"), None),
+            60_000,
+            "a minute is the ceiling: beyond it every chain near a typist would stop"
+        );
+    }
+
     /// A bought phrase list must do the work a fresh one would — without a model.
     ///
     /// No model is configured in a test run, so `resolve_deep` cannot find this
@@ -1579,5 +2696,248 @@ mod tests {
         assert!(deep.phrases.is_empty(), "no phrase was needed");
         assert!(deep.label.is_none(), "and no model may be claimed");
         assert!(deep.expand_ms.is_none());
+    }
+
+    // ------------------------------------------------------ barge-in and yield
+
+    /// Seconds since the epoch, the base the interrupt marker is written in.
+    fn now_s() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// A host that writes the one-shot while it is being used — the only way to
+    /// test an interrupt that arrives *during* a step without a second process.
+    struct WritesDuringStep {
+        /// Write the marker while the press of a step happens.
+        on_press: bool,
+        /// Or after this many postcondition pieces (1-based), 0 for never.
+        after_piece: usize,
+        /// What the postcondition reports. Green lets a step end by itself, so the
+        /// marker stays for the next step; red keeps the wait running, which is
+        /// the state an interrupt has to be able to end.
+        gruen: bool,
+        marker: PathBuf,
+        pieces: Vec<u64>,
+        presses: usize,
+    }
+
+    impl WritesDuringStep {
+        fn neu(path: &Path) -> WritesDuringStep {
+            WritesDuringStep {
+                on_press: false,
+                after_piece: 0,
+                gruen: true,
+                marker: marker_path(path),
+                pieces: Vec::new(),
+                presses: 0,
+            }
+        }
+
+        fn write(&self) {
+            assert!(
+                rustdive_core::kill::set_barge_in_at(&self.marker, now_s()).is_ok(),
+                "the interrupt marker must be writable"
+            );
+        }
+    }
+
+    impl Host for WritesDuringStep {
+        fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            Ok(snapshot(vec![knopf("next")]))
+        }
+
+        fn front(&mut self) -> Option<i32> {
+            Some(4711)
+        }
+
+        fn press(&mut self, _id: NodeId) -> Result<Press, String> {
+            self.presses += 1;
+            if self.on_press {
+                self.write();
+            }
+            Ok(Press {
+                action: "AXPress".into(),
+                performed: true,
+            })
+        }
+
+        fn settle(
+            &mut self,
+            _before: &SceneSnapshot,
+            _node: NodeId,
+            _front_before: Option<i32>,
+            budget_ms: u64,
+            _expect: Option<&Expect>,
+        ) -> Result<Verdict, String> {
+            self.pieces.push(budget_ms);
+            if self.after_piece > 0 && self.pieces.len() == self.after_piece {
+                self.write();
+            }
+            Ok(verdict(self.gruen))
+        }
+    }
+
+    /// The step in flight ends, the chain ends, and nothing is reported as red.
+    #[test]
+    fn a_one_shot_ends_the_chain_and_is_not_a_red_step() {
+        let path = journal("once");
+        let mut host = WritesDuringStep::neu(&path);
+        host.on_press = true;
+        let goals = vec!["next".to_string(), "next".into(), "next".into()];
+
+        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+
+        assert_eq!(summary.stop, Stop::BargeIn);
+        assert_eq!(summary.stopped_at, Some(2), "the step after the press");
+        assert_eq!(host.presses, 1, "the second step never pressed");
+        assert_eq!(
+            summary.reports.len(),
+            1,
+            "one step done, the next never ran"
+        );
+        assert_eq!(summary.reports[0].reason, "green");
+        assert!(!summary.ok(), "an interrupted run is not a success");
+
+        let text = std::fs::read_to_string(&path).expect("journal");
+        assert!(text.contains("abort=barge-in"), "{text}");
+        assert!(
+            !host.marker.exists(),
+            "the one-shot must be consumed, not left behind"
+        );
+    }
+
+    /// The same chain, immediately afterwards, runs to the end: a consumed
+    /// one-shot does not fire a second time.
+    #[test]
+    fn a_consumed_one_shot_does_not_end_the_next_run() {
+        let path = journal("once-twice");
+        let mut host = WritesDuringStep::neu(&path);
+        host.on_press = true;
+        let goals = vec!["next".to_string(), "next".into(), "next".into()];
+
+        let first = run_chain(&mut host, &goals, &einstellungen(&path, true));
+        assert_eq!(first.stop, Stop::BargeIn);
+
+        let mut second_host = WritesDuringStep::neu(&path);
+        let second = run_chain(&mut second_host, &goals, &einstellungen(&path, true));
+        assert_eq!(
+            second.stop,
+            Stop::Kein,
+            "without a marker the chain runs through"
+        );
+    }
+
+    /// `rustdive stop --once` during the postcondition wait ends the step there,
+    /// and the wait is looked at in pieces rather than in one budget.
+    #[test]
+    fn the_postcondition_wait_is_looked_at_in_pieces() {
+        let path = journal("once-wait");
+        let mut host = WritesDuringStep::neu(&path);
+        host.after_piece = 2;
+        host.gruen = false;
+        let goals = vec!["next".to_string(), "next".into()];
+
+        let mut settings = einstellungen(&path, true);
+        settings.budget_ms = 400;
+        let summary = run_chain(&mut host, &goals, &settings);
+
+        assert_eq!(summary.stop, Stop::BargeIn);
+        assert_eq!(
+            host.pieces.len(),
+            2,
+            "the interrupt ended the wait after two pieces: {:?}",
+            host.pieces
+        );
+        assert!(
+            host.pieces.iter().all(|ms| *ms <= SETTLE_CHUNK_MS),
+            "no piece may be longer than the chunk: {:?}",
+            host.pieces
+        );
+        assert!(
+            summary.reports.is_empty(),
+            "a step that was interrupted has no verdict — and therefore no report"
+        );
+    }
+
+    /// A person at the machine ends the chain, and the journal says who it was.
+    #[test]
+    fn a_person_at_the_machine_ends_the_chain() {
+        let path = journal("human");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals = vec!["next".to_string(), "next".into()];
+        let mut settings = einstellungen(&path, true);
+        settings.yield_ms = YIELD_MS;
+        // 0 s ago: the person typed just now, and after the chain started.
+        settings.human_input = || Some(0.0);
+
+        let summary = run_chain(&mut host, &goals, &settings);
+
+        assert_eq!(summary.stop, Stop::HumanInput);
+        assert_eq!(summary.stopped_at, Some(1));
+        assert!(host.gedrueckt.is_empty(), "nothing is pressed");
+        let text = std::fs::read_to_string(&path).expect("journal");
+        assert!(text.contains("abort=human-input"), "{text}");
+    }
+
+    /// The keystroke that started the chain is the command, not an intervention —
+    /// otherwise every chain would abort at its first step.
+    #[test]
+    fn the_keystroke_that_started_the_chain_is_not_an_intervention() {
+        let path = journal("launch");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals: Vec<String> = vec!["next".into(), "next".into(), "next".into()];
+        let mut settings = einstellungen(&path, true);
+        settings.yield_ms = YIELD_MS;
+        // 0.4 s ago: older than the moment this chain started, and younger than
+        // the window — exactly the shape of the Return that started it.
+        settings.human_input = || Some(0.4);
+
+        let summary = run_chain(&mut host, &goals, &settings);
+
+        assert_eq!(
+            summary.stop,
+            Stop::Kein,
+            "the launch must not stop the chain"
+        );
+        assert_eq!(host.gedrueckt.len(), 3);
+    }
+
+    /// An event older than the window is not about this run either, even when a
+    /// long chain makes its age look "before the start".
+    #[test]
+    fn an_event_older_than_the_window_does_not_end_the_chain() {
+        let path = journal("stale-human");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let goals = vec!["next".to_string()];
+        let mut settings = einstellungen(&path, true);
+        settings.yield_ms = 10;
+        settings.human_input = || Some(30.0);
+
+        assert_eq!(
+            run_chain(&mut host, &goals, &settings).stop,
+            Stop::Kein,
+            "a reading outside the window says nothing about this run"
+        );
+    }
+
+    /// A missing reading is no reading: an unreadable HID state must not stop the
+    /// chain, because it says nothing about the person.
+    #[test]
+    fn no_reading_is_no_intervention() {
+        let path = journal("noreading");
+        let mut host = Attrappe::neu(vec![knopf("next")], Vec::new());
+        let mut settings = einstellungen(&path, true);
+        settings.yield_ms = YIELD_MS;
+        settings.human_input = || None;
+        let goals = vec!["next".to_string()];
+
+        assert_eq!(
+            run_chain(&mut host, &goals, &settings).stop,
+            Stop::Kein,
+            "None means not measurable, not zero"
+        );
     }
 }

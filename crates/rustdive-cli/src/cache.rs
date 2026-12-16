@@ -152,11 +152,12 @@ impl EmbedCache {
             std::process::id(),
             TMP_N.fetch_add(1, Ordering::Relaxed)
         ));
-        if let Ok(mut f) = std::fs::File::create(&tmp) {
-            if f.write_all(&out).is_ok() && f.flush().is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-                self.dirty = false;
-            }
+        if let Ok(mut f) = std::fs::File::create(&tmp)
+            && f.write_all(&out).is_ok()
+            && f.flush().is_ok()
+        {
+            let _ = std::fs::rename(&tmp, &self.path);
+            self.dirty = false;
         }
         let _ = std::fs::remove_file(&tmp);
     }

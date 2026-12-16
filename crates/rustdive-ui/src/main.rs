@@ -109,7 +109,7 @@ fn main() -> std::process::ExitCode {
         // idle window costs nothing measurable.
         fenster.takt(0.05);
         ticks = ticks.wrapping_add(1);
-        if ticks % 20 == 0 && !fenster.offen() {
+        if ticks.is_multiple_of(20) && !fenster.offen() {
             stream.shutdown();
             return std::process::ExitCode::SUCCESS;
         }
@@ -120,11 +120,11 @@ fn main() -> std::process::ExitCode {
 #[cfg(target_os = "macos")]
 fn seite() -> String {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("../Resources/ui.html"));
-            candidates.push(dir.join("ui.html"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("../Resources/ui.html"));
+        candidates.push(dir.join("ui.html"));
     }
     candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/index.html"));
     for c in candidates {

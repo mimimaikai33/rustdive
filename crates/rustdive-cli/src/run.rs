@@ -13,22 +13,90 @@
 //! the measurement and the output; what gets chosen is no longer decided
 //! in three places.
 //!
+//! Three answers leave that one place, not two: one element, a miss, or a tie —
+//! the best score shared by several elements, which names none of them. A tie
+//! ends this command before the gate and before any press, and the sentence it
+//! prints names two or three of them and counts the rest. The reason it is the
+//! third answer and not a kind of miss: a miss means "there is nothing here", and
+//! this means "there are 291 of them" — the goal was too wide, not absent.
+//!
 //! The postcondition is the part that separates "correct" from "looked
 //! correct": after the action the intent hash is rebuilt. If nothing
 //! changed, the click was a silent no-op — and that is reported, not
 //! swallowed. It holds for both deciders alike: even a model with a good
 //! margin can be wrong, and then it has to be visible.
+//!
+//! `--pixels` adds one more decider at the very end, and only when the tree has
+//! no candidate at all: the screen as a picture. OCR first (exact rectangles, no
+//! model), then the vision role if one is configured. The action is a click at
+//! the rectangle's centre, because there is no element to press.
+//!
+//! A pixel press gets a second, independent postcondition: the window's text is
+//! read again and the two sets are compared. If the words changed, the click did
+//! something — green. If they did not, the answer is "unverified" and not red:
+//! OCR is conservative, a menu that opens with no new text reads exactly like a
+//! click that did nothing, and a red would claim an observation nobody made.
+//!
+//! Three guards sit around that press, and each of them refuses rather than
+//! guesses: the click is posted only if the app is still the frontmost one and
+//! the window is still where the capture found it (global coordinates land on
+//! whatever is in front), the second read counts only if it came from that same
+//! window (another window's words differ by definition and would win a green for
+//! nothing), and the tree contributes nothing to a pixel verdict (on a canvas it
+//! reports a focus change, and a focus change is not about the thing clicked).
 
-use rustdive_core::{Decision, Platform, SceneSnapshot};
+use rustdive_core::{Decision, Node, Platform, Risk, SceneSnapshot};
 
+use crate::see::Stage;
 use crate::task::{self, Miss};
 
+/// What `run` decided to do, from either channel.
+///
+/// One shape for both paths: the gate, the brake and the postcondition are the
+/// same questions whichever way the node was found, and two structs would be two
+/// chances for them to drift apart.
+struct Pick {
+    node: Node,
+    /// What the element is called on the screen — the string the ranker matched.
+    ///
+    /// Not `node.label`: measured, in a Finder window with 1200 files 3 of 918
+    /// rankable elements carry a label while 291 carry their file name in
+    /// `value`, so a report built from the label printed `""` for a file it had
+    /// found correctly (docs/measurements/text.md).
+    name: String,
+    risk: Risk,
+    decision: Decision,
+    /// The line under "Source".
+    source: String,
+    /// What the screen looked like before the click, when the node came from
+    /// pixels. `None` means: there is an element to press.
+    pixels: Option<PixelBefore>,
+}
+
+/// The before-look of a pixel press: geometry, the image, and the text.
+struct PixelBefore {
+    frame: crate::see::Frame,
+    capture: rustdive_mac::screen::Capture,
+    /// The window's words before the click — the thing the postcondition
+    /// compares against.
+    text: crate::see::TextSet,
+}
+
 pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
+    run_with(pid, goal, confirm, settle_ms, false)
+}
+
+/// One goal in one pass, with `--pixels` deciding whether the screen may stand in
+/// for the tree.
+pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: bool) -> bool {
     // The service first. It keeps the connection to every app and the
     // embedding cache warm; measured that is 3 to 8 ms against 37 ms from
     // a freshly started process. If none runs, it continues directly as
     // before — the service is a shortcut, not a requirement.
-    if let Some(done) = crate::serve::run_via_daemon(pid, goal, confirm, settle_ms) {
+    //
+    // Not with `--pixels`: the service knows the tree and nothing about the
+    // screen, so it would answer a question this call did not ask.
+    if !pixels && let Some(done) = crate::serve::run_via_daemon(pid, goal, confirm, settle_ms) {
         return done;
     }
 
@@ -74,24 +142,63 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
     // than on every run.
     let (nodes, menus_read) = task::candidates(&handle, &before.nodes, goal);
-    let resolved = task::resolve_expanded(&nodes, goal, true);
+    let resolved = task::resolve_expanded_deep(&nodes, goal, true);
     let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
 
-    let choice = match resolved {
-        Ok(c) => c,
-        Err(miss) => {
+    // The tree's answer, or — with `--pixels` — the screen's. Both arrive as a
+    // `Pick`, so the gate, the brake and the postcondition below run over one
+    // shape and cannot drift apart by which path found the node.
+    let pick = match resolved.verdict() {
+        task::Outcome::One(c) => Pick {
+            node: c.node.clone(),
+            name: c.name.to_string(),
+            risk: c.risk,
+            decision: c.decision,
+            source: c.source(),
+            pixels: None,
+        },
+        // Several elements scored the same, so the words do not name one of them.
+        // Two doubtful answers do not make one good one, so `--pixels` does not
+        // step in here either: the screen would rank the same file list again.
+        task::Outcome::Shared(tie) => return shared(&tie, pixels),
+        task::Outcome::Missed(miss) if !pixels => {
             println!("Goal not found: {goal:?}");
             if let Some(note) = miss_note(&miss) {
                 println!("{note}");
             }
             return false;
         }
+        // The tree had candidates and the ranker refused to choose between
+        // them. A second channel's guess does not lift that: two doubtful
+        // answers do not make one good one.
+        task::Outcome::Missed(miss) if !after_miss(&miss) => {
+            println!("Goal not found: {goal:?}");
+            if let Some(note) = miss_note(&miss) {
+                println!("{note}");
+            }
+            eprintln!(
+                "--pixels not used: the tree did offer candidates, and it refused to pick \
+                 one. Nothing on the screen was ranked."
+            );
+            return false;
+        }
+        task::Outcome::Missed(miss) => match by_pixels(pid, goal) {
+            Ok(p) => p,
+            Err(why) => {
+                println!("Goal not found: {goal:?}");
+                if let Some(note) = miss_note(&miss) {
+                    println!("{note}");
+                }
+                eprintln!("{why}");
+                return false;
+            }
+        },
     };
 
-    let node = choice.node;
-    println!("Goal     {} {:?}", node.role_short(), node.label);
-    println!("Source   {}", choice.source());
-    println!("Risk     {} → {}", choice.risk.tag(), choice.decision.tag());
+    let node = &pick.node;
+    println!("Goal     {} {:?}", node.role_short(), pick.name);
+    println!("Source   {}", pick.source);
+    println!("Risk     {} → {}", pick.risk.tag(), pick.decision.tag());
     println!("See      {see_ms:.1} ms · rank {rank_us:.0} µs");
     if menus_read > 0 {
         println!("Menu     {menus_read} items read");
@@ -105,7 +212,7 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     // A switch on the command line is not an answer to a question that
     // goes to the human — otherwise `--confirm` would be a license for
     // everything the heuristic does not understand.
-    let decision = choice.decision;
+    let decision = pick.decision;
     if decision == Decision::Preview || decision == Decision::Ask {
         if !node.enabled {
             // A disabled item is not a risk question. `AXPress` answers with
@@ -114,10 +221,10 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
             eprintln!("Gate: the item is disabled — pressing it would do nothing.");
         } else if decision == Decision::Ask {
             eprintln!("Gate: I did not understand this — I ask instead of guessing.");
-            eprintln!("Reason: {} is unknown.", choice.risk.tag());
+            eprintln!("Reason: {} is unknown.", pick.risk.tag());
         } else {
             eprintln!("Gate: preview. Without --confirm nothing happens.");
-            eprintln!("Reason: {} is not reversible.", choice.risk.tag());
+            eprintln!("Reason: {} is not reversible.", pick.risk.tag());
         }
         return false;
     }
@@ -139,55 +246,245 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
 
     // ---- 4. Act
     //
-    // The handle comes from the walk in which the node was found. A
-    // second one would be the search a second time — measured 85 ms at
-    // 124 nodes, for the same element.
-    let Some(element) = handle.element(node.id) else {
-        eprintln!("Element no longer in the tree — nothing pressed.");
-        return false;
-    };
+    // Two ways to the same element. A tree node has an element and an action;
+    // a pixel node has a rectangle and nothing else, so the action is a click at
+    // its centre — what a person does there, and the only thing a screen offers.
     let t_act = std::time::Instant::now();
-    let outcome = match handle.press_resolved(&nodes, node, &element) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("Action failed: {e}");
-            return false;
+    let (action, performed) = match &pick.pixels {
+        None => {
+            // The handle comes from the walk in which the node was found. A
+            // second one would be the search a second time — measured 85 ms at
+            // 124 nodes, for the same element.
+            let Some(element) = handle.element(node.id) else {
+                eprintln!("Element no longer in the tree — nothing pressed.");
+                return false;
+            };
+            match handle.press_resolved(&nodes, node, &element) {
+                Ok(o) => (o.action, o.performed),
+                Err(e) => {
+                    eprintln!("Action failed: {e}");
+                    return false;
+                }
+            }
+        }
+        Some(before) => {
+            // A model looked at the image, so seconds passed between the grab
+            // and this click. A window that moved in that time turns the
+            // rectangle into a click at whatever is there now.
+            if !before.capture.still_there() {
+                eprintln!("The window moved between capture and click — nothing pressed.");
+                return false;
+            }
+            // And a window that stayed put is still not enough: this click posts
+            // global coordinates, so it lands on whatever is in front, and 0.3 s
+            // or more passed since the capture. A banner, a dialog or an alt-tab
+            // fits in that easily, and then the run would report on a window it
+            // never touched. Every other click path here asks this question
+            // first; a pixel press has to ask it too.
+            let front = rustdive_mac::ax::frontmost_pid();
+            if !in_front(front, pid) {
+                let who = match front {
+                    Some(other) => format!("pid {other} is in front"),
+                    None => "no front app could be read".to_string(),
+                };
+                eprintln!(
+                    "Front    {who}, the click was for pid {pid} — nothing pressed. \
+                     Bring it forward and run again."
+                );
+                return false;
+            }
+            let point = before.frame.to_points(node.bounds.center());
+            let sent = rustdive_mac::input::click_at(point.x, point.y);
+            (format!("click {:.0},{:.0} pt", point.x, point.y), sent)
         }
     };
     let act_ms = t_act.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "Action   {} in {:.1} ms · sent {}",
-        outcome.action, act_ms, outcome.performed
-    );
-    if !outcome.performed {
+    println!("Action   {action} in {act_ms:.1} ms · sent {performed}");
+    if !performed {
         eprintln!("The action was not accepted.");
         return false;
     }
 
     // ---- 5. Postcondition
     //
-    // Look until something shows up, instead of sleeping and then looking
-    // once. The definition of what "worked" means lives in
-    // `postcondition` — in one place, so that the direct path and the
-    // service do not drift apart.
+    // Two channels, and they are not the same evidence, so which of them may
+    // decide depends on the press. A tree press is judged by the tree: look
+    // until something shows up, instead of sleeping and then looking once — one
+    // definition of "worked", in `postcondition`, so that the direct path and
+    // the service do not drift apart. A pixel press is judged by the window's
+    // words alone, because there is no element to watch — and because the tree
+    // knows nothing about the thing that was clicked: on a canvas inside a page
+    // it reports a focus change, and a focus change would turn a click into
+    // green for moving the keyboard somewhere.
+    //
     // Without an expectation: there is none here. The goal comes from the
     // ranker, and that one knows no target state — it only knows which node
-    // is meant. So what "worked" means is decided by the signals, as before.
-    let verdict = match crate::postcondition::check(
-        &handle,
-        &snap_before,
-        node.id,
-        front_before,
-        settle_ms,
-        None,
-    ) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Postcondition not measurable: {e}");
-            return false;
+    // is meant. So what "worked" means is decided by the signals.
+    let text = match &pick.pixels {
+        None => None,
+        Some(before) => second_look(pid, before),
+    };
+
+    let tree = if snap_before.nodes.is_empty() {
+        println!(
+            "Check    no Accessibility node in this app · the click left nothing there to \
+             read"
+        );
+        None
+    } else {
+        match crate::postcondition::check(
+            &handle,
+            &snap_before,
+            node.id,
+            front_before,
+            settle_ms,
+            None,
+        ) {
+            Ok(v) => {
+                print_tree_check(&v, settle_ms);
+                Some(v)
+            }
+            Err(e) => {
+                eprintln!("Postcondition not measurable: {e}");
+                None
+            }
         }
     };
 
+    if let Some((ms, change, _)) = text.as_ref() {
+        println!("Text     {ms:.0} ms · {}", change.summary());
+    }
+
+    // The rule, in one place: green only if a channel saw the step land — and
+    // only the channel that belongs to this press may count. For a pixel press
+    // the tree is context: on an app that has a tree but no candidate for the
+    // goal, a click on a canvas moves the keyboard focus, and `Verdict::ok()`
+    // counts that. It is not evidence about the thing that was clicked.
+    let pixel_press = pick.pixels.is_some();
+    let (tree_ok, signal) = (
+        tree.as_ref().map(|v| v.ok()),
+        text.as_ref().map(|(_, change, _)| change.signal()),
+    );
+    if pixel_press && let Some(moved) = tree_ok {
+        println!(
+            "Tree     {} · context only, a pixel press is judged by the window's text",
+            if moved { "moved" } else { "same" }
+        );
+    }
+    if took_effect(pixel_press, tree_ok, signal) {
+        let why = if pixel_press {
+            "the window's text changed"
+        } else {
+            "the tree moved"
+        };
+        println!("Result green — {why}.");
+        return true;
+    }
+
+    // A press on an element the tree knows is judged by the tree, and there a red
+    // is a real observation: the element exists, and nothing about it moved.
+    if !pixel_press {
+        println!(
+            "Result red — silent no-op. That is the case a click without a \
+             postcondition does not notice."
+        );
+        return false;
+    }
+
+    // A pixel press is different. Nothing in the tree knew that element, so a red
+    // would claim an observation nobody made; and the tree cannot make it green
+    // either. What is left is the window's words, and where they say nothing the
+    // answer is the absence of evidence.
+    let reason = match signal {
+        Some(crate::see::Signal::Unchanged) => {
+            "the window's words are the same before and after".to_string()
+        }
+        Some(crate::see::Signal::NoSignal) => "no text could be read to compare".to_string(),
+        Some(crate::see::Signal::OtherWindow) => {
+            "the window that answered is not the one that was clicked".to_string()
+        }
+        // `Changed` returns green above; `None` means the second look failed.
+        Some(crate::see::Signal::Changed) | None => {
+            "the window could not be read again".to_string()
+        }
+    };
+    println!("Result unverified — {reason}.");
+    if matches!(
+        signal,
+        Some(crate::see::Signal::Unchanged) | Some(crate::see::Signal::NoSignal)
+    ) {
+        // Only for a read of the same window: for another window, or no read at
+        // all, "OCR is conservative" is not the reason there is no verdict.
+        println!(
+            "         That is not proof the click did nothing: OCR is conservative, and a \
+             menu that opens without new words reads the same."
+        );
+    }
+    if let Some((_, _, shown)) = text.as_ref()
+        && !shown.is_empty()
+    {
+        println!("{shown}");
+    }
+    false
+}
+
+/// The second look for a pixel press: the window again, then the sets.
+///
+/// Returns the timing, the difference, and — only when the two sets are the same
+/// window and comparable — the sets as text, for a person who wants to see what
+/// was compared.
+fn second_look(pid: i32, before: &PixelBefore) -> Option<(f64, crate::see::Change, String)> {
+    let t = std::time::Instant::now();
+    let Ok(second) = crate::see::look_again(pid, None) else {
+        eprintln!("Second look failed — the window could not be read again.");
+        return None;
+    };
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    // The window the click was aimed at, not merely the process: a click that
+    // opens a document hands back a different window, whose words would differ
+    // from the first set by definition and would win a green for nothing.
+    let change = crate::see::compare_in(&before.text, &before.capture.window, &second);
+    let mut shown = String::new();
+    if matches!(
+        change.signal(),
+        crate::see::Signal::Unchanged | crate::see::Signal::NoSignal
+    ) {
+        // What it saw, so a person can judge it. The sets are printed on both
+        // sides and capped: a window with 400 lines would otherwise bury the
+        // verdict it belongs to. Not printed for a different window — those two
+        // sets are not comparable, and side by side they would read as if they
+        // were.
+        shown = text_sets(&before.text, &second.text, 12);
+    }
+    Some((ms, change, shown))
+}
+
+/// The two sets, side by side and capped.
+pub(crate) fn text_sets(
+    before: &crate::see::TextSet,
+    after: &crate::see::TextSet,
+    limit: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "         before {} line(s) · after {} line(s)\n",
+        before.len(),
+        after.len()
+    ));
+    for (name, set) in [("before", before), ("after", after)] {
+        out.push_str(&format!("         {name}:\n"));
+        for line in set.lines.iter().take(limit) {
+            out.push_str(&format!("           {line}\n"));
+        }
+        if set.len() > limit {
+            out.push_str(&format!("           … {} more\n", set.len() - limit));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// The tree's numbers, printed whenever it could be read.
+fn print_tree_check(verdict: &crate::postcondition::Verdict, settle_ms: u64) {
     println!(
         "Check    {:.1} ms reading in {} access(es) · waited {:.0} ms (upper bound {settle_ms})",
         verdict.read_ms, verdict.attempts, verdict.waited_ms
@@ -215,16 +512,162 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
             "same"
         }
     );
+}
 
-    if verdict.ok() {
-        println!("Result green — the action took effect.");
-        true
-    } else {
-        println!(
-            "Result red — silent no-op. That is the case a click without a \
-             postcondition does not notice."
+/// Is the app we aimed at the one in front?
+///
+/// A pixel press posts global coordinates, so the answer decides where the click
+/// lands. Unknown is not in front: a check that cannot be made is a reason not
+/// to press, not a reason to hope.
+fn in_front(front: Option<i32>, pid: i32) -> bool {
+    front == Some(pid)
+}
+
+/// Did the channel that owns this press see the step take effect?
+///
+/// Modelled on `Verdict::ok`: an explicit observation decides, and where there is
+/// none the answer is not green. Which observation counts depends on the press —
+/// the tree for a tree press, the window's words for a pixel press — because a
+/// pixel press is about something the tree never knew. The tree is still reported
+/// for a pixel press, as context and nothing more.
+///
+/// The text channel is deliberately weaker in both directions: it can promote to
+/// green, never demote to red, because a set of words that did not change is the
+/// absence of a signal, not a signal of absence.
+fn took_effect(pixel_press: bool, tree: Option<bool>, text: Option<crate::see::Signal>) -> bool {
+    if !pixel_press && tree == Some(true) {
+        return true;
+    }
+    text.and_then(crate::see::Signal::decides) == Some(true)
+}
+
+/// Should `--pixels` run after this miss?
+///
+/// Only when the tree had no candidate at all. `Insecure` means it did have
+/// candidates and the ranker refused to choose — the one case where a second
+/// look would override a decision instead of informing one.
+fn after_miss(miss: &Miss) -> bool {
+    !matches!(miss, Miss::Insecure { .. })
+}
+
+/// The tie, in the three lines `run` prints — and the answer: nothing is pressed.
+///
+/// A function and not a branch, because it is the one place in `run` that ends
+/// without a press and without a miss, and a test can hold the answer to account.
+/// `--pixels` is named in the message but does not change the answer: the screen
+/// would rank the same rows again, and a click at the centre of a guess is worse
+/// than no click.
+fn shared(tie: &task::Tie, pixels: bool) -> bool {
+    println!("Goal     {}", tie.headline());
+    println!("Among    {}", tie.named_line());
+    println!("Do       {}", tie.advice());
+    if pixels {
+        eprintln!(
+            "--pixels not used: the tree offered several elements at one score. \
+             Nothing on the screen was ranked."
         );
-        false
+    }
+    false
+}
+
+/// The screen's answer, when the tree had none.
+///
+/// OCR always — it costs 230 ms and needs no endpoint. The vision role only when
+/// one is configured. A refusal here names the line that would configure one: a
+/// pixel press that silently does nothing is worse than a message.
+fn by_pixels(pid: i32, goal: &str) -> Result<Pick, String> {
+    let (role, _) = crate::see::configured();
+    let look = crate::see::look(pid, Some(goal), role.is_some())?;
+
+    println!(
+        "Pixels   {}x{} px · {} of {} text line(s) became elements in {:.0} ms",
+        look.frame.pixels.0, look.frame.pixels.1, look.ocr_found, look.lines, look.ocr_ms
+    );
+    if let Some(asked) = &look.asked {
+        println!("Vision   {asked}");
+    }
+    if let Some(note) = &look.note {
+        eprintln!("Note     {note}");
+    }
+
+    if crate::see::stage(look.ocr_found, role.as_ref()) == Stage::None {
+        return Err(format!(
+            "No pixel path: no text could be read on this window and no vision role is \
+             configured.\nSet one with: {}",
+            crate::see::CONFIG_LINE
+        ));
+    }
+    if look.nodes.is_empty() {
+        return Err(match &look.note {
+            Some(note) => format!("No pixel candidate. {note}"),
+            None => "No pixel candidate on this screen.".to_string(),
+        });
+    }
+
+    // `embed` mode has already ranked and thresholded; the same
+    // `vector::assess` that path 2 uses decided, so it is not asked twice.
+    if let Some(conf) = look.confidence {
+        if !conf.confident {
+            return Err(format!(
+                "Image comparison is not sure enough: best {:.3}, margin {:.3} — I do not click.",
+                conf.best, conf.margin
+            ));
+        }
+        let nodes = look.nodes;
+        let node = match nodes.first() {
+            Some(n) => n.clone(),
+            None => return Err("No pixel candidate on this screen.".to_string()),
+        };
+        let (risk, decision) = task::assess(&node, &nodes);
+        return Ok(Pick {
+            source: format!(
+                "pixels · image {:.3} · margin {:.3} · {} candidate(s)",
+                conf.best,
+                conf.margin,
+                nodes.len()
+            ),
+            name: node.label.clone(),
+            node,
+            risk,
+            decision,
+            pixels: Some(PixelBefore {
+                frame: look.frame,
+                capture: look.capture,
+                text: look.text,
+            }),
+        });
+    }
+
+    // The tree's ranker and gate, over pixel nodes. It is the same function that
+    // ranked the tree, so a label that would have matched an AXButton matches an
+    // OCR line the same way.
+    let nodes = look.nodes;
+    let ranked = nodes.len();
+    match task::outcome(&nodes, goal, true) {
+        task::Outcome::One(c) => Ok(Pick {
+            node: c.node.clone(),
+            name: c.name.to_string(),
+            risk: c.risk,
+            decision: c.decision,
+            source: format!("pixels · {}", c.source()),
+            pixels: Some(PixelBefore {
+                frame: look.frame,
+                capture: look.capture,
+                text: look.text,
+            }),
+        }),
+        // One score on several lines: the screen does not separate them either,
+        // and a click at the centre of a guess is worse than no click.
+        task::Outcome::Shared(tie) => Err(format!(
+            "No pixel candidate for {goal:?}: {} · {}\n\
+             {ranked} text line(s) on the window were ranked.",
+            tie.headline(),
+            tie.advice()
+        )),
+        task::Outcome::Missed(miss) => Err(format!(
+            "No pixel candidate for {goal:?}: {miss}\n\
+             {ranked} text line(s) on the window were ranked."
+        )),
     }
 }
 
@@ -255,4 +698,176 @@ fn miss_note(miss: &Miss) -> Option<String> {
                 .join(", ")
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixels_only_step_in_when_the_tree_had_nothing() {
+        // No candidate at all: the screen is the only evidence left.
+        assert!(after_miss(&Miss::NotAsked));
+        assert!(after_miss(&Miss::Nothing));
+        assert!(after_miss(&Miss::Unavailable("no model".into())));
+        // The tree offered candidates and refused to pick one. Overriding that
+        // is how the wrong thing gets pressed twice.
+        assert!(!after_miss(&Miss::Insecure {
+            best: "Skydive parity gap roadmap".into(),
+            score: 0.346,
+            margin: 0.346,
+            hits: vec![("Skydive parity gap roadmap".into(), 0.346)],
+        }));
+    }
+
+    /// A tie ends `run` before the gate, before the brake and before any press.
+    ///
+    /// The answer is the point: `shared` returns `false` whatever `--pixels`
+    /// says, so no branch below it — the gate, the brake, the action — is
+    /// reached. And the thing that would have been pressed does not exist: the
+    /// two-way shape of the same finding is an `Err`, so a caller that forgot
+    /// this branch still holds nothing to press.
+    #[test]
+    fn a_tie_stops_run_without_a_press() {
+        let tie = task::Tie {
+            kind: task::TieKind::Score(45),
+            named: vec![
+                ("TextField".to_string(), "f1.txt".to_string()),
+                ("TextField".to_string(), "f77.txt".to_string()),
+                ("TextField".to_string(), "notiz.txt".to_string()),
+            ],
+            total: 291,
+        };
+        assert!(!shared(&tie, false), "a tie is not a run that happened");
+        assert!(!shared(&tie, true), "and `--pixels` does not lift it");
+        assert!(
+            task::Outcome::Shared(tie.clone()).into_result().is_err(),
+            "there is no element to press"
+        );
+
+        // What the message says: the score, the names, the count, and what a
+        // person can do about it.
+        let line = tie.named_line();
+        assert!(
+            line.contains("f1.txt") && line.ends_with("and 288 more"),
+            "{line}"
+        );
+        assert!(
+            tie.headline().contains("291 element(s) score 45"),
+            "{}",
+            tie.headline()
+        );
+        assert!(
+            tie.sentence().contains("rustdive plan"),
+            "{}",
+            tie.sentence()
+        );
+    }
+
+    #[test]
+    fn the_two_sets_print_side_by_side_and_capped() {
+        let set = |lines: &[&str]| crate::see::TextSet {
+            lines: lines.iter().map(|l| (*l).to_string()).collect(),
+        };
+        let both = set(&["bearbeiten", "datei"]);
+        let expected = r"         before 2 line(s) · after 2 line(s)
+         before:
+           bearbeiten
+           datei
+         after:
+           bearbeiten
+           datei";
+        assert_eq!(text_sets(&both, &both, 12), expected);
+
+        // A long window is capped and says how much it left out, so a person
+        // reads the verdict above the sets instead of scrolling past them.
+        let long = crate::see::TextSet {
+            lines: (0..30).map(|i| format!("line {i:02}")).collect(),
+        };
+        let capped = text_sets(&long, &both, 12);
+        assert!(capped.contains("… 18 more"), "{capped}");
+    }
+
+    #[test]
+    fn a_step_is_green_only_when_a_channel_saw_it_land() {
+        use crate::see::Signal;
+        // The tree moved: the old evidence for a tree press, unchanged.
+        assert!(took_effect(false, Some(true), None));
+        // The window's words moved: the only evidence a pixel press can produce.
+        assert!(took_effect(true, None, Some(Signal::Changed)));
+        assert!(took_effect(false, None, Some(Signal::Changed)));
+        // Neither channel can prove a negative, so no combination here is red —
+        // and none of these is green.
+        assert!(!took_effect(false, Some(false), None));
+        assert!(!took_effect(true, Some(false), Some(Signal::Unchanged)));
+        assert!(!took_effect(true, None, Some(Signal::Unchanged)));
+        // Nothing was read at all: unverified, never green.
+        assert!(!took_effect(true, None, Some(Signal::NoSignal)));
+        assert!(!took_effect(true, None, Some(Signal::OtherWindow)));
+        assert!(!took_effect(true, None, None));
+    }
+
+    #[test]
+    fn the_tree_cannot_make_a_pixel_press_green() {
+        use crate::see::Signal;
+        // The case that was wrong: an app with a tree but no candidate for the
+        // goal, so the press went over pixels. A click on a canvas moves the
+        // keyboard focus, `Verdict::ok()` counts that, and the old rule printed
+        // "green — the tree moved" for a click on an element the tree never saw.
+        assert!(!took_effect(true, Some(true), Some(Signal::Unchanged)));
+        assert!(!took_effect(true, Some(true), None));
+        assert!(!took_effect(true, Some(true), Some(Signal::NoSignal)));
+        // The same observation on a tree press still decides: there the element
+        // is known, and its movement is about the thing that was pressed.
+        assert!(took_effect(false, Some(true), None));
+    }
+
+    /// Not a test: what the two new checks cost, so the doc's table stays
+    /// measured instead of asserted.
+    ///
+    /// ```text
+    /// cargo test -p rustdive probe_check_costs -- --ignored --nocapture
+    /// ```
+    ///
+    /// The frontness check is one `frontmost_pid()`, the window identity check
+    /// one window list — the same call `still_there()` already makes, which is
+    /// why the pair costs less than a millisecond against a 179 ms look.
+    #[test]
+    #[ignore]
+    fn probe_check_costs() {
+        let Some(pid) = rustdive_mac::ax::frontmost_pid() else {
+            eprintln!("no front app to measure against");
+            return;
+        };
+        let (mut front, mut list) = (Vec::new(), Vec::new());
+        for _ in 0..40 {
+            let t = std::time::Instant::now();
+            let _ = rustdive_mac::ax::frontmost_pid();
+            front.push(t.elapsed().as_secs_f64() * 1e6);
+            let t = std::time::Instant::now();
+            let _ = rustdive_mac::screen::focused_window(pid);
+            list.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        front.sort_by(f64::total_cmp);
+        list.sort_by(f64::total_cmp);
+        eprintln!(
+            "frontmost_pid  med {:6.1} µs · {:.1} to {:.1} · n = 40",
+            front[20], front[0], front[39]
+        );
+        eprintln!(
+            "focused_window med {:6.1} µs · {:.1} to {:.1} · n = 40 · pid {pid}",
+            list[20], list[0], list[39]
+        );
+    }
+
+    #[test]
+    fn the_front_pid_decides_whether_a_pixel_click_is_posted() {
+        // A stub, because the real answer changes while this runs: what is being
+        // held is that another pid in front is a refusal, not a click.
+        assert!(!in_front(Some(92459), 679));
+        assert!(in_front(Some(679), 679));
+        // Unknown is not in front: a check that cannot be made is a reason not
+        // to press, not a reason to hope.
+        assert!(!in_front(None, 679));
+    }
 }

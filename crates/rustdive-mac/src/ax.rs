@@ -652,7 +652,16 @@ pub struct AxTree {
 // element, and that call was a Mach round trip of its own: three round trips per
 // node became two. Measured nine times on the same 989-node window: p50 107.8 ms
 // before, 75.7 ms after, min 96.8 -> 72.8.
-const ATTRS: [&str; 11] = [
+//
+// `AXPlaceholderValue` is the twelfth for the same reason: one more slot in a
+// call that is already going out, not a call of its own. A separate read would
+// cost a round trip per element, which on the 3000-node window is the whole
+// budget (see docs/measurements/text.md for the measured delta).
+//
+// The array order is the slot order: `AXUIElementCopyMultipleAttributeValues`
+// answers in request order, and `A_*` below name the slots. The two move
+// together or the tree reads a role where a position belongs.
+const ATTRS: [&str; 12] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -663,6 +672,7 @@ const ATTRS: [&str; 11] = [
     "AXSize",
     "AXEnabled",
     "AXFocused",
+    "AXPlaceholderValue",
     "AXChildren",
 ];
 const A_ROLE: usize = 0;
@@ -675,7 +685,37 @@ const A_POSITION: usize = 6;
 const A_SIZE: usize = 7;
 const A_ENABLED: usize = 8;
 const A_FOCUSED: usize = 9;
-const A_CHILDREN: usize = 10;
+const A_PLACEHOLDER: usize = 10;
+const A_CHILDREN: usize = 11;
+
+/// The word on the element: title, else description, else the prompt.
+///
+/// `AXPlaceholderValue` is the fourth place a name can stand and the one this
+/// reader did not fetch until now. It is what an empty web input has instead of
+/// a name: a `<input placeholder="Search the web">` reports nothing for title,
+/// description and value, and the prompt is the only word on it.
+///
+/// It is folded into the label instead of being carried beside it, and it stays
+/// folded after something has been typed into the field. The reason is identity:
+/// a node's ID is derived from its label, and a prompt that vanished with the
+/// content would hand the same field a new identity the moment somebody
+/// types — after the handle was taken, which is exactly when a stale identity
+/// does damage. The prompt belongs to the field, not to what is in it.
+///
+/// Where the two really differ — a field *showing* its prompt versus one that
+/// has a name of its own — the reader tells them apart by the value (see
+/// `sources` in text.rs), so nothing is lost by not keeping a second string.
+///
+/// Not every app publishes a prompt: both `NSSearchField`s measured on this
+/// system (Finder's and Safari's) answer `nil` for this attribute, and are named
+/// by their subrole instead. Measured in docs/measurements/text.md.
+fn label_of(title: Option<&str>, desc: Option<&str>, placeholder: Option<&str>) -> String {
+    let filled = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
+    filled(title)
+        .or_else(|| filled(desc))
+        .or_else(|| filled(placeholder))
+        .unwrap_or_default()
+}
 
 pub fn capture_tree(scale: Scale) -> Result<AxTree, SourceError> {
     let t0 = std::time::Instant::now();
@@ -718,18 +758,152 @@ struct Held {
 }
 
 /// Does this handle still mean the node with this role and label?
+///
+/// One round trip, four attributes: the label is assembled by the same rule the
+/// walk used (`label_of`), otherwise a field named by its prompt would fail its
+/// own identity check and lose its handle on every access.
 fn still_means(el: &Cf, role: &str, label: &str) -> bool {
-    let jetzt_role = unsafe { attr_string(el.raw(), "AXRole") }.unwrap_or_default();
-    if jetzt_role != role {
+    const NAMES: [&str; 4] = ["AXRole", "AXTitle", "AXDescription", "AXPlaceholderValue"];
+    // SAFETY: the caller holds the element; every returned object is released
+    // exactly once through `Cf`.
+    let vals = unsafe { attr_bulk(el.raw(), &NAMES) };
+    let string = |i: usize| vals[i].as_ref().and_then(|c| c.as_string());
+    if string(0).unwrap_or_default() != role {
         return false;
     }
-    let jetzt_label = unsafe {
-        attr_string(el.raw(), "AXTitle")
-            .filter(|t| !t.is_empty())
-            .or_else(|| attr_string(el.raw(), "AXDescription"))
+    label_of(
+        string(1).as_deref(),
+        string(2).as_deref(),
+        string(3).as_deref(),
+    ) == label
+}
+
+/// What one element says about itself, read without reading the tree.
+///
+/// A tree walk reads twelve attributes of every element — 990 of them for one
+/// web view — to answer a question about a single one. A revalidation reads seven
+/// attributes of that one element, in a single
+/// `AXUIElementCopyMultipleAttributeValues` call. It exists because a cached
+/// tree has to be checked for a price that is smaller than the walk it replaces,
+/// otherwise the cache is only a promise.
+#[derive(Debug, Clone)]
+pub struct NodeState {
+    pub role: String,
+    pub label: String,
+    pub enabled: bool,
+    /// In pixels, like `Node::bounds`; empty when the element reports no frame.
+    pub bounds: Rect,
+    /// Whether the element answered with a frame at all. A menu item that is not
+    /// open has none — its node carries an empty rectangle as well, so the two
+    /// say the same thing and no comparison invents a difference.
+    pub has_frame: bool,
+}
+
+/// How far a live element has drifted from the node a cache said it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drift {
+    /// Role, label and frame are what the tree said.
+    Same,
+    /// The same element, moved: role and label are unchanged, the frame is not.
+    /// The identity holds, the coordinates do not — a caller that drew a ring or
+    /// planned a click at those coordinates has to redraw, but nothing about the
+    /// element is in doubt.
+    Moved,
+    /// No longer the same element: role or label changed, or it stopped being
+    /// enabled. Nothing may be pressed on this state — what the cache knew about
+    /// it is gone.
+    Changed,
+}
+
+impl NodeState {
+    /// Whether this state still means the node with this role, label and frame.
+    ///
+    /// Role and label identify, the frame places. Split into three answers and
+    /// not two, because "moved" and "became something else" call for different
+    /// reactions: a moved element is still the target of the press, a changed one
+    /// is not.
+    pub fn drift_from(&self, node: &Node) -> Drift {
+        if self.role != node.role || self.label != node.label {
+            return Drift::Changed;
+        }
+        // A disabled element is a silent no-op: `AXPress` acknowledges it with
+        // success and does nothing (measured: code 0 in 0.1 ms, no effect). So a
+        // flip in either direction means the cached node no longer describes what
+        // a press would do, and the tree has to be read again.
+        if self.enabled != node.enabled {
+            return Drift::Changed;
+        }
+        // Only when both sides have a frame: a menu item stands in no window, and
+        // its live element may report one anyway.
+        if self.has_frame
+            && node.bounds.area() > 0.0
+            && self.bounds.area() > 0.0
+            && self.bounds.quantized() != node.bounds.quantized()
+        {
+            return Drift::Moved;
+        }
+        Drift::Same
     }
-    .unwrap_or_default();
-    jetzt_label == label
+
+    /// Whether this state is the element a node describes: same role, same
+    /// label, and — when both sides report a frame — the same place.
+    ///
+    /// Stricter than "not `Drift::Changed`": the question here is not whether a
+    /// cached node still means what it meant, but whether *this* element is the
+    /// one that was aimed at. Two fields with the same name stand in different
+    /// places, so a moved frame is a different element and not a detail.
+    pub fn is_the_node(&self, node: &Node) -> bool {
+        if self.role != node.role || self.label != node.label {
+            return false;
+        }
+        !self.has_frame
+            || node.bounds.area() <= 0.0
+            || self.bounds.quantized() == node.bounds.quantized()
+    }
+}
+
+/// The seven attributes that describe an element without walking a tree.
+///
+/// The order is the slot order, as with `ATTRS`: `state_from` reads by index.
+const STATE_ATTRS: [&str; 7] = [
+    "AXRole",
+    "AXTitle",
+    "AXDescription",
+    "AXPlaceholderValue",
+    "AXEnabled",
+    "AXPosition",
+    "AXSize",
+];
+
+/// Turns the values of `STATE_ATTRS` into a state.
+///
+/// `None` when the element answered nothing at all — gone, or the handle
+/// recycled. One attribute missing is normal (a leaf has no title); all seven
+/// missing is an element that is no longer there.
+fn state_from(vals: &[Option<Cf>], scale: Scale) -> Option<NodeState> {
+    if vals.len() != STATE_ATTRS.len() || vals.iter().all(|v| v.is_none()) {
+        return None;
+    }
+    let string = |i: usize| vals[i].as_ref().and_then(|c| c.as_string());
+    let (position, size) = (
+        vals[5].as_ref().and_then(|c| unsafe { axvalue_point(c) }),
+        vals[6].as_ref().and_then(|c| unsafe { axvalue_size(c) }),
+    );
+    let (bounds, has_frame) = match (position, size) {
+        (Some((x, y)), Some((w, h))) => (Rect::new(x, y, w, h).from_logical(scale), true),
+        _ => (Rect::new(0.0, 0.0, 0.0, 0.0), false),
+    };
+    Some(NodeState {
+        role: string(0).unwrap_or_default(),
+        label: label_of(
+            string(1).as_deref(),
+            string(2).as_deref(),
+            string(3).as_deref(),
+        ),
+        enabled: vals[4].as_ref().and_then(|c| c.as_bool()).unwrap_or(true),
+        bounds,
+        has_frame,
+    })
 }
 
 pub struct AppHandle {
@@ -1013,10 +1187,8 @@ unsafe fn walk(
 
         let title = vals[A_TITLE].as_ref().and_then(|c| c.as_string());
         let desc = vals[A_DESC].as_ref().and_then(|c| c.as_string());
-        let label = title
-            .filter(|s| !s.is_empty())
-            .or_else(|| desc.filter(|s| !s.is_empty()))
-            .unwrap_or_default();
+        let placeholder = vals[A_PLACEHOLDER].as_ref().and_then(|c| c.as_string());
+        let label = label_of(title.as_deref(), desc.as_deref(), placeholder.as_deref());
 
         let actions = if never_actionable(&role) {
             Vec::new()
@@ -1153,6 +1325,28 @@ unsafe fn set_true(element: AXUIElementRef, name: &str) -> bool {
             return false;
         };
         AXUIElementSetAttributeValue(element, key.raw(), kCFBooleanTrue) == 0
+    }
+}
+
+/// Asks a WebKit app to build its full Accessibility tree.
+///
+/// `AXEnhancedUserInterface` is the switch the assistive clients set on a WebKit
+/// app. Without it the app answers with its chrome and reports no windows at all
+/// — measured on a browser with pages open: `AXWindows` came back empty and the
+/// walk returned 34 nodes of toolbar. It is the counterpart to
+/// `enable_manual_accessibility`, which is the switch a Chromium app wants; a
+/// caller that does not know which engine it faces sets both.
+///
+/// Nothing is read here and nothing is decided: the app builds the tree on its
+/// own, and the next walk sees it.
+pub fn enable_enhanced_ui(pid: Pid) -> bool {
+    // SAFETY: app is retained, the attribute is a known switch.
+    unsafe {
+        let Some(app) = Cf::new(AXUIElementCreateApplication(pid)) else {
+            return false;
+        };
+        AXUIElementSetMessagingTimeout(app.raw(), MESSAGING_TIMEOUT);
+        set_true(app.raw(), "AXEnhancedUserInterface")
     }
 }
 
@@ -1475,6 +1669,107 @@ impl AppHandle {
         map.get(&target.0).map(|h| h.el.retained())
     }
 
+    /// Reads back what one element of the last walk says about itself now.
+    ///
+    /// One round trip, seven attributes: role, title, description, prompt,
+    /// enabled, position, size. That is the whole price of proving that a cached
+    /// tree still means what it meant — a walk of the same app costs a hundred
+    /// times as much (see `docs/measurements/latency.md`).
+    ///
+    /// `None` means the element answered nothing at all: it is gone, or the
+    /// handle has been recycled for another element. A caller must take that as
+    /// "not this node any more" and read the tree, never as "unchanged".
+    ///
+    /// The handle is borrowed, not taken: `element` is the one that decides
+    /// whether a press may use it, and it re-checks in front of the action.
+    pub fn revalidate(&self, target: NodeId) -> Option<NodeState> {
+        let map = self.last_elements.borrow();
+        let held = map.get(&target.0)?;
+        // SAFETY: the handle holds the element for the length of the borrow, and
+        // every returned object is released exactly once through `Cf`.
+        let vals = unsafe { attr_bulk(held.el.raw(), &STATE_ATTRS) };
+        state_from(&vals, self.scale)
+    }
+
+    /// The value of one node, read from its element in one round trip.
+    ///
+    /// The cheap read-back: a walk answers "did this field's value change" for a
+    /// whole tree, and a caller that has the node ID already has the handle. The
+    /// identity check inside `element` is included in the price — a handle that
+    /// no longer means the node is `None`, not an answer.
+    pub fn value(&self, target: NodeId) -> Option<String> {
+        let element = self.element(target)?;
+        // SAFETY: the element is retained for the length of this call.
+        unsafe { attr_string(element.raw(), "AXValue") }
+    }
+
+    /// The element that holds the keyboard focus right now, described like a
+    /// node.
+    ///
+    /// Two round trips: the app names the focused element, that element answers
+    /// `STATE_ATTRS` in one call. `focused_element` says *what* has the focus in
+    /// one line; this one makes the same element comparable to a node, which is
+    /// what a caller needs to prove that a focus write landed where it was
+    /// aimed. That proof is the point of the whole focus path: a focus nobody
+    /// confirmed must not be typed into.
+    pub fn focused_state(&self) -> Option<NodeState> {
+        // SAFETY: the app element is held by the handle; the focused element is
+        // retained by `Cf` and released exactly once.
+        unsafe {
+            let focused = attr(self.app.raw(), "AXFocusedUIElement")?;
+            let vals = attr_bulk(focused.raw(), &STATE_ATTRS);
+            state_from(&vals, self.scale)
+        }
+    }
+
+    /// Puts the keyboard focus on an element by writing `AXFocused = true`.
+    ///
+    /// The way in for elements that offer no `AXPress`: a Finder list row has
+    /// `AXOpen`, `AXShowMenu` and `AXConfirm`, and pressing any of them opens the
+    /// file or submits the row — none of them focuses the filename field. A click
+    /// at the row's centre selects the row and leaves the keyboard focus on the
+    /// cell, so the text never arrives (measured, see
+    /// `docs/measurements/text.md`).
+    ///
+    /// The write is the same attribute the walk reads, so the caller can check
+    /// it with `focused_state` afterwards. Nothing is assumed here: an app may
+    /// refuse the write, or acknowledge it and leave the focus where it was.
+    pub fn focus(&self, element: &Cf) -> Result<(), SourceError> {
+        // SAFETY: element is retained by the caller; the attribute name and the
+        // boolean are held for the length of the call.
+        let code = unsafe {
+            let Some(key) = cfstring("AXFocused") else {
+                return Err(SourceError::Os("AXFocused cannot be represented".into()));
+            };
+            AXUIElementSetAttributeValue(element.raw(), key.raw(), kCFBooleanTrue)
+        };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(set_failure(code))
+        }
+    }
+
+    /// Which element holds the keyboard focus right now, as role and label.
+    ///
+    /// Two round trips: the app answers with the element, the element with the
+    /// two attributes that name it. Cheap enough for a postcondition probe that
+    /// would otherwise read the whole tree, and the focus is the one thing a
+    /// press changes that has nothing to do with the pressed element.
+    pub fn focused_element(&self) -> Option<(String, String)> {
+        // SAFETY: the app element is held by the handle; the focused element is
+        // retained by `Cf`.
+        unsafe {
+            let focused = attr(self.app.raw(), "AXFocusedUIElement")?;
+            let role = attr_string(focused.raw(), "AXRole").unwrap_or_default();
+            let label = attr_string(focused.raw(), "AXTitle")
+                .filter(|t| !t.is_empty())
+                .or_else(|| attr_string(focused.raw(), "AXDescription"))
+                .unwrap_or_default();
+            Some((role, label))
+        }
+    }
+
     /// Performs an action and reports why it did not work.
     ///
     /// `perform` only answers "yes or no". Here the code matters: an element
@@ -1685,9 +1980,110 @@ fn perform_failure(code: i32) -> SourceError {
     SourceError::Os(text)
 }
 
+/// What a refused `AXUIElementSetAttributeValue` means.
+///
+/// The four codes that a focus write actually produces on this system. -25205 is
+/// the important one: the attribute exists and the app will not have it written —
+/// a read-only element, and the reason a caller needs a fallback instead of a
+/// retry.
+fn set_failure(code: i32) -> SourceError {
+    let text = match code {
+        // -25202: the element no longer exists.
+        -25202 => "element vanished before it could be focused".to_string(),
+        -25204 => "the app did not answer in time".to_string(),
+        -25205 => "the element does not accept the focus attribute".to_string(),
+        -25201 => "the focus attribute was refused as an illegal argument".to_string(),
+        -25208 => "the element does not implement setting the focus".to_string(),
+        other => format!("AXUIElementSetAttributeValue failed with {other}"),
+    };
+    SourceError::Os(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Cf` holding one string, for the tests that parse attribute slots and
+    /// need no app: building a CFString is a local operation.
+    fn cf(text: &str) -> Option<Cf> {
+        unsafe { cfstring(text) }
+    }
+
+    /// A node the way a walk would leave it: a button with a frame.
+    fn node() -> Node {
+        Node {
+            id: NodeId(7),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: "Änderungsdatum".into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(100.0, 200.0, 40.0, 20.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    /// The state a revalidation reads back for that node, unchanged.
+    fn state() -> NodeState {
+        NodeState {
+            role: "AXButton".into(),
+            label: "Änderungsdatum".into(),
+            enabled: true,
+            bounds: Rect::new(100.0, 200.0, 40.0, 20.0),
+            has_frame: true,
+        }
+    }
+
+    #[test]
+    fn an_unchanged_element_has_not_drifted() {
+        assert_eq!(state().drift_from(&node()), Drift::Same);
+    }
+
+    /// The reason for the third answer: a moved element is still the target of
+    /// the press, and refusing it would refuse a press that is fine.
+    #[test]
+    fn a_moved_element_is_the_same_element_elsewhere() {
+        let mut moved = state();
+        moved.bounds = Rect::new(100.0, 400.0, 40.0, 20.0);
+        assert_eq!(moved.drift_from(&node()), Drift::Moved);
+    }
+
+    #[test]
+    fn another_role_or_label_is_another_element() {
+        let mut other = state();
+        other.role = "AXStaticText".into();
+        assert_eq!(other.drift_from(&node()), Drift::Changed);
+
+        let mut renamed = state();
+        renamed.label = "Größe".into();
+        assert_eq!(renamed.drift_from(&node()), Drift::Changed);
+    }
+
+    /// A disabled element answers `AXPress` with success and does nothing, so a
+    /// flip in either direction is a change of state and not a detail.
+    #[test]
+    fn a_flipped_enabled_is_a_change_and_not_a_detail() {
+        let mut off = state();
+        off.enabled = false;
+        assert_eq!(off.drift_from(&node()), Drift::Changed);
+    }
+
+    /// A menu item stands in no window: its node carries an empty rectangle while
+    /// its live element may report one. Comparing those two would call every menu
+    /// item changed, and then no menu press would ever be cached.
+    #[test]
+    fn a_frame_that_one_side_does_not_have_is_no_difference() {
+        let mut menu = node();
+        menu.bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(state().drift_from(&menu), Drift::Same);
+
+        let mut without = state();
+        without.has_frame = false;
+        without.bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(without.drift_from(&node()), Drift::Same);
+    }
 
     /// The default is the window the person is in, and it is a test because the
     /// default is the whole design: seven Finder windows cost 2981 ms and hit the
@@ -1763,5 +2159,137 @@ mod tests {
 
         let nichts = vec!["AXShowMenu".to_string()];
         assert_eq!(pick_action(&nichts), "", "otherwise it presses blindly");
+    }
+
+    // ---- the prompt slot
+
+    /// The batch and its slot numbers are one thing in two places. If a name is
+    /// added or moved without its constant, every node reads a role where a
+    /// position stands — and that is silent, because the values are all strings
+    /// and all non-empty.
+    #[test]
+    fn the_slots_and_the_attribute_names_move_together() {
+        const SLOTS: [usize; 12] = [
+            A_ROLE,
+            A_SUBROLE,
+            A_TITLE,
+            A_DESC,
+            A_VALUE,
+            A_IDENTIFIER,
+            A_POSITION,
+            A_SIZE,
+            A_ENABLED,
+            A_FOCUSED,
+            A_PLACEHOLDER,
+            A_CHILDREN,
+        ];
+        let mut sorted = SLOTS;
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            "every slot is named exactly once"
+        );
+        assert_eq!(ATTRS.len(), 12, "one value comes back per requested name");
+        assert_eq!(ATTRS[A_PLACEHOLDER], "AXPlaceholderValue");
+        assert_eq!(ATTRS[A_CHILDREN], "AXChildren");
+        assert_eq!(ATTRS[A_ROLE], "AXRole");
+        assert_eq!(ATTRS[A_FOCUSED], "AXFocused");
+
+        let mut names: Vec<&str> = ATTRS.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ATTRS.len(), "no attribute is asked for twice");
+    }
+
+    /// The case the whole attribute exists for: an empty field whose only word
+    /// is its prompt.
+    #[test]
+    fn a_prompt_names_a_field_that_has_nothing_else() {
+        assert_eq!(label_of(None, None, Some("Search")), "Search");
+        assert_eq!(label_of(Some(""), Some(""), Some("Suchen")), "Suchen");
+    }
+
+    /// A prompt is the weakest of the three, not a peer: an element with a title
+    /// keeps it, otherwise every search field would answer to two names.
+    #[test]
+    fn a_prompt_never_overrides_a_title() {
+        assert_eq!(label_of(Some("Adresse"), None, Some("Search")), "Adresse");
+        assert_eq!(label_of(None, Some("Adresse"), Some("Search")), "Adresse");
+    }
+
+    /// No prompt, no title, no description: the label stays empty exactly as
+    /// before the attribute was read. A field without a prompt must not become
+    /// nameless-by-accident, and a node that was nameless must stay so.
+    #[test]
+    fn without_a_prompt_the_label_is_what_it_was() {
+        assert_eq!(label_of(None, None, None), "");
+        assert_eq!(label_of(Some(""), None, Some("")), "");
+        assert_eq!(label_of(Some("Titel"), Some("Beschreibung"), None), "Titel");
+    }
+
+    /// Parsing the state attributes, with the two texts that name an element.
+    /// Position, size and enabled are absent here — a frame and a boolean are
+    /// not things a test can build — and a missing frame has to read as "no
+    /// frame", not as a frame at the origin.
+    #[test]
+    fn a_state_is_parsed_from_its_slots() {
+        let vals = vec![
+            cf("AXTextField"),
+            cf(""),
+            cf(""),
+            cf("Search"),
+            None,
+            None,
+            None,
+        ];
+        let state = state_from(&vals, Scale::default()).expect("four of seven is an answer");
+        assert_eq!(state.role, "AXTextField");
+        assert_eq!(state.label, "Search", "the prompt is the name");
+        assert!(state.enabled, "an absent AXEnabled means enabled");
+        assert!(!state.has_frame);
+    }
+
+    /// Nothing readable is not a state. Taking it as one would let a caller
+    /// compare against a role of "" and confirm whatever answered nothing.
+    #[test]
+    fn no_answer_is_no_state() {
+        let empty: Vec<Option<Cf>> = vec![None, None, None, None, None, None, None];
+        assert!(state_from(&empty, Scale::default()).is_none());
+        assert!(state_from(&[], Scale::default()).is_none());
+    }
+
+    /// Two fields with the same name stand in different places: the focused one
+    /// has to be *this* one, not a neighbour with the same label.
+    #[test]
+    fn the_same_name_in_another_place_is_another_element() {
+        let mut state = state();
+        state.role = "AXTextField".into();
+        state.label = "Search".into();
+        let mut field = node();
+        field.role = "AXTextField".into();
+        field.label = "Search".into();
+        field.bounds = Rect::new(100.0, 200.0, 40.0, 20.0);
+        assert!(state.is_the_node(&field));
+
+        state.bounds = Rect::new(100.0, 400.0, 40.0, 20.0);
+        assert!(
+            !state.is_the_node(&field),
+            "a field 200 points lower is not the one that was aimed at"
+        );
+    }
+
+    /// A refused focus write is a finding with a reason, not a retry. The code is
+    /// the one a read-only element produces.
+    #[test]
+    fn a_refused_focus_write_says_what_was_refused() {
+        let e = set_failure(-25205);
+        let text = e.to_string();
+        assert!(text.contains("focus"), "{text}");
+        assert!(
+            !text.contains("-25205"),
+            "no number in the sentence: {text}"
+        );
+        assert!(set_failure(-25299).to_string().contains("-25299"));
     }
 }

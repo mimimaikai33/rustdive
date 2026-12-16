@@ -27,6 +27,79 @@
 //! that nothing was changed after writing. That is the cheaper claim, and the
 //! one that is sufficient for this purpose — but one should not confuse it with
 //! the other.
+//!
+//! # One writer, and the file is the authority
+//!
+//! A chain that two processes number independently is not a chain with a gap —
+//! it is two chains in one file, and every reader must refuse it. Measured on this
+//! machine before the discipline below existed: `~/Library/Application
+//! Support/rustdive/journal.jsonl` ended at entry 164 carrying sequence number
+//! 116, because the service appended from a head it had loaded at startup while
+//! each command numbered its own. `replay` then refused a file that was the only
+//! proof of what had happened on that desktop.
+//!
+//! So an append is one operation with four parts, and all four happen while one
+//! exclusive lock is held on the journal file:
+//!
+//! ```text
+//! open    create the file if it is not there
+//! lock    try_lock, again and again for at most LOCK_WAIT, then fail
+//! read    the whole file, parse it, verify the chain
+//! write   continue from its last seq and head hash, append one line
+//! ```
+//!
+//! and every caller goes through [`append_to`] — the service, `task`, `do`. There
+//! is no variant that keeps a head in memory and writes from it: an in-memory
+//! `Journal` is a cache of what the file said, never a source of sequence numbers.
+//! A writer whose copy is stale adopts the file, because the read under the lock
+//! replaces it.
+//!
+//! Why the lock lives on the journal itself and not on a lock file beside it: one
+//! object to hold, nothing to leak, and every writer that follows the discipline
+//! reaches for the same inode. A rotation — the service setting a broken chain
+//! aside, see below — is therefore checked for explicitly: after locking, the
+//! writer compares the handle's identity with the path, and starts over when they
+//! differ, so that an append can never land in the file that was just set aside
+//! as evidence.
+//!
+//! Why a lock that cannot be taken is a failed append and not an unlocked one: an
+//! unlocked append is exactly the fork this section exists to prevent, and the
+//! caller can say "nothing was recorded" while a fork cannot be said at all. A
+//! writer holds the lock for a read and one write — microseconds to a few
+//! milliseconds — so a second of waiting is a hundred times the expected hold, and
+//! past it something is wrong rather than slow.
+//!
+//! Why one refusal is not a verdict either: measured on this machine, a
+//! `try_lock` of a freshly opened handle returned `EWOULDBLOCK` while a shared
+//! lock on the same handle succeeded and the next attempt two milliseconds later
+//! got the exclusive one, with no other process holding the file in `lsof`. Asking
+//! again for a bounded while is therefore what makes an append reliable; failing on
+//! the first refusal would fail actions that had nothing wrong with them.
+//!
+//! What it costs: every append reads the file (O(entries)) instead of writing one
+//! line. Measured against a release build: 192 µs into an empty file, 562 µs at
+//! 300 entries (58 KB), 1.4 ms at 1000 (194 KB), 3.9 ms at 3000 (586 KB), 8.3 ms
+//! at 5000 (978 KB). Two or three appends belong to one press, whose own work
+//! costs about 37 ms, so at the sizes this desktop reaches the read is inside the
+//! noise of the step around it; at a hundred thousand entries it would not be, and
+//! the answer then is a new journal, not a faster fork.
+//!
+//! # A broken file is never repaired in place
+//!
+//! There is no function here that re-numbers or re-links existing entries, and
+//! that is the point: re-hashing a forked file would produce a chain that *claims*
+//! to be the old one, which is the forgery the chain exists to detect. The only
+//! repair is to set the file aside — it stays readable, with its break in it — and
+//! to start a new chain. The resident process does that at startup, because it
+//! cannot stop acting and it says so on stderr; a command that is about to act
+//! refuses instead ([`append_to`] returns the break), because a silent new chain
+//! would hide that the old proof broke. `replay` stays the arbiter and keeps
+//! failing on a forked file: the fix is the writer, not a reader that forgives.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -288,6 +361,187 @@ impl Journal {
     }
 }
 
+// ------------------------------------------------------------- The one writer
+
+/// How long an append waits for the writer lock before it gives up.
+///
+/// A writer holds the lock for a read of the file and one write, so this is a
+/// hundred times the expected hold: long enough that a busy journal never turns a
+/// real action into a failure, short enough that a stuck writer shows up as an
+/// error instead of a command that hangs.
+pub const LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one attempt waits before it asks for the lock again.
+const LOCK_RETRY: Duration = Duration::from_millis(2);
+
+/// How often a locked writer follows the path when the file was replaced under it.
+///
+/// A rotation happens once per broken chain, so three attempts cover a rotation
+/// that lands while this writer is opening the file. More would only hide a
+/// directory that is being rewritten in a loop.
+const REPLACED_RETRIES: usize = 3;
+
+/// The journal file, held under an exclusive lock — the one writer.
+///
+/// Everything that changes the file goes through here (see the module docs): the
+/// lock excludes the other processes, the read under it makes the file's head the
+/// only head there is, and the write adds exactly one line to it.
+pub struct Locked {
+    file: File,
+    path: PathBuf,
+}
+
+impl Locked {
+    /// Opens the file — creating it if it is not there — and locks it for writing.
+    ///
+    /// `wait` bounds the wait for the lock. `Duration::ZERO` means one attempt:
+    /// that is what a test uses to prove the failure, and what a caller would use
+    /// if it would rather not wait at all.
+    ///
+    /// `File::try_lock` is stable since 1.89 and the workspace manifest still says
+    /// `rust-version = "1.85"`. That number is stale rather than aspirational: the
+    /// code already needs 1.88 for the let chains in `serve`, `run` and `see`, and
+    /// this module needs 1.89. The honest fix is one line in `Cargo.toml`
+    /// (`rust-version = "1.89"`), owned by whoever merges; until then the lint is
+    /// silenced here and nowhere else, instead of writing the lock by hand with
+    /// libc — which this crate promises not to link.
+    #[allow(clippy::incompatible_msrv)]
+    pub fn open(path: &Path, wait: Duration) -> Result<Locked, String> {
+        let deadline = Instant::now() + wait;
+        for _ in 0..REPLACED_RETRIES {
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("journal {} not openable: {e}", path.display()))?;
+
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "journal {} is locked by another writer — nothing appended",
+                                path.display()
+                            ));
+                        }
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                    Err(TryLockError::Error(e)) => {
+                        return Err(format!("journal {} not lockable: {e}", path.display()));
+                    }
+                }
+            }
+
+            // The lock is on the handle, not on the name. A rotation renames the
+            // file it replaces, and an append that followed the handle would land
+            // in the chain that was just set aside as evidence — so the name is
+            // compared with the handle, and a writer that finds them apart starts
+            // over on whatever now stands at the path.
+            if same_file(&file, path) {
+                return Ok(Locked {
+                    file,
+                    path: path.to_path_buf(),
+                });
+            }
+            // Not the file that stands at the path any more: drop the handle (and
+            // with it the lock on the old inode) and start over on what is there
+            // now.
+        }
+        Err(format!(
+            "journal {} keeps being replaced — nothing appended",
+            path.display()
+        ))
+    }
+
+    /// The chain as it stands in the file.
+    pub fn read(&mut self) -> Result<Journal, String> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("journal {} not readable: {e}", self.path.display()))?;
+        let mut text = String::new();
+        self.file
+            .read_to_string(&mut text)
+            .map_err(|e| format!("journal {} not readable: {e}", self.path.display()))?;
+        Journal::from_jsonl(&text)
+            .map_err(|e| format!("journal {} not readable: {e}", self.path.display()))
+    }
+
+    /// Continues the chain in the file by one entry, from what the file says.
+    ///
+    /// The sequence number and the predecessor hash come from the chain that was
+    /// just read, never from a caller's copy — that is what makes a second writer
+    /// continued instead of forked.
+    pub fn append(&mut self, kind: Kind, payload: &str) -> Result<Journal, String> {
+        // One entry is one line. A payload with a break in it would write two
+        // lines, and the second one would be an entry nobody made — the file is
+        // refused instead.
+        if payload.contains('\n') || payload.contains('\r') {
+            return Err("the payload contains a line break — one entry is one line".into());
+        }
+
+        let mut journal = self.read()?;
+        let entry = journal
+            .append(kind, payload.to_string())
+            .map_err(|b| format!("chain broken: {b}"))?;
+        let line =
+            serde_json::to_string(&entry).map_err(|e| format!("entry not serializable: {e}"))?;
+
+        // One write and not a `writeln!`: that would be two syscalls, and the
+        // second one is another chance to leave half an entry behind.
+        self.file
+            .write_all(format!("{line}\n").as_bytes())
+            .map_err(|e| format!("journal {} not writable: {e}", self.path.display()))?;
+        Ok(journal)
+    }
+
+    /// The path this writer holds.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Appends one entry to the chain in `path`, under the writer lock.
+///
+/// Returns the chain as it stands in the file after the append, so a caller that
+/// keeps a copy can adopt it. Every writer in this workspace calls this — the
+/// service, `task` and `do` — because a second implementation would be a second
+/// discipline, which is what forked the file in the first place.
+pub fn append_to(path: &Path, kind: Kind, payload: impl Into<String>) -> Result<Journal, String> {
+    append_to_within(path, kind, payload.into(), LOCK_WAIT)
+}
+
+/// [`append_to`] with the wait as a parameter, for a test that must not wait.
+pub fn append_to_within(
+    path: &Path,
+    kind: Kind,
+    payload: String,
+    wait: Duration,
+) -> Result<Journal, String> {
+    let mut locked = Locked::open(path, wait)?;
+    locked.append(kind, &payload)
+}
+
+/// Is the handle still the file the path names?
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        // One of the two cannot be read: it cannot be shown to be the same file,
+        // and "probably the same" is not a reason to write into evidence.
+        _ => false,
+    }
+}
+
+/// Off Unix there is no inode to compare. The lock still orders writers there;
+/// only the rotation race is unprotected, and no caller on those targets rotates.
+#[cfg(not(unix))]
+fn same_file(_file: &File, _path: &Path) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +672,328 @@ mod tests {
         let h0 = entry_hash(0, "capture", "x", &root());
         let h1 = entry_hash(1, "capture", "x", &root());
         assert_ne!(h0, h1);
+    }
+}
+
+/// The writer discipline: one lock, the file as the only authority.
+///
+/// Separate from the module above on purpose — those tests are about the hash and
+/// the reader, these are about two writers on one file, which is the failure that
+/// was measured (see the module docs).
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A file of its own per test: `cargo test` runs in parallel.
+    fn temp_path(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "rustdive-journal-{}-{name}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn chain_at(path: &Path) -> Journal {
+        let text = std::fs::read_to_string(path).expect("the journal must be there");
+        Journal::from_jsonl(&text).expect("every line must be readable")
+    }
+
+    /// Takes the lock the way a writer takes it: ask again for a while.
+    ///
+    /// One attempt is not enough, and not because of a held lock: measured on this
+    /// machine, the first `try_lock` of a freshly opened file returned
+    /// `EWOULDBLOCK` while a shared lock on the same handle succeeded, and the
+    /// next attempt two milliseconds later got the exclusive one. `Locked::open`
+    /// waits `LOCK_WAIT` for exactly that reason, so a test that wants to *hold*
+    /// the lock waits too — a test that gives up on the first refusal is a flaky
+    /// test, and a flaky lock test would hide the failure it exists for.
+    fn take_locked(file: &File) {
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    panic!("the test could not take the lock within {LOCK_WAIT:?}")
+                }
+                Err(TryLockError::Error(e)) => panic!("the test cannot lock at all: {e}"),
+            }
+        }
+    }
+
+    /// Two appends in a row are one chain of two, not two chains of one.
+    #[test]
+    fn two_appends_make_one_chain() {
+        let path = temp_path("two");
+        assert_eq!(append_to(&path, Kind::Act, "one").unwrap().len(), 1);
+        assert_eq!(append_to(&path, Kind::Act, "two").unwrap().len(), 2);
+
+        let chain = chain_at(&path);
+        assert!(chain.verify().is_ok());
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.entries()[1].seq, 1);
+        assert_eq!(chain.entries()[1].prev, chain.entries()[0].hash);
+    }
+
+    /// A writer whose copy of the chain is stale adopts the file.
+    ///
+    /// This is the service's shape: it holds a `Journal` from startup and writes
+    /// hours later, while a command has appended in between. The file wins, and the
+    /// returned chain is the one to keep.
+    #[test]
+    fn a_stale_chain_is_adopted_and_not_forked() {
+        let path = temp_path("stale");
+        let stale = append_to(&path, Kind::Act, "first").unwrap();
+        assert_eq!(stale.len(), 1);
+
+        // "Another process" appends twice while that copy is held.
+        append_to(&path, Kind::Act, "second").unwrap();
+        let adopted = append_to(&path, Kind::Act, "third").unwrap();
+
+        assert_eq!(adopted.len(), 3, "the stale copy was not used as the head");
+        assert_eq!(adopted.entries()[2].seq, 2);
+        let chain = chain_at(&path);
+        assert!(chain.verify().is_ok());
+        assert_eq!(
+            chain.entries().iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    /// A lock that cannot be taken is a failed append, not an unlocked one.
+    #[test]
+    fn a_taken_lock_is_a_failed_append() {
+        let path = temp_path("locked");
+        append_to(&path, Kind::Act, "first").unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .expect("open");
+        take_locked(&held);
+
+        let err = append_to_within(&path, Kind::Act, "second".into(), Duration::ZERO)
+            .expect_err("a held lock must fail the append");
+        assert!(err.contains("locked"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "nothing may have been written"
+        );
+
+        held.unlock().expect("release");
+        let after = append_to(&path, Kind::Act, "third").unwrap();
+        assert_eq!(after.len(), 2);
+        assert!(chain_at(&path).verify().is_ok());
+    }
+
+    /// A lock that is released in time is waited for, not failed.
+    ///
+    /// The other half of the test above: `append_to` waits `LOCK_WAIT` for a
+    /// holder, so a busy journal never turns a real action into a failure. The
+    /// holder is a child process, and it says so on stdout before the parent
+    /// appends — otherwise the parent could reach the file before the lock or
+    /// after it, and the test would pass without meeting the lock at all.
+    ///
+    /// Child mode: `RUSTDIVE_JOURNAL_HOLD` names the file; the child locks it,
+    /// writes a marker beside it, keeps the lock 40 ms and lets go. The marker
+    /// rather than a line on stdout, because the test harness writes `test … `
+    /// without a newline and a parent waiting for a line would read the wrong one.
+    #[test]
+    fn a_lock_that_is_released_is_waited_for() {
+        if let Ok(held_path) = std::env::var("RUSTDIVE_JOURNAL_HOLD") {
+            let path = PathBuf::from(held_path);
+            let file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&path)
+                .expect("the holder opens the file");
+            take_locked(&file);
+            std::fs::write(path.with_extension("held"), b"").expect("the marker");
+            std::thread::sleep(Duration::from_millis(40));
+            file.unlock().expect("the holder lets go");
+            return;
+        }
+
+        let path = temp_path("waited");
+        let marker = path.with_extension("held");
+        let _ = std::fs::remove_file(&marker);
+        append_to(&path, Kind::Act, "first").unwrap();
+        let exe = std::env::current_exe().expect("own path");
+        let mut child = std::process::Command::new(&exe)
+            .arg("a_lock_that_is_released_is_waited_for")
+            .arg("--test-threads=1")
+            .env("RUSTDIVE_JOURNAL_HOLD", &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the test can start a holder process");
+
+        let deadline = Instant::now() + LOCK_WAIT;
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(LOCK_RETRY);
+        }
+        assert!(marker.exists(), "the holder must hold the lock first");
+
+        let chain = append_to_within(&path, Kind::Act, "second".into(), Duration::from_secs(2))
+            .expect("an append waits for a lock that is released in time");
+        assert_eq!(chain.len(), 2, "the append continued the chain");
+        assert!(child.wait().expect("holder").success());
+        let _ = std::fs::remove_file(&marker);
+        assert!(chain_at(&path).verify().is_ok());
+    }
+
+    /// A forked file is refused and left exactly as it is.
+    ///
+    /// The two chains below are shaped like the one measured on this machine: the
+    /// second writer starts again at sequence number 0.
+    #[test]
+    fn a_forked_file_is_not_appended_to() {
+        let path = temp_path("forked");
+        let mut first = Journal::new();
+        first.append(Kind::Act, "a").unwrap();
+        first.append(Kind::Act, "b").unwrap();
+        let mut second = Journal::new();
+        second.append(Kind::Act, "c").unwrap();
+        let forked = format!("{}{}", first.to_jsonl(), second.to_jsonl());
+        std::fs::write(&path, &forked).unwrap();
+
+        let err = append_to(&path, Kind::Act, "d").expect_err("a forked chain is refused");
+        assert!(err.contains("chain broken"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            forked,
+            "the evidence stays byte for byte"
+        );
+    }
+
+    /// One entry is one line: a break in the payload is refused.
+    ///
+    /// Otherwise the second half of a payload would be an entry nobody made, and
+    /// the hash of the real one would not cover it.
+    #[test]
+    fn a_payload_with_a_line_break_is_refused() {
+        let path = temp_path("newline");
+        let err = append_to(&path, Kind::Act, "two\nlines").expect_err("must be refused");
+        assert!(err.contains("line break"), "{err}");
+        assert!(!path.exists() || std::fs::read_to_string(&path).unwrap().is_empty());
+    }
+
+    /// Four threads, forty entries, one chain: the lock inside one process.
+    #[test]
+    fn threads_make_one_chain() {
+        let path = temp_path("threads");
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    for i in 0..10 {
+                        append_to(&path, Kind::Act, format!("thread {t} entry {i}"))
+                            .expect("every append must get its turn");
+                    }
+                });
+            }
+        });
+
+        let chain = chain_at(&path);
+        assert_eq!(chain.len(), 40);
+        assert!(
+            chain
+                .entries()
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.seq == i as u64),
+            "one uninterrupted sequence"
+        );
+        assert!(chain.verify().is_ok());
+    }
+
+    /// Two processes, one chain — the case that forked the file.
+    ///
+    /// The child is this same test run in a process of its own; the environment
+    /// variable is what makes it append and return instead of spawning again.
+    #[test]
+    fn two_processes_make_one_chain() {
+        if let Ok(child_path) = std::env::var("RUSTDIVE_JOURNAL_CHILD") {
+            let path = PathBuf::from(child_path);
+            for i in 0..25 {
+                append_to(&path, Kind::Act, format!("child {i}")).expect("the child must append");
+            }
+            return;
+        }
+
+        let path = temp_path("processes");
+        let exe = std::env::current_exe().expect("own path");
+        let spawn = || {
+            std::process::Command::new(&exe)
+                .arg("two_processes_make_one_chain")
+                .arg("--test-threads=1")
+                .env("RUSTDIVE_JOURNAL_CHILD", &path)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the test can start a second process of itself")
+        };
+
+        // Two children at once, and the parent in the middle: three writers.
+        let mut first = spawn();
+        let mut second = spawn();
+        for i in 0..10 {
+            append_to(&path, Kind::Act, format!("parent {i}")).expect("the parent must append");
+        }
+        assert!(first.wait().expect("first child").success());
+        assert!(second.wait().expect("second child").success());
+
+        let chain = chain_at(&path);
+        assert_eq!(chain.len(), 60, "2 × 25 from the children and 10 here");
+        assert!(
+            chain
+                .entries()
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.seq == i as u64),
+            "one uninterrupted sequence, not two chains"
+        );
+        assert!(chain.verify().is_ok());
+    }
+
+    /// The handle and the path can be told apart — what a rotation check needs.
+    #[test]
+    fn the_path_and_the_handle_can_be_told_apart() {
+        let path = temp_path("identity");
+        let locked = Locked::open(&path, LOCK_WAIT).expect("open");
+        assert!(same_file(&locked.file, &path), "the same file, before");
+
+        // A rotation: the file is set aside and a new one takes the name.
+        let aside = path.with_extension("broken");
+        std::fs::rename(&path, &aside).expect("rename");
+        std::fs::write(&path, b"").expect("new file");
+
+        assert!(
+            !same_file(&locked.file, &path),
+            "the handle is no longer what the name points at"
+        );
+        drop(locked);
+        let _ = std::fs::remove_file(&aside);
+    }
+
+    /// The reader under the lock is the same one the rest of the module uses: a
+    /// chain written by `append_to` reads back identically.
+    #[test]
+    fn the_written_chain_reads_back_through_the_reader() {
+        let path = temp_path("readback");
+        append_to(&path, Kind::Capture, "one").unwrap();
+        append_to(&path, Kind::Decide, "two").unwrap();
+        append_to(&path, Kind::Verify, "three").unwrap();
+
+        let mut locked = Locked::open(&path, LOCK_WAIT).expect("open");
+        let read = locked.read().expect("read");
+        assert_eq!(read.len(), 3);
+        assert_eq!(read.head(), chain_at(&path).head());
+        assert_eq!(read.to_jsonl(), std::fs::read_to_string(&path).unwrap());
     }
 }

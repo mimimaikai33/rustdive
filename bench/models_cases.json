@@ -1,0 +1,41 @@
+{
+  "source": "Finder, window 'Zuletzt benutzt', pid 679, macOS 27.2.1, 2026-12-16. Labels are Apple's own chrome in the language the system runs in, not invented ones.",
+  "candidates": [
+    "StaticText: Schreibtisch",
+    "StaticText: Downloads",
+    "StaticText: Programme",
+    "StaticText: Dokumente",
+    "StaticText: AirDrop",
+    "StaticText: Papierkorb",
+    "StaticText: Zuletzt benutzt",
+    "StaticText: Geteilt",
+    "Button: Zuletzt geöffnet",
+    "Button: Art",
+    "MenuButton: Gruppieren",
+    "Button: Sichern",
+    "Button: Abbrechen",
+    "Button: Auswerfen",
+    "Window: Diesen Mac durchsuchen"
+  ],
+  "goals": [
+    ["empty the trash", 5],
+    ["where are my downloads", 1],
+    ["show the applications folder", 2],
+    ["save this search", 11],
+    ["change how the files are arranged", 10],
+    ["eject the device", 13],
+    ["search this mac", 14],
+    ["go to my desktop", 0],
+    ["cancel", 12]
+  ],
+  "pixel_goals": [
+    ["where are my downloads", "Downloads"],
+    ["go to my desktop", "Schreibtisch"],
+    ["show the applications folder", "Programme"],
+    ["open my documents", "Dokumente"],
+    ["send this over airdrop", "AirDrop"],
+    ["empty the trash", "Papierkorb"],
+    ["show recent items", "Zuletzt benutzt"],
+    ["what is shared", "Geteilt"]
+  ]
+}

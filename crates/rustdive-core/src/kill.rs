@@ -8,8 +8,11 @@
 //!    remains the answer, even if three more Escapes arrive afterwards.
 //! 2. "Has the human just done something themselves?" — `InputArbiter`: an
 //!    event without our marker is human, one with our marker is our own.
+//! 3. "Has somebody asked for this one step to be cut short?" — `BargeIn`:
+//!    a one-shot, not a latch. It stops what is running, it is used up by the
+//!    first look that sees it, and it never blocks a later command.
 //!
-//! Both take time as a parameter and read no clock. Not out of thrift: an
+//! All three take time as a parameter and read no clock. Not out of thrift: an
 //! emergency brake that hangs on `SystemTime` cannot be tested reproducibly
 //! across a clock change or an NTP jump, and in doubt it is blind exactly when
 //! it is needed. The caller passes monotonic seconds. A step backwards in time
@@ -18,6 +21,15 @@
 //!
 //! No `serde`: what stands here is not a record but the state between two key
 //! presses. Whoever writes it into the journal writes `tag()`.
+//!
+//! The one exception to "no files" is the one-shot. A latch can live in the
+//! process that acts, because a process that forgets a latch is no brake — but
+//! an interrupt is written by one process (`rustdive stop --once`, the menu bar)
+//! and read by another (the chain), so it has to sit where both can reach it.
+//! Its form on disk is a timestamp, and its meaning is in the age: see
+//! [`BARGE_IN_WINDOW`].
+
+use std::path::Path;
 
 /// The marker on every synthetic input event of the agent.
 ///
@@ -46,6 +58,40 @@ pub const EVENT_TAG: u64 = 0x05C7_D1FE;
 
 /// Default window for two Escapes, in seconds.
 pub const ESCAPE_WINDOW: f64 = 1.0;
+
+/// The tag a barge-in is reported under.
+///
+/// Deliberately not a [`StopReason`]. A stop reason is latched by
+/// [`KillSwitch::stop`] and written to disk by every caller that honours it; a
+/// one-shot that could reach `stop()` is one typo away from being a brake nobody
+/// knows how to release. `StopReason::from_tag` therefore refuses this tag — a
+/// value it does not know is not a stop, and the type says so at the one place
+/// where a mistake would stick.
+pub const BARGE_IN: &str = "barge-in";
+
+/// How long a one-shot interrupt stays alive, in seconds.
+///
+/// An interrupt is meant for the step that is running when it is written, and a
+/// chain looks between two steps, before every press and inside the
+/// postcondition wait. The longest gap between two looks is therefore one step:
+/// a tree read (around 5 ms warm), the ranking (around 1 ms) and the
+/// postcondition budget (180 ms unless a caller says otherwise). Five seconds is
+/// two orders of magnitude above that and still far below "the next command" —
+/// which is the other side of the coin: an interrupt nobody consumed must not
+/// block an action a minute later, or the one-shot would be a latch with an
+/// unusual release.
+pub const BARGE_IN_WINDOW: f64 = 5.0;
+
+/// How close to our own last event a reading of the system's input timer has to
+/// be to count as ours, in seconds.
+///
+/// The timer is read without an event tap, so it hands back an age and not an
+/// event: no tag, nothing to classify. What is left to compare is the moment of
+/// our own posts, and the comparison has a measured asymmetry — see
+/// [`InputArbiter::human_age`]. 50 ms is above the spread that stays on the
+/// "ours" side (the post itself takes microseconds) and small enough that a
+/// human event in that window is the only one that can be lost.
+pub const ECHO_WINDOW: f64 = 0.05;
 
 /// Why the agent was stopped.
 ///
@@ -214,6 +260,184 @@ impl Default for KillSwitch {
     }
 }
 
+/// The one-shot interrupt: one stop, and no brake afterwards.
+///
+/// What separates it from [`KillSwitch`] is not the effect but the memory. The
+/// latch has to outlive the action it stopped, because a brake that forgets is
+/// none. The interrupt has to *not* outlive it: it is the answer to "the person
+/// wants this run to end now", and an answer that keeps blocking three commands
+/// later is a brake that nobody set.
+///
+/// Hence the two properties the whole type exists for:
+///
+/// * **Used up by the first look.** [`BargeIn::take`] returns the moment once
+///   and forgets it afterwards; a second caller gets nothing. Two readers cannot
+///   both report an interrupt that happened once.
+/// * **Dead after [`BARGE_IN_WINDOW`].** An interrupt written before the run
+///   even started was meant for a step that has long ended; it must not abort a
+///   later chain. Age, not presence, decides — and a marker whose age cannot be
+///   read (unparseable, in the future after a clock change) counts as fresh,
+///   because the failure that stops too often is recoverable and the other one
+///   is not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BargeIn {
+    at: Option<Stamp>,
+}
+
+/// When a marker was written — or that nobody can say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stamp {
+    At(f64),
+    /// Present, but the text could not be read as a moment.
+    Unknown,
+}
+
+impl BargeIn {
+    /// Nothing pending.
+    pub fn none() -> BargeIn {
+        BargeIn { at: None }
+    }
+
+    /// A marker as read from disk: `at` is the moment it was written.
+    ///
+    /// A moment that is not finite says nothing about its age and is therefore
+    /// kept as an unknown moment, not as "no marker".
+    pub fn at(at: f64) -> BargeIn {
+        BargeIn {
+            at: Some(if at.is_finite() {
+                Stamp::At(at)
+            } else {
+                Stamp::Unknown
+            }),
+        }
+    }
+
+    /// Reads the text form the marker file carries: decimal seconds, plus
+    /// whatever whitespace an editor left behind.
+    ///
+    /// Text and not JSON for the same reason the brake marker is text: the file
+    /// is written by one program and read by another, and a format whose parser
+    /// needs a dependency is a second place that can disagree.
+    pub fn from_text(text: &str) -> BargeIn {
+        match text.trim().parse::<f64>() {
+            Ok(t) => BargeIn::at(t),
+            // Present but not interpretable: an interrupt with an unknown age.
+            // Counted as fresh, so the chain stops and says so.
+            Err(_) => BargeIn {
+                at: Some(Stamp::Unknown),
+            },
+        }
+    }
+
+    /// The moment it was written, if one is pending and readable.
+    pub fn at_moment(&self) -> Option<f64> {
+        match self.at {
+            Some(Stamp::At(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Is it still meant for something? True for anything younger than
+    /// [`BARGE_IN_WINDOW`], and for a marker whose age cannot be established.
+    pub fn is_live(&self, now: f64) -> bool {
+        match self.at {
+            None => false,
+            Some(Stamp::Unknown) => true,
+            Some(Stamp::At(at)) => {
+                if !now.is_finite() {
+                    return true;
+                }
+                let age = now - at;
+                // A negative age means the clock moved backwards between writing
+                // and reading. That is not evidence of a stale marker, so it
+                // counts as fresh — the same rule the Escape window follows.
+                age < 0.0 || age <= BARGE_IN_WINDOW
+            }
+        }
+    }
+
+    /// Consumes it: `Some(at)` the first time, `None` afterwards, and `None` for
+    /// a marker that is too old to matter.
+    ///
+    /// It is consumed in every case, so the caller may delete the file without
+    /// turning a stale marker into a live one later. For a marker of unknown age
+    /// the returned moment is `now` — the honest answer for "when did this
+    /// fire", because that is when it was read.
+    pub fn take(&mut self, now: f64) -> Option<f64> {
+        let live = self.is_live(now);
+        let at = self.at.take()?;
+        if !live {
+            return None;
+        }
+        Some(match at {
+            Stamp::At(t) => t,
+            Stamp::Unknown => now,
+        })
+    }
+}
+
+impl Default for BargeIn {
+    fn default() -> Self {
+        BargeIn::none()
+    }
+}
+
+/// Writes a one-shot for somebody else to find, stamped with `at`.
+///
+/// The timestamp is the caller's, for the same reason every other time in this
+/// module is: one clock, passed in, so that "how old is this interrupt" is a
+/// number a test can set rather than one the machine happens to produce.
+pub fn set_barge_in_at(path: &Path, at: f64) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Same refusal as the brake marker: a link here would make the next
+    // interrupt overwrite whatever it points at, and pointing a link at another
+    // file is not part of interrupting a step.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "the one-shot marker is a symlink, refusing to write through it",
+        ));
+    }
+    std::fs::write(path, format!("{at:.3}\n"))
+}
+
+/// Reads the marker at `path` without consuming it.
+///
+/// Fail-closed on purpose: a marker that exists and cannot be read counts as
+/// pending, because "I could not look" and "nothing there" are different answers
+/// and only one of them is safe.
+pub fn barge_in_pending_at(path: &Path, now: f64) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(text) => BargeIn::from_text(&text).is_live(now),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+/// Consumes the marker at `path`: `Some(at)` exactly once, per file.
+///
+/// The removal is what makes it a one-shot across processes. Two chains that ask
+/// at the same instant cannot both win: `remove_file` succeeds for one of them.
+/// A dead marker is removed as well rather than left behind, so that a clock
+/// change cannot bring it back to life.
+pub fn take_barge_in_at(path: &Path, now: f64) -> Option<f64> {
+    let taken = match std::fs::read_to_string(path) {
+        Ok(text) => BargeIn::from_text(&text).take(now),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // Present and unreadable: an interrupt whose age nobody knows.
+        Err(_) => Some(now),
+    };
+    let _ = std::fs::remove_file(path);
+    taken
+}
+
 /// Where an input event comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -319,6 +543,44 @@ impl InputArbiter {
             Some(h) => h >= t,
             None => false,
         }
+    }
+
+    /// The age of the newest input event, if it is not one of ours.
+    ///
+    /// The event tap is not always wanted: a global tap needs the Accessibility
+    /// grant and reads everything, and for the one question "was the human at the
+    /// machine a moment ago" the system answers without either — but it answers
+    /// with an *age*, not an event, so the tag that otherwise decides has no
+    /// place in the reading. What replaces it is the moment of our own posts.
+    ///
+    /// The rule is one-sided on purpose: an event younger than our last post can
+    /// only be somebody else's (nothing we posted is younger than our last post),
+    /// everything else counts as ours. The other direction would make the chain
+    /// see a human in every press it makes itself, and what it would win is a
+    /// human event that lands in the [`ECHO_WINDOW`] after one of our own posts —
+    /// the one gap in which a look had just happened anyway.
+    ///
+    /// Measured on this machine, and the reason the rule needs slack at all: the
+    /// system records a posted event *late*. Immediately after our own post the
+    /// timer still counted from the previous event; 0.2 to 0.5 s later it jumped
+    /// to a value younger than the time since our post. A reading that is larger
+    /// than the age of our post is therefore still consistent with our own event,
+    /// and only a reading *smaller* than it names somebody else.
+    ///
+    /// `None` means: nothing measurable, or nothing that is not ours. A reading
+    /// that is not a distance — non-finite, negative after a clock change —
+    /// counts as "not measurable" and not as "within the window", the same rule
+    /// the Escape window follows.
+    pub fn human_age(since_event: f64, since_own: Option<f64>) -> Option<f64> {
+        if !since_event.is_finite() || since_event < 0.0 {
+            return None;
+        }
+        if let Some(own) = since_own
+            && since_event >= own - ECHO_WINDOW
+        {
+            return None;
+        }
+        Some(since_event)
     }
 
     /// The one-shot query for the sending site: was there human input since the
@@ -522,6 +784,44 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_younger_than_our_own_post_is_human() {
+        // No post of ours in this process: the reading is the answer, whatever it
+        // says. That is the case of a chain that has not pressed yet.
+        assert_eq!(InputArbiter::human_age(0.4, None), Some(0.4));
+        assert_eq!(InputArbiter::human_age(120.0, None), Some(120.0));
+
+        // Ours was 0.9 s ago and somebody typed 0.2 s ago: younger, so human.
+        assert_eq!(InputArbiter::human_age(0.2, Some(0.9)), Some(0.2));
+        // The same instant is ours — nothing we post is younger than our post.
+        assert_eq!(InputArbiter::human_age(0.9, Some(0.9)), None);
+        assert_eq!(InputArbiter::human_age(0.88, Some(0.9)), None);
+    }
+
+    #[test]
+    fn our_own_post_is_not_a_human_even_when_the_timer_lags() {
+        // Measured: right after our own post the timer still counts from the
+        // previous event (here: 80 s), and 0.2 to 0.5 s later it jumps to a value
+        // that is *younger* than the time since our post. Both belong to us.
+        assert_eq!(InputArbiter::human_age(80.27, Some(0.0)), None);
+        assert_eq!(InputArbiter::human_age(0.577, Some(0.3)), None);
+        assert_eq!(InputArbiter::human_age(2.4, Some(0.07)), None);
+
+        // The wall around it, so the test cannot pass by attributing everything:
+        // a human event 2 s after our post stays a human event.
+        assert_eq!(InputArbiter::human_age(0.0, Some(2.0)), Some(0.0));
+    }
+
+    #[test]
+    fn a_reading_that_is_no_distance_is_no_evidence() {
+        // "Not measurable" must not be called "within the window" — the same rule
+        // the Escape window follows. Unknown counts as no human input here,
+        // because the direction that stops the chain must be a measurement.
+        assert_eq!(InputArbiter::human_age(f64::NAN, None), None);
+        assert_eq!(InputArbiter::human_age(f64::INFINITY, None), None);
+        assert_eq!(InputArbiter::human_age(-1.0, None), None);
+    }
+
+    #[test]
     fn clear_forgets_everything() {
         let mut a = InputArbiter::new();
         a.observe(0, 1.0);
@@ -541,5 +841,177 @@ mod tests {
             EVENT_TAG <= i64::MAX as u64,
             "the cast to i64 stays lossless"
         );
+    }
+
+    // ------------------------------------------------------------- BargeIn
+
+    /// A directory of its own per test: `cargo test` runs in parallel, and two
+    /// tests on the same marker would be an error that looks like chance.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rustdive-bargein-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn a_one_shot_fires_once_and_then_never_again() {
+        let mut once = BargeIn::at(10.0);
+        assert!(once.is_set());
+        assert_eq!(once.take(10.2), Some(10.0));
+        assert!(!once.is_set(), "used up");
+        assert_eq!(
+            once.take(10.3),
+            None,
+            "a consumed one-shot does not fire twice"
+        );
+    }
+
+    #[test]
+    fn two_readers_cannot_both_report_the_same_interrupt() {
+        // The shape that matters in operation: the step loop and the press path
+        // both look. Whoever looks first has consumed it.
+        let mut a = BargeIn::at(2.0);
+        let mut b = a;
+        assert_eq!(a.take(2.1), Some(2.0));
+        assert_eq!(b.take(2.1), Some(2.0), "a copy knows nothing of the other");
+        // ... which is why the file, not the value, is what the two share.
+        let dir = scratch("shared");
+        let path = dir.join("interrupt");
+        set_barge_in_at(&path, 2.0).expect("marker");
+        let mut first = BargeIn::from_text(&std::fs::read_to_string(&path).unwrap());
+        let mut second = BargeIn::from_text(&std::fs::read_to_string(&path).unwrap());
+        assert!(first.take(2.1).is_some());
+        assert!(
+            second.take(2.1).is_some(),
+            "two readers of one file see the same text — the removal is the one-shot"
+        );
+        assert!(take_barge_in_at(&path, 2.1).is_some());
+        assert_eq!(take_barge_in_at(&path, 2.1), None, "the file is gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_one_shot_is_dead_and_does_not_fire() {
+        let mut stale = BargeIn::at(1.0);
+        assert!(!stale.is_live(1.0 + BARGE_IN_WINDOW + 0.001));
+        assert_eq!(stale.take(1.0 + BARGE_IN_WINDOW + 0.001), None);
+        assert!(!stale.is_set(), "a dead marker is consumed as well");
+
+        // The edge belongs to it, like the Escape window.
+        let mut edge = BargeIn::at(1.0);
+        assert!(edge.is_live(1.0 + BARGE_IN_WINDOW));
+        assert!(edge.take(1.0 + BARGE_IN_WINDOW).is_some());
+    }
+
+    #[test]
+    fn a_marker_of_unknown_age_counts_as_fresh() {
+        // Present but unreadable as a moment, or in the future after a clock
+        // change: not evidence of a stale marker. Stopping once too often is
+        // recoverable; running past a person's interrupt is not.
+        let mut unknown = BargeIn::from_text("not a number\n");
+        assert!(unknown.is_set());
+        assert!(unknown.is_live(9_999_999.0));
+        assert_eq!(unknown.take(42.0), Some(42.0), "fires now, not at a moment");
+
+        let mut future = BargeIn::at(100.0);
+        assert!(future.is_live(99.0), "the clock went backwards");
+        assert_eq!(future.take(99.0), Some(100.0));
+    }
+
+    #[test]
+    fn the_one_shot_leaves_no_brake_file() {
+        // The whole point of a second state: an interrupt must not turn into a
+        // brake. Two markers in one directory, and only one of them appears.
+        let dir = scratch("no-brake");
+        let brake = dir.join("stopped");
+        let interrupt = dir.join("interrupt");
+
+        set_barge_in_at(&interrupt, 5.0).expect("interrupt written");
+        assert!(interrupt.exists());
+        assert!(
+            !brake.exists(),
+            "a one-shot must not write the brake marker"
+        );
+        assert_eq!(take_barge_in_at(&interrupt, 5.1), Some(5.0));
+        assert!(!brake.exists(), "and not while it is consumed either");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_latched_stop_survives_a_restart_where_a_one_shot_does_not() {
+        // The brake marker as `serve::set_brake_marker` writes it: text, and the
+        // process that wrote it may be gone at any moment.
+        let dir = scratch("restart");
+        let brake = dir.join("stopped");
+        let interrupt = dir.join("interrupt");
+        std::fs::write(&brake, b"stopped\n").expect("brake marker");
+
+        set_barge_in_at(&interrupt, 7.0).expect("interrupt written");
+
+        // A "restart" is a fresh reader with nothing in memory: whatever lives
+        // in a process is gone, and only the files are left.
+        assert!(
+            std::fs::read_to_string(&brake).is_ok(),
+            "the latch is still there after the process ended"
+        );
+        assert_eq!(
+            take_barge_in_at(&interrupt, 7.05),
+            Some(7.0),
+            "the one-shot is still there too, while it is young"
+        );
+        // Old enough, and the interrupt is behind us — the latch is not.
+        set_barge_in_at(&interrupt, 7.0).expect("interrupt written again");
+        assert_eq!(
+            take_barge_in_at(&interrupt, 7.0 + BARGE_IN_WINDOW + 1.0),
+            None
+        );
+        assert!(
+            std::fs::read_to_string(&brake).is_ok(),
+            "age does not release a brake"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_interrupt_tag_is_not_a_stop_reason() {
+        // A tag that `from_tag` accepted could be handed to `KillSwitch::stop`
+        // and would then be a latch — a brake nobody set and nobody knows how to
+        // release. The type refuses it, so the mistake cannot be typed.
+        assert_eq!(StopReason::from_tag(BARGE_IN), None);
+        assert_eq!(BARGE_IN, "barge-in");
+        assert_ne!(BARGE_IN, StopReason::Explicit.tag());
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_read_counts_as_pending() {
+        let dir = scratch("unreadable");
+        // A directory of that name is not a marker anybody wrote, but it is also
+        // not "nothing there" — the same rule the brake follows.
+        let path = dir.join("interrupt");
+        std::fs::create_dir_all(&path).expect("directory in place of a marker");
+        assert!(barge_in_pending_at(&path, 0.0), "fails closed");
+        assert_eq!(take_barge_in_at(&path, 0.0), Some(0.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_marker_is_not_written_through_a_symlink() {
+        let dir = scratch("symlink");
+        let target = dir.join("target");
+        std::fs::write(&target, b"keep\n").expect("target");
+        let link = dir.join("interrupt");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        assert!(
+            set_barge_in_at(&link, 1.0).is_err(),
+            "refused, not followed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target still there"),
+            "keep\n",
+            "nothing was written through the link"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -23,6 +23,21 @@
 //! What deliberately does not happen here: no global event tap, no reading
 //! along, no log, no clipboard. Typing goes exclusively into the element that
 //! has the focus — that is the difference between a tool and a keylogger.
+//!
+//! The one question that is answered without an event tap is "was the person at
+//! the machine a moment ago": [`seconds_since_last_human_input`] asks the system
+//! for the age of the newest input event. It reads no content, needs no
+//! permission and cannot see what was typed — it can only say how long ago
+//! *something* was typed. The price of that modesty is that the system answers
+//! with an age and not with an event, so our own posts have to be excluded by
+//! their moment rather than by their tag; the rule lives in
+//! `rustdive_core::kill::InputArbiter::human_age`, next to the tag it replaces.
+//!
+//! The posts of this process are recorded here, at the one place that posts at
+//! all: `LAST_POST_NS`. Whoever posts elsewhere (the service's click fallback
+//! is one) is a different process, and this reading cannot tell its events from a
+//! human's. That error goes in the safe direction — the chain stops early — and it
+//! is named in the measurements document rather than papered over.
 
 /// A single key, not text.
 ///
@@ -213,10 +228,93 @@ pub fn click_at(x: f64, y: f64) -> bool {
     }
 }
 
+/// How long ago the person typed, clicked or moved something themselves.
+///
+/// One call to the system, no event tap and no permission: the HID event state
+/// keeps the age of the newest input event, and that is all this asks for. It
+/// cannot tell what was typed — the difference between measuring that somebody is
+/// there and surveilling what they do.
+///
+/// `Some(seconds)` means an event that was not ours. `None` means either that
+/// nothing measurable came back or that the newest event was one of ours; the two
+/// are the same answer for the caller, which only ever asks "was the person here
+/// a moment ago". [`rustdive_core::kill::InputArbiter::human_age`] is the rule
+/// that decides, and it explains why our own posts drop out of the reading.
+///
+/// Not a clock: the value is an age, so no caller has to care which epoch the
+/// system counts from.
+pub fn seconds_since_last_human_input() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        // A reading that is missing is no reading. `None` from the system is
+        // passed on as "not measurable", not turned into 0 (which would stop
+        // every chain) or into a large number (which would stop none).
+        let since_event = sys::seconds_since_last_event()?;
+        rustdive_core::kill::InputArbiter::human_age(since_event, sys::own_post_age())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     use super::chunks;
     use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    /// The value that means "no post yet". The counter would need 584 years to
+    /// reach it.
+    const NEVER: u64 = u64::MAX;
+
+    /// When this process last posted an event of its own, in nanoseconds since
+    /// `start`. `NEVER` means: not once so far.
+    ///
+    /// One `AtomicU64` and no lock: the posting sites are on the hot path of every
+    /// keystroke, and a mutex around a number that only has to be approximately
+    /// right would be the most expensive part of typing. Approximate is enough
+    /// because the value is only ever compared with a reading in whole
+    /// milliseconds — see `InputArbiter::human_age`.
+    static LAST_POST_NS: AtomicU64 = AtomicU64::new(NEVER);
+
+    /// The moment `LAST_POST_NS` counts from. Created on first use.
+    static START: OnceLock<Instant> = OnceLock::new();
+
+    fn start() -> Instant {
+        *START.get_or_init(Instant::now)
+    }
+
+    /// Records that we have just posted. Called at the posting sites and nowhere
+    /// else, so that the record cannot drift away from the events it describes.
+    fn note_own_post() {
+        LAST_POST_NS.store(start().elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// How long ago this process last posted an event of its own.
+    pub(super) fn own_post_age() -> Option<f64> {
+        let then = LAST_POST_NS.load(Ordering::Relaxed);
+        if then == NEVER {
+            return None;
+        }
+        let now = start().elapsed().as_nanos() as u64;
+        Some(now.saturating_sub(then) as f64 / 1e9)
+    }
+
+    /// Seconds since the newest input event of any kind, straight from the HID
+    /// event state. `None` when the system hands back a value that is not a
+    /// distance.
+    pub(super) fn seconds_since_last_event() -> Option<f64> {
+        // SAFETY: one call, no pointers, no state of ours involved.
+        let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(HID_STATE, ANY_INPUT) };
+        if seconds.is_finite() && seconds >= 0.0 {
+            Some(seconds)
+        } else {
+            None
+        }
+    }
 
     /// How many UTF-16 units fit into one event at most. The buffer is tight;
     /// better one event more than one character less.
@@ -230,6 +328,10 @@ mod sys {
     /// carry as well.
     const HID_STATE: i32 = 1;
 
+    /// kCGAnyInputEventType, which is `(CGEventType)(~0)`: keyboard, mouse and
+    /// tablet alike.
+    const ANY_INPUT: u32 = u32::MAX;
+
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *mut c_void;
 
@@ -241,6 +343,10 @@ mod sys {
         fn CGEventPost(tap: u32, event: CGEventRef);
         fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
+        /// The age of the newest event in an event source. The only question this
+        /// file asks the system about the person, and it answers with a duration
+        /// and no content.
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
     }
 
     /// kCGEventLeftMouseDown / kCGEventLeftMouseUp.
@@ -302,6 +408,9 @@ mod sys {
                 CFRelease(up as *const c_void);
             }
             CFRelease(source as *const c_void);
+            if ok {
+                note_own_post();
+            }
             ok
         }
     }
@@ -336,6 +445,11 @@ mod sys {
             CGEventPost(HID_TAP, up);
             CFRelease(down as *const c_void);
             CFRelease(up as *const c_void);
+            // The one place every keyboard event passes through, and therefore
+            // the one place the moment of our own posting is recorded. A second
+            // caller that forgot it would make our event look human — and the
+            // chain would stop after a step it did itself.
+            note_own_post();
             true
         }
     }

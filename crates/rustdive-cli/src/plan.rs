@@ -2,16 +2,26 @@
 //!
 //! Two paths, same question, different cost:
 //!
-//! * Path 1, heuristic: label, identifier, role, focus. 17 to 73 µs, no
+//! * Path 1, heuristic: label, value, identifier, subrole, role, focus. No
 //!   model, no network. Covers everything that stands literally in the tree.
+//!   Measured on this machine, release build: 47 µs on a 3030-node tree in
+//!   which nothing answers to the goal, 2.6 ms in which every row does — 3000
+//!   candidates. A real Finder window with 1200 rows: 2.3 to 4.1 ms.
 //! * Path 2, semantic: an embedding comparison. Around 60 ms. Covers what
 //!   does not stand there literally — "open notes" against "Notizen", "make
 //!   the window smaller" against "Minimize".
 //!
 //! The order is not a convenience but the result of a measurement: path 1
-//! is three orders of magnitude cheaper and more accurate on literal hits,
-//! because it does not have to estimate similarity. Therefore path 1 first,
-//! and path 2 only when path 1 finds nothing or is unsure.
+//! is still more than twenty times cheaper than path 2 even on the screen with
+//! the most names, and more accurate on literal hits, because it does not have
+//! to estimate similarity. Therefore path 1 first, and path 2 only when path 1
+//! finds nothing or is unsure.
+//!
+//! Both paths take an element's name from the same four places and in the same
+//! order — `SOURCES`, strongest first. That is not tidiness either: path 2 can
+//! only be checked against path 1 if the two describe an element by the same
+//! word, and on a screen where the platform keeps the names somewhere other than
+//! the label, a disagreement means path 2's answer never matches path 1's.
 
 use rustdive_core::vector::{Confidence, Scored, Thresholds};
 use rustdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
@@ -19,9 +29,154 @@ use rustdive_core::{Node, Risk, classify, decide, risk_input, tree_context};
 use crate::embed::{Embedder, Endpoint, Unavailable};
 use crate::task;
 
+/// Where an element's name can stand, strongest first.
+///
+/// The order is a claim about the platform, and every step of it comes from what
+/// a real tree delivers — measured on this machine:
+///
+/// * `label` — `AXTitle`/`AXDescription`. The word the app puts on the control,
+///   and the one a person reads off it.
+/// * `value` — `AXValue`. For a row, a cell, a text view or a slider this is the
+///   *only* name there is: measured in a Finder window with 1200 rows, 20 of the
+///   3000 nodes carry a label and 291 carry a file name here; TextEdit's document
+///   text stands here too. A ranking answers "what did the person see", and a
+///   value is on the screen.
+/// * `identifier` — `AXIdentifier`. Exact, stable, and invisible: a developer's
+///   anchor rather than a name anybody reads.
+/// * `subrole` — the kind of a nameless control (`AXCloseButton`,
+///   `AXSearchField`). A kind is not a name: it is shared by every row of a
+///   table, so it comes last and only counts for an element that has no other
+///   name at all.
+///
+/// The labels in the ranking follow the same steps (`rank`), so a label hit can
+/// never lose to a value hit of the same strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Label,
+    Value,
+    Identifier,
+    Subrole,
+}
+
+/// The sources in the order a name is looked for.
+pub const SOURCES: [Source; 4] = [
+    Source::Label,
+    Source::Value,
+    Source::Identifier,
+    Source::Subrole,
+];
+
+impl Source {
+    /// The text this source carries for this node, trimmed. Empty when none.
+    fn text(self, node: &Node) -> &str {
+        let raw = match self {
+            Source::Label => &node.label,
+            Source::Value => &node.value,
+            Source::Identifier => &node.identifier,
+            Source::Subrole => &node.subrole,
+        };
+        raw.trim()
+    }
+
+    /// What one matching goal word in this source is worth.
+    ///
+    /// Five apart, so the order is total: at equal strength — one word against
+    /// one word — a label cannot lose to a value, nor a value to an identifier.
+    ///
+    /// The terms add up, as label and identifier already did before this change,
+    /// so an element that carries the name in two places can outrank a labelled
+    /// element that carries it in one. That is corroboration, not a weaker source
+    /// winning: it is the same arithmetic the ranking always used.
+    fn weight(self) -> i32 {
+        match self {
+            Source::Label => 40,
+            Source::Value => 35,
+            Source::Identifier => 30,
+            Source::Subrole => 20,
+        }
+    }
+
+    /// Content counts per word; an anchor counts once.
+    ///
+    /// A label or a value that carries three of the goal's words is a better
+    /// answer than one that carries one. An identifier and a subrole are single
+    /// words of a kind — counting them per word would let a long internal name
+    /// outrank the word a person actually reads.
+    fn per_word(self) -> bool {
+        matches!(self, Source::Label | Source::Value)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Source::Label => "label",
+            Source::Value => "value",
+            Source::Identifier => "identifier",
+            Source::Subrole => "subrole",
+        }
+    }
+}
+
+/// Is this an element without a name of its own?
+///
+/// Only then does its subrole say anything: `AXCloseButton` is not the name of a
+/// button that already says "Schließen", and every row of a table shares
+/// `AXOutlineRow`, which names no row.
+fn subrole_is_the_name(node: &Node) -> bool {
+    node.label.trim().is_empty()
+        && node.value.trim().is_empty()
+        && node.identifier.trim().is_empty()
+}
+
+/// The name of an element, and where it came from.
+///
+/// One definition for both paths: path 1 ranks with it, path 2 embeds it. Two
+/// orders would let the paths call the same element by two names.
+///
+/// A subrole is returned stripped of the platform prefix — `AXCloseButton` reads
+/// as `CloseButton`, which is the word the platform gives a control whose face
+/// is a glyph.
+pub fn name_of(node: &Node) -> Option<(Source, &str)> {
+    SOURCES.iter().copied().find_map(|source| {
+        if source == Source::Subrole && !subrole_is_the_name(node) {
+            return None;
+        }
+        let text = source.text(node);
+        if text.is_empty() {
+            return None;
+        }
+        let text = match source {
+            Source::Subrole => text.strip_prefix("AX").unwrap_or(text),
+            _ => text,
+        };
+        Some((source, text))
+    })
+}
+
+/// Do two strings say the same thing, ignoring case and runs of whitespace?
+///
+/// Used for the exact-name rule: `IMG_2857` is not "an element that contains
+/// IMG_2857 somewhere", it is that element.
+fn same_words(a: &str, b: &str) -> bool {
+    let mut left = a.split_whitespace();
+    let mut right = b.split_whitespace();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
 /// A candidate with its reasoning.
 pub struct Candidate<'a> {
     pub node: &'a Node,
+    /// What the element is called, as it matched, and where that word came from.
+    ///
+    /// A caller that prints `node.label` prints an empty string for every Finder
+    /// file row — the rows that path 1 can now find at all.
+    pub name: &'a str,
+    pub source: Source,
     pub score: i32,
     pub reasons: Vec<&'static str>,
     pub risk: Risk,
@@ -58,6 +213,13 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
 
     let t1 = std::time::Instant::now();
     let mut ranked = rank(&nodes, goal);
+    // How many candidates share the best score, counted before the list is cut.
+    //
+    // A tie is not a winner. It says the tree has several things that answer to
+    // that name and nothing on this screen tells them apart — which is worth
+    // printing, because the reader of this output is about to press one of them.
+    let best = ranked.first().map(|c| c.score);
+    let tied = best.map_or(0, |b| ranked.iter().filter(|c| c.score == b).count());
     ranked.truncate(top);
     let rank_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
 
@@ -111,6 +273,12 @@ pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
         println!("Path 1   no candidate with a literal signal");
     } else {
         println!("Path 1   heuristic, without a model");
+        if tied > 1 {
+            println!(
+                "         the best score {} is shared by {tied} candidates — a name, not an answer",
+                best.unwrap_or(0)
+            );
+        }
         for (i, c) in ranked.iter().enumerate() {
             print_candidate(i + 1, c);
         }
@@ -259,18 +427,16 @@ pub fn clean_label(label: &str) -> String {
 
 /// The text that is embedded for a node.
 ///
-/// Role plus cleaned label. The role helps, because the same
-/// label means something different on a button and on an image.
+/// Role plus the name, where the name is the first source that carries one —
+/// `name_of`, the same order path 1 ranks by. Two orders would let the paths
+/// call one element by two names, and then path 2's answer could never be
+/// checked against path 1's.
+///
+/// The role helps, because the same label means something different on a button
+/// and on an image. The cleaning is `clean_label`, because the suffixes a file
+/// list appends to every row land on values as well as on labels.
 pub fn embed_text(node: &Node) -> Option<String> {
-    let raw = if !node.label.trim().is_empty() {
-        node.label.trim()
-    } else if !node.identifier.trim().is_empty() {
-        node.identifier.trim()
-    } else if !node.value.trim().is_empty() {
-        node.value.trim()
-    } else {
-        return None;
-    };
+    let (_, raw) = name_of(node)?;
 
     let cleaned = clean_label(raw);
     if cleaned.is_empty() || cleaned.chars().count() > 80 {
@@ -389,9 +555,14 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
     let tokens: Vec<String> = goal
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|t| t.chars().count() > 2)
+        // A word of two letters is a stop word in every language this tool
+        // meets. A word of two characters that holds a digit is a name — `f1`,
+        // `A4`, `4K` — and dropping it turns the goal "f1.txt" into a search for
+        // "txt", which every file in the folder answers to.
+        .filter(|t| t.chars().count() > 2 || t.chars().any(|c| c.is_numeric()))
         .map(|t| t.to_string())
         .collect();
+    let wanted = goal.trim().to_lowercase();
 
     let mut out: Vec<Candidate> = Vec::new();
     // Once for the whole tree: whether a dialog is open and whether there is
@@ -405,34 +576,57 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
 
         let mut score = 0i32;
         let mut reasons: Vec<&'static str> = Vec::new();
+        // The strongest source that matched, and its text: what the element is
+        // called, and what a caller may print.
+        let mut named: Option<(Source, &str)> = None;
+        let mut exact = false;
 
-        let label = n.label.to_lowercase();
-        let ident = n.identifier.to_lowercase();
-
-        // A hit in the label is the strongest signal we have without a model.
-        let mut label_hits = 0;
-        for t in &tokens {
-            if label.contains(t.as_str()) {
-                label_hits += 1;
+        // In the order of `SOURCES`, so the reasons read strongest first.
+        for source in SOURCES {
+            if source == Source::Subrole && !subrole_is_the_name(n) {
+                continue;
+            }
+            let text = source.text(n);
+            if text.is_empty() {
+                continue;
+            }
+            let low = text.to_lowercase();
+            let words = if source.per_word() {
+                tokens.iter().filter(|t| low.contains(t.as_str())).count()
+            } else {
+                usize::from(tokens.iter().any(|t| low.contains(t.as_str())))
+            };
+            if words > 0 {
+                score += source.weight() * words as i32;
+                reasons.push(match source {
+                    Source::Label => "label matches",
+                    Source::Value => "value matches",
+                    Source::Identifier => "identifier matches",
+                    Source::Subrole => "subrole matches",
+                });
+                if named.is_none() {
+                    named = Some((source, text));
+                }
+            }
+            // The name is the whole goal: the strongest signal a string can
+            // give, and the only one that tells "IMG_2857" from "IMG_2857-2"
+            // among a thousand rows that all contain the words of the goal.
+            if !wanted.is_empty() && same_words(&low, &wanted) {
+                exact = true;
             }
         }
-        let ident_hits = tokens.iter().any(|t| ident.contains(t.as_str()));
 
-        // Without a content signal nothing is suggested. Structure alone
-        // (pressable, target role) is not enough: otherwise every button is a
-        // candidate and the agent presses the first one. Failing loudly is
-        // better than guessing.
-        if label_hits == 0 && !ident_hits {
+        // Without a name nothing is suggested. Structure alone (pressable,
+        // target role) is not enough: otherwise every button is a candidate and
+        // the agent presses the first one. Failing loudly is better than
+        // guessing.
+        let Some((source, name)) = named else {
             continue;
-        }
+        };
 
-        if label_hits > 0 {
-            score += 40 * label_hits;
-            reasons.push("label matches");
-        }
-        if ident_hits {
-            score += 30;
-            reasons.push("identifier matches");
+        if exact {
+            score += 60;
+            reasons.push("name is exact");
         }
 
         if n.actions.iter().any(|a| a == "AXPress") {
@@ -455,16 +649,21 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
 
         out.push(Candidate {
             node: n,
+            name,
+            source,
             score,
             reasons,
             risk,
         });
     }
 
+    // Equal scores are broken by the length of the name that matched, not of
+    // the label: for an element named by its value the label is empty, and
+    // "shorter label" would then mean "no label at all".
     out.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then(a.node.label.len().cmp(&b.node.label.len()))
+            .then(a.name.chars().count().cmp(&b.name.chars().count()))
     });
     out
 }
@@ -472,11 +671,12 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
 fn print_candidate(i: usize, c: &Candidate) {
     let n = c.node;
     println!(
-        "{i}. [{:>3}] {} {} {:?}",
+        "{i}. [{:>3}] {} {} {:?} · {}",
         c.score,
         n.role_short(),
         if n.enabled { "" } else { "(disabled)" },
-        truncate(&n.label, 42)
+        truncate(c.name, 42),
+        c.source.tag()
     );
     println!(
         "        {:.0},{:.0} {:.0}x{:.0} · {} · {} → {}",
@@ -670,5 +870,195 @@ mod tests {
         let pool = semantic_pool(&nodes, 48);
         assert_eq!(pool[0].node_index, 1);
         assert_eq!(nodes[pool[0].node_index].label, "Ziel");
+    }
+
+    // ---- where a name is read from
+
+    /// A Finder row: the file name stands in `value`, the label is empty.
+    fn row(value: &str) -> Node {
+        let mut n = node("AXRow", "", &["AXShowDefaultUI"], true);
+        n.value = value.into();
+        n
+    }
+
+    #[test]
+    fn a_value_alone_names_the_element() {
+        let nodes = [row("f77.txt")];
+        let r = rank(&nodes, "f77.txt");
+        assert_eq!(r.len(), 1, "a row named only by its value is a candidate");
+        assert_eq!(r[0].name, "f77.txt");
+        assert_eq!(r[0].source, Source::Value);
+        assert!(r[0].reasons.contains(&"value matches"));
+    }
+
+    #[test]
+    fn a_label_beats_a_value_of_the_same_strength() {
+        // Same goal word, same extras: only the source differs. A label is the
+        // word the app puts on the control, a value is what it happens to hold.
+        let labelled = node("AXButton", "Speichern", &["AXPress"], true);
+        let mut valued = node("AXButton", "", &["AXPress"], true);
+        valued.value = "Speichern".into();
+        let nodes = [valued, labelled];
+        let r = rank(&nodes, "speichern");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].source, Source::Label, "the label has to win");
+        assert_eq!(r[1].source, Source::Value);
+        assert!(r[0].score > r[1].score);
+    }
+
+    #[test]
+    fn a_value_beats_an_identifier() {
+        // A ranking answers "what did the person see": a value is on the screen,
+        // an identifier is not.
+        let mut by_value = node("AXButton", "", &["AXPress"], true);
+        by_value.value = "Rechnung".into();
+        let mut by_identifier = node("AXButton", "", &["AXPress"], true);
+        by_identifier.identifier = "Rechnung".into();
+        let nodes = [by_identifier, by_value];
+        let r = rank(&nodes, "rechnung");
+        assert_eq!(r[0].source, Source::Value);
+        assert_eq!(r[1].source, Source::Identifier);
+    }
+
+    #[test]
+    fn a_subrole_names_a_nameless_control() {
+        let mut close = node("AXButton", "", &["AXPress"], true);
+        close.subrole = "AXCloseButton".into();
+        let nodes = [close];
+        let r = rank(&nodes, "close");
+        assert_eq!(r.len(), 1, "the subrole is the only name this button has");
+        assert_eq!(r[0].source, Source::Subrole);
+        assert_eq!(r[0].name, "AXCloseButton");
+    }
+
+    #[test]
+    fn a_subrole_is_no_name_for_a_named_control() {
+        // Measured: Finder gives every row of a table the subrole `AXOutlineRow`.
+        // A kind shared by every sibling says nothing about which one is meant,
+        // so a button that already says "Schließen" must not answer to "row".
+        let mut named = node("AXButton", "Schließen", &["AXPress"], true);
+        named.subrole = "AXOutlineRow".into();
+        assert!(rank(std::slice::from_ref(&named), "row").is_empty());
+        let mut nameless = node("AXButton", "", &["AXPress"], true);
+        nameless.subrole = "AXOutlineRow".into();
+        assert_eq!(rank(&[nameless], "row").len(), 1);
+    }
+
+    #[test]
+    fn a_path_in_a_value_is_found_by_its_words() {
+        let mut field = node("AXTextField", "", &["AXConfirm"], true);
+        field.value = "/Users/sanji/Documents/Rechnung Maerz.pdf".into();
+        let nodes = [field];
+        let r = rank(&nodes, "rechnung");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].name, "/Users/sanji/Documents/Rechnung Maerz.pdf");
+    }
+
+    #[test]
+    fn a_number_in_a_value_is_matched_by_that_number() {
+        // A slider's value is a number. "40" is two characters, but it carries a
+        // digit, so it stays a goal word: a number is what the control is set to,
+        // and it is the only name such a control has.
+        let mut slider = node("AXSlider", "", &["AXIncrement"], true);
+        slider.value = "40".into();
+        let nodes = [slider];
+        assert_eq!(rank(&nodes, "40").len(), 1, "the number is a name");
+        assert!(
+            rank(&nodes, "volume").is_empty(),
+            "but it is not the word for the control"
+        );
+    }
+
+    #[test]
+    fn an_empty_value_names_nothing() {
+        let mut empty = node("AXTextField", "", &["AXConfirm"], true);
+        empty.value = "   ".into();
+        assert!(rank(&[empty], "suche").is_empty());
+    }
+
+    #[test]
+    fn a_label_of_only_whitespace_is_no_label() {
+        let mut blank = node("AXButton", "   ", &["AXPress"], true);
+        blank.value = "Weiter".into();
+        let nodes = [blank];
+        let r = rank(&nodes, "weiter");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].source, Source::Value, "the value is the name here");
+        let mut only_space = node("AXButton", "   ", &["AXPress"], true);
+        only_space.value = "  ".into();
+        let nothing = [only_space];
+        assert!(rank(&nothing, "weiter").is_empty());
+    }
+
+    #[test]
+    fn a_uuid_in_a_value_carries_no_name() {
+        // Safari reports a window whose identifier is a UUID; anything in the
+        // tree can hold machine text. It matches no word a person types, and it
+        // never wins over a label that exists.
+        let mut machine = node("AXGroup", "", &["AXPress"], true);
+        machine.value = "F0AFB397-D699-407A-B388-A6E295CC1CDB".into();
+        assert!(rank(std::slice::from_ref(&machine), "download").is_empty());
+        let mut labelled = node("AXWindow", "Downloads", &["AXPress"], true);
+        labelled.value = "F0AFB397-D699-407A-B388-A6E295CC1CDB".into();
+        assert_eq!(name_of(&labelled).map(|(s, _)| s), Some(Source::Label));
+    }
+
+    #[test]
+    fn an_identifier_of_only_whitespace_is_no_identifier() {
+        let mut blank = node("AXButton", "", &["AXPress"], true);
+        blank.identifier = "   ".into();
+        assert!(rank(&[blank], "speichern").is_empty());
+    }
+
+    #[test]
+    fn the_whole_goal_as_a_name_beats_a_merely_contained_one() {
+        // "IMG_2857" is not "an element that contains IMG_2857 somewhere": with a
+        // thousand rows whose names all contain ".txt", only exactness tells them
+        // apart.
+        let exact = row("a1.txt");
+        let longer = row("a1.txt.bak");
+        let nodes = [longer, exact];
+        let r = rank(&nodes, "a1.txt");
+        assert_eq!(r[0].name, "a1.txt");
+        assert!(r[0].reasons.contains(&"name is exact"));
+        assert!(!r[1].reasons.contains(&"name is exact"));
+    }
+
+    #[test]
+    fn the_tie_is_broken_by_the_name_that_matched() {
+        // Equal score, and the label of a row is empty: sorting by label length
+        // would put "no name" first. The name that matched decides.
+        let short = row("b.txt");
+        let long = row("b.txt.backup");
+        let nodes = [long, short];
+        let r = rank(&nodes, "txt");
+        assert_eq!(r[0].name, "b.txt");
+    }
+
+    #[test]
+    fn name_of_follows_the_source_order() {
+        let mut n = node("AXTextField", "", &["AXConfirm"], true);
+        n.subrole = "AXSearchField".into();
+        assert_eq!(name_of(&n), Some((Source::Subrole, "SearchField")));
+        n.identifier = "searchField".into();
+        assert_eq!(name_of(&n), Some((Source::Identifier, "searchField")));
+        n.value = "hallo".into();
+        assert_eq!(name_of(&n), Some((Source::Value, "hallo")));
+        n.label = "Suche".into();
+        assert_eq!(name_of(&n), Some((Source::Label, "Suche")));
+        let bare = node("AXGroup", "  ", &["AXPress"], true);
+        assert_eq!(name_of(&bare), None);
+    }
+
+    #[test]
+    fn embed_text_takes_the_same_order_as_the_ranking() {
+        // Before the two agreed, path 2 called this field by its identifier and
+        // path 1 by its value — and then the two answers could not be compared.
+        let mut n = node("AXTextField", "", &["AXConfirm"], true);
+        n.identifier = "nameField".into();
+        n.value = "Rechnung 2026".into();
+        assert_eq!(embed_text(&n).as_deref(), Some("TextField: Rechnung 2026"));
+        n.value.clear();
+        assert_eq!(embed_text(&n).as_deref(), Some("TextField: nameField"));
     }
 }

@@ -7,9 +7,15 @@
 //!
 //! Without `--confirm` nothing is executed. That is deliberate: a command
 //! that clicks by accident is worse than one that asks too much.
+//!
+//! `--confirm` is not a licence, though. The node's risk goes through the same
+//! `classify`/`decide` the by-goal commands use, and `Preview` and `Ask` both
+//! stop it: the first means "this is too dangerous to do unasked", the second
+//! means "nobody here understands what this does". Pressing the second one is how
+//! a tool ends up doing something no rule covered.
 
 use rustdive_core::NodeId;
-use rustdive_core::{Risk, classify, decide, risk_input};
+use rustdive_core::{Decision, Risk, classify, decide, risk_input};
 
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let Ok(id) = raw_id.parse::<u64>() else {
@@ -80,8 +86,13 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         return true;
     }
 
-    if risk == Risk::Irreversible {
-        eprintln!("Refused: irreversible action. The gate only lets it through via a human.");
+    // The gate, and not only its worst case. `decide` answers `Preview` for what
+    // it recognises as irreversible and `Ask` for what it does not recognise at
+    // all; both are a no, and `--confirm` answers neither. Refusing only
+    // `Irreversible` here left the one hole: a node nobody understands was
+    // pressed by the command that takes an id.
+    if let Err(refusal) = gate(risk, decision) {
+        eprintln!("{refusal}");
         return false;
     }
 
@@ -104,10 +115,86 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     }
 }
 
+/// Does the gate let `--confirm` through?
+///
+/// The same two refusals `run`, `task`, `do` and the service's press make, in the
+/// same words: a switch on the command line is not an answer to a question that
+/// goes to the human. The words live in one function here so that the by-id path
+/// cannot drift away from the by-goal paths — it did drift, and it was the only
+/// command that pressed an unknown target.
+fn gate(risk: Risk, decision: Decision) -> Result<(), String> {
+    match decision {
+        Decision::Allow | Decision::AllowWithUndo => Ok(()),
+        Decision::Preview => Err(format!(
+            "Gate: preview — {} is not reversible. --confirm does not lift this.",
+            risk.tag()
+        )),
+        // `decide` answers `Ask` for one risk only, `Unknown` — so naming the risk
+        // here would read "unknown is unknown". These are `run`'s words and the
+        // service's, and they say what the person has to do instead.
+        Decision::Ask => Err(
+            "Gate: I did not understand this — I ask instead of guessing. \
+             --confirm does not lift this."
+                .to_string(),
+        ),
+    }
+}
+
 fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().count() > max {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A danger the gate recognises and a question it cannot answer are both a
+    /// no. `--confirm` is not an answer to either — that is the whole point of
+    /// `Ask`, and it is the case this command used to press.
+    #[test]
+    fn confirm_does_not_lift_the_gate() {
+        // The hole: `decide(Unknown) == Ask`, and `press --confirm` pressed it.
+        let unknown = gate(Risk::Unknown, decide(Risk::Unknown));
+        assert!(
+            unknown.is_err(),
+            "an unknown target is a question, not a pass"
+        );
+        let asked = unknown.expect_err("refused");
+        assert!(asked.contains("I ask instead of guessing"), "{asked}");
+        assert!(
+            asked.contains("--confirm does not lift this"),
+            "the refusal says so: {asked}"
+        );
+        assert_eq!(
+            asked,
+            "Gate: I did not understand this — I ask instead of guessing. --confirm does not lift this.",
+            "the sentence `run` and the service print, word for word"
+        );
+
+        let irreversible = gate(Risk::Irreversible, decide(Risk::Irreversible));
+        let refused = irreversible.expect_err("refused");
+        assert!(refused.contains("not reversible"), "{refused}");
+        assert!(refused.contains("irreversible"), "{refused}");
+
+        // And the two levels that may run: `Allow` needs nothing, `AllowWithUndo`
+        // is allowed with the intermediate state recorded — the same rule as in
+        // `run`, `task` and the service.
+        assert!(gate(Risk::Reversible, decide(Risk::Reversible)).is_ok());
+        assert!(gate(Risk::Compensable, decide(Risk::Compensable)).is_ok());
+    }
+
+    /// Long labels are cut, and a cut is marked with an ellipsis rather than
+    /// pretending the name is that short.
+    #[test]
+    fn a_long_label_is_cut_and_marked() {
+        assert_eq!(truncate("Sichern", 48), "Sichern");
+        let long = "x".repeat(60);
+        let cut = truncate(&long, 48);
+        assert_eq!(cut.chars().count(), 49, "48 characters and the ellipsis");
+        assert!(cut.ends_with('…'), "{cut}");
+    }
 }

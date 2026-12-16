@@ -511,6 +511,16 @@ struct Target {
     var h = 0.0
     var at = 0.0
     var label = ""
+    /// What to draw: `ring` for the target of the next press, `mark` for a
+    /// highlight somebody published for a person to look at.
+    ///
+    /// A string and not an enum, because the file is written by another program:
+    /// an unknown kind has to fall back to the ring this overlay has always drawn
+    /// rather than produce nothing at all.
+    var kind = "ring"
+    /// How long a mark stays visible, in seconds. Unused for a ring, which keeps
+    /// the three-second rule it was built with.
+    var hold = 0.0
 }
 
 func readTarget() -> Target? {
@@ -526,6 +536,10 @@ func readTarget() -> Target? {
     t.h = json["h"] as? Double ?? 0
     t.at = json["at"] as? Double ?? 0
     t.label = json["label"] as? String ?? ""
+    // A file from before these fields existed has neither, and must still draw:
+    // that is what the defaults are for, not a version check.
+    t.kind = json["kind"] as? String ?? "ring"
+    t.hold = json["hold"] as? Double ?? 0
     return t
 }
 
@@ -536,15 +550,74 @@ func readTarget() -> Target? {
 /// it marks would be the wrong tool.
 final class RingView: NSView {
     var box: NSRect?
+    /// `ring` or `mark` — what `target.json` asked for.
+    var kind = "ring"
+    /// The text under a mark. Empty for a ring: a ring points at something whose
+    /// label is already visible on screen, and a second copy would be noise.
+    var label = ""
+    /// 1 while the mark is fully there, falling to 0 while it fades out.
+    var fade: CGFloat = 1.0
 
     override func draw(_ dirtyRect: NSRect) {
         guard let box else { return }
+        if kind == "mark" {
+            drawMark(box)
+        } else {
+            drawRing(box)
+        }
+    }
+
+    /// The ring around the target of the next press — the drawing this overlay
+    /// was built for, unchanged.
+    private func drawRing(_ box: NSRect) {
         let path = NSBezierPath(roundedRect: box.insetBy(dx: -7, dy: -7), xRadius: 9, yRadius: 9)
         NSColor.systemBlue.withAlphaComponent(0.10).setFill()
         path.fill()
         NSColor.systemBlue.withAlphaComponent(0.95).setStroke()
         path.lineWidth = 2.5
         path.stroke()
+    }
+
+    /// A soft filled highlight with the label under it.
+    ///
+    /// Not a ring, and not blue: a mark says "look here", not "this is about to be
+    /// pressed". Two different drawings for two different claims — the colour and
+    /// the filled area are what keeps them apart at a glance.
+    ///
+    /// The label sits under the rectangle and flips above it when there is no room
+    /// left at the bottom of the screen. It gets a plate behind it, because the
+    /// window under a highlight can be anything, including white text on black.
+    private func drawMark(_ box: NSRect) {
+        let alpha = max(0, min(1, fade))
+        guard alpha > 0.01 else { return }
+        let rect = box.insetBy(dx: -6, dy: -6)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 12, yRadius: 12)
+        NSColor.systemYellow.withAlphaComponent(0.16 * alpha).setFill()
+        path.fill()
+        NSColor.systemYellow.withAlphaComponent(0.8 * alpha).setStroke()
+        path.lineWidth = 2.0
+        path.stroke()
+
+        guard !label.isEmpty else { return }
+        let text = label as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: NSColor.labelColor.withAlphaComponent(alpha),
+        ]
+        let size = text.size(withAttributes: attributes)
+        let pad = NSSize(width: 8, height: 4)
+        var origin = NSPoint(x: rect.midX - size.width / 2, y: rect.minY - size.height - 8)
+        if origin.y < 0 {
+            // No room below: above the rectangle, the same label.
+            origin.y = rect.maxY + 8
+        }
+        let plate = NSRect(x: origin.x - pad.width, y: origin.y - pad.height,
+                           width: size.width + 2 * pad.width,
+                           height: size.height + 2 * pad.height)
+        let platePath = NSBezierPath(roundedRect: plate, xRadius: 6, yRadius: 6)
+        NSColor.windowBackgroundColor.withAlphaComponent(0.85 * alpha).setFill()
+        platePath.fill()
+        text.draw(at: origin, withAttributes: attributes)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -582,6 +655,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The `at` of the mark currently drawn. Stops the repaint of a screen-sized
     /// window when nothing changed, and clears the ring exactly once.
     private static var lastMark = 0.0
+    /// The fade the currently drawn mark was last painted with, so that the tick
+    /// repaints while it falls and not once more afterwards.
+    private static var lastFade: CGFloat = 1
+    /// How long a mark takes to fade out after its hold, in seconds.
+    ///
+    /// 0.6 s: long enough that the disappearance reads as a fade and not as a
+    /// dropped frame at 10 Hz, short enough that the screen is clear again before
+    /// anybody wonders whether the overlay is stuck.
+    private static let fadeSeconds = 0.6
 
     private var item: NSStatusItem!
     private var popover: NSPopover!
@@ -750,24 +832,48 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // The cost stays nil — a small file is read, and nothing is drawn unless
         // the mark really changed. The window is screen-sized, so a redraw per
         // tick would have been a full-screen repaint ten times a second.
+        //
+        // A mark is the one case in which something changes without the file
+        // changing: it fades out after `hold`. So the tick also watches the fade
+        // and repaints only while it is actually falling — six times for a 0.6 s
+        // fade, not ten times a second for as long as the overlay lives.
         ringTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
             guard let t = readTarget() else { return }
             let age = Date().timeIntervalSince1970 - t.at
-            guard age >= 0, age < 3, t.w > 0, t.h > 0 else {
+            let isMark = t.kind == "mark"
+            let hold = isMark ? max(0.2, t.hold) : 3.0
+            let fade = Bar.fadeSeconds
+            // A ring is dropped the moment it is stale; a mark is allowed its hold
+            // and then the fade, so the label does not vanish mid-read.
+            let lifetime = isMark ? hold + fade : 3.0
+            guard age >= 0, age < lifetime, t.w > 0, t.h > 0 else {
                 // Once, not on every tick: the same repaint rule as below.
                 if Bar.lastMark != 0 {
                     Bar.lastMark = 0
+                    Bar.lastFade = 1
                     ringView?.box = nil
                     ringView?.needsDisplay = true
                 }
                 return
             }
-            if t.at == Bar.lastMark, ringView?.box != nil { return }
+            let alpha: CGFloat = (isMark && age > hold)
+                ? max(0, min(1, 1 - (age - hold) / fade))
+                : 1
+            // Repaint when this is a different mark, or when the fade moved far
+            // enough to be visible. Anything finer would be a full-screen repaint
+            // for a change nobody can see.
+            if t.at == Bar.lastMark, ringView?.box != nil, abs(alpha - Bar.lastFade) < 0.05 {
+                return
+            }
             Bar.lastMark = t.at
+            Bar.lastFade = alpha
             // AX counts y from the top of the main screen, AppKit from the bottom.
             // Documented limitation: a second display with a different height is
             // not mapped yet, and a wrong ring would be worse than none.
             let f = screen.frame
+            ringView?.kind = isMark ? "mark" : "ring"
+            ringView?.label = isMark ? t.label : ""
+            ringView?.fade = alpha
             ringView?.box = NSRect(x: t.x, y: f.maxY - t.y - t.h, width: t.w, height: t.h)
             ringView?.needsDisplay = true
         }

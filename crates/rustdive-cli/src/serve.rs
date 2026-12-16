@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustdive_core::{Journal, Kind, Platform, SceneSnapshot};
+use rustdive_core::{Journal, Kind, Node, Platform, SceneSnapshot};
 use rustdive_mac::ax::AppHandle;
 use serde_json::{Value, json};
 
@@ -46,18 +46,54 @@ use crate::plan;
 /// to be visible before the first keystroke, not after it.
 pub const PROTO: u32 = 2;
 
-/// A tree that a goal may resolve against, with the moment it was read.
-struct WarmTree {
+/// One walk of one app, kept until it is too old or replaced.
+///
+/// `Arc`, because a caller only names it: handing out 990 nodes by value costs
+/// more than the lookup the cache is meant to save.
+struct Snapshot {
+    /// The number a caller quotes back so that a later request can mean this
+    /// tree. Handed out by `capture` and `resolve`.
+    generation: u64,
     at: std::time::Instant,
-    nodes: Vec<rustdive_core::Node>,
+    nodes: Arc<Vec<Node>>,
+    /// Was the walk cut off or did an element die during it? It goes with the
+    /// tree, not with the nodes: a snapshot sealed from an incomplete tree has to
+    /// carry the same flag afterwards, otherwise half an interface is compared
+    /// like a whole one.
+    degraded: bool,
 }
 
-/// How old a tree may be to name a target in it.
+/// A snapshot as a caller receives it: the number, the tree, and how old it was.
+struct Kept {
+    generation: u64,
+    nodes: Arc<Vec<Node>>,
+    age_ms: f64,
+    degraded: bool,
+}
+
+/// How old a tree may be to be named against, or pressed in, by the caller that
+/// quoted it.
 ///
 /// Half a second: long enough that a sentence and the goal it becomes share one
 /// walk, short enough that a person who switched windows in between is not served
 /// the old one. Bigger numbers are tempting and wrong — the failure they buy is a
 /// target named from a screen that is gone.
+///
+/// One limit for both uses, and that is a decision, not laziness. A press used to
+/// walk on its own and therefore always had a tree that was milliseconds old; now
+/// it takes the tree the caller's generation names, which is exactly the tree the
+/// caller named its target in. Two limits were tried first — 150 ms for pressing,
+/// 500 ms for naming — and they fought: the resolve serves out of the same cache,
+/// so a press after a warm resolve almost always found its generation *older* than
+/// 150 ms and walked anyway. Measured on a 639-node Finder window: with the short
+/// limit a press paid 860–939 ms instead of 450 ms, and the cache bought nothing.
+///
+/// What this costs is visible and bounded: the postcondition's baseline can be up
+/// to this old, so a change somebody else made in the last half second could be
+/// read as our effect. The press itself is safe regardless — `locate` proves the
+/// element against the live app immediately before it acts — and `gen_age_ms` in
+/// the reply says how old the baseline was. A caller that wants the strict
+/// baseline presses without a generation and pays the walk.
 const WARM_TTL: Duration = Duration::from_millis(500);
 
 /// Everything the service answers. One place, so `hello` and the fallback in
@@ -129,6 +165,94 @@ const _: () = assert!(MAX_HANDLES >= 4 && MAX_HANDLES <= 64);
 /// than a fresh question.
 const MAX_EXPANSIONS: usize = 64;
 
+/// How long a menu bar is trusted.
+///
+/// Two seconds, and the number behind it is measured: reading the bar of Finder
+/// costs 28.5 ms for 144 items (see `docs/measurements/latency.md`), against a
+/// whole menu press of about 330 ms. Short enough that a menu that appeared in
+/// the meantime is not in here; long enough that two presses of the same bar share
+/// the read.
+const MENU_TTL: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// The ceiling over the stages one press request owns: the action, the verdict,
+/// a click, and the verdict that would judge the click.
+///
+/// 700 ms, and the two numbers behind it are measured on this machine (see
+/// `docs/measurements/latency.md` §5): a green press that needs its click
+/// fallback spends 475 to 490 ms of these stages on a 633-node Finder window, so
+/// the ceiling has to sit clearly above that or it would turn a working fallback
+/// into a red; a red press on a 634-node window spends 470 ms on the verdict
+/// alone, and a second full read does not fit into 700 ms — which is exactly the
+/// case that turned one press into two long waits (881 ms of press round trip).
+///
+/// What it can and cannot do: a tree read is one blocking accessibility walk, so
+/// the ceiling can stop a read from *starting*, never cut one short. It therefore
+/// bounds the wait, not the read — and when the estimate turns out too low, the
+/// reply carries both numbers instead of a promise.
+const PRESS_CEILING_MS: u64 = 700;
+
+/// Does one more tree read fit under the ceiling?
+///
+/// `spent_ms` is what the stages so far cost, `estimate_ms` the cheapest tree
+/// read the same window answered in this request. A ceiling of zero is not
+/// "no ceiling" but "nothing left"; an estimate of zero means nothing has been
+/// measured, and then nothing is cut — a cut on a guess would turn a working
+/// fallback into a red.
+fn fits(spent_ms: f64, estimate_ms: f64, ceiling_ms: u64) -> bool {
+    spent_ms + estimate_ms <= ceiling_ms as f64
+}
+
+/// Where the fallback click may land, given what the probe saw one round trip
+/// before it.
+///
+/// `Same` — the rectangle the tree knew is still the rectangle that is there.
+/// `Moved` — the element is the same, the coordinates are not: the rectangle the
+/// element reports *now* is used, never the old one. `Changed`, no answer, or an
+/// element that reports no frame — no click at all, with the reason. A click on a
+/// rectangle that describes nothing lands on whatever is at those coordinates, and
+/// what is at those coordinates after a re-flow is somebody else's button.
+///
+/// The point is in logical points (`AXPosition`/`AXSize` are pixels), because a
+/// click takes points.
+fn aim_point(
+    drift: Option<rustdive_mac::ax::Drift>,
+    known: rustdive_core::Rect,
+    live: Option<rustdive_core::Rect>,
+    scale: f64,
+) -> Result<(f64, f64), &'static str> {
+    let rect = match drift {
+        Some(rustdive_mac::ax::Drift::Same) => known,
+        Some(rustdive_mac::ax::Drift::Moved) => {
+            live.ok_or("the element moved but reports no frame — nothing clicked")?
+        }
+        Some(rustdive_mac::ax::Drift::Changed) => {
+            return Err("the element changed while the verdict ran — nothing clicked");
+        }
+        None => return Err("the element no longer answers — nothing clicked"),
+    };
+    if rect.area() <= 0.0 {
+        return Err("the element reports an empty rectangle — nothing clicked");
+    }
+    let f = scale.max(0.1);
+    Ok(((rect.x + rect.w / 2.0) / f, (rect.y + rect.h / 2.0) / f))
+}
+
+/// What the next tree read is likely to cost: the cheapest read this window has
+/// already answered in this request.
+///
+/// The cheapest and not the last, because a tree can shrink under the press — the
+/// tab overview, the icon view — and an estimate that took the largest would cut
+/// a fallback that would have cost 40 ms. `walk_ms` is the walk that produced the
+/// pressed tree, and only counts when it really was a walk: a tree reused from the
+/// caller's generation says nothing about what a read costs.
+fn read_estimate(walk_ms: Option<f64>, verdict_read_ms: f64) -> f64 {
+    let verdict = verdict_read_ms.max(0.0);
+    match walk_ms {
+        Some(ms) if ms > 0.0 => ms.min(verdict),
+        _ => verdict,
+    }
+}
+
 /// An expansion the service bought once and can hand out again.
 ///
 /// Named rather than a tuple in a map: three anonymous `Option`s in a row are
@@ -153,18 +277,25 @@ struct State {
     journal_path: PathBuf,
     /// "ok" or "rotated" when a broken chain was set aside at startup.
     journal_state: String,
-    /// The last tree per app, kept for the life of a few goals only.
+    /// The last tree per app, under the number a caller quotes back.
     ///
-    /// Resolving and acting have different tolerances for staleness, so they get
-    /// different sources. Naming a target survives a tree half a second old — the
-    /// label of a button does not change because a toast appeared. Pressing does
-    /// not: `press` reads the tree again and refuses a node that is no longer in
-    /// it, which is the check that made this cache safe to add.
+    /// Both uses — naming a target and pressing it — share one limit and therefore
+    /// one entry: the tree a goal was named in is the tree the press stands on.
+    /// Nothing here is believed on its own: a press proves the element
+    /// against the live app immediately before it acts, so a wrong cache costs a
+    /// walk and never a verdict. That proof is the reason this cache may carry a
+    /// tree from a request that has already answered.
     ///
     /// The alternative — a timer that re-walks every app at 3 Hz — costs a third
     /// of a core and buys nothing: 107 ms per walk is spent whether or not
     /// anybody asks a question.
-    warm: HashMap<i32, WarmTree>,
+    snapshots: HashMap<i32, Snapshot>,
+    /// The number the next walk is filed under.
+    ///
+    /// Starts at 1, and goes up for the life of the service: `0` must never be a
+    /// generation, so that a request without one is a request without a tree
+    /// instead of a request for the first one.
+    next_gen: u64,
     /// Expansions already bought, by app and goal.
     ///
     /// A model roundtrip is 417–638 ms against 350–700 µs of ranking, and it is
@@ -176,6 +307,20 @@ struct State {
     /// follow it into another app. Only real answers are kept — a failed call is not an
     /// answer, and caching it would turn one bad second into ten bad minutes.
     expand: HashMap<(i32, String), Bought>,
+    /// The menu bar per app, kept for a moment.
+    ///
+    /// A menu press used to pay three walks: the window tree, the menu bar, and
+    /// the postcondition. The menu bar changes when a menu is opened, but not
+    /// between naming a menu item and pressing it, and the press validates the
+    /// element itself before it acts. Two seconds is short enough that a menu
+    /// that appeared in the meantime is not in here.
+    ///
+    /// Kept on a measurement and not on the hope: a menu press that has to read
+    /// the bar pays 28.5 ms for it, and that is the whole reason this entry
+    /// exists. A press that finds the bar here pays nothing for it — and the
+    /// element is still proved against the live app before anything is pressed, so
+    /// a stale bar can cost a refusal, never a wrong press.
+    menus: HashMap<i32, (std::time::Instant, Vec<Node>)>,
     /// Result of the path 2 warm-up. Empty means: it is still running.
     ///
     /// A state of its own and not an `Option<Embedder>`, because the three cases
@@ -253,22 +398,225 @@ pub fn clear_brake_marker(path: &std::path::Path) -> std::io::Result<bool> {
 /// to draw the ring without having been asked. The timestamp makes a stale file
 /// harmless — anything older than a few seconds is ignored there.
 pub fn publish_target(node: &rustdive_core::Node, scale: f64) {
-    let path = brake_path().with_file_name("target.json");
-    let body = json!({
-        "label": node.label,
-        "role": node.role_short(),
-        "x": node.bounds.x / scale,
-        "y": node.bounds.y / scale,
-        "w": node.bounds.w / scale,
-        "h": node.bounds.h / scale,
-        "at": now_s(),
-    });
-    let _ = std::fs::write(path, body.to_string());
+    let body = target_json(
+        TARGET_RING,
+        &node.label,
+        node.role_short(),
+        node.bounds,
+        scale,
+        0.0,
+    );
+    let _ = std::fs::write(target_path(), body.to_string());
 }
 
-/// Is the brake set, whoever is asking and whether or not a service runs?
+/// Publishes a highlight for a person to look at, and nothing else.
+///
+/// A mark is a pointer, not an action: it presses nothing, passes no gate and
+/// writes no `Kind::Act` entry. The reason to have one at all is that the
+/// interesting moment of a chain is often *before* the press — "here is the field
+/// I am about to fill" is worth seeing even when the overlay draws no ring.
+///
+/// `hold` is how long the highlight stays visible; the overlay fades it out
+/// afterwards. A mark with no hold would either be gone before a person looked or
+/// stay until the next action repainted it, and both are worse than a duration
+/// somebody chose.
+pub fn publish_mark(label: &str, rect: rustdive_core::Rect, scale: f64, hold: f64) {
+    let body = target_json(TARGET_MARK, label, "", rect, scale, hold.max(0.0));
+    let _ = std::fs::write(target_path(), body.to_string());
+}
+
+/// `rustdive mark --pid P --label "…" [--seconds S]` — a highlight, no press.
+///
+/// What gets marked is the element that has the focus, because that is where the
+/// next keystroke goes and the highlight then answers the question a person
+/// actually has. An app that reports no focused element gets its largest frame
+/// marked instead — the window's content area. Less precise and still honest;
+/// the alternative, marking nothing, would make the command fail exactly on the
+/// windows where a person most wants a pointer.
+///
+/// Deliberately not here: a gate, a journal entry, a confirmation. A mark changes
+/// nothing on the screen of the app; it is drawn by an overlay that lets every
+/// click through. So a set brake does not block it either — pointing at something
+/// is not pressing it — and no `Kind::Act` entry is written, because nothing
+/// happened.
+pub fn mark(pid: i32, label: &str, seconds: f64) -> bool {
+    let label = label.trim();
+    if label.is_empty() {
+        eprintln!("A mark needs a label: the highlight says nothing without one.");
+        return false;
+    }
+    // The same display the ring uses, so that both are drawn on the same grid. A
+    // display that cannot be read falls back to 1:1 and the overlay draws the
+    // rectangle in pixels — wrong by the scale factor, right in relation to the
+    // screen it is on.
+    let display = rustdive_mac::display_info();
+    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let handle = match rustdive_mac::ax::AppHandle::attach(pid, scale) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Connection to app {pid} failed: {e}");
+            return false;
+        }
+    };
+    let tree = match handle.capture() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("The window of {pid} could not be read: {e}");
+            return false;
+        }
+    };
+    // Focus first, largest frame second. Both only among nodes that have a frame:
+    // a menu item stands in no window, and a zero rectangle would draw a mark of
+    // nothing.
+    let focused = tree
+        .nodes
+        .iter()
+        .find(|n| n.focused && n.bounds.w > 0.0 && n.bounds.h > 0.0);
+    let rect = match focused {
+        Some(n) => n.bounds,
+        None => match tree
+            .nodes
+            .iter()
+            .filter(|n| n.bounds.w > 0.0 && n.bounds.h > 0.0)
+            .max_by(|a, b| a.bounds.area().total_cmp(&b.bounds.area()))
+        {
+            Some(n) => n.bounds,
+            None => {
+                eprintln!("Nothing with a frame to mark in {pid}.");
+                return false;
+            }
+        },
+    };
+    let hold = if seconds.is_finite() {
+        seconds.clamp(0.2, 60.0)
+    } else {
+        MARK_HOLD
+    };
+    let where_ = if focused.is_some() { "focus" } else { "window" };
+    publish_mark(label, rect, scale.factor, hold);
+    println!(
+        "Marked   {label:?} on {where_} · {:.0},{:.0} {:.0}x{:.0} px · shown for {hold:.1} s",
+        rect.x, rect.y, rect.w, rect.h
+    );
+    println!("Nothing pressed. A mark is a pointer for a person; the overlay fades it out.");
+    true
+}
+
+/// How long a mark stays visible unless the caller says otherwise, in seconds.
+///
+/// Three seconds is the same order as the overlay's own staleness rule for a ring,
+/// and it is chosen for the person: long enough to look up from what they were
+/// doing and find the highlight, short enough that it is gone before it becomes
+/// furniture. It is a default, not a limit — `--seconds` overrides it.
+pub const MARK_HOLD: f64 = 3.0;
+
+/// What the overlay draws: a ring around the target of the next press.
+pub const TARGET_RING: &str = "ring";
+
+/// What the overlay draws for a mark: a filled highlight with the label under it.
+pub const TARGET_MARK: &str = "mark";
+
+fn target_path() -> PathBuf {
+    brake_path().with_file_name("target.json")
+}
+
+/// The body of `target.json`, in one place because two publishers write it.
+///
+/// `kind` and `hold` are additions, and the file has to stay readable by an
+/// overlay from before them: such a reader takes `x`, `y`, `w`, `h` and `at` and
+/// draws a ring — the right rectangle in the right place, only not the new style.
+/// Nothing that was there changed meaning, which is why this needed no version
+/// number: an old reader is not wrong, it is uninformed.
+///
+/// The rectangle is divided by the display scale because the tree counts in
+/// pixels and the overlay in points; a scale of zero (a display that could not be
+/// read) is replaced by one, so that the file carries a rectangle instead of an
+/// infinity the overlay would refuse to draw.
+fn target_json(
+    kind: &str,
+    label: &str,
+    role: &str,
+    rect: rustdive_core::Rect,
+    scale: f64,
+    hold: f64,
+) -> Value {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    json!({
+        "kind": kind,
+        "label": label,
+        "role": role,
+        "x": rect.x / s,
+        "y": rect.y / s,
+        "w": rect.w / s,
+        "h": rect.h / s,
+        "hold": hold,
+        "at": now_s(),
+    })
+}
+
+/// Is an action blocked right now — the latch on disk, or an interrupt nobody has
+/// consumed yet?
+///
+/// The name keeps saying brake because every caller asks the same question with
+/// it: "may this action run?". For that question a fresh one-shot and a latched
+/// stop are the same answer, and the press path (which belongs to no single
+/// command) therefore needs no second condition.
+///
+/// They are still not the same state, and nothing here may make them one: the
+/// latch has a reason and survives a restart, the interrupt has an age, is used up
+/// by whoever stops first, and is gone after
+/// [`rustdive_core::kill::BARGE_IN_WINDOW`]. See `stop_once` for the command and
+/// `take_barge_in` for consumption.
 pub fn brake_is_set() -> bool {
-    brake_marker_set_at(&brake_path())
+    brake_marker_set_at(&brake_path()) || barge_in_pending()
+}
+
+/// Where a one-shot interrupt waits: beside the brake, because it is one.
+///
+/// A file and not a field of the service, because the chain that has to see it
+/// does not have to be the same process, and often is not: `rustdive task` runs on
+/// its own, and the menu bar interrupts from outside. The file is also what makes
+/// "one-shot" checkable — the first reader removes it.
+pub fn barge_in_path() -> PathBuf {
+    brake_path().with_file_name("interrupt")
+}
+
+/// Is a one-shot pending that nobody has consumed yet?
+pub fn barge_in_pending() -> bool {
+    rustdive_core::kill::barge_in_pending_at(&barge_in_path(), now_s())
+}
+
+/// Consumes the one-shot and says how long it waited: `Some(ms)` for exactly one
+/// caller, `None` for every other — and `None` for one that is too old to be meant
+/// for anything.
+///
+/// The age is part of the answer and not a second function: it is the measurement a
+/// chain reports when it stops ("the interrupt was 3.1 ms old"), and it is the only
+/// place where the moment in the file is compared with a fresh `now_s`, so the two
+/// clocks are read once and in one base.
+pub fn take_barge_in_age_ms() -> Option<f64> {
+    let now = now_s();
+    let at = rustdive_core::kill::take_barge_in_at(&barge_in_path(), now)?;
+    Some((now - at).max(0.0) * 1000.0)
+}
+
+/// `rustdive stop --once`: end the step in flight, release no latch, block
+/// nothing afterwards.
+///
+/// Written as a marker rather than sent to the service, deliberately. A service
+/// from before this command answers a `stop` request by latching the brake, and a
+/// "one-shot" that latches is precisely the failure this command exists to avoid
+/// — so the file is the way in: every running chain looks at it, with or without
+/// a service, and the service's own press path sees it through `brake_is_set`.
+///
+/// The moment is written by the same call, because the age in that file decides
+/// whether the interrupt still means anything.
+pub fn stop_once() -> Result<(), String> {
+    rustdive_core::kill::set_barge_in_at(&barge_in_path(), now_s()).map_err(|e| e.to_string())
 }
 
 /// Seconds since the epoch, the time base `KillSwitch` expects.
@@ -292,33 +640,98 @@ pub fn journal_path() -> PathBuf {
     std::env::temp_dir().join("rustdive-journal.jsonl")
 }
 
-/// Appends an entry to the chain and to the file.
+/// Appends an entry to the chain in the file — under the writer lock, and from
+/// what the file says.
+///
+/// `state.journal` is a cache of the file's head and never the authority: this
+/// service may have been running for days, and a command may have appended in
+/// between. Both used to number their own chain, and the file ended up holding
+/// two — entry 164 carrying sequence number 116, measured. So the append reads the
+/// chain under the lock (`rustdive_core::journal`) and this copy adopts the result.
 ///
 /// Deliberately append only, never rewrite: a file that is completely replaced
 /// on every step is half written exactly when the power goes out — and half an
 /// entry is a broken proof.
 fn record(state: &mut State, kind: Kind, payload: String) -> Result<(), String> {
-    let entry = state
-        .journal
-        .append(kind, payload)
-        .map_err(|b| format!("chain broken: {b}"))?;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&state.journal_path)
-    {
-        let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| format!("journal not writable: {e}"))?;
-        Ok(())
-    } else {
-        Err(format!(
-            "journal {} not writable",
-            state.journal_path.display()
-        ))
-    }
+    state.journal = rustdive_core::journal::append_to(&state.journal_path, kind, payload)?;
+    Ok(())
 }
 
 impl State {
+    /// The tree a caller quoted, when it is still young enough to be that tree.
+    ///
+    /// `None` — not a walk — is the answer when the generation is unknown, older
+    /// than `ttl`, or belongs to another app. The caller then reads the tree and
+    /// gets a new number; guessing here would be the cache pretending to know.
+    fn named(&self, pid: i32, generation: u64, ttl: Duration) -> Option<Kept> {
+        let snapshot = self.snapshots.get(&pid)?;
+        if snapshot.generation != generation {
+            return None;
+        }
+        let age = snapshot.at.elapsed();
+        if age > ttl {
+            return None;
+        }
+        Some(Kept {
+            generation: snapshot.generation,
+            nodes: Arc::clone(&snapshot.nodes),
+            age_ms: age.as_secs_f64() * 1000.0,
+            degraded: snapshot.degraded,
+        })
+    }
+
+    /// The newest tree of an app, when it is young enough to be used at all.
+    fn current(&self, pid: i32, ttl: Duration) -> Option<Kept> {
+        let snapshot = self.snapshots.get(&pid)?;
+        let age = snapshot.at.elapsed();
+        if age > ttl {
+            return None;
+        }
+        Some(Kept {
+            generation: snapshot.generation,
+            nodes: Arc::clone(&snapshot.nodes),
+            age_ms: age.as_secs_f64() * 1000.0,
+            degraded: snapshot.degraded,
+        })
+    }
+
+    /// Reads the tree of an app and files it under a new generation.
+    ///
+    /// The number is minted even when the tree is thrown away by every caller:
+    /// a generation identifies a *walk*, and two walks of the same app that
+    /// looked identical are still two walks. Reusing a number would let a press
+    /// believe a tree it never saw.
+    fn walk(&mut self, pid: i32) -> Result<(u64, rustdive_mac::ax::AxTree), String> {
+        let tree = self.handle(pid)?.capture().map_err(|e| e.to_string())?;
+        self.captures += 1;
+        self.next_gen += 1;
+        let generation = self.next_gen;
+        self.snapshots.insert(
+            pid,
+            Snapshot {
+                generation,
+                at: std::time::Instant::now(),
+                nodes: Arc::new(tree.nodes.clone()),
+                degraded: tree.degraded || tree.truncated,
+            },
+        );
+        Ok((generation, tree))
+    }
+
+    /// The menu bar of an app, from the cache when it is young enough.
+    fn menus(&mut self, pid: i32) -> Result<Vec<Node>, String> {
+        if let Some((at, nodes)) = self.menus.get(&pid)
+            && at.elapsed() < MENU_TTL
+        {
+            return Ok(nodes.clone());
+        }
+        let nodes = self
+            .handle(pid)
+            .and_then(|h| h.menu_nodes().map_err(|e| e.to_string()))?;
+        self.menus
+            .insert(pid, (std::time::Instant::now(), nodes.clone()));
+        Ok(nodes)
+    }
     fn handle(&mut self, pid: i32) -> Result<&AppHandle, String> {
         self.tick += 1;
         let tick = self.tick;
@@ -424,13 +837,19 @@ pub fn serve() -> bool {
     // and the service kept acting without a single proof. If the file was not
     // readable at all, it started again at seq 0 and appended to the old file,
     // which broke it for good. A proof that simply stops on a fault is none.
+    //
+    // Under the writer lock, like every other access to this file: a rotation that
+    // ran beside an append would move the file out from under it, and the append
+    // would land in the chain that was just set aside as evidence. The lock is
+    // taken here and released when this block ends.
     let journal_path = journal_path();
-    let loaded = std::fs::read_to_string(&journal_path).ok();
     let mut journal = Journal::new();
     let mut journal_state = "ok".to_string();
+    let loaded =
+        rustdive_core::journal::Locked::open(&journal_path, rustdive_core::journal::LOCK_WAIT);
 
-    if let Some(text) = loaded {
-        match Journal::from_jsonl(&text) {
+    match loaded {
+        Ok(mut locked) => match locked.read() {
             Ok(j) if j.verify().is_ok() => journal = j,
             other => {
                 // Do not reuse it, set it aside. An old chain survives as proof,
@@ -455,8 +874,21 @@ pub fn serve() -> bool {
                 eprintln!("         A new chain starts empty. The old one stays readable.");
                 journal_state = "rotated".to_string();
             }
+        },
+        Err(e) => {
+            // The service cannot stop acting — it holds the connections, the
+            // permissions and the socket — but it must not pretend either. Every
+            // append will be refused with this reason until the file is writable
+            // again, and the first one that gets through adopts whatever chain is
+            // in the file by then.
+            eprintln!("WARNING  The journal cannot be opened: {e}");
+            eprintln!("         Nothing will be recorded until that is fixed,");
+            eprintln!("         and every action is refused an entry.");
+            journal_state = "unavailable".to_string();
         }
     }
+    // The guard was dropped with the match, before the service takes requests:
+    // this is the writer's lock, not the service's.
 
     let state = Arc::new(Mutex::new(State {
         handles: HashMap::new(),
@@ -467,7 +899,9 @@ pub fn serve() -> bool {
         journal,
         journal_path,
         journal_state,
-        warm: HashMap::new(),
+        snapshots: HashMap::new(),
+        next_gen: 0,
+        menus: HashMap::new(),
         expand: HashMap::new(),
         warm_state: String::new(),
         kill: rustdive_core::KillSwitch::new(),
@@ -967,10 +1401,21 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 return match clear_brake_marker(&brake_path()) {
                     Ok(_) => {
                         state.kill.reset_by_human();
+                        // A human release releases the interrupt as well. Both
+                        // answers to "may this action run?" live behind the same
+                        // gesture, and a one-shot left behind would keep the
+                        // door shut for the rest of its window without anything
+                        // in the reply saying why.
+                        let pending = take_barge_in_age_ms().is_some();
                         // A stop that nobody can find afterwards is a rumour. The
                         // journal is where "a human stopped it at step n" belongs.
                         let _ = record(state, Kind::Decide, format!("brake=off was={was}"));
-                        json!({"ok": true, "cleared": was, "stopped": false})
+                        json!({
+                            "ok": true,
+                            "cleared": was,
+                            "interrupt": pending,
+                            "stopped": false,
+                        })
                     }
                     Err(e) => json!({
                         "ok": false,
@@ -1049,15 +1494,14 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             };
 
             let t0 = std::time::Instant::now();
-            let tree = match state.handle(pid) {
-                Ok(h) => h.capture(),
-                Err(e) => return json!({"ok": false, "error": e}),
-            };
+            // Always a walk: `capture` means "read it now". What it adds is the
+            // generation, so the `press` that follows does not pay for the same
+            // tree twice.
+            let read = state.walk(pid);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            match tree {
-                Ok(t) => {
-                    state.captures += 1;
+            match read {
+                Ok((generation, t)) => {
                     let snap = SceneSnapshot::seal_with(
                         Platform::MacOs,
                         rustdive_mac::display_info(),
@@ -1066,6 +1510,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     );
                     json!({
                         "ok": true,
+                        // The number that names this tree. A caller that presses
+                        // inside it quotes it back and the service skips the walk
+                        // — after proving the element against the live app.
+                        "gen": generation,
                         "nodes": t.nodes.len(),
                         // How many windows this tree came from. Without it, "1 node,
                         // ok" is indistinguishable from "the app has no window" —
@@ -1235,67 +1683,39 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let goal = req.get("goal").and_then(|v| v.as_str()).unwrap_or("");
 
             let t0 = std::time::Instant::now();
-            let mut nodes;
-            let menus_read;
-            let capture_ms;
-            let warm_age_ms;
-            // Naming a target tolerates a half-second-old tree; pressing does not,
-            // and `press` reads its own. That split is what makes this cache safe —
-            // and it is the whole reason a goal no longer pays for a walk it does
-            // not need.
-            let cached = state
-                .warm
-                .get(&pid)
-                .filter(|w| w.at.elapsed() < WARM_TTL)
-                .map(|w| (w.nodes.clone(), w.at.elapsed().as_secs_f64() * 1000.0));
-            let reused = cached.is_some();
-            {
-                // The handle borrows `state`, so the capture counter is written
-                // after this block, not inside it.
-                let handle = match state.handle(pid).map_err(|e| e.to_string()) {
-                    Ok(h) => h,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                match cached {
-                    Some((nodes_from_cache, age_ms)) => {
-                        nodes = nodes_from_cache;
-                        warm_age_ms = age_ms;
-                        capture_ms = 0.0;
-                    }
-                    None => {
-                        nodes = match handle.capture().map_err(|e| e.to_string()) {
-                            Ok(t) => t.nodes,
-                            Err(e) => return json!({"ok": false, "error": e}),
-                        };
-                        warm_age_ms = 0.0;
+            // One place decides where a goal may live: `candidates`. The tree it
+            // ranks over is either the one that is still young enough — naming a
+            // target tolerates half a second, because a button's label does not
+            // change because a toast appeared — or a fresh walk.
+            let mut capture_ms = 0.0;
+            let kept = state.current(pid, WARM_TTL);
+            let reused = kept.is_some();
+            let kept = match kept {
+                Some(k) => k,
+                None => match state.walk(pid) {
+                    Ok(_) => {
                         capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        // Read back out of the cache instead of keeping a second
+                        // copy of 990 nodes: the walk filed exactly this tree.
+                        match state.current(pid, WARM_TTL) {
+                            Some(k) => k,
+                            None => {
+                                return json!({"ok": false, "error": "tree vanished from the cache"});
+                            }
+                        }
                     }
-                }
-
-                // One place decides where a goal may live: `candidates`.
-                let (with_menus, read) = crate::task::candidates(handle, &nodes, goal);
-                nodes = with_menus;
-                menus_read = read;
-            }
-            if reused {
-                // Only when the menu lookup grew the tree: that lookup is a walk of
-                // its own, and a list nobody confirmed must not become the basis of
-                // the next answer. Dropping it on every reuse made every second
-                // goal cold again — measured 154 ms, 2 ms, 145 ms, 1 ms before this
-                // line was conditional.
-                if menus_read > 0 {
-                    state.warm.remove(&pid);
-                }
-            } else {
-                state.captures += 1;
-                state.warm.insert(
-                    pid,
-                    WarmTree {
-                        at: std::time::Instant::now(),
-                        nodes: nodes.clone(),
-                    },
-                );
-            }
+                    Err(e) => return json!({"ok": false, "error": e}),
+                },
+            };
+            let generation = kept.generation;
+            let warm_age_ms = kept.age_ms;
+            // The menu bar is read on a miss and appended to a *copy*: the cache
+            // keeps the walk itself, so a list nobody confirmed never becomes the
+            // basis of the next answer.
+            let (nodes, menus_read) = match state.handle(pid) {
+                Ok(handle) => crate::task::candidates(handle, &kept.nodes, goal),
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
 
             let t1 = std::time::Instant::now();
             // The same function the direct path uses, expansion included. Two
@@ -1358,6 +1778,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             match resolved {
                 Ok(c) => json!({
                     "ok": true,
+                    // The tree this target was named in. A press that quotes it
+                    // back does not walk again — it proves the one element and
+                    // then presses.
+                    "gen": generation,
                     "capture_ms": capture_ms,
                     // Whether the target was named from the tree that was already
                     // there, and how old it was. A caller that shows a latency
@@ -1399,6 +1823,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 }),
                 Err(miss) => json!({
                     "ok": true,
+                    "gen": generation,
                     "capture_ms": capture_ms,
                     "warm": reused,
                     "warm_age_ms": (warm_age_ms * 10.0_f64).round() / 10.0,
@@ -1448,44 +1873,47 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 });
             }
 
-            // Postcondition: the service takes the hash before and after itself.
-            // That is the only way to prove "it worked" without the caller
-            // believing the caller.
-            let before = match state
-                .handle(pid)
-                .and_then(|h| h.capture().map_err(|e| e.to_string()))
-            {
-                Ok(t) => t,
-                Err(e) => return json!({"ok": false, "error": e}),
+            // The tree this press stands on, and the proof that the element still
+            // means what the tree said. Both come from `locate`: the caller's
+            // generation when it is young enough and still holds the node, a fresh
+            // walk otherwise — and in both cases one probe of that one element
+            // immediately before anything is pressed. A stale cache may cost a
+            // walk here; it may never cost a press on the wrong element.
+            let locate_t0 = std::time::Instant::now();
+            let located = match locate(state, pid, id, req.get("gen").and_then(Value::as_u64)) {
+                Ok(l) => l,
+                Err(e) => {
+                    // A refusal is not an attempt, and the journal says which of
+                    // the two it was: `refused=` is a decision, `posted=false` is
+                    // an action that did not get through.
+                    let _ = record(state, Kind::Act, format!("pid={pid} id={id} refused={e}"));
+                    return json!({"ok": false, "error": e});
+                }
             };
-
-            // A menu item stands in no window, so the tree never holds it: it
-            // is looked up in the menu bar when the tree has no answer. Only for
-            // the lookup — the snapshot before and after stays the tree's,
-            // because that is what the postcondition compares.
-            //
-            // Without a node of that ID there is nothing to classify, and then
-            // nothing is pressed either: an ID nobody sees any more could point
-            // at something else by now.
-            let mut nodes = before.nodes.clone();
-            if !nodes.iter().any(|n| n.id.0 == id) {
-                let menus = match state.handle(pid) {
-                    Ok(h) => h.menu_nodes().unwrap_or_default(),
-                    Err(e) => return json!({"ok": false, "error": e.to_string()}),
-                };
-                nodes.extend(menus);
-            }
-            let Some(node) = nodes.iter().find(|n| n.id.0 == id) else {
-                return json!({
-                    "ok": false,
-                    "error": "node not in the current tree — nothing pressed",
-                });
+            // What the walk cost, for the ceiling below: only a real walk is a
+            // price for a read. A tree reused from the caller's generation says
+            // nothing about how long a read on this window takes.
+            let walk_ms = (!located.reused)
+                .then(|| locate_t0.elapsed().as_secs_f64() * 1000.0)
+                .filter(|ms| *ms > 0.0);
+            // The tree as the walk produced it: that is what the postcondition
+            // compares. Menu items are not in it, and must not be: a menu item is
+            // absent before and after, so its absence would say nothing about
+            // whether the press worked.
+            let tree: &[Node] = located.tree.as_slice();
+            // What the ID was looked up in. With a menu item that is the tree plus
+            // the bar, because a menu item's context — "undo is possible" — is only
+            // visible there.
+            let nodes: &[Node] = match &located.lookup {
+                Some(extended) => extended.as_slice(),
+                None => tree,
             };
+            let node = &located.node;
 
             // One classification for all: whoever wants to press a node asks
             // `task::assess`. Before, the same line stood here, in `run` and in
             // the chain — three places that had to agree.
-            let (risk, decision) = crate::task::assess(node, &nodes);
+            let (risk, decision) = crate::task::assess(node, nodes);
             if !node.enabled {
                 return json!({
                     "ok": false,
@@ -1550,15 +1978,19 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             let snap_before = SceneSnapshot::seal_with(
                 Platform::MacOs,
                 rustdive_mac::display_info(),
-                before.nodes.clone(),
-                before.degraded || before.truncated,
+                tree.to_vec(),
+                // The flag travels with the walk, not with the nodes. A tree that
+                // was cut off as the baseline would call half an interface
+                // unchanged.
+                located.degraded,
             );
 
             let front_before = rustdive_mac::ax::frontmost_pid();
 
             // The same grip as in `run`: the tree was read for this request, the
             // element lies in it. Searching for it again here would be the second
-            // walk.
+            // walk — and `element` checks role and label once more, which is the
+            // last door before the action.
             let Some(element) = state
                 .handle(pid)
                 .ok()
@@ -1569,7 +2001,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
 
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
-                h.press_resolved(&nodes, node, &element)
+                h.press_resolved(nodes, node, &element)
                     .map_err(|e| e.to_string())
             }) {
                 Ok(o) => o,
@@ -1602,7 +2034,16 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // callers. Before, it stood here a second time, and the comment below
             // already warned that the same click can turn out differently on the
             // two paths. A postcondition that depends on the call path is none.
-            let mut verdict = {
+            //
+            // `check_probed` and not `check`: the verdict is the same one, and the
+            // price beside it is wanted here — a caller that publishes a latency
+            // has to be able to say how many trees the verdict cost.
+            let verdict_t0 = std::time::Instant::now();
+            let crate::postcondition::Checked {
+                mut verdict,
+                mut probe,
+                after,
+            } = {
                 let handle = match state.handle(pid) {
                     Ok(h) => h,
                     Err(e) => {
@@ -1614,7 +2055,14 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 // Without an expectation: the service gets a free target ID and
                 // no target state. Which state would have had to occur is known
                 // only to a plan — and there is none here.
-                match crate::postcondition::check(
+                //
+                // `check_probed_after` and not `check_probed`: the tree this
+                // verdict ends on is the state the press left, and the click
+                // fallback below is judged against it. Before, the fallback was
+                // handed the tree from *before* the press, so it answered "did the
+                // press and the click together change anything" — a click that
+                // repeats an effect the press already had read as its own.
+                match crate::postcondition::check_probed_after(
                     handle,
                     &snap_before,
                     rustdive_core::NodeId(id),
@@ -1622,7 +2070,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     settle,
                     None,
                 ) {
-                    Ok(v) => v,
+                    Ok(checked) => checked,
                     Err(e) => {
                         return json!({
                             "ok": false, "error": e, "performed": outcome.performed
@@ -1630,6 +2078,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                     }
                 }
             };
+            let verdict_ms = verdict_t0.elapsed().as_secs_f64() * 1000.0;
 
             // A successful AXPress with a red verdict is the web case, measured on
             // a WebKit sidebar row: the element is an `AXLink`, `AXPress` reports
@@ -1638,30 +2087,106 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // target app is in front, because a click lands where the coordinates
             // are and a covered window would receive it. The same postcondition
             // then decides whether it worked; the journal keeps both attempts.
+            //
+            // Two things bound that retry, and both are about honesty rather than
+            // speed. A tree read is one blocking accessibility walk, so the ceiling
+            // can only stop a read from starting; and a read on a 634-node Finder
+            // window costs 340 to 470 ms, so a verdict that is red *and* clicked
+            // used to cost two of them — 881 ms of press around a 0.6 ms action.
+            // The ceiling is asked before the click, with the cheapest read this
+            // request has already paid as the estimate.
+            let ceiling_ms = req
+                .get("ceiling_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(PRESS_CEILING_MS)
+                .clamp(100, 5000);
             let mut clicked: Option<(f64, f64)> = None;
+            let mut click_ms = 0.0f64;
+            let mut probe_ms = 0.0f64;
+            let mut retry_ms = 0.0f64;
+            let mut cut: Option<&'static str> = None;
+            let mut cut_reason: Option<String> = None;
+            let mut no_click: Option<String> = None;
             if !verdict.ok() && node.bounds.area() > 0.0 {
-                let scale = state.scale.factor.max(0.1);
-                let point = (
-                    (node.bounds.x + node.bounds.w / 2.0) / scale,
-                    (node.bounds.y + node.bounds.h / 2.0) / scale,
-                );
-                let in_front = rustdive_mac::ax::frontmost_pid() == Some(pid);
-                if in_front && rustdive_mac::input::click_at(point.0, point.1) {
-                    clicked = Some(point);
-                    if let Ok(handle) = state.handle(pid) {
-                        if let Ok(again) = crate::postcondition::check(
-                            handle,
-                            &snap_before,
-                            rustdive_core::NodeId(id),
-                            front_before,
-                            settle,
-                            None,
-                        ) {
-                            verdict = again;
+                let estimate = read_estimate(walk_ms, verdict.read_ms);
+                let spent = act_ms + verdict_ms;
+                if !fits(spent, estimate, ceiling_ms) {
+                    cut = Some("fallback");
+                    cut_reason = Some(format!(
+                        "the click fallback needs about one more tree read of {estimate:.0} ms and only {:.0} ms of the {ceiling_ms} ms are left",
+                        (ceiling_ms as f64 - spent).max(0.0)
+                    ));
+                } else if rustdive_mac::ax::frontmost_pid() != Some(pid) {
+                    // A click lands where the coordinates are, so a covered
+                    // window would receive it. Named rather than silent: this is
+                    // the one branch where nothing at all was tried.
+                    no_click = Some(
+                        "the target app is not in front — a click would land on whatever is".into(),
+                    );
+                } else {
+                    // The rectangle this click would use was fixed when the tree
+                    // was located, and a verdict has run since — 340 to 470 ms on
+                    // a 634-node window (`verdict_ms` above). A list that scrolled
+                    // or a page that re-flowed in that time would hand the click to
+                    // a neighbour. So the element is probed again, the same single
+                    // round trip `locate` pays, and only a rectangle it just
+                    // reported is clicked.
+                    let probe_t0 = std::time::Instant::now();
+                    let live = state
+                        .handle(pid)
+                        .ok()
+                        .and_then(|h| h.revalidate(rustdive_core::NodeId(id)));
+                    probe_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
+                    let drift = live.as_ref().map(|s| s.drift_from(node));
+                    let live_rect = live.as_ref().filter(|s| s.has_frame).map(|s| s.bounds);
+                    let aim = aim_point(drift, node.bounds, live_rect, state.scale.factor.max(0.1));
+                    let landed = match aim {
+                        Ok((x, y)) => {
+                            let click_t0 = std::time::Instant::now();
+                            let landed = rustdive_mac::input::click_at(x, y);
+                            click_ms = click_t0.elapsed().as_secs_f64() * 1000.0;
+                            if landed {
+                                clicked = Some((x, y));
+                            }
+                            landed
+                        }
+                        Err(reason) => {
+                            no_click = Some(reason.to_string());
+                            false
+                        }
+                    };
+                    if landed {
+                        let retry_t0 = std::time::Instant::now();
+                        if let Ok(handle) = state.handle(pid)
+                            && let Ok(again) = crate::postcondition::check_probed_after(
+                                handle,
+                                // The state the click started from: the tree the
+                                // first verdict read, which cost nothing more.
+                                &after,
+                                rustdive_core::NodeId(id),
+                                // What was in front when the click landed — the
+                                // target app, or the click would not have gone out.
+                                Some(pid),
+                                settle,
+                                None,
+                            )
+                        {
+                            retry_ms = retry_t0.elapsed().as_secs_f64() * 1000.0;
+                            verdict = again.verdict;
+                            probe.probes += again.probe.probes;
+                            probe.probe_ms += again.probe.probe_ms;
+                            probe.walks += again.probe.walks;
+                        } else {
+                            retry_ms = retry_t0.elapsed().as_secs_f64() * 1000.0;
                         }
                     }
                 }
             }
+            // What the stages of this request cost together: the price the ceiling
+            // is about, reported whether it cut anything or not. The probe before
+            // the click is one of those stages — it is the price of clicking the
+            // element that is there now instead of the one the tree saw.
+            let spent_ms = act_ms + verdict_ms + probe_ms + click_ms + retry_ms;
 
             let intent_changed = verdict.intent_changed;
             let exact_changed = verdict.exact_changed;
@@ -1682,10 +2207,10 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             // was shown as missing — the worst case for a journal, because
             // nobody believes it afterwards.
             let mut merke = |r: Result<(), String>| {
-                if journal_problem.is_none() {
-                    if let Err(e) = r {
-                        journal_problem = Some(e);
-                    }
+                if journal_problem.is_none()
+                    && let Err(e) = r
+                {
+                    journal_problem = Some(e);
                 }
             };
             merke(record(
@@ -1693,7 +2218,7 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 Kind::Capture,
                 format!(
                     "pid={pid} nodes={} hash={} intent={}",
-                    before.nodes.len(),
+                    tree.len(),
                     snap_before.hash_hex(),
                     snap_before.intent_hex()
                 ),
@@ -1727,6 +2252,20 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "performed": outcome.performed,
                 "action": outcome.action,
                 "act_ms": act_ms,
+                // The stages of one press, in the order they were paid, and the
+                // ceiling they were paid under. "red" alone does not say whether
+                // the app refused or the budget ran out; `cut` does.
+                "verdict_ms": verdict_ms,
+                // The round trip that re-probes the element immediately before the
+                // click, and the reason when it refused to click at all.
+                "click_probe_ms": probe_ms,
+                "no_click": no_click,
+                "click_ms": click_ms,
+                "retry_verdict_ms": retry_ms,
+                "spent_ms": spent_ms,
+                "ceiling_ms": ceiling_ms,
+                "cut": cut,
+                "cut_reason": cut_reason,
                 "intent_changed": intent_changed,
                 "exact_changed": exact_changed,
                 "node_gone": node_gone,
@@ -1734,6 +2273,18 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
                 "verify_attempts": verdict.attempts,
                 "verify_read_ms": verdict.read_ms,
                 "verify_waited_ms": verdict.waited_ms,
+                // What the verdict cost beside the trees it read. A probe is 2 to
+                // 4 round trips against a walk of 34 to 990 nodes, so the two
+                // numbers together say whether the probe earned its lines.
+                "verify_probes": probe.probes,
+                "verify_probe_ms": probe.probe_ms,
+                "verify_walks": probe.walks,
+                // Which tree this press stood on. `reused: false` means the
+                // generation did not apply and the press paid a walk.
+                "gen": located.generation,
+                "reused": located.reused,
+                "gen_age_ms": (located.age_ms * 10.0_f64).round() / 10.0,
+                "menus_ms": located.menus_ms,
                 "green": outcome.performed && changed,
                 // Which second attempt decided it, so a caller can say so instead
                 // of reporting a plain press that did nothing.
@@ -1760,6 +2311,151 @@ fn dispatch(req: &Value, state: &mut State) -> Value {
             "pid": std::process::id(),
         }),
     }
+}
+
+/// The node a press names, with the tree it lives in and how it got there.
+struct Located {
+    /// The generation of the tree below, so a caller can chain on it.
+    generation: u64,
+    /// The tree as the walk produced it — the baseline the postcondition
+    /// compares, without menu items.
+    tree: Arc<Vec<Node>>,
+    /// What the ID was looked up in, when that is not the tree: the bar plus the
+    /// tree, for a menu item. `None` in the ordinary case, because a copy of 990
+    /// nodes to hold what is already there is exactly the cost this file is about.
+    lookup: Option<Vec<Node>>,
+    /// The node, with the frame the live element reports when the cached one had
+    /// moved.
+    node: Node,
+    /// The walk was cut off or an element died in it.
+    degraded: bool,
+    /// The tree came from the caller's generation instead of a walk.
+    reused: bool,
+    /// How old the tree already was when the press started.
+    age_ms: f64,
+    /// Time the menu bar cost, when it had to be read for this ID.
+    menus_ms: f64,
+}
+
+/// Finds the pressed node and proves it is still the element it was.
+///
+/// Two ways in, one rule: the caller's generation when it is young enough and
+/// still holds the node, a fresh walk otherwise — and in *both* cases one probe
+/// of that single element right before the answer. A cache that turns out stale
+/// costs this walk; it must never cost a press on the wrong element. When even
+/// the fresh tree does not agree with the live element, nothing is pressed.
+fn locate(
+    state: &mut State,
+    pid: i32,
+    id: u64,
+    generation: Option<u64>,
+) -> Result<Located, String> {
+    let wanted = rustdive_core::NodeId(id);
+
+    // 1. The tree the caller quoted.
+    if let Some(kept) = generation.and_then(|g| state.named(pid, g, WARM_TTL))
+        && let Some(cached) = kept.nodes.iter().find(|n| n.id.0 == id).cloned()
+    {
+        let node = &cached;
+        let proof = state.handle(pid).ok().and_then(|h| h.revalidate(wanted));
+        match proof.as_ref().map(|s| s.drift_from(node)) {
+            Some(rustdive_mac::ax::Drift::Same) => {
+                return Ok(Located {
+                    generation: kept.generation,
+                    tree: kept.nodes,
+                    lookup: None,
+                    node: node.clone(),
+                    degraded: kept.degraded,
+                    reused: true,
+                    age_ms: kept.age_ms,
+                    menus_ms: 0.0,
+                });
+            }
+            Some(rustdive_mac::ax::Drift::Moved) => {
+                // The same element somewhere else: the identity holds, the
+                // coordinates do not. `Moved` means both sides had a frame, so the
+                // live one is the one a ring or a click has to use.
+                let mut moved = node.clone();
+                if let Some(live) = &proof {
+                    moved.bounds = live.bounds;
+                }
+                return Ok(Located {
+                    generation: kept.generation,
+                    tree: kept.nodes,
+                    lookup: None,
+                    node: moved,
+                    degraded: kept.degraded,
+                    reused: true,
+                    age_ms: kept.age_ms,
+                    menus_ms: 0.0,
+                });
+            }
+            // Another element, or no answer at all: the tree this ID came from is
+            // not worth believing any more.
+            Some(rustdive_mac::ax::Drift::Changed) | None => {}
+        }
+    }
+
+    // 2. One walk, and the same proof against the tree it just produced.
+    let (generation, tree) = state.walk(pid)?;
+    let mut lookup: Option<Vec<Node>> = None;
+    let mut menus_ms = 0.0;
+    if !tree.nodes.iter().any(|n| n.id.0 == id) {
+        // A menu item stands in no window, so the tree never holds it. The bar is
+        // read once and kept for two seconds; the element is proved again below,
+        // so a stale list cannot press something that is no longer there.
+        let t0 = std::time::Instant::now();
+        let menus = state.menus(pid)?;
+        menus_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut extended = tree.nodes.clone();
+        extended.extend(menus);
+        lookup = Some(extended);
+    }
+
+    let found = match &lookup {
+        Some(nodes) => nodes.iter().find(|n| n.id.0 == id),
+        None => tree.nodes.iter().find(|n| n.id.0 == id),
+    };
+    let Some(node) = found.cloned() else {
+        return Err("node not in the current tree — nothing pressed".to_string());
+    };
+
+    let proof = state.handle(pid).ok().and_then(|h| h.revalidate(wanted));
+    let node = match proof.as_ref().map(|s| s.drift_from(&node)) {
+        Some(rustdive_mac::ax::Drift::Same) => node,
+        Some(rustdive_mac::ax::Drift::Moved) => {
+            // Read a moment ago and already somewhere else: the tree is right, the
+            // rectangle is not.
+            let mut moved = node;
+            if let Some(live) = proof.as_ref() {
+                moved.bounds = live.bounds;
+            }
+            moved
+        }
+        Some(rustdive_mac::ax::Drift::Changed) | None => {
+            return Err(
+                "the element at this ID is no longer the node the tree named — nothing pressed"
+                    .to_string(),
+            );
+        }
+    };
+
+    // The walk filed the tree, so it comes back out of the cache instead of being
+    // kept a second time: 990 nodes are 990 nodes.
+    let kept = match state.named(pid, generation, WARM_TTL) {
+        Some(k) => k,
+        None => return Err("the tree just read is not in the cache".to_string()),
+    };
+    Ok(Located {
+        generation,
+        tree: kept.nodes,
+        lookup,
+        node,
+        degraded: kept.degraded,
+        reused: false,
+        age_ms: 0.0,
+        menus_ms,
+    })
 }
 
 /// Why no node was chosen, as data.
@@ -2038,10 +2734,10 @@ pub fn speech_cmd(file: &str, locale: &str) -> bool {
             if let Some(raw) = v.get("raw").and_then(Value::as_str) {
                 println!("{raw}");
             }
-            if let Some(err) = v.get("stderr").and_then(Value::as_str) {
-                if !err.is_empty() {
-                    eprintln!("{err}");
-                }
+            if let Some(err) = v.get("stderr").and_then(Value::as_str)
+                && !err.is_empty()
+            {
+                eprintln!("{err}");
             }
             // The service reports why it could not (helper missing, file
             // unreadable, recognizer refused). That field was never read, so
@@ -2274,6 +2970,13 @@ fn stream_listen_once(
 /// The difference to `speech` is not the output but the time: partial results
 /// arrive while the sentence is still being spoken, so a caller can act on what
 /// it has instead of waiting for the full stop.
+///
+/// `interrupt` is the one mode in which a sentence does not become a goal. In a
+/// live session a chain is usually running while somebody speaks, and a goal said
+/// into that would act on a screen the chain has already changed. "Stop" is the
+/// one instruction that is valid at any moment of any chain, so an utterance
+/// there does exactly that — and nothing else. Without the flag this function
+/// behaves as before, word for word.
 pub fn listen(
     file: Option<&str>,
     locale: &str,
@@ -2281,6 +2984,7 @@ pub fn listen(
     confirm: bool,
     json: bool,
     follow: bool,
+    interrupt: bool,
 ) -> bool {
     let path = socket_path();
     let Ok(mut stream) = UnixStream::connect(&path) else {
@@ -2323,6 +3027,7 @@ pub fn listen(
     let mut got_final = false;
     let mut partials = 0usize;
     let mut segments = 0usize;
+    let mut interrupts = 0usize;
     let mut last_error: Option<String> = None;
 
     for line in BufReader::new(stream).lines() {
@@ -2375,6 +3080,42 @@ pub fn listen(
                 // have to write by hand, and it would show the microphone being
                 // re-opened between two words.
                 let at_ms = started.elapsed().as_secs_f64() * 1000.0;
+                // An empty final is silence, not a sentence: there is nothing to
+                // interrupt with, and writing a marker for it would end a step
+                // nobody spoke about.
+                if interrupt && !final_text.trim().is_empty() {
+                    interrupts += 1;
+                    let done = stop_once();
+                    if json {
+                        // One line that says both things: what was heard and what
+                        // it did. A caller that reads only `event` loses nothing,
+                        // and a caller that reads the text keeps the transcript.
+                        println!(
+                            "{}",
+                            json!({
+                                "event": "interrupt",
+                                "text": final_text,
+                                "did": if done.is_ok() { "stop --once" } else { "nothing" },
+                                "ok": done.is_ok(),
+                                "error": done.err(),
+                                "segment": segments,
+                                "ms": (at_ms * 10.0).round() / 10.0
+                            })
+                        );
+                    } else {
+                        println!("{final_text}");
+                        match &done {
+                            Ok(()) => println!(
+                                "  Interrupt: the step in flight ends at its next look — no brake was set"
+                            ),
+                            Err(e) => eprintln!("  Interrupt not written: {e}"),
+                        }
+                    }
+                    // The stream stays open on purpose: the second "stop" a person
+                    // says must land as well, and a chain that is already stopping
+                    // is exactly when somebody says it again.
+                    continue;
+                }
                 if json {
                     println!(
                         "{}",
@@ -2434,11 +3175,23 @@ pub fn listen(
     if json {
         println!(
             "{}",
-            json!({"event": "final", "text": final_text, "partials": partials, "ms": total_ms})
+            json!({
+                "event": "final",
+                "text": final_text,
+                "partials": partials,
+                // Only a live session with `--interrupt` reaches 1 or more: the
+                // number is what tells a caller that a step was ended from here
+                // and not by its own chain.
+                "interrupts": interrupts,
+                "ms": total_ms
+            })
         );
     } else {
         println!("Hearing  {partials} partial result(s) · {total_ms:.0} ms");
         println!("Text     {final_text:?}");
+        if interrupts > 0 {
+            println!("Interrupts {interrupts}");
+        }
     }
 
     let Some(pid) = act else {
@@ -2696,10 +3449,70 @@ pub fn status_cmd() -> bool {
 ///
 /// Separate from `ask`, because one asks and the other acts. Whoever calls
 /// `ask` instead of `press` by mistake has broken nothing.
-pub fn press(pid: i32, id: u64, confirm: bool) -> Option<Value> {
-    request(&json!({
+///
+/// `generation` is the tree the caller last saw: `capture` and `resolve` hand
+/// one out with every snapshot they return. Quoted back here, the press stands
+/// on that tree instead of reading the window a second time. Measured on a
+/// 633-node Finder window, the press round trip on the leg where the list is on
+/// screen falls from 472–506 ms to 161–169 ms, and the command end to end from
+/// 661.9 to 529.2 ms p50 (docs/measurements/latency.md §5.1). Without a
+/// generation the service walks exactly as before — the field is optional on the
+/// wire, so an older client keeps working. The service still revalidates the one
+/// node it is about to press before it presses, so a stale generation can cost
+/// time, never correctness.
+pub fn press(pid: i32, id: u64, confirm: bool, generation: Option<u64>) -> Option<Value> {
+    request(&press_request(pid, id, confirm, generation, None))
+}
+
+/// The press request as it goes on the wire — the generation only when there
+/// is one, the settle budget only when the caller has an opinion about it.
+///
+/// Split out of `press` so the wire shape can be tested without a socket: that
+/// an absent generation produces the old request field for field, and a present
+/// one adds exactly one field.
+fn press_request(
+    pid: i32,
+    id: u64,
+    confirm: bool,
+    generation: Option<u64>,
+    settle_ms: Option<u64>,
+) -> Value {
+    let mut req = json!({
         "op": "press", "pid": pid, "id": id, "confirm": confirm
-    }))
+    });
+    if let Some(ms) = settle_ms {
+        req["settle_ms"] = json!(ms);
+    }
+    // `RUSTDIVE_COLD` is the control for the measurement: the same binary on
+    // the old wire, a press that has to walk again. Precedent is `RUSTDIVE_FAST`
+    // in `probe`. Only this request builder reads it, so nothing else moves.
+    if let Some(g) = generation.filter(|_| !cold()) {
+        req["gen"] = json!(g);
+    }
+    if let Some(ms) = ceiling_override() {
+        req["ceiling_ms"] = json!(ms);
+    }
+    req
+}
+
+/// The ceiling a caller insists on, or `None` for the service's own.
+///
+/// `RUSTDIVE_CEILING` exists for the same reason as `RUSTDIVE_COLD`: one binary
+/// has to be able to take both columns of a before/after. Before there was a
+/// ceiling, the retry always ran; a ceiling high enough to always fit reproduces
+/// that exactly, without a second build.
+fn ceiling_override() -> Option<u64> {
+    std::env::var("RUSTDIVE_CEILING")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// True when the caller asked for the shape without a tree handle.
+///
+/// Exists so the before/after columns in the latency sheet can be taken with
+/// one binary and one fixture instead of two builds.
+fn cold() -> bool {
+    std::env::var_os("RUSTDIVE_COLD").is_some_and(|v| !v.is_empty())
 }
 
 // ------------------------------------------------- run via the service
@@ -2743,22 +3556,22 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
         antwort["capture_ms"].as_f64().unwrap_or(0.0),
         antwort["rank_us"].as_f64().unwrap_or(0.0),
     );
-    if let Some(phrases) = antwort.get("expanded").and_then(|v| v.as_array()) {
-        if !phrases.is_empty() {
-            let list: Vec<String> = phrases
-                .iter()
-                .filter_map(|p| p.as_str().map(str::to_string))
-                .collect();
-            let label = antwort
-                .get("expand_label")
-                .and_then(|v| v.as_str())
-                .unwrap_or("model");
-            println!(
-                "Expand   {} phrasing(s) from {label} · {}",
-                list.len(),
-                list.join(" / ")
-            );
-        }
+    if let Some(phrases) = antwort.get("expanded").and_then(|v| v.as_array())
+        && !phrases.is_empty()
+    {
+        let list: Vec<String> = phrases
+            .iter()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect();
+        let label = antwort
+            .get("expand_label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("model");
+        println!(
+            "Expand   {} phrasing(s) from {label} · {}",
+            list.len(),
+            list.join(" / ")
+        );
     }
 
     let ziel = antwort.get("target").filter(|t| !t.is_null());
@@ -2775,6 +3588,10 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     let id = target["id"].as_u64().unwrap_or(0);
     let risk = target["risk"].as_str().unwrap_or("unknown");
     let decision = target["decision"].as_str().unwrap_or("ask");
+    // The tree the resolve ranked this target on. Sent along, the press stands
+    // on it instead of reading the window again — the second walk was the
+    // whole price of a press through the service.
+    let generation = antwort.get("gen").and_then(Value::as_u64);
 
     println!(
         "Target   {} {:?}",
@@ -2819,13 +3636,7 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
 
     // ---- Acting, with the postcondition in the service
     let t1 = std::time::Instant::now();
-    let reply = request(&json!({
-        "op": "press",
-        "pid": pid,
-        "id": id,
-        "confirm": true,
-        "settle_ms": settle_ms,
-    }));
+    let reply = request(&press_request(pid, id, true, generation, Some(settle_ms)));
     let total_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
     // If the reply is lost, the outcome is unknown — and then it must NOT fall
@@ -2855,6 +3666,57 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
         done["act_ms"].as_f64().unwrap_or(0.0),
         done["performed"].as_bool().unwrap_or(false),
     );
+    // What the press stood on. The generation is only worth its field if the
+    // answer to "did the press walk again" is in the output and not in a claim
+    // — so the service's own verdict on its cache goes on screen, both ways.
+    if done["reused"].as_bool() == Some(true) {
+        println!(
+            "  Tree   generation {} · {:.1} ms old · no second walk",
+            done["gen"].as_u64().unwrap_or(0),
+            done["gen_age_ms"].as_f64().unwrap_or(0.0),
+        );
+    } else {
+        println!("  Tree   read again · the generation did not apply");
+    }
+    println!(
+        "  Verify {:.1} ms reading · {} tree(s) · {} probe(s) · {:.0} ms waiting",
+        done["verify_read_ms"].as_f64().unwrap_or(0.0),
+        done["verify_walks"].as_u64().unwrap_or(0),
+        done["verify_probes"].as_u64().unwrap_or(0),
+        done["verify_waited_ms"].as_f64().unwrap_or(0.0),
+    );
+    // A red verdict on a clickable element is retried once as a click at the
+    // element's centre, and that second attempt runs its own verdict. The reply
+    // counts the earlier attempts in its walk total but reports only the last
+    // one's read time, so without this line the stages look cheaper than the
+    // round trip they sit in. Say it, do not let the arithmetic lie.
+    // `fallback` is a key of every reply, `null` when no click went out — so the
+    // question is whether there is a value, not whether there is a field. It read
+    // `is_some()` and claimed a retry on presses that never clicked.
+    if done.get("fallback").is_some_and(|v| !v.is_null()) {
+        println!("  Retry  clicked the centre and verified again — two verdicts in this press");
+    }
+    // The stages, in the order they were paid, against the ceiling they were paid
+    // under. A red that a ceiling produced is not the same red as an app that
+    // refused, and only this line tells them apart.
+    println!(
+        "  Stages act {:.1} · verdict {:.1} · probe {:.1} · click {:.1} · retry {:.1} · spent {:.1} of {} ms",
+        done["act_ms"].as_f64().unwrap_or(0.0),
+        done["verdict_ms"].as_f64().unwrap_or(0.0),
+        done["click_probe_ms"].as_f64().unwrap_or(0.0),
+        done["click_ms"].as_f64().unwrap_or(0.0),
+        done["retry_verdict_ms"].as_f64().unwrap_or(0.0),
+        done["spent_ms"].as_f64().unwrap_or(0.0),
+        done["ceiling_ms"].as_u64().unwrap_or(0),
+    );
+    if let Some(reason) = done.get("cut_reason").and_then(Value::as_str) {
+        println!("  Ceiling {reason}");
+    }
+    // A click that was not sent has a reason of its own, and it is not the
+    // ceiling: the element moved, stopped answering, or the app was not in front.
+    if let Some(reason) = done.get("no_click").and_then(Value::as_str) {
+        println!("  No click  {reason}");
+    }
     println!(
         "  Intent {} · exact {} · target node {} · focus {}",
         if done["intent_changed"].as_bool() == Some(true) {
@@ -2878,19 +3740,36 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
             "equal"
         },
     );
-    if let Some(j) = done.get("journal").and_then(|v| v.as_str()) {
-        if j != "ok" {
-            eprintln!("Journal: {j} — this step is not proven.");
-        }
+    if let Some(j) = done.get("journal").and_then(|v| v.as_str())
+        && j != "ok"
+    {
+        eprintln!("Journal: {j} — this step is not proven.");
     }
 
+    // Two numbers, both honest: the press alone, and what the service spent
+    // from the resolve to the verdict. Neither includes process start — the
+    // end-to-end figure in docs/measurements/latency.md is taken from outside.
+    let seen_ms = round_ms + total_ms;
     if done["green"].as_bool() == Some(true) {
-        println!("Result green — the action took effect. ({total_ms:.1} ms total)");
+        println!(
+            "Result green — the action took effect. ({total_ms:.1} ms press · {seen_ms:.1} ms resolve to verdict)"
+        );
         Some(true)
+    } else if done.get("cut").and_then(Value::as_str).is_some()
+        || done.get("no_click").and_then(Value::as_str).is_some()
+    {
+        // The retry never went out — the ceiling had no room for it, or the probe
+        // refused to aim. Either way the app was never given the click a person
+        // would have tried, so this is a red without a proof of failure.
+        println!(
+            "Result red — unproven: the click was never tried, so nothing here \
+             proves the app refused. ({total_ms:.1} ms press · {seen_ms:.1} ms resolve to verdict)"
+        );
+        Some(false)
     } else {
         println!(
             "Result red — silent no-op. That is the case a click without a \
-             postcondition does not notice. ({total_ms:.1} ms total)"
+             postcondition does not notice. ({total_ms:.1} ms press · {seen_ms:.1} ms resolve to verdict)"
         );
         Some(false)
     }
@@ -2899,6 +3778,108 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ceiling decides one question and only one: does another blocking
+    /// read fit? Everything else — the action, the verdict — has already been
+    /// paid or cannot be skipped.
+    #[test]
+    fn the_ceiling_takes_a_read_only_when_it_fits() {
+        // A green press on the fixture window: 445 ms spent, 40 ms read left.
+        assert!(fits(445.0, 40.0, PRESS_CEILING_MS));
+        // A red press on the same window: 470 ms spent, and the read is the
+        // cheapest this request has seen.
+        assert!(!fits(470.0, 371.0, PRESS_CEILING_MS));
+        // Exactly at the ceiling still fits: the ceiling is a bound, not a hint.
+        assert!(fits(300.0, 400.0, PRESS_CEILING_MS));
+        assert!(!fits(300.0, 401.0, PRESS_CEILING_MS));
+        // Nothing measured, nothing cut: a cut on an unknown price would turn a
+        // working fallback into a red.
+        assert!(fits(600.0, 0.0, PRESS_CEILING_MS));
+    }
+
+    /// The click lands on the rectangle the probe just reported, or it does not
+    /// land. The one thing it may never do is click a frame that a verdict's worth
+    /// of time has aged.
+    #[test]
+    fn the_click_aims_at_the_rectangle_the_probe_reported() {
+        use rustdive_mac::ax::Drift;
+        let known = rustdive_core::Rect::new(100.0, 200.0, 80.0, 40.0);
+        let moved = rustdive_core::Rect::new(100.0, 400.0, 80.0, 40.0);
+
+        // Unchanged: the middle of the rectangle the tree knew, in points.
+        assert_eq!(
+            aim_point(Some(Drift::Same), known, Some(moved), 2.0),
+            Ok((70.0, 110.0))
+        );
+        // Moved: the live rectangle, never the aged one.
+        assert_eq!(
+            aim_point(Some(Drift::Moved), known, Some(moved), 2.0),
+            Ok((70.0, 210.0))
+        );
+        // Moved and frame-less: nothing to aim at.
+        assert!(aim_point(Some(Drift::Moved), known, None, 2.0).is_err());
+        // Another element, or no answer: no click, and the reason says which.
+        assert!(aim_point(Some(Drift::Changed), known, Some(moved), 2.0).is_err());
+        assert!(aim_point(None, known, Some(moved), 2.0).is_err());
+        // An empty rectangle is not a target.
+        assert!(
+            aim_point(
+                Some(Drift::Same),
+                rustdive_core::Rect::new(5.0, 5.0, 0.0, 0.0),
+                None,
+                1.0
+            )
+            .is_err()
+        );
+    }
+
+    /// The estimate is the cheapest read of the request, not the largest: a tree
+    /// that shrank under the press would otherwise be priced like the tree it was.
+    #[test]
+    fn the_estimate_is_the_cheapest_read_not_the_largest() {
+        // Finder's view toggle, icon to list: the walk was the small icon view,
+        // the verdict read the list.
+        assert_eq!(read_estimate(Some(42.0), 340.0), 42.0);
+        // The sort column: walk and read are the same 634-node window.
+        assert_eq!(read_estimate(Some(371.0), 470.0), 371.0);
+        // A reused tree is no price at all, so only the verdict's read counts.
+        assert_eq!(read_estimate(None, 470.0), 470.0);
+        // Nothing measured stays nothing measured.
+        assert_eq!(read_estimate(Some(0.0), 0.0), 0.0);
+    }
+
+    /// The old wire has to survive untouched: a caller without a generation
+    /// must produce exactly the request the service understood before, or the
+    /// fallback is a promise and not a fact.
+    #[test]
+    fn a_press_without_a_generation_sends_the_old_request() {
+        let old = press_request(7, 42, true, None, None);
+        let obj = old.as_object().expect("object");
+        assert_eq!(obj.len(), 4, "{old}");
+        for key in ["op", "pid", "id", "confirm"] {
+            assert!(old.get(key).is_some(), "{key} missing in {old}");
+        }
+        assert!(old.get("gen").is_none(), "{old}");
+        assert!(old.get("settle_ms").is_none(), "{old}");
+    }
+
+    /// The generation travels as one extra field and nothing is renamed, so a
+    /// service from before this change reads the same request it always read.
+    #[test]
+    fn a_press_with_a_generation_adds_one_field() {
+        let old = press_request(7, 42, true, None, Some(120));
+        let warm = press_request(7, 42, true, Some(3), Some(120));
+        for key in ["op", "pid", "id", "confirm", "settle_ms"] {
+            assert_eq!(warm[key], old[key], "{key} changed");
+        }
+        // `RUSTDIVE_COLD` is the measurement control and may be set in the
+        // shell that runs the suite; then dropping the generation is right.
+        if cold() {
+            assert!(warm.get("gen").is_none(), "{warm}");
+        } else {
+            assert_eq!(warm["gen"], json!(3), "{warm}");
+        }
+    }
 
     #[test]
     fn socket_lives_in_the_user_directory_not_in_tmp() {
@@ -2922,7 +3903,9 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
-            warm: HashMap::new(),
+            snapshots: HashMap::new(),
+            next_gen: 0,
+            menus: HashMap::new(),
             expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
@@ -2945,7 +3928,9 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
-            warm: HashMap::new(),
+            snapshots: HashMap::new(),
+            next_gen: 0,
+            menus: HashMap::new(),
             expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
@@ -2966,7 +3951,9 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
-            warm: HashMap::new(),
+            snapshots: HashMap::new(),
+            next_gen: 0,
+            menus: HashMap::new(),
             expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
@@ -2986,11 +3973,96 @@ mod tests {
             journal: Journal::new(),
             journal_path: std::env::temp_dir().join("rustdive-test.jsonl"),
             journal_state: "ok".into(),
-            warm: HashMap::new(),
+            snapshots: HashMap::new(),
+            next_gen: 0,
+            menus: HashMap::new(),
             expand: HashMap::new(),
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         }
+    }
+
+    /// Files a tree under a generation, exactly as `walk` does after a read.
+    ///
+    /// The entry is written directly instead of through a capture: what is under
+    /// test here is which request may use a tree, not whether a walk works. The
+    /// age is backdated so the limits can be tested without waiting.
+    fn merke(state: &mut State, pid: i32, generation: u64, age: Duration) {
+        state.snapshots.insert(
+            pid,
+            Snapshot {
+                generation,
+                at: std::time::Instant::now() - age,
+                nodes: Arc::new(Vec::new()),
+                degraded: false,
+            },
+        );
+        state.next_gen = state.next_gen.max(generation);
+    }
+
+    /// A generation names one walk of one app — and nothing else. Anything looser
+    /// would let a press believe a tree it never saw.
+    #[test]
+    fn a_generation_names_exactly_one_walk() {
+        let mut state = leerer_zustand();
+        merke(&mut state, 42, 7, Duration::ZERO);
+
+        assert!(state.named(42, 7, WARM_TTL).is_some());
+        assert!(
+            state.named(42, 8, WARM_TTL).is_none(),
+            "another walk is not this one"
+        );
+        assert!(
+            state.named(43, 7, WARM_TTL).is_none(),
+            "another app is not this one"
+        );
+        // The request without a generation is the one that must never match: 0 is
+        // not a number the service hands out.
+        assert!(
+            state.named(42, 0, WARM_TTL).is_none(),
+            "0 is not a generation"
+        );
+    }
+
+    /// A tree older than the limit is no tree, whoever asks and with whatever
+    /// generation: the age decides, not the caller's belief.
+    #[test]
+    fn a_tree_older_than_the_limit_is_no_tree() {
+        let mut state = leerer_zustand();
+        merke(&mut state, 42, 1, Duration::from_millis(800));
+
+        assert!(
+            state.named(42, 1, WARM_TTL).is_none(),
+            "too old for a name and for a press alike"
+        );
+        assert!(
+            state.named(42, 1, Duration::from_secs(2)).is_some(),
+            "young enough for a longer limit"
+        );
+        assert!(
+            state.current(42, WARM_TTL).is_none(),
+            "the limit applies without a generation as well"
+        );
+    }
+
+    /// A newer walk replaces the older one, and the older number goes out of use
+    /// with it. A replaced tree that still answers would be a tree from before the
+    /// last read, which is exactly what a cache must not hand out.
+    #[test]
+    fn the_newest_walk_wins_and_the_old_number_goes_out_of_use() {
+        let mut state = leerer_zustand();
+        merke(&mut state, 42, 3, Duration::ZERO);
+        merke(&mut state, 42, 4, Duration::ZERO);
+
+        assert!(
+            state.named(42, 3, WARM_TTL).is_none(),
+            "a replaced tree is gone"
+        );
+        assert_eq!(
+            state.current(42, WARM_TTL).map(|k| k.generation),
+            Some(4),
+            "the newest one is what an unnamed caller gets"
+        );
     }
 
     #[test]
@@ -3192,5 +4264,94 @@ mod tests {
             brake_marker_set_at(std::path::Path::new("/dev/null/no-access/stopped")),
             "an unreadable brake path has to fail closed"
         );
+    }
+
+    // ------------------------------------------------- target and mark file
+
+    /// The ring stays readable by an overlay from before `kind` and `hold`: the
+    /// rectangle and the moment keep their names, and the new fields are additions.
+    #[test]
+    fn a_ring_keeps_the_fields_an_old_overlay_reads() {
+        let node = rustdive_core::Node {
+            id: rustdive_core::NodeId::derive("app", "win", "AXButton", "Save", &[0]),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: "Save".into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: rustdive_core::Rect::new(200.0, 400.0, 80.0, 30.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        };
+        let body = target_json(
+            TARGET_RING,
+            &node.label,
+            node.role_short(),
+            node.bounds,
+            2.0,
+            0.0,
+        );
+
+        // What an overlay from before this round reads, unchanged in meaning.
+        assert_eq!(body["x"].as_f64(), Some(100.0));
+        assert_eq!(body["y"].as_f64(), Some(200.0));
+        assert_eq!(body["w"].as_f64(), Some(40.0));
+        assert_eq!(body["h"].as_f64(), Some(15.0));
+        assert_eq!(body["label"].as_str(), Some("Save"));
+        assert!(
+            body["at"].as_f64().unwrap_or(0.0) > 1_600_000_000.0,
+            "a moment"
+        );
+        // What is new: what to draw, and for how long.
+        assert_eq!(body["kind"].as_str(), Some(TARGET_RING));
+        assert_eq!(body["hold"].as_f64(), Some(0.0));
+    }
+
+    /// A mark is a different drawing with a hold, and it carries the label that
+    /// belongs under it.
+    #[test]
+    fn a_mark_says_what_it_is_and_how_long_it_stays() {
+        let rect = rustdive_core::Rect::new(20.0, 40.0, 400.0, 200.0);
+        let body = target_json(TARGET_MARK, "look here", "", rect, 2.0, 3.0);
+        assert_eq!(body["kind"].as_str(), Some(TARGET_MARK));
+        assert_eq!(body["hold"].as_f64(), Some(3.0));
+        assert_eq!(body["label"].as_str(), Some("look here"));
+        assert_eq!(body["x"].as_f64(), Some(10.0));
+        assert_eq!(body["w"].as_f64(), Some(200.0));
+    }
+
+    /// A scale that cannot be read must not turn the rectangle into an infinity the
+    /// overlay refuses to draw: the file carries pixels then, and says so by staying
+    /// finite.
+    #[test]
+    fn a_broken_scale_leaves_a_drawable_rectangle() {
+        let rect = rustdive_core::Rect::new(10.0, 20.0, 30.0, 40.0);
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let body = target_json(TARGET_MARK, "x", "", rect, scale, 1.0);
+            assert_eq!(body["x"].as_f64(), Some(10.0), "scale {scale}");
+            assert_eq!(body["h"].as_f64(), Some(40.0), "scale {scale}");
+        }
+    }
+
+    /// The interrupt is a one-shot on disk: the answer is the same for everyone who
+    /// looks, and the removal is what makes it fire once.
+    #[test]
+    fn an_interrupt_marker_is_read_once_and_then_gone() {
+        let path = brake_file("interrupt-mark");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !rustdive_core::kill::barge_in_pending_at(&path, 100.0),
+            "nothing written yet"
+        );
+
+        rustdive_core::kill::set_barge_in_at(&path, 100.0).expect("marker");
+        assert!(rustdive_core::kill::barge_in_pending_at(&path, 100.1));
+        assert_eq!(
+            rustdive_core::kill::take_barge_in_at(&path, 100.1),
+            Some(100.0)
+        );
+        assert!(!path.exists(), "consumed means removed");
+        assert!(!rustdive_core::kill::barge_in_pending_at(&path, 100.1));
     }
 }

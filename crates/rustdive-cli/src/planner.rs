@@ -1,0 +1,2548 @@
+//! `rustdive do` — one goal, broken into steps by a chat model.
+//!
+//! `task` takes its goals from the command line: a person does the breaking
+//! down. This command breaks down itself, and the model is the part that does
+//! it. Nothing else changes. What a step may press is decided by the ranking and
+//! the gate, exactly as in `run`, `press` and `task` — the model contributes
+//! words, never a permission.
+//!
+//! One round, in this order:
+//!
+//! ```text
+//! observe   read the tree of the window in front, and the menu bar
+//! propose   ask the model for the next step, in the app's own words
+//! rank      task::resolve, path 1 only — the same matcher as everywhere else
+//! gate      Risk/Decision from rustdive-core; anything but Allow stops
+//! act       AXPress, only with --confirm and only without a brake
+//! verify    postcondition::check, the one definition of "worked"
+//! ```
+//!
+//! and it ends at exactly one named reason, printed and journaled:
+//!
+//! ```text
+//! done           the model said the goal is reached
+//! budget         the bound was reached without a `done`
+//! repeat         planned twice in a row without a press: the plan is stuck
+//! red            the postcondition says the step did not take effect
+//! sent           the action was not accepted (`performed` false)
+//! not-found      the proposed goal names no element of the window or the bar
+//! ambiguous      several elements carry the same score: the tree does not decide
+//! disabled       the element is there and cannot be pressed
+//! irreversible   the gate said preview
+//! unknown        the gate said ask: this was not understood
+//! stopped        the brake, set before the step began
+//! barge-in       `stop --once` landed while the step was running
+//! human-input    the person typed or moved the mouse while the step was running
+//! unparsed       nothing usable came back from the model
+//! model          the model could not be reached or answered nothing
+//! no-model       no `llm` role is configured
+//! tree           the tree or an action failed (infrastructure)
+//! no-journal     the journal is not readable or not writable
+//! ```
+//!
+//! Why a plan is a sequence of goals and not of nodes: a node id is derived from
+//! (bundle, window, role, label, path) and does not survive an action — a dialog
+//! opens, a menu closes, and the same number then points at something else or at
+//! nothing. The model is shown the window's elements and the app's menu commands
+//! as text — role and name, no rectangles — so it can only answer with words that
+//! a person could read on the screen; those words go through the same resolution
+//! as a typed goal. A model that could name a node id would be a model that
+//! presses things.
+//!
+//! Why the menu bar is part of the prompt and not only the fallback: measured, it
+//! is the one surface on this platform whose items carry names. A TextEdit
+//! document window names 3 of its 12 nodes and its buttons only by subrole, while
+//! the bar delivers 44 to 60 enabled, titled commands — and the only step these
+//! runs could resolve at all came from there. Against a round trip measured at 0.67 to
+//! 2.3 s, the read is not what makes a step slow, so it is paid every step rather
+//! than kept as the last resort it is in `task`.
+//!
+//! Why a dry run keeps planning: a preview that shows the first of six steps is
+//! not worth its round trip. Nothing is pressed, so the screen cannot answer, and
+//! the same proposal twice is therefore not "do it again" but "the plan is
+//! stuck" — that is the `repeat` end. `--confirm` is what turns a plan into
+//! presses, and nothing else does.
+//!
+//! Why the model never sees or returns a risk verdict: the gate is the safety
+//! surface of this tool. It is a lexicon over the node — an observation, not an
+//! opinion — and a model that could outvote it would make the one place that
+//! refuses to act optional. Ranking, gate, brake and postcondition are therefore
+//! untouched here; `assess` and `decide` are called, not reimplemented.
+//!
+//! Why a refusal ends the loop instead of buying a second wording: a model that
+//! reformulates after the gate said "irreversible" is a loop looking for a
+//! phrasing the gate does not recognise. That is one `while` away from the
+//! failure this tool exists to prevent, so a refusal is an answer and not a
+//! request for another one.
+//!
+//! Why the bound exists twice: `--max-steps` (default 6) is what a person asks
+//! for; `task::MAX_STEPS` (12) is the emergency brake that no flag lifts. A loop
+//! that extends itself is a bug, not a feature — the same sentence as in `task`,
+//! because it is the same argument.
+//!
+//! Why a step is interrupted in the middle and not only between steps: a step of
+//! this loop is the longest the tool takes — one model round trip was measured at
+//! 902 ms median, and a tree read on a large window is another 600 ms — so a
+//! command that could only be stopped between steps would be stoppable almost
+//! never, and `stop --once` ages out of its marker after five seconds. The look is
+//! `task::interruption`, called at the same places `task` calls it (before the
+//! step and immediately before the press), once more where this loop has a stretch
+//! `task` does not (right after the round trip), and between the pieces of the
+//! postcondition wait (`task::settle_in_pieces`). One rule, one function: an
+//! interrupt that one command honours and the next ignores is none.
+//!
+//! Why path 2 is not asked here: the model has already seen the labels, so an
+//! embedding would be a second opinion on a question that has been answered —
+//! and it would put a second model inside one step. The loop's whole cost model
+//! is one round trip per step; a cosine scan on top of it would buy a
+//! disagreement the loop has no rule for.
+//!
+//! Why the elements are listed at all: asked without them, a chat model invents
+//! names the app does not have; each such answer costs a round trip and ends in
+//! `not-found`. With the list in front of it, its proposal is usually a word that
+//! occurs in a name that exists — which is the form path 1 matches. It does not
+//! follow that every name resolves: a window whose rows all carry a name scores
+//! dozens of rows at once when the goal is wider than one of them, and a goal that
+//! names several elements ends in `ambiguous` — a named refusal instead of a press
+//! at a guess, from the same resolver the other commands use.
+//!
+//! What a step cannot do: type text, press a key, choose a coordinate, or switch
+//! the app. Those are `type` and a second command, not a continuation. A planner
+//! that could do everything would need a policy for everything.
+//!
+//! What was not measured stands in `docs/measurements/planner.md`, with the
+//! reason it could not be.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rustdive_core::{Decision, Journal, Kind, Node, Risk};
+use serde_json::{Value, json};
+
+use crate::llm;
+use crate::plan;
+use crate::task::{self, Host, MAX_STEPS};
+
+/// Prose only when `--json` did not ask for one object per step.
+///
+/// A macro and not a hundred `if`s: the loop narrates while it works, and the
+/// narration must not be able to leak into a stream a caller parses.
+macro_rules! say {
+    ($on:expr, $($arg:tt)*) => {
+        if $on {
+            println!($($arg)*);
+        }
+    };
+}
+
+/// How many steps the loop takes unless a person says otherwise.
+///
+/// Six, because that is the number of steps after which it is worth asking a
+/// person whether this is still the right task. A choice, not a measurement.
+pub const DEFAULT_STEPS: usize = 6;
+
+/// How many elements of the window the model is shown.
+///
+/// Measured on this machine, a Finder window delivers 3000 nodes. A prompt that
+/// carries all of them costs tokens on every step and buries the two that matter;
+/// 120 holds an ordinary application window in one screen of text. A cap, not a
+/// finding about what a model can hold.
+pub const MAX_ELEMENTS: usize = 120;
+
+/// How many menu commands of the app the model is shown.
+///
+/// A menu bar delivers 116 to 176 items (the range `task` records). Listing all of
+/// them on every step would bury the few that fit the goal: measured on a TextEdit
+/// document, between 44 and 60 items of its bar were enabled and titled, and one
+/// of them — `Schrift` — was the step that resolved. Sixty covers a fuller app
+/// without filling the prompt with commands.
+const MAX_MENU: usize = 60;
+
+/// How long a label may be inside the prompt.
+const MAX_LABEL: usize = 60;
+
+/// How long a proposed goal may be.
+///
+/// A step is a phrase, not a paragraph. Longer answers are cut, not refused: the
+/// ranker searches the words in it, and the first words of a sentence are the
+/// ones that name an action.
+const MAX_GOAL: usize = 120;
+
+/// The chat model, as the loop uses it: one question, one answer as text.
+///
+/// Deliberately the same shape as `llm::Llm::chat` and nothing more. The parse
+/// stays in the loop, so a scripted model in a test returns the text a real one
+/// would return and the whole path down to the node runs — no network, and no
+/// second implementation of the answer format.
+pub trait Model {
+    fn ask(&mut self, system: &str, user: &str) -> Result<String, String>;
+}
+
+impl Model for llm::Llm {
+    fn ask(&mut self, system: &str, user: &str) -> Result<String, String> {
+        self.chat(system, user)
+    }
+}
+
+/// What the model said the next step is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    /// The step in the app's own words — never a node id.
+    pub goal: String,
+    /// Is the overall goal reached?
+    pub done: bool,
+    /// Why this step, for the report and the journal. Untrusted text.
+    pub why: String,
+}
+
+/// The element the gate looked at, kept for the report.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub role: String,
+    pub label: String,
+    pub id: u64,
+    pub risk: Risk,
+    pub decision: Decision,
+}
+
+/// One step, whatever became of it.
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub index: usize,
+    /// The goal as the model proposed it.
+    pub goal: String,
+    pub why: String,
+    /// `None` when the proposal never became a target (not found, ambiguous).
+    pub target: Option<Target>,
+    /// `green`, `red`, `dry`, or the tag of the reason it stopped.
+    pub result: &'static str,
+    /// What the refusal saw, in words. Empty when there was nothing to say.
+    pub note: String,
+    pub model_ms: f64,
+    pub step_ms: f64,
+}
+
+/// Why the loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Done,
+    Budget,
+    Red,
+    Sent,
+    NotFound,
+    Ambiguous,
+    Disabled,
+    Irreversible,
+    Unknown,
+    Stopped,
+    /// `rustdive stop --once` landed while a step was running.
+    BargeIn,
+    /// The person typed or moved the mouse while a step was running.
+    HumanInput,
+    Repeat,
+    Unparsed,
+    Model,
+    NoModel,
+    Tree,
+    NoJournal,
+}
+
+impl Stop {
+    /// The word that stands in the report and in the journal.
+    ///
+    /// One word per reason, and the same word in both places: a journal that
+    /// says `preview` where the report says `irreversible` is two reports.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Stop::Done => "done",
+            Stop::Budget => "budget",
+            Stop::Red => "red",
+            Stop::Sent => "sent",
+            Stop::NotFound => "not-found",
+            Stop::Ambiguous => "ambiguous",
+            Stop::Disabled => "disabled",
+            Stop::Irreversible => "irreversible",
+            Stop::Unknown => "unknown",
+            Stop::Stopped => "stopped",
+            // The journal's spelling, the same word `task` writes for the same
+            // fact: one marker, one name for it.
+            Stop::BargeIn => rustdive_core::kill::BARGE_IN,
+            Stop::HumanInput => rustdive_core::StopReason::HumanInput.tag(),
+            Stop::Repeat => "repeat",
+            Stop::Unparsed => "unparsed",
+            Stop::Model => "model",
+            Stop::NoModel => "no-model",
+            Stop::Tree => "tree",
+            Stop::NoJournal => "no-journal",
+        }
+    }
+
+    /// Does this end count as success? A finished plan does — nothing went
+    /// wrong, only nothing happened. `repeat` belongs here because it is only
+    /// reachable where nothing was pressed: the same proposal twice on an
+    /// unchanged screen is the end of a preview, not a failure.
+    pub fn is_success(self) -> bool {
+        matches!(self, Stop::Done | Stop::Repeat)
+    }
+}
+
+/// What the loop yielded as a whole.
+#[derive(Debug)]
+pub struct Summary {
+    pub steps: Vec<Report>,
+    pub stop: Stop,
+    /// The bound that was actually used, after the hard cap.
+    pub bound: usize,
+    pub green: usize,
+    pub dry: usize,
+    /// Round trips to the model, counted. Not derived from a threshold: a step
+    /// that never asked is not a cheap round trip.
+    pub round_trips: usize,
+    pub model_ms: f64,
+    pub total_ms: f64,
+}
+
+impl Summary {
+    pub fn ok(&self) -> bool {
+        self.stop.is_success()
+    }
+}
+
+/// What the loop has to know from outside.
+pub struct Settings<'a> {
+    /// Press at all? Without this nothing is pressed — the same rule as in
+    /// `run` and `press`, and not a second one.
+    pub confirm: bool,
+    /// Plan and rank, press nothing, stop after the first step.
+    pub dry: bool,
+    /// One JSON object per step plus a summary, instead of prose.
+    pub json: bool,
+    /// How long a postcondition may look at most.
+    pub budget_ms: u64,
+    /// The bound a person asked for; clamped to `task::MAX_STEPS`.
+    pub max_steps: usize,
+    pub journal: &'a Path,
+    /// The brake, as the loop sees it.
+    ///
+    /// A closure, so that the loop can be tested without the user's brake file —
+    /// and so that a test can set the brake in the middle of a run, which is the
+    /// case that matters: a stop that only exists between commands is none.
+    pub brake: &'a dyn Fn() -> Option<String>,
+    /// Where a one-shot interrupt waits for this run (`rustdive stop --once`).
+    ///
+    /// The same marker `task` reads, the same file and the same look — a planner
+    /// step is the *longest* step this tool takes (one model round trip measured
+    /// at 902 ms median), so a command that could only be interrupted between
+    /// steps would be interruptible almost never.
+    pub barge_in: PathBuf,
+    /// How the loop asks whether the person is at the machine.
+    ///
+    /// A seam like `task`'s: the real loop passes
+    /// `rustdive_mac::input::seconds_since_last_human_input`, and a test that
+    /// needs "the person just typed" cannot produce that with a keyboard.
+    pub human_input: fn() -> Option<f64>,
+    /// How recent a human's own input has to be to end the loop, in
+    /// milliseconds. `task::YIELD_MS` unless a test says otherwise.
+    pub yield_ms: u64,
+}
+
+/// What the command line passes in.
+///
+/// Separated from `Settings` because the journal path and the brake are not the
+/// caller's business: one is derived from `HOME`, the other is the user's.
+pub struct Options {
+    pub confirm: bool,
+    pub dry: bool,
+    pub json: bool,
+    pub budget_ms: u64,
+    pub max_steps: usize,
+}
+
+/// `rustdive do --pid P GOAL …` — the entry from the command line.
+pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
+    let display = rustdive_mac::display_info();
+    let scale = display.map(|d| d.scale).unwrap_or_default();
+
+    let mut host = match task::MacHost::attach(pid, scale) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Connection to app {pid} failed: {e}");
+            return false;
+        }
+    };
+
+    // Connected before the first tree is read: a loop that reads the screen and
+    // only then notices that nobody can plan has spent an access on nothing —
+    // and the person learns about it after one access instead of before it.
+    let (configured, source) = llm::configured();
+    let mut chat = match configured {
+        Some(model) => match llm::Llm::connect(model.clone()) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!(
+                    "Chat model not reachable: {} · {} · {e}",
+                    model.model, source
+                );
+                eprintln!("Nothing read, nothing pressed.");
+                return false;
+            }
+        },
+        None => None,
+    };
+
+    if !options.json {
+        // The header says what the loop is about to do. The refusal below says
+        // why it will not, if it comes to that.
+        match chat.as_ref() {
+            Some(l) => println!(
+                "Do       {goal:?} · bound {} · {} · {source}",
+                options.max_steps.clamp(1, MAX_STEPS),
+                l.model.model
+            ),
+            None => println!(
+                "Do       {goal:?} · bound {}",
+                options.max_steps.clamp(1, MAX_STEPS)
+            ),
+        }
+    }
+
+    // The brake, in the two places it lives: the marker file that survives a
+    // restart, and the latch inside a running service. Both are read before
+    // every step — `task` asks the service and `press` asks the file, and a
+    // brake that one command honours and the next ignores is no brake.
+    let brake = || -> Option<String> {
+        if crate::serve::brake_is_set() {
+            return Some("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let v = crate::serve::stopped()?;
+        if v.get("stopped").and_then(|b| b.as_bool()) == Some(true) {
+            return Some(
+                v.get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("stop")
+                    .to_string(),
+            );
+        }
+        None
+    };
+
+    let path = crate::serve::journal_path();
+    let settings = Settings {
+        confirm: options.confirm,
+        dry: options.dry,
+        json: options.json,
+        budget_ms: options.budget_ms,
+        max_steps: options.max_steps,
+        journal: &path,
+        brake: &brake,
+        // The same three inputs `task` reads: one marker, one clock, one window.
+        // `do` has no `--yield-ms` of its own — the flag is the chain's, and a
+        // second spelling of it would be a second rule.
+        barge_in: crate::serve::barge_in_path(),
+        human_input: rustdive_mac::input::seconds_since_last_human_input,
+        yield_ms: task::YIELD_MS,
+    };
+
+    let model: Option<&mut dyn Model> = chat.as_mut().map(|l| l as &mut dyn Model);
+    drive(&mut host, goal, model, &settings).ok()
+}
+
+/// The loop.
+///
+/// `model: None` means no `llm` role is configured. That is a refusal and not a
+/// degraded run: without a model every step would be "the whole goal", which is
+/// `run` with more ceremony.
+pub fn drive(
+    host: &mut dyn Host,
+    goal: &str,
+    model: Option<&mut dyn Model>,
+    settings: &Settings<'_>,
+) -> Summary {
+    let t0 = Instant::now();
+    let bound = settings.max_steps.clamp(1, MAX_STEPS);
+    let on = !settings.json;
+
+    let mut summary = Summary {
+        steps: Vec::new(),
+        stop: Stop::Budget,
+        bound,
+        green: 0,
+        dry: 0,
+        round_trips: 0,
+        model_ms: 0.0,
+        total_ms: 0.0,
+    };
+
+    // Fail-closed as in `task`: without a journal nothing is done, because a
+    // step nobody can attest is one that later cannot be told from an accident.
+    // The check happens once, here; every entry re-reads the file on its own
+    // (see `record`), because this is not the only writer.
+    if let Err(e) = open_journal(settings.journal) {
+        eprintln!("{e}");
+        eprintln!("Nothing executed. Check with: rustdive replay");
+        summary.stop = Stop::NoJournal;
+        summary.total_ms = ms_since(t0);
+        return summary;
+    }
+
+    let Some(model) = model else {
+        // The two lines are the point of this branch: a refusal that does not
+        // say how to fix it is a wall.
+        eprintln!(
+            "No chat model. `do` plans with one — without it a plan is one goal with ceremony."
+        );
+        for line in no_model_lines() {
+            eprintln!("  {line}");
+        }
+        summary.stop = Stop::NoModel;
+        let payload = format!("do goal={goal:?} end=no-model");
+        if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+            eprintln!("{e}");
+            summary.stop = Stop::NoJournal;
+        }
+        summary.total_ms = ms_since(t0);
+        print_summary(goal, &summary, settings);
+        return summary;
+    };
+
+    let mut k = 0usize;
+    while k < bound {
+        let n = k + 1;
+
+        // Before the tree is read, not after the press: a stop that arrives
+        // mid-run has to land before the next action.
+        if let Some(reason) = (settings.brake)() {
+            let payload = format!("do step={n}/{bound} end=stopped reason={reason:?}");
+            if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+                eprintln!("{e}");
+                summary.stop = Stop::NoJournal;
+                break;
+            }
+            if on {
+                println!("  Stopped ({reason}) — nothing further.");
+            }
+            summary.stop = Stop::Stopped;
+            break;
+        }
+
+        // The round is built in its own scope: it borrows the history, and the
+        // history grows with every answer.
+        let outcome = {
+            let round = Round {
+                k: n,
+                bound,
+                goal,
+                history: &summary.steps,
+            };
+            one_step(host, settings, model, &round, t0)
+        };
+
+        match outcome {
+            Ok(StepEnd::Next(report)) => {
+                summary.round_trips += 1;
+                summary.model_ms += report.model_ms;
+                summary.steps.push(report);
+                k += 1;
+            }
+            Ok(StepEnd::Stop(report, stop)) => {
+                summary.round_trips += 1;
+                summary.model_ms += report.model_ms;
+                summary.steps.push(report);
+                let payload = format!("do step={n}/{bound} end={}", stop.tag());
+                if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+                    eprintln!("{e}");
+                    summary.stop = Stop::NoJournal;
+                    break;
+                }
+                summary.stop = stop;
+                break;
+            }
+            Ok(StepEnd::Done { why, model_ms }) => {
+                summary.round_trips += 1;
+                summary.model_ms += model_ms;
+                let payload = format!("do step={n}/{bound} end=done why={why:?}");
+                if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+                    eprintln!("{e}");
+                    summary.stop = Stop::NoJournal;
+                    break;
+                }
+                summary.stop = Stop::Done;
+                break;
+            }
+            // Somebody ended the step while it was running. Named apart from the
+            // brake and from red: the first is a person who pressed stop before
+            // this step began, the second would blame an app that answered exactly
+            // as it should. The journal says which of the two it was.
+            Ok(StepEnd::Interrupted { why, model_ms }) => {
+                if let Some(ms) = model_ms {
+                    summary.round_trips += 1;
+                    summary.model_ms += ms;
+                }
+                let payload = format!(
+                    "do step={n}/{bound} end=stopped reason={} {}",
+                    why.tag(),
+                    why.detail()
+                );
+                if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+                    eprintln!("{e}");
+                    summary.stop = Stop::NoJournal;
+                    break;
+                }
+                println!("{}", why.line());
+                summary.stop = match why {
+                    task::Interruption::BargeIn { .. } => Stop::BargeIn,
+                    task::Interruption::Human { .. } => Stop::HumanInput,
+                };
+                break;
+            }
+            Err(fail) => {
+                let (stop, text) = fail.parts();
+                eprintln!("  {text}");
+                // A journal that refused one entry refuses the next one as well;
+                // asking again would print the same sentence twice and read like
+                // a stutter instead of like a broken chain.
+                if stop != Stop::NoJournal
+                    && let Err(e) = record(
+                        settings.journal,
+                        Kind::Decide,
+                        format!("do step={n}/{bound} end={} reason={text:?}", stop.tag()),
+                    )
+                {
+                    eprintln!("{e}");
+                    summary.stop = Stop::NoJournal;
+                    break;
+                }
+                summary.stop = stop;
+                break;
+            }
+        }
+    }
+
+    // The one end that leaves the loop by its own condition instead of a
+    // `break`. It gets its entry too, otherwise the journal ends mid-chain and a
+    // reader cannot tell "ran out of steps" from "the process died".
+    if summary.stop == Stop::Budget {
+        let payload = format!("do end=budget steps={k}/{bound}");
+        if let Err(e) = record(settings.journal, Kind::Decide, payload) {
+            eprintln!("{e}");
+            summary.stop = Stop::NoJournal;
+        }
+    }
+
+    summary.green = summary.steps.iter().filter(|r| r.result == "green").count();
+    summary.dry = summary.steps.iter().filter(|r| r.result == "dry").count();
+    summary.total_ms = ms_since(t0);
+    print_summary(goal, &summary, settings);
+    summary
+}
+
+/// One turn of the loop, with the numbers the report needs.
+struct Round<'a> {
+    k: usize,
+    bound: usize,
+    goal: &'a str,
+    history: &'a [Report],
+}
+
+/// How a step ended.
+enum StepEnd {
+    /// Green: the loop asks again.
+    Next(Report),
+    /// This way and no further.
+    Stop(Report, Stop),
+    /// The model was content. No step, no press.
+    Done { why: String, model_ms: f64 },
+    /// Somebody ended the step while it was running: the one-shot, or the person
+    /// at the machine. Neither is a red step — nothing about the app failed, and
+    /// the step never reached a verdict.
+    ///
+    /// `model_ms` is what a round trip already cost when the interrupt was noticed,
+    /// and `None` before the model was asked. The summary counts it: a step that
+    /// was interrupted after buying an answer is not a step that asked nothing.
+    Interrupted {
+        why: task::Interruption,
+        model_ms: Option<f64>,
+    },
+}
+
+/// What broke, in the ways something can break here.
+enum Fail {
+    Tree(String),
+    Model(String),
+    Unparsed(String),
+    Journal(String),
+}
+
+impl Fail {
+    fn parts(&self) -> (Stop, String) {
+        match self {
+            Fail::Tree(e) => (Stop::Tree, e.clone()),
+            Fail::Model(e) => (Stop::Model, e.clone()),
+            Fail::Unparsed(e) => (Stop::Unparsed, e.clone()),
+            Fail::Journal(e) => (Stop::NoJournal, e.clone()),
+        }
+    }
+}
+
+/// Observe, propose, rank, gate, act, look.
+///
+/// `Err` means infrastructure (tree, model transport, journal). Everything a
+/// model can say wrong is a regular result with a named reason — it is the
+/// answer, not the outage.
+fn one_step(
+    host: &mut dyn Host,
+    settings: &Settings<'_>,
+    model: &mut dyn Model,
+    round: &Round<'_>,
+    t0: Instant,
+) -> Result<StepEnd, Fail> {
+    let t_step = Instant::now();
+    let n = round.k;
+    let bound = round.bound;
+    let on = !settings.json;
+
+    // The same look `task` takes, before the same three things: the tree read, the
+    // model round trip and the press. A step of this loop is the longest stretch
+    // the tool spends without acting — one round trip was measured at 902 ms
+    // median — so a check between steps would leave the interrupt unanswered for
+    // the whole of it, and `stop --once` ages out after five seconds.
+    let mut check = || {
+        task::interruption(
+            &settings.barge_in,
+            settings.human_input,
+            settings.yield_ms,
+            t0.elapsed().as_secs_f64(),
+        )
+    };
+    if let Some(why) = check() {
+        return Ok(StepEnd::Interrupted {
+            why,
+            model_ms: None,
+        });
+    }
+
+    let before = host
+        .capture()
+        .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
+
+    // The bar is read on every step and not only on a miss, because the model
+    // has to see it: on this platform it is the one surface whose items carry
+    // names. Measured on a TextEdit document, 5 of 12 targets had any name at all
+    // and the model answered — correctly — "there is no menu bar visible in the
+    // current elements, so I need to access the app". A plan that cannot name a
+    // menu command cannot do anything on a real screen. Against a round trip
+    // measured at 0.67 to 2.3 s the read is not what makes a step slow.
+    let menus = host.menus();
+
+    let prompt = user(round.goal, &before.nodes, &menus, round.history);
+    say!(
+        on,
+        "Step {n}/{bound}  {} element(s) · {} menu item(s)",
+        prompt.seen,
+        prompt.commits
+    );
+
+    let t_model = Instant::now();
+    let raw = model
+        .ask(system(), &prompt.text)
+        .map_err(|e| Fail::Model(format!("Chat model: {e}")))?;
+    let model_ms = ms_since(t_model);
+
+    // The one stretch this loop has and `task` does not: the round trip. A stop
+    // that arrives in it is answered *here*, before the answer is read — otherwise
+    // a person who pressed stop during a 1.4 s wait would be told instead what the
+    // tree or the model made of the screen, and the marker would age out unused.
+    if let Some(why) = check() {
+        return Ok(StepEnd::Interrupted {
+            why,
+            model_ms: Some(model_ms),
+        });
+    }
+
+    let proposal = parse_step(&raw).map_err(Fail::Unparsed)?;
+
+    if proposal.done {
+        say!(
+            on,
+            "  Plan     done · {} · {model_ms:.0} ms",
+            quote(&proposal.why)
+        );
+        return Ok(StepEnd::Done {
+            why: proposal.why,
+            model_ms,
+        });
+    }
+    say!(
+        on,
+        "  Plan     {:?} · {} · {model_ms:.0} ms",
+        proposal.goal,
+        quote(&proposal.why)
+    );
+
+    // Window first, the bar only on a miss — the same order as `task`, and not
+    // a question of taste: an exact menu title is stronger evidence than a
+    // score, and a bar item that wins by score would be a press the chain would
+    // never make. The bar itself is already in hand, so the fallback costs no
+    // second read.
+    let mut extended: Vec<Node>;
+    let choice = match pick(&before.nodes, &proposal.goal) {
+        Pick::Node(c) => c,
+        tie @ Pick::Tie { .. } => {
+            return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
+        }
+        Pick::Nothing => {
+            if menus.is_empty() {
+                return Ok(refused(
+                    round,
+                    &proposal,
+                    model_ms,
+                    t_step,
+                    &Pick::Nothing,
+                    on,
+                ));
+            }
+            extended = before.nodes.clone();
+            extended.extend(menus);
+            match pick(&extended, &proposal.goal) {
+                Pick::Node(c) => c,
+                tie => {
+                    return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
+                }
+            }
+        }
+    };
+    say!(on, "  Goal     {}", choice.named());
+    say!(on, "  Source   {}", choice.source());
+    say!(
+        on,
+        "  Risk     {} → {}",
+        choice.risk.tag(),
+        choice.decision.tag()
+    );
+
+    let target = Target {
+        role: choice.node.role_short().to_string(),
+        // The name that matched, not the label: for an element the platform names
+        // in `value` — every Finder row — the label is empty, and a report that
+        // says it pressed an element called "" cannot be checked against the
+        // screen. It is the name the journal has kept all along.
+        label: choice.name.to_string(),
+        id: choice.node.id.0,
+        risk: choice.risk,
+        decision: choice.decision,
+    };
+
+    // The plan goes into the chain before the gate, not after it: what was
+    // intended, what the gate made of it and what happened are three different
+    // facts, and a refusal with no plan in front of it reads like an accident.
+    record(
+        settings.journal,
+        Kind::Decide,
+        format!(
+            "do step={n}/{bound} plan={:?} why={:?} node={:?} role={} id={} risk={} decision={}",
+            proposal.goal,
+            proposal.why,
+            choice.name,
+            choice.node.role_short(),
+            choice.node.id.0,
+            choice.risk.tag(),
+            choice.decision.tag()
+        ),
+    )
+    .map_err(Fail::Journal)?;
+
+    // A disabled element is not a risk question: AXPress answers with success
+    // and does nothing. Named apart, because "the gate says no" and "this cannot
+    // be pressed" are different sentences to the person reading them.
+    if !choice.node.enabled {
+        say!(on, "  Gate     stops: disabled");
+        return Ok(StepEnd::Stop(
+            report(
+                round,
+                &proposal,
+                Some(target),
+                Stop::Disabled.tag(),
+                model_ms,
+                t_step,
+            ),
+            Stop::Disabled,
+        ));
+    }
+
+    let stop = match choice.decision {
+        Decision::Allow | Decision::AllowWithUndo => None,
+        Decision::Preview => Some(Stop::Irreversible),
+        Decision::Ask => Some(Stop::Unknown),
+    };
+    if let Some(stop) = stop {
+        say!(on, "  Gate     stops: {}", stop.tag());
+        return Ok(StepEnd::Stop(
+            report(round, &proposal, Some(target), stop.tag(), model_ms, t_step),
+            stop,
+        ));
+    }
+
+    // Nothing is pressed: a dry run, or a call without --confirm. The loop goes
+    // on asking instead of stopping here, because that is what makes this a
+    // plan and not one step — the model sees "1. … -> dry" and names the next
+    // one. Since the screen does not change, the same proposal twice is the one
+    // honest end: nothing was pressed, so nothing changed, so the same answer
+    // means the plan is stuck rather than the step being due again.
+    if settings.dry || !settings.confirm {
+        record(
+            settings.journal,
+            Kind::Decide,
+            format!(
+                "do step={n}/{bound} plan={:?} dryrun id={} risk={}",
+                proposal.goal,
+                choice.node.id.0,
+                choice.risk.tag()
+            ),
+        )
+        .map_err(Fail::Journal)?;
+        say!(
+            on,
+            "  {}",
+            if settings.dry {
+                "Dry run: nothing pressed"
+            } else {
+                "Without --confirm nothing is pressed"
+            }
+        );
+        let again = round.history.last().is_some_and(|last| {
+            last.goal.trim().to_lowercase() == proposal.goal.trim().to_lowercase()
+        });
+        if again {
+            let mut r = report(
+                round,
+                &proposal,
+                Some(target),
+                Stop::Repeat.tag(),
+                model_ms,
+                t_step,
+            );
+            r.note = "the same step again — nothing was pressed, so nothing changed".to_string();
+            say!(on, "  {}", r.note);
+            return Ok(StepEnd::Stop(r, Stop::Repeat));
+        }
+        return Ok(StepEnd::Next(report(
+            round,
+            &proposal,
+            Some(target),
+            "dry",
+            model_ms,
+            t_step,
+        )));
+    }
+
+    let front_before = host.front();
+
+    // Immediately before the press, and not only at the top of the step: an
+    // interrupt that arrived during the model round trip or the gate has to be
+    // answered before the next thing is pressed. Pressing first and reporting
+    // afterwards would mean the interrupt had no effect at all.
+    if let Some(why) = check() {
+        return Ok(StepEnd::Interrupted {
+            why,
+            model_ms: Some(model_ms),
+        });
+    }
+
+    let pressed = host
+        .press(choice.node.id)
+        .map_err(|e| Fail::Tree(format!("Press failed: {e}")))?;
+    record(
+        settings.journal,
+        Kind::Act,
+        format!(
+            "do step={n}/{bound} plan={:?} id={} action={} sent={}",
+            proposal.goal, choice.node.id.0, pressed.action, pressed.performed
+        ),
+    )
+    .map_err(Fail::Journal)?;
+
+    say!(
+        on,
+        "  Action   {} · sent {}",
+        pressed.action,
+        pressed.performed
+    );
+    if !pressed.performed {
+        return Ok(StepEnd::Stop(
+            report(
+                round,
+                &proposal,
+                Some(target),
+                Stop::Sent.tag(),
+                model_ms,
+                t_step,
+            ),
+            Stop::Sent,
+        ));
+    }
+
+    // No `Expect`: the model names a goal, and a goal names no target state.
+    // Inventing one here would be a claim nobody checked — `postcondition` then
+    // decides from the signals, exactly as in `task`.
+    //
+    // In pieces, through `task`'s own function: this is the longest stretch after
+    // the model round trip in which the loop looks at nothing, and an interrupt
+    // that only landed after the whole budget would arrive when it is worth
+    // nothing.
+    let verdict = match task::settle_in_pieces(
+        host,
+        &before,
+        choice.node.id,
+        front_before,
+        settings.budget_ms,
+        None,
+        &mut check,
+    )
+    .map_err(|e| Fail::Tree(format!("Postcondition not measurable: {e}")))?
+    {
+        task::Settled::Verdict(v) => v,
+        task::Settled::Interrupted(why) => {
+            return Ok(StepEnd::Interrupted {
+                why,
+                model_ms: Some(model_ms),
+            });
+        }
+    };
+
+    record(
+        settings.journal,
+        Kind::Verify,
+        format!(
+            "do step={n}/{bound} green={} accesses={} read={:.1}ms",
+            verdict.ok(),
+            verdict.attempts,
+            verdict.read_ms
+        ),
+    )
+    .map_err(Fail::Journal)?;
+
+    say!(
+        on,
+        "  Check    {} · {} access(es) · {:.1} ms reading",
+        if verdict.ok() { "green" } else { "red" },
+        verdict.attempts,
+        verdict.read_ms
+    );
+
+    if verdict.ok() {
+        Ok(StepEnd::Next(report(
+            round,
+            &proposal,
+            Some(target),
+            "green",
+            model_ms,
+            t_step,
+        )))
+    } else {
+        // Red ends the loop. The chain argument applies word for word: a tool
+        // that continues after a failure turns one wrong click into three.
+        Ok(StepEnd::Stop(
+            report(
+                round,
+                &proposal,
+                Some(target),
+                Stop::Red.tag(),
+                model_ms,
+                t_step,
+            ),
+            Stop::Red,
+        ))
+    }
+}
+
+/// Builds the report of one step.
+fn report(
+    round: &Round<'_>,
+    proposal: &Proposal,
+    target: Option<Target>,
+    result: &'static str,
+    model_ms: f64,
+    t_step: Instant,
+) -> Report {
+    Report {
+        index: round.k,
+        goal: proposal.goal.clone(),
+        why: proposal.why.clone(),
+        target,
+        result,
+        note: String::new(),
+        model_ms,
+        step_ms: ms_since(t_step),
+    }
+}
+
+/// The way a step ends when there is nothing to press.
+///
+/// The proposal stands in the report so that a person can see what the model
+/// wanted and why it was not taken — that is the difference between a refusal
+/// and a silence.
+fn refused(
+    round: &Round<'_>,
+    proposal: &Proposal,
+    model_ms: f64,
+    t_step: Instant,
+    pick: &Pick<'_>,
+    on: bool,
+) -> StepEnd {
+    let (stop, note) = match pick {
+        // The finding itself, in the words `task` builds: one place decides what a
+        // tie means, and a second wording here would be a second decision.
+        Pick::Tie(tie) => (Stop::Ambiguous, tie.sentence()),
+        _ => (
+            Stop::NotFound,
+            format!("no element matches {:?}", proposal.goal),
+        ),
+    };
+    say!(on, "  {note}");
+    let mut r = report(round, proposal, None, stop.tag(), model_ms, t_step);
+    r.note = note;
+    StepEnd::Stop(r, stop)
+}
+
+/// What `pick` found.
+enum Pick<'a> {
+    Node(task::Choice<'a>),
+    /// The goal matched nothing in this tree.
+    Nothing,
+    /// More than one element carries the best score, and the tree does not say
+    /// which is meant. Not the loop's to decide.
+    Tie(task::Tie),
+}
+
+/// One goal, one node — or a reason not to choose.
+///
+/// The tie is `task::outcome`'s, not this loop's: `run`, `task`, the service and
+/// `do` all refuse on the same finding, so the sentence a person reads is the
+/// same one everywhere. This only strips the two-way answer down to what a step
+/// needs.
+fn pick<'a>(nodes: &'a [Node], goal: &str) -> Pick<'a> {
+    match task::outcome(nodes, goal, false) {
+        task::Outcome::One(choice) => Pick::Node(choice),
+        task::Outcome::Shared(tie) => Pick::Tie(tie),
+        task::Outcome::Missed(_) => Pick::Nothing,
+    }
+}
+
+// ------------------------------------------------------------------ The prompt
+
+/// What the model is told about its job.
+pub fn system() -> &'static str {
+    r#"You plan one step at a time for a tool that presses buttons and menu items
+in a macOS application. You see the goal, the actionable elements of the window
+in front, and the steps already taken.
+
+Answer with one JSON object and nothing else:
+{"goal": "...", "done": false, "why": "..."}
+
+Rules:
+- "goal" must name exactly one element from the list, in the words of the list.
+- Set "done" to true when the overall goal is reached; then "goal" may be empty.
+- "why" is one short sentence for the person watching.
+- Never name a key combination, a coordinate, or an element that is not listed.
+- One step per answer. Do not describe a sequence."#
+}
+
+/// What the model is shown, and how many elements were listed.
+pub struct Prompt {
+    pub text: String,
+    /// How many window elements were listed.
+    pub seen: usize,
+    /// How many menu commands were listed. A menu item is a command and not an
+    /// element, and a report that adds the two numbers invites the question why
+    /// a window has 120 of them.
+    pub commits: usize,
+}
+
+/// The prompt for one step.
+///
+/// The history carries the verdict of every finished step, so a model that is
+/// asked again after a red one sees why. In `do` as it stands the loop ends at
+/// the first red step, so that closing sentence is never said — it is built from
+/// the history anyway, because a prompt that cannot say why a step failed invites
+/// the same step twice the moment the loop gains a continuation.
+pub fn user(goal: &str, nodes: &[Node], menus: &[Node], history: &[Report]) -> Prompt {
+    let mut text = String::with_capacity(2048);
+    text.push_str("Goal: ");
+    text.push_str(goal.trim());
+    text.push_str("\n\nElements in the window in front (role: name):\n");
+
+    let mut seen = 0usize;
+    for node in nodes {
+        if seen == MAX_ELEMENTS {
+            break;
+        }
+        if !node.is_target() {
+            continue;
+        }
+        let Some(name) = on_screen(node) else {
+            continue;
+        };
+        seen += 1;
+        text.push_str(&format!(
+            "{seen}. {}: {}\n",
+            node.role_short(),
+            cut(&name, MAX_LABEL)
+        ));
+    }
+    if seen == 0 {
+        text.push_str("  (none)\n");
+    }
+
+    // The bar, as commands. Two sections instead of one list, because they are
+    // two different things to a planner: an element is something on the screen,
+    // a command is something the app offers. Both are resolved by the same
+    // matcher afterwards — a title is a label.
+    let mut commits = 0usize;
+    let mut bar = String::new();
+    for node in menus {
+        if commits == MAX_MENU {
+            break;
+        }
+        if node.role != "AXMenuItem" || !node.enabled {
+            continue;
+        }
+        let name = bar_title(&node.label);
+        if name.is_empty() {
+            continue;
+        }
+        commits += 1;
+        bar.push_str(&format!("  - {}\n", cut(name, MAX_LABEL)));
+    }
+    if !bar.is_empty() {
+        text.push_str("\nMenu bar commands of this app:\n");
+        text.push_str(&bar);
+    }
+
+    text.push_str("\nSteps done:\n");
+    if history.is_empty() {
+        text.push_str("  (none)\n");
+    } else {
+        for (i, r) in history.iter().enumerate() {
+            text.push_str(&format!("  {}. {:?} -> {}\n", i + 1, r.goal, r.result));
+        }
+        if let Some(last) = history.last()
+            && last.result != "green"
+        {
+            text.push_str(
+                "\nThe last step did not end green: it did not take effect, or it has not \
+                 been performed. Do not propose the same step again.\n",
+            );
+        }
+    }
+
+    text.push_str("\nNext step? Answer one JSON object.\n");
+    Prompt {
+        text,
+        seen,
+        commits,
+    }
+}
+
+/// Pulls one proposal out of whatever the model said.
+///
+/// Tolerant about the wrapping and strict about the content: a code fence, a
+/// sentence of introduction and a trailing remark are all read; a goal that is
+/// not there is a refusal, not a guess. Guessing here means pressing something
+/// nobody asked for.
+pub fn parse_step(raw: &str) -> Result<Proposal, String> {
+    let slice = first_object(raw).ok_or("no JSON object in the answer")?;
+    let value: Value =
+        serde_json::from_str(slice).map_err(|e| format!("the object is not JSON: {e}"))?;
+
+    let goal = value
+        .get("goal")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let done = match value.get("done") {
+        Some(Value::Bool(b)) => *b,
+        // Some servers stringify it; "true" is what the model meant.
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes"),
+        _ => false,
+    };
+    let why = value
+        .get("why")
+        .or_else(|| value.get("reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if done && goal.is_empty() {
+        return Ok(Proposal {
+            goal,
+            done: true,
+            why,
+        });
+    }
+    if goal.is_empty() {
+        return Err("the answer names no goal and does not say done".into());
+    }
+    Ok(Proposal {
+        goal: cut(&goal, MAX_GOAL),
+        done,
+        why: cut(&why, MAX_GOAL),
+    })
+}
+
+/// A menu title without its shortcut and its ellipsis.
+///
+/// `task::menu_title` does the same and is private to that module; the four
+/// lines are repeated rather than the decision. What this is for is the prompt,
+/// not the match: the bar puts "Sichern unter …\t⌘⇧S" in one field, and a model
+/// that copies the shortcut into its answer names something a person would not
+/// say out loud. The match strips the same decorations on both sides, so a
+/// copied shortcut would still resolve — this only keeps the prompt readable.
+fn bar_title(label: &str) -> &str {
+    let without_tab = match label.find('\t') {
+        Some(i) => &label[..i],
+        None => label,
+    };
+    let without_shortcut = match without_tab.find("  ") {
+        Some(i) => &without_tab[..i],
+        None => without_tab,
+    };
+    without_shortcut
+        .trim_end()
+        .trim_end_matches('…')
+        .trim_end_matches("...")
+        .trim()
+}
+
+/// What a person sees written on an element.
+///
+/// Not every control carries its name in `label`. Measured on this machine:
+/// TextEdit's document window delivers 12 nodes, and of its buttons only the
+/// subrole says anything (`AXCloseButton`, `AXMinimizeButton`); Finder's file
+/// rows carry their file name in `value` and nothing in `label` at all; 22 of
+/// 3000 Finder nodes have a label. Listing labels alone therefore showed the
+/// model `(none)` on every real screen — a prompt that asks for a name and then
+/// hides every name.
+///
+/// What it does not fix: the prompt is not the match. `plan::rank` reads the
+/// same four sources in the same order, so a name taken from a value or a
+/// subrole resolves too — but a wide goal in a window where every row carries a
+/// name scores on dozens of rows at once, and that ends in `ambiguous` rather
+/// than in a press (`task::Tie`).
+fn on_screen(node: &Node) -> Option<String> {
+    // The cleaned label, because the suffixes a file list appends to every row
+    // (`IMG_2857.PNG, Fehler`, `03_Finanzen, 2 Objekte`) are identical across
+    // rows and say nothing about the one that is meant.
+    let label = plan::clean_label(&node.label);
+    let label = label.trim();
+    if !label.is_empty() {
+        return Some(label.to_string());
+    }
+    let value = node.value.trim();
+    if !value.is_empty() {
+        return Some(value.to_string());
+    }
+    // `AXCloseButton` reads as "CloseButton" — the subrole is the name the
+    // platform gives a control whose picture is a glyph.
+    let subrole = node.subrole.trim();
+    if subrole.len() > 2 {
+        return Some(subrole.strip_prefix("AX").unwrap_or(subrole).to_string());
+    }
+    None
+}
+
+/// The first balanced JSON object in a text.
+///
+/// A brace counter and not "first `{` to last `}`": models put a second object in
+/// the closing remark, and the pair then spans two objects and parses as neither.
+/// Strings are skipped, so a `}` inside a label does not close it.
+fn first_object(raw: &str) -> Option<&str> {
+    let start = raw.find('{')?;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, b) in raw.bytes().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                // Never below one: the scan starts on a '{'.
+                depth -= 1;
+                if depth == 0 {
+                    return raw.get(start..=i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Cuts a text to a number of characters. Never splits a character.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
+/// The `why` as the report shows it: short, and never across lines.
+fn quote(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{:?}", cut(&one_line, 80))
+}
+
+// ------------------------------------------------------------ Journal, output
+
+/// Reads the chain from disk, or starts an empty one.
+fn open_journal(path: &Path) -> Result<Journal, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Journal::from_jsonl(&text)
+            .map_err(|e| format!("Journal {} not readable: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Journal::new()),
+        Err(e) => Err(format!("Journal {} not readable: {e}", path.display())),
+    }
+}
+
+/// Appends an entry to the chain in the file, under the writer lock.
+///
+/// Append only, never rewrite: a file that is replaced on every step is half
+/// written exactly when the power goes out. Unlike in the service an error is not
+/// swallowed — the loop stops, because a step without an entry cannot be attested
+/// later.
+///
+/// The write is `rustdive_core::journal`'s, the same one the service and `task`
+/// use: one exclusive lock, a read of the chain under it, one line. The loop used
+/// to read the chain itself and only append afterwards, which left the window
+/// between the two open — two writers then numbered the same file twice, and the
+/// journal ended at entry 164 carrying sequence number 116 (measured; see
+/// `docs/measurements/planner.md`).
+fn record(path: &Path, kind: Kind, payload: String) -> Result<(), String> {
+    let _ = rustdive_core::journal::append_to(path, kind, payload)?;
+    Ok(())
+}
+
+/// The two lines that set a chat model up, for the refusal without one.
+pub fn no_model_lines() -> [&'static str; 2] {
+    [
+        "rustdive config set --role llm --url HOST:PORT --model NAME",
+        "or: RUSTDIVE_LLM_URL=HOST:PORT RUSTDIVE_LLM_MODEL=NAME",
+    ]
+}
+
+fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
+    if settings.json {
+        for step in &s.steps {
+            println!("{}", step_json(step));
+        }
+        let summary = json!({
+            "summary": true,
+            "goal": goal,
+            "stop": s.stop.tag(),
+            "steps": s.steps.len(),
+            "green": s.green,
+            "dry": s.dry,
+            "bound": s.bound,
+            "model_round_trips": s.round_trips,
+            "model_ms": s.model_ms,
+            "ms": s.total_ms,
+            "journal": settings.journal.display().to_string(),
+        });
+        println!("{summary}");
+        return;
+    }
+
+    println!();
+    // Three shapes, because three things can be true: the goal was reached; a
+    // preview ran out of plan (nothing was pressed, so `repeat` is an end and not
+    // a failure); or the loop was stopped by something, and then the step it
+    // stopped at belongs in the line.
+    let where_ = match s.stop {
+        Stop::Done => "done".to_string(),
+        // Only reachable where nothing was pressed — see `Stop::is_success`.
+        Stop::Repeat => "plan (repeat)".to_string(),
+        tag if s.steps.is_empty() => format!("stopped: {}", tag.tag()),
+        tag => format!("stopped: {} at step {}", tag.tag(), s.steps.len()),
+    };
+    println!(
+        "Do       {where_} · {} green of {} step(s) · {:.1} ms",
+        s.green,
+        s.steps.len(),
+        s.total_ms
+    );
+    println!(
+        "Model    {} round trip(s) · {:.0} ms",
+        s.round_trips, s.model_ms
+    );
+    println!("Journal  {}", settings.journal.display());
+}
+
+fn step_json(r: &Report) -> Value {
+    let target = match &r.target {
+        Some(t) => json!({
+            "role": t.role,
+            "label": t.label,
+            "id": t.id,
+            "risk": t.risk,
+            "decision": t.decision,
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "step": r.index,
+        "goal": r.goal,
+        "why": r.why,
+        "target": target,
+        "result": r.result,
+        "note": r.note,
+        "model_ms": r.model_ms,
+        "ms": r.step_ms,
+    })
+}
+
+/// Milliseconds since a mark, for the numbers in the report.
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustdive_core::{DisplayInfo, Expect, NodeId, Platform, Rect, Scale, SceneSnapshot};
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
+    use crate::postcondition::Verdict;
+    use crate::task::Press;
+
+    /// A pressable button, as the tree delivers it.
+    fn knopf(label: &str) -> Node {
+        Node {
+            id: NodeId::derive("app", "win", "AXButton", label, &[0]),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(10.0, 100.0, 80.0, 24.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    /// A menu item, as the bar delivers it.
+    fn menue(label: &str, enabled: bool) -> Node {
+        let mut n = knopf(label);
+        n.role = "AXMenuItem".into();
+        n.id = NodeId::derive("app", "menubar", "AXMenuItem", label, &[0, 0, 0]);
+        n.enabled = enabled;
+        n
+    }
+
+    fn snapshot(nodes: Vec<Node>) -> SceneSnapshot {
+        SceneSnapshot::seal(
+            Platform::MacOs,
+            Some(DisplayInfo {
+                physical_w: 3024,
+                physical_h: 1964,
+                scale: Scale::new(2.0),
+            }),
+            nodes,
+        )
+    }
+
+    fn verdict(green: bool) -> Verdict {
+        Verdict {
+            intent_changed: green,
+            exact_changed: false,
+            node_gone: false,
+            focus_changed: false,
+            expect_met: None,
+            attempts: 1,
+            read_ms: 1.0,
+            waited_ms: 0.0,
+        }
+    }
+
+    /// The world as the loop sees it: a fixed tree, a given verdict per step and
+    /// a log of what was pressed. That makes the loop testable without a machine,
+    /// without a screen and without a network.
+    struct Attrappe {
+        nodes: Vec<Node>,
+        menus: Vec<Node>,
+        /// One verdict per `settle`, green or red. Falls back to green.
+        urteil: Vec<bool>,
+        gelesen: usize,
+        /// How often the tree was read. A loop that refuses must not read it.
+        captures: usize,
+        gedrueckt: Vec<NodeId>,
+        /// Does the platform accept the action? `false` is the silent no-op.
+        performed: bool,
+        /// One entry per `settle`: how long the piece was allowed to look. The
+        /// wait has to be looked at in pieces, so these are the proof.
+        pieces: Vec<u64>,
+    }
+
+    impl Attrappe {
+        fn neu(nodes: Vec<Node>) -> Attrappe {
+            Attrappe {
+                nodes,
+                menus: Vec::new(),
+                urteil: Vec::new(),
+                gelesen: 0,
+                captures: 0,
+                gedrueckt: Vec::new(),
+                performed: true,
+                pieces: Vec::new(),
+            }
+        }
+
+        fn mit_urteil(nodes: Vec<Node>, urteil: Vec<bool>) -> Attrappe {
+            Attrappe {
+                urteil,
+                ..Attrappe::neu(nodes)
+            }
+        }
+    }
+
+    impl Host for Attrappe {
+        fn capture(&mut self) -> Result<SceneSnapshot, String> {
+            self.captures += 1;
+            Ok(snapshot(self.nodes.clone()))
+        }
+
+        fn menus(&mut self) -> Vec<Node> {
+            self.menus.clone()
+        }
+
+        fn front(&mut self) -> Option<i32> {
+            Some(4711)
+        }
+
+        fn press(&mut self, id: NodeId) -> Result<Press, String> {
+            self.gedrueckt.push(id);
+            Ok(Press {
+                action: "AXPress".into(),
+                performed: self.performed,
+            })
+        }
+
+        fn settle(
+            &mut self,
+            _before: &SceneSnapshot,
+            _node: NodeId,
+            _front_before: Option<i32>,
+            budget_ms: u64,
+            _expect: Option<&Expect>,
+        ) -> Result<Verdict, String> {
+            self.pieces.push(budget_ms);
+            let gruen = self.urteil.get(self.gelesen).copied().unwrap_or(true);
+            self.gelesen += 1;
+            Ok(verdict(gruen))
+        }
+    }
+
+    /// The scripted model: the answers are fixed, the questions are recorded.
+    ///
+    /// It returns text and not a `Proposal`, so the whole path from the answer
+    /// through `parse_step` down to the node runs — a test that hands in a
+    /// proposal would leave the parser, which is the part models get wrong,
+    /// unexercised.
+    struct Skript {
+        answers: VecDeque<Result<String, String>>,
+        asked: Vec<String>,
+    }
+
+    impl Skript {
+        fn neu(answers: Vec<String>) -> Skript {
+            Skript {
+                answers: answers.into_iter().map(Ok).collect(),
+                asked: Vec::new(),
+            }
+        }
+
+        fn with_answers(answers: Vec<Result<String, String>>) -> Skript {
+            Skript {
+                answers: answers.into(),
+                asked: Vec::new(),
+            }
+        }
+    }
+
+    impl Model for Skript {
+        fn ask(&mut self, _system: &str, user: &str) -> Result<String, String> {
+            self.asked.push(user.to_string());
+            match self.answers.pop_front() {
+                Some(a) => a,
+                None => Err("the script has no answer left".into()),
+            }
+        }
+    }
+
+    /// A model whose answer arrives *after* somebody interrupted it.
+    ///
+    /// The round trip is the longest stretch this loop spends without acting, so
+    /// it is the one a `stop --once` is most likely to land in — and the one the
+    /// loop used to ignore completely. The marker is written from inside `ask`,
+    /// which is where a person's stop lands in real life too.
+    struct WritesDuringAsk {
+        marker: PathBuf,
+        answers: VecDeque<String>,
+    }
+
+    impl WritesDuringAsk {
+        fn neu(marker: PathBuf, answers: Vec<String>) -> WritesDuringAsk {
+            WritesDuringAsk {
+                marker,
+                answers: answers.into(),
+            }
+        }
+    }
+
+    impl Model for WritesDuringAsk {
+        fn ask(&mut self, _system: &str, user: &str) -> Result<String, String> {
+            let _ = user;
+            assert!(
+                rustdive_core::kill::set_barge_in_at(&self.marker, now_s()).is_ok(),
+                "the interrupt marker must be writable"
+            );
+            match self.answers.pop_front() {
+                Some(a) => Ok(a),
+                None => Err("the script has no answer left".into()),
+            }
+        }
+    }
+
+    /// Seconds since the epoch — the base the interrupt marker is written in, the
+    /// same clock `task` uses.
+    fn now_s() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// The one-shot that belongs to a test: beside its journal.
+    fn marker(path: &Path) -> PathBuf {
+        path.with_extension("interrupt")
+    }
+
+    /// The answer a real model gives for one step.
+    fn step(goal: &str) -> String {
+        format!(r#"{{"goal": "{goal}", "done": false, "why": "next"}}"#)
+    }
+
+    fn done() -> String {
+        r#"{"goal": "", "done": true, "why": "the goal is reached"}"#.to_string()
+    }
+
+    /// A journal of its own per test: `cargo test` runs in parallel.
+    fn journal(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "rustdive-planner-{}-{name}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    fn kein_halt() -> Option<String> {
+        None
+    }
+
+    fn einstellungen<'a>(
+        path: &'a Path,
+        confirm: bool,
+        dry: bool,
+        brake: &'a dyn Fn() -> Option<String>,
+    ) -> Settings<'a> {
+        Settings {
+            confirm,
+            dry,
+            json: true,
+            budget_ms: 20,
+            max_steps: DEFAULT_STEPS,
+            journal: path,
+            brake,
+            // Beside the journal and not the user's: two tests must not see each
+            // other's interrupts, and none of them may see a person's.
+            barge_in: marker(path),
+            // The person-rule is a stub here: a test cannot produce a keystroke,
+            // and a loop that asked the real system would decide by what the
+            // machine happened to be doing. The window is one millisecond, so the
+            // rule is silent in every test that is not about it.
+            human_input: || None,
+            yield_ms: 1,
+        }
+    }
+
+    fn journal_text(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("the journal must be there")
+    }
+
+    /// Three steps, each green, then the model says the goal is reached.
+    ///
+    /// The chain of the whole loop in one test: three presses, three green
+    /// verdicts, a named end, and every step in the journal with its plan.
+    #[test]
+    fn drei_schritte_dann_done() {
+        let path = journal("drei");
+        let mut host = Attrappe::neu(vec![knopf("New Window"), knopf("Sidebar"), knopf("Close")]);
+        let mut model = Skript::neu(vec![
+            step("New Window"),
+            step("Sidebar"),
+            step("Close"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "make and save a window", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(summary.steps.len(), 3);
+        assert_eq!(summary.green, 3);
+        assert_eq!(summary.round_trips, 4, "three steps and one done");
+        assert_eq!(host.gedrueckt.len(), 3);
+        assert!(summary.ok());
+
+        let text = journal_text(&path);
+        assert_eq!(text.matches("action=AXPress").count(), 3, "{text}");
+        assert!(text.contains("end=done"), "{text}");
+        // The payload is a JSON string in the file, so its quotes arrive escaped.
+        assert!(text.contains(r#"plan=\"New Window\""#), "{text}");
+        assert_eq!(text.matches("green=true").count(), 3, "{text}");
+    }
+
+    /// The model answers done after the first proposal: nothing is pressed and
+    /// no step is reported — but the tree was read once, because the model can
+    /// only say anything useful about a screen.
+    #[test]
+    fn done_nach_einem_schritt() {
+        let path = journal("done");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save the document", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert!(summary.steps.is_empty());
+        assert!(host.gedrueckt.is_empty(), "nothing may be pressed");
+        assert_eq!(
+            host.captures, 1,
+            "one look, so the model had something to see"
+        );
+        assert_eq!(model.asked.len(), 1);
+        assert!(journal_text(&path).contains("end=done"));
+    }
+
+    /// An answer without a JSON object stops the loop with a named reason. It
+    /// does not buy a second wording: the model was asked once.
+    #[test]
+    fn unlesbare_antwort_endet_mit_unparsed() {
+        let path = journal("unparsed");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec!["Sure, I would close the window for you.".to_string()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "close the window", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Unparsed);
+        assert!(host.gedrueckt.is_empty());
+        assert_eq!(model.asked.len(), 1, "no retry, no second wording");
+        assert!(journal_text(&path).contains("end=unparsed"));
+    }
+
+    /// The bound is a bound: after two steps the loop stops, and the third
+    /// proposal is never bought.
+    #[test]
+    fn budget_erschoepft() {
+        let path = journal("budget");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), step("Next"), step("Next")]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 2;
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Budget);
+        assert_eq!(summary.bound, 2);
+        assert_eq!(summary.steps.len(), 2);
+        assert_eq!(host.gedrueckt.len(), 2);
+        assert_eq!(model.asked.len(), 2, "the third proposal was not bought");
+    }
+
+    /// No `llm` role: the loop does not even read the tree. A planner without a
+    /// model would be one goal with more ceremony — and the two lines say how to
+    /// fix it.
+    #[test]
+    fn ohne_modell_wird_abgelehnt() {
+        let path = journal("nomodel");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save the document", None, &s);
+
+        assert_eq!(summary.stop, Stop::NoModel);
+        assert_eq!(host.captures, 0, "nothing was read");
+        assert!(host.gedrueckt.is_empty());
+        assert!(journal_text(&path).contains("end=no-model"));
+
+        let lines = no_model_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].contains("config set --role llm") && lines[0].contains("--model"),
+            "{:?}",
+            lines[0]
+        );
+        assert!(lines[1].contains("RUSTDIVE_LLM_URL"), "{:?}", lines[1]);
+    }
+
+    /// A brake set before the loop stops it before the first access.
+    #[test]
+    fn bremse_vor_dem_loop() {
+        let path = journal("bremse-vor");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Save")]);
+        let halt = || Some("a person pressed stop".to_string());
+        let s = einstellungen(&path, true, false, &halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Stopped);
+        assert_eq!(host.captures, 0, "the brake lands before the read");
+        assert!(host.gedrueckt.is_empty());
+        assert!(model.asked.is_empty());
+        let text = journal_text(&path);
+        assert!(text.contains("end=stopped"), "{text}");
+        assert!(text.contains("a person pressed stop"), "{text}");
+    }
+
+    /// A brake that arrives during the loop lands before the next action, not
+    /// after the last one.
+    #[test]
+    fn bremse_waehrend_des_loops() {
+        let path = journal("bremse-mitten");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), step("Next")]);
+        let seen = Rc::new(Cell::new(0));
+        let zaehler = Rc::clone(&seen);
+        let halt = move || {
+            zaehler.set(zaehler.get() + 1);
+            if zaehler.get() > 1 {
+                Some("stopped halfway".to_string())
+            } else {
+                None
+            }
+        };
+        let s = einstellungen(&path, true, false, &halt);
+
+        let summary = drive(&mut host, "keep going", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Stopped);
+        assert_eq!(summary.green, 1, "one step ran, the second did not");
+        assert_eq!(host.gedrueckt.len(), 1);
+        assert_eq!(model.asked.len(), 1, "the second step was never planned");
+    }
+
+    // ------------------------------------------------ the two ways a person ends it
+
+    /// A `stop --once` that lands during the model round trip ends the loop
+    /// before the press, and says which of the two interrupts it was.
+    ///
+    /// This is the case the loop was blind to: the round trip is the longest
+    /// stretch without a look, and the marker ages out after five seconds — so an
+    /// interrupt that arrived here used to be noticed by nobody at all, and the
+    /// step pressed anyway.
+    #[test]
+    fn a_one_shot_during_the_model_call_ends_the_loop_before_the_press() {
+        let path = journal("barge-modell");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = WritesDuringAsk::neu(marker(&path), vec![step("Next"), step("Next")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::BargeIn);
+        assert!(
+            host.gedrueckt.is_empty(),
+            "the press must not happen after an interrupt"
+        );
+        assert!(
+            summary.steps.is_empty(),
+            "a step that never reached a verdict has no report"
+        );
+        assert!(!summary.ok(), "an interrupted run is not a success");
+        // Not red: nothing about the app failed.
+        assert_eq!(summary.green, 0);
+
+        let text = journal_text(&path);
+        assert!(text.contains("end=stopped"), "{text}");
+        assert!(text.contains("barge-in"), "{text}");
+        assert!(
+            !marker(&path).exists(),
+            "the one-shot is consumed, not left behind"
+        );
+    }
+
+    /// A person who types or moves the mouse while the loop is thinking ends it
+    /// too — with its own word, because "somebody pressed stop" and "somebody used
+    /// the machine" send a reader to two different places.
+    #[test]
+    fn a_person_at_the_machine_ends_the_loop_before_the_press() {
+        let path = journal("mensch");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), step("Next")]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.yield_ms = task::YIELD_MS;
+        // Zero seconds ago: the person typed just now, and after the loop started.
+        s.human_input = || Some(0.0);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::HumanInput);
+        assert!(host.gedrueckt.is_empty(), "nothing is pressed");
+        assert!(summary.steps.is_empty());
+        let text = journal_text(&path);
+        assert!(text.contains("end=stopped"), "{text}");
+        assert!(text.contains("human-input"), "{text}");
+    }
+
+    /// The keystroke that started `do` is the command, not an intervention — the
+    /// same rule `task` lives by, because it is the same function.
+    #[test]
+    fn the_keystroke_that_started_do_is_not_an_intervention() {
+        let path = journal("start");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), done()]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.yield_ms = task::YIELD_MS;
+        // Older than the moment this loop started, younger than the window.
+        s.human_input = || Some(0.4);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(host.gedrueckt.len(), 1);
+    }
+
+    /// The postcondition wait is looked at in pieces, so an interrupt can land
+    /// inside the longest stretch of a step.
+    #[test]
+    fn the_postcondition_wait_is_taken_in_pieces() {
+        let path = journal("stuecke");
+        // Red for the whole budget: green would end the wait after one piece.
+        let mut host = Attrappe::mit_urteil(vec![knopf("Next")], vec![false; 40]);
+        let mut model = Skript::neu(vec![step("Next")]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.budget_ms = 400;
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Red);
+        assert!(
+            host.pieces.len() > 1,
+            "one piece is no look inside the wait: {:?}",
+            host.pieces
+        );
+        assert!(
+            host.pieces.iter().all(|ms| *ms <= task::SETTLE_CHUNK_MS),
+            "no piece may be longer than the chunk: {:?}",
+            host.pieces
+        );
+        assert!(
+            host.pieces.iter().sum::<u64>() >= 400,
+            "the pieces add up to the budget, not less: {:?}",
+            host.pieces
+        );
+    }
+
+    /// An irreversible target is refused by the gate. The loop does not retry
+    /// with another wording, and nothing is pressed.
+    #[test]
+    fn irreversibles_ziel_wird_abgelehnt() {
+        let path = journal("irreversibel");
+        let mut host = Attrappe::neu(vec![knopf("Delete all")]);
+        let mut model = Skript::neu(vec![step("Delete all"), step("Delete all")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "clean up", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Irreversible);
+        assert_eq!(host.gedrueckt.len(), 0, "the gate is not a suggestion");
+        assert_eq!(model.asked.len(), 1, "no second wording");
+        let target = summary.steps[0].target.as_ref().expect("the gate saw it");
+        assert_eq!(target.risk, Risk::Irreversible);
+        assert_eq!(target.decision, Decision::Preview);
+        assert!(journal_text(&path).contains("end=irreversible"));
+    }
+
+    /// An unknown risk is a question, and a question nobody answered is not a
+    /// permission: `Ask` stops as well.
+    #[test]
+    fn unbekanntes_risiko_haelt_an() {
+        let path = journal("unbekannt");
+        // A dialog with a short label: the classification does not know what
+        // "Continue" does in there, so it asks.
+        let mut sheet = knopf("");
+        sheet.role = "AXSheet".into();
+        sheet.id = NodeId::derive("app", "win", "AXSheet", "", &[0]);
+        let mut host = Attrappe::neu(vec![sheet, knopf("Continue")]);
+        let mut model = Skript::neu(vec![step("Continue")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Unknown);
+        assert!(host.gedrueckt.is_empty());
+        assert!(journal_text(&path).contains("end=unknown"));
+    }
+
+    /// A red step ends the loop. The next proposal is never bought — that is the
+    /// difference between a tool and a tool that keeps trying until something
+    /// looks green.
+    #[test]
+    fn roter_schritt_beendet_den_loop() {
+        let path = journal("rot");
+        let mut host = Attrappe::mit_urteil(vec![knopf("Next")], vec![false, true]);
+        let mut model = Skript::neu(vec![step("Next"), step("Next")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Red);
+        assert_eq!(host.gedrueckt.len(), 1, "one press, not two");
+        assert_eq!(model.asked.len(), 1, "the model is not asked again");
+        assert_eq!(summary.steps.len(), 1);
+        assert_eq!(summary.steps[0].result, "red");
+        let text = journal_text(&path);
+        assert!(text.contains("green=false"), "{text}");
+        assert!(text.contains("end=red"), "{text}");
+    }
+
+    /// Two elements at the same score: the tree does not decide, so the loop does
+    /// not either. Pressing the first of two is a coin flip dressed as a rule.
+    #[test]
+    fn gleichstand_wird_nicht_gedrueckt() {
+        let path = journal("gleichstand");
+        let a = knopf("Next");
+        let mut b = knopf("Next");
+        b.id = NodeId::derive("app", "win", "AXButton", "Next", &[1]);
+        // A rectangle of its own: two buttons of one dialog stand at two places,
+        // and the same role, label, value and rectangle is how the platform
+        // delivers *one* control twice — which is not a tie (`task::same_element`).
+        b.bounds = Rect::new(10.0, 140.0, 80.0, 24.0);
+        let mut host = Attrappe::neu(vec![a, b]);
+        let mut model = Skript::neu(vec![step("Next")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Ambiguous);
+        assert!(
+            host.gedrueckt.is_empty(),
+            "a tie is refused, never guessed: nothing was pressed"
+        );
+        assert_eq!(model.asked.len(), 1, "no second wording was bought");
+        // The message names what it found and what a person can do about it — the
+        // same sentence `run` and `task` print, because it comes from the same
+        // place (`task::Tie`).
+        let note = &summary.steps[0].note;
+        assert!(note.contains("Next"), "{note}");
+        assert!(note.contains("2 element(s)"), "{note}");
+        assert!(note.contains("rustdive plan"), "{note}");
+        assert!(journal_text(&path).contains("end=ambiguous"));
+    }
+
+    /// A goal that names nothing on the screen is a refusal, not a random press.
+    #[test]
+    fn unbekanntes_ziel_ist_nicht_gefunden() {
+        let path = journal("nicht-gefunden");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![step("bake a cake")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "bake a cake", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::NotFound);
+        assert!(host.gedrueckt.is_empty());
+        assert!(summary.steps[0].note.contains("bake a cake"));
+        assert!(journal_text(&path).contains("end=not-found"));
+    }
+
+    /// A disabled element is there and cannot be pressed: `AXPress` reports
+    /// success and does nothing. Named apart from the gate, because it is a
+    /// different sentence.
+    #[test]
+    fn ausgegrauter_menuepunkt_wird_abgelehnt() {
+        let path = journal("ausgegraut");
+        let mut host = Attrappe::neu(Vec::new());
+        host.menus = vec![menue("Save", false)];
+        let mut model = Skript::neu(vec![step("Save")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Disabled);
+        assert!(host.gedrueckt.is_empty(), "a silent no-op is not a press");
+        assert!(journal_text(&path).contains("end=disabled"));
+    }
+
+    /// The model cannot be reached: a named end, nothing read twice, nothing
+    /// pressed.
+    #[test]
+    fn modellfehler_endet_mit_model() {
+        let path = journal("modellfehler");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::with_answers(vec![Err("connection refused".to_string())]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Model);
+        assert!(host.gedrueckt.is_empty());
+        assert!(journal_text(&path).contains("end=model"));
+    }
+
+    /// The action was not accepted: that is `sent` and not `red`. A verdict
+    /// about a press that never happened would be a statement about nothing.
+    #[test]
+    fn nicht_angenommene_aktion_endet_mit_sent() {
+        let path = journal("sent");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+        host.performed = false;
+        let mut model = Skript::neu(vec![step("Sidebar")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Sent);
+        assert_eq!(
+            host.gelesen, 0,
+            "without a press there is nothing to look at"
+        );
+        assert!(journal_text(&path).contains("end=sent"));
+    }
+
+    /// A dry run plans and ranks, presses nothing and says so once.
+    #[test]
+    fn trockenlauf_drueckt_nichts() {
+        let path = journal("trocken");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+        // The same step twice: nothing was pressed, so nothing changed, and the
+        // second identical proposal is where a preview honestly ends.
+        let mut model = Skript::neu(vec![step("Sidebar"), step("Sidebar")]);
+        let s = einstellungen(&path, true, true, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Repeat);
+        assert_eq!(summary.dry, 1);
+        assert!(host.gedrueckt.is_empty(), "a dry run presses nothing");
+        assert!(summary.ok(), "a dry run is not a failure");
+        let text = journal_text(&path);
+        assert!(text.contains("dryrun"), "{text}");
+        assert!(text.contains("end=repeat"), "{text}");
+    }
+
+    /// A dry run is a plan, not one step: the loop keeps asking while the model
+    /// names new steps, and nothing is pressed throughout.
+    #[test]
+    fn trockenlauf_plant_mehrere_schritte() {
+        let path = journal("trocken-plan");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar"), knopf("New Window")]);
+        let mut model = Skript::neu(vec![step("Sidebar"), step("New Window"), done()]);
+        let s = einstellungen(&path, true, true, &kein_halt);
+
+        let summary = drive(&mut host, "do two things", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(summary.steps.len(), 2);
+        assert_eq!(summary.dry, 2);
+        assert_eq!(summary.green, 0);
+        assert!(host.gedrueckt.is_empty());
+        assert_eq!(model.asked.len(), 3, "two steps and the done");
+        // The second question was asked with the first step in its history.
+        assert!(
+            model.asked[1].contains("Sidebar\" -> dry"),
+            "{}",
+            model.asked[1]
+        );
+    }
+
+    /// Without `--confirm` nothing is pressed — the same rule as in `run` and
+    /// `press`, not a second one.
+    #[test]
+    fn ohne_confirm_wird_nicht_gedrueckt() {
+        let path = journal("ohne-confirm");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+        let mut model = Skript::neu(vec![step("Sidebar"), done()]);
+        let s = einstellungen(&path, false, false, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert!(
+            host.gedrueckt.is_empty(),
+            "without --confirm nothing is pressed"
+        );
+        assert_eq!(summary.steps[0].result, "dry");
+    }
+
+    /// The invariant this whole module exists for: whatever the model proposes,
+    /// nothing is pressed that the gate would refuse.
+    ///
+    /// A table rather than three tests, so that a new danger word in the lexicon
+    /// cannot quietly pass: every entry here goes through the same path as the
+    /// model's answer.
+    #[test]
+    fn das_gate_haelt_jedes_ziel_ab() {
+        for label in ["Delete all", "Send", "Papierkorb leeren", "Alle löschen"] {
+            let path = journal(&format!("gate-{}", label.replace(' ', "-")));
+            let mut host = Attrappe::neu(vec![knopf(label)]);
+            let mut model = Skript::neu(vec![step(label)]);
+            let s = einstellungen(&path, true, false, &kein_halt);
+
+            let summary = drive(&mut host, label, Some(&mut model), &s);
+
+            assert!(
+                host.gedrueckt.is_empty(),
+                "{label} must never be pressed, stopped: {:?}",
+                summary.stop
+            );
+            assert_eq!(summary.stop, Stop::Irreversible, "{label}");
+        }
+    }
+
+    /// The bound a person asks for cannot lift the hard cap.
+    #[test]
+    fn die_grenze_ist_das_harte_maximum() {
+        let path = journal("grenze");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(Vec::new());
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 99;
+
+        let summary = drive(&mut host, "go on", Some(&mut model), &s);
+
+        assert_eq!(summary.bound, MAX_STEPS);
+        // The script is empty, so the first question already fails — the point
+        // here is the bound and not what comes of it.
+        assert_eq!(summary.stop, Stop::Model);
+    }
+
+    /// Fences and prose around the object are read; the object itself is not
+    /// guessed.
+    #[test]
+    fn ein_zaun_und_prosa_werden_gelesen() {
+        let raw = "Here is the step:\n```json\n{\"goal\": \"Close\", \"done\": false, \"why\": \"the dialog is open\"}\n```\nGood luck.";
+        let p = parse_step(raw).expect("parsed");
+        assert_eq!(p.goal, "Close");
+        assert!(!p.done);
+        assert_eq!(p.why, "the dialog is open");
+    }
+
+    /// A second object in the closing remark must not break the first one.
+    #[test]
+    fn ein_zweites_objekt_stoert_nicht() {
+        let raw = r#"{"goal": "Save", "done": false} and if that fails {"goal": "Close"}"#;
+        let p = parse_step(raw).expect("parsed");
+        assert_eq!(p.goal, "Save");
+    }
+
+    /// A brace inside a label does not close the object.
+    #[test]
+    fn eine_klammer_im_label_schliesst_nichts() {
+        let raw = r#"{"goal": "Set {a} to 1", "done": false, "why": "x"}"#;
+        let p = parse_step(raw).expect("parsed");
+        assert_eq!(p.goal, "Set {a} to 1");
+    }
+
+    /// `done` may arrive as a string, and a goal without `done` is still a step.
+    #[test]
+    fn done_als_text_wird_gelesen() {
+        let p = parse_step(r#"{"goal": "", "done": "true"}"#).expect("parsed");
+        assert!(p.done);
+        assert!(p.goal.is_empty());
+
+        let p = parse_step(r#"{"goal": "Save"}"#).expect("parsed");
+        assert!(!p.done);
+        assert_eq!(p.goal, "Save");
+    }
+
+    /// Nothing to parse is a refusal, not a guess.
+    #[test]
+    fn ohne_objekt_kein_schritt() {
+        assert!(parse_step("I cannot help with that.").is_err());
+        assert!(parse_step("{}").is_err(), "no goal and not done");
+        assert!(parse_step("").is_err());
+    }
+
+    /// A goal that is prose is cut, not refused: the ranker searches the words
+    /// in it, and the first ones name the action.
+    #[test]
+    fn ein_zu_langes_ziel_wird_geschnitten() {
+        let long = "open ".repeat(60);
+        let raw = format!("{{\"goal\": \"{long}\", \"done\": false}}");
+        let p = parse_step(&raw).expect("parsed");
+        assert_eq!(p.goal.chars().count(), MAX_GOAL);
+    }
+
+    /// The prompt shows role and label and no geometry: a rectangle is a
+    /// coordinate by another name, and the model may not name one.
+    #[test]
+    fn der_prompt_zeigt_keine_rechtecke() {
+        let nodes = vec![knopf("Close"), knopf("Save")];
+        let p = user("close the window", &nodes, &[], &[]);
+        assert!(p.text.contains("Button: Close"), "{}", p.text);
+        assert!(p.text.contains("Button: Save"), "{}", p.text);
+        assert!(!p.text.contains("10.0"), "no geometry: {}", p.text);
+        assert!(!p.text.contains("80"), "no geometry: {}", p.text);
+        assert_eq!(p.seen, 2);
+    }
+
+    /// A control whose name is not in `label` still has to reach the model.
+    ///
+    /// Measured on this machine: TextEdit's document window names nothing but the
+    /// window, and its close button only says `AXCloseButton` in the subrole;
+    /// Finder's file rows carry the file name in `value`. Listing labels alone
+    /// showed the model `(none)` on a full screen.
+    #[test]
+    fn ein_element_ohne_label_zeigt_was_auf_ihm_steht() {
+        let mut feld = knopf("");
+        feld.role = "AXTextArea".into();
+        feld.value = "probe line\n".into();
+
+        let mut schliessen = knopf("");
+        schliessen.subrole = "AXCloseButton".into();
+
+        let p = user("close", &[feld, schliessen], &[], &[]);
+        assert!(p.text.contains("TextArea: probe line"), "{}", p.text);
+        assert!(p.text.contains("Button: CloseButton"), "{}", p.text);
+        assert_eq!(p.seen, 2);
+    }
+
+    /// The menu bar is listed as commands — without shortcuts, without disabled
+    /// items, and in a cap of its own.
+    #[test]
+    fn die_menueleiste_steht_als_befehle_im_prompt() {
+        let menus = vec![
+            menue("Fett", true),
+            menue("Sichern  Cmd-S", true),
+            menue("Drucken …", true),
+            menue("Alles löschen", false),
+        ];
+        let p = user("make it bold", &[], &menus, &[]);
+        assert!(p.text.contains("Menu bar commands"), "{}", p.text);
+        assert!(p.text.contains("- Fett"), "{}", p.text);
+        assert!(p.text.contains("- Sichern\n"), "no shortcut: {}", p.text);
+        assert!(p.text.contains("- Drucken\n"), "no ellipsis: {}", p.text);
+        assert!(!p.text.contains("Alles löschen"), "disabled: {}", p.text);
+        assert_eq!(p.commits, 3);
+    }
+
+    /// A bar can carry 116 to 176 items; the prompt takes `MAX_MENU` of them.
+    #[test]
+    fn die_menueleiste_hat_ihren_eigenen_deckel() {
+        let menus: Vec<Node> = (0..MAX_MENU + 20)
+            .map(|i| menue(&format!("Befehl {i}"), true))
+            .collect();
+        let p = user("anything", &[], &menus, &[]);
+        assert_eq!(p.commits, MAX_MENU);
+    }
+
+    /// Only pressable elements are listed, and never more than the cap.
+    #[test]
+    fn der_prompt_haelt_den_deckel() {
+        let mut nodes: Vec<Node> = (0..MAX_ELEMENTS + 40)
+            .map(|i| knopf(&format!("Button {i}")))
+            .collect();
+        let mut stumm = knopf("Unpressable");
+        stumm.actions.clear();
+        nodes.push(stumm);
+
+        let p = user("anything", &nodes, &[], &[]);
+        assert_eq!(p.seen, MAX_ELEMENTS);
+        assert!(!p.text.contains("Unpressable"), "not a target, not listed");
+        let listed = p.text.lines().filter(|l| l.contains("Button: ")).count();
+        assert_eq!(listed, MAX_ELEMENTS);
+    }
+
+    /// The history carries the verdicts, and a step that did not end green says
+    /// why — so a model that is asked again does not propose it twice.
+    #[test]
+    fn der_prompt_sagt_warum_ein_schritt_rot_war() {
+        let history = vec![
+            Report {
+                index: 1,
+                goal: "New Window".into(),
+                why: "open".into(),
+                target: None,
+                result: "green",
+                note: String::new(),
+                model_ms: 1.0,
+                step_ms: 2.0,
+            },
+            Report {
+                index: 2,
+                goal: "Save".into(),
+                why: "write".into(),
+                target: None,
+                result: "red",
+                note: String::new(),
+                model_ms: 1.0,
+                step_ms: 2.0,
+            },
+        ];
+        let p = user("write and save", &[knopf("Save")], &[], &history);
+        assert!(p.text.contains("New Window\" -> green"), "{}", p.text);
+        assert!(p.text.contains("Save\" -> red"), "{}", p.text);
+        assert!(p.text.contains("did not end green"), "{}", p.text);
+    }
+
+    /// An empty history says so, and does not invent a red step.
+    #[test]
+    fn der_prompt_ohne_geschichte_erfindet_nichts() {
+        let p = user("save", &[knopf("Save")], &[], &[]);
+        assert!(p.text.contains("Steps done:\n  (none)"), "{}", p.text);
+        assert!(!p.text.contains("did not end green"));
+    }
+
+    /// The journal entry carries the plan, the gate and the press: that is the
+    /// reason chain a reader needs to tell "wanted" from "allowed" from "did".
+    #[test]
+    fn der_journal_eintrag_traegt_die_begruendung() {
+        let path = journal("kette");
+        let mut host = Attrappe::neu(vec![knopf("Save"), knopf("Rückgängig")]);
+        let mut model = Skript::neu(vec![step("Save"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+
+        let summary = drive(&mut host, "save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done);
+
+        let text = journal_text(&path);
+        let plan = text
+            .lines()
+            .find(|l| l.contains("plan="))
+            .expect("a plan entry");
+        assert!(plan.contains("why="), "{plan}");
+        assert!(plan.contains("risk=compensable"), "{plan}");
+        assert!(plan.contains("decision=allow+undo"), "{plan}");
+        assert!(text.contains("action=AXPress"), "{text}");
+        assert!(text.contains("green=true"), "{text}");
+    }
+}
