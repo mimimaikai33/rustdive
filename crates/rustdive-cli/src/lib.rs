@@ -22,6 +22,7 @@ pub mod models;
 pub mod net;
 pub mod plan;
 pub mod planner;
+pub mod pointer;
 pub mod postcondition;
 pub mod press;
 pub mod probe;

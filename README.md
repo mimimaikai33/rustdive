@@ -174,6 +174,11 @@ rustdive type --pid P --confirm --field NAME --text TEXT  name the field, focus
                               it, type, and read the value back with --verify
 rustdive see --pid P          what the pixels show: OCR first, no model needed; the
                               vision role only for what has no text
+rustdive scroll --pid P --confirm [--dy -5] [--at X,Y]   a wheel event in that
+                              window, in points; the middle of the window unless
+                              --at names where
+rustdive drag --pid P --confirm --from X,Y --to X,Y      a drag, for what has no
+                              node to press: a scrollbar, an icon, a canvas
 rustdive speech --file FILE   speech to text, locally, through the service
 rustdive listen [--file F]    speech while it happens: partial results as they arrive,
                               the microphone without --file; with --pid P --confirm the

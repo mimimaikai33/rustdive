@@ -56,6 +56,12 @@ USAGE
     rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
                                  [--key K] [--kind caption|embed]
     rustdive config unset --role embed|llm|vision
+    rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
+                                 post a wheel event in that window; the middle of
+                                 the window unless --at says where
+    rustdive drag --pid P --confirm --from X,Y --to X,Y
+                                 post a drag. A drag moves things, so it needs the
+                                 same --confirm as a press
     rustdive see --pid P         What the pixels show: one JSON object per line,
                                  like dump. OCR first (no model), then the vision
                                  role for what has no text. --json gives one
@@ -819,6 +825,53 @@ fn main() -> ExitCode {
         }
         Some("see") => {
             if see::cmd(&args[1..]) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("scroll") => {
+            let Some(pid) = flag_value(&args, "--pid").and_then(|p| p.parse::<i32>().ok()) else {
+                eprintln!("Usage: rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]");
+                return ExitCode::from(64);
+            };
+            let at = match flag_value(&args, "--at") {
+                Some(raw) => match rustdive::pointer::point(&raw) {
+                    Some(p) => Some(p),
+                    None => {
+                        eprintln!("--at needs x,y in points, got {raw:?}");
+                        return ExitCode::from(64);
+                    }
+                },
+                None => None,
+            };
+            let dx = flag_value(&args, "--dx")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let dy = flag_value(&args, "--dy")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(-5);
+            let confirm = args.iter().any(|a| a == "--confirm");
+            if rustdive::pointer::scroll(pid, at, dx, dy, confirm) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("drag") => {
+            let Some(pid) = flag_value(&args, "--pid").and_then(|p| p.parse::<i32>().ok()) else {
+                eprintln!("Usage: rustdive drag --pid P --confirm --from X,Y --to X,Y");
+                return ExitCode::from(64);
+            };
+            let from = flag_value(&args, "--from").and_then(|raw| rustdive::pointer::point(&raw));
+            let to = flag_value(&args, "--to").and_then(|raw| rustdive::pointer::point(&raw));
+            let (Some(from), Some(to)) = (from, to) else {
+                eprintln!("Usage: rustdive drag --pid P --confirm --from X,Y --to X,Y");
+                eprintln!("Both points are in points, the same space every rectangle here uses.");
+                return ExitCode::from(64);
+            };
+            let confirm = args.iter().any(|a| a == "--confirm");
+            if rustdive::pointer::drag(pid, from, to, confirm) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

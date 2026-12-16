@@ -93,10 +93,18 @@ again, drawn with an octagram in it.
   and a 12-hex hash of the token for the run — never the token, never a window
   title.
 
-- **`scroll_at` and `drag`**, the two input primitives that were missing: tested at
-  the decision layer (brake, in-front rule, coordinates outside the window) rather
-  than at the FFI, and covered by the same Accessibility grant (no Input
-  Monitoring: input is posted, never observed).
+- **`rustdive scroll` and `rustdive drag`** — the two events that are not a press,
+  for what has no node: a list that has to be scrolled before a row exists, a
+  scrollbar, an icon, a canvas. Both go through the same three refusals as a click,
+  in the same order (brake, app in front, a point inside a window that can be
+  named), both need `--confirm`, and both are journalled whether they posted or
+  were refused — "nobody tried" and "it was refused" are different answers
+  afterwards. Points are in points, the same space every rectangle here uses.
+  Proven live on this machine: a scroll in the frontmost window (`sent=true`,
+  journal `event=scroll at=756,508 dx=0 dy=-3`), a drag (`sent=true`), and the
+  refusals either side of them (`not_frontmost`, `outside_window`, `no_window`,
+  and the missing `--confirm`). Covered by the same Accessibility grant — no Input
+  Monitoring, because input is posted and never observed.
 
 - **One rights report, in `doctor` and `trust`.** Accessibility (the tree and every
   event, scroll and drag included), Screen Recording (pixels, and the second look
