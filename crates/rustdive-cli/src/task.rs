@@ -1733,29 +1733,21 @@ impl<'a> Resolution<'a> {
 /// never seen — a chat model can. What comes back is words, not a decision: the
 /// same ranking and the same gate run over them as over the goal itself.
 ///
-/// Empty when no model is configured: then nothing is asked and nothing is
-/// slower.
+/// Empty when neither a chat model is configured nor Apple's on-device model
+/// exists: then nothing is asked and nothing is slower. With no chat role but
+/// macOS 26+, Apple's model answers the question of wording on the machine.
 pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>, Option<String>) {
-    let (Some(model), source) = crate::llm::configured() else {
+    let (model, _) = crate::llm::configured();
+    let fm = crate::llm::apple_fm();
+    if model.is_none() && fm.is_none() {
         return (Vec::new(), None, None);
-    };
-    let mut llm = match crate::llm::Llm::connect(model.clone()) {
-        Ok(l) => l,
-        Err(e) => {
-            return (
-                Vec::new(),
-                None,
-                Some(format!("{} · {source}: {e}", model.model)),
-            );
-        }
-    };
+    }
     let t0 = std::time::Instant::now();
-    match crate::llm::expand(&mut llm, goal) {
-        Ok(phrases) => (
+    match crate::llm::expand_with(goal, model, fm) {
+        Ok((phrases, who)) => (
             phrases,
             Some(format!(
-                "{} · {:.0} ms",
-                model.model,
+                "{who} · {:.0} ms",
                 t0.elapsed().as_secs_f64() * 1000.0
             )),
             None,
@@ -1764,8 +1756,7 @@ pub fn expand_goal(goal: &str) -> (Vec<String>, Option<String>, Option<String>) 
             Vec::new(),
             None,
             Some(format!(
-                "{} · {source}: {e} · {:.0} ms",
-                model.model,
+                "{e} · {:.0} ms",
                 t0.elapsed().as_secs_f64() * 1000.0
             )),
         ),
@@ -2989,23 +2980,23 @@ mod tests {
 
     /// A bought phrase list must do the work a fresh one would — without a model.
     ///
-    /// No model is configured in a test run, so `resolve_deep` cannot find this
-    /// label: the phrase "Weiter" is nowhere in the goal. That makes the test
-    /// proof rather than decoration — a miss here would mean `resolve_deep_with`
-    /// ignored the phrases it was handed.
+    /// The goal names nothing a model could plausibly turn into "Weiter" (there
+    /// is no server on CI and Apple's model is on every macOS 26 test Mac), so
+    /// `resolve_deep` cannot find this label: the phrase "Weiter" is nowhere in
+    /// the goal. That makes the test proof rather than decoration — a miss here
+    /// would mean `resolve_deep_with` ignored the phrases it was handed.
     #[test]
     fn gekaufte_phrase_loest_ohne_modell_auf() {
         let nodes = vec![knopf("Weiter")];
+        let goal = "frobnicate the widget";
         assert!(
-            resolve_deep(&nodes, "click the next button", false)
-                .choice
-                .is_err(),
-            "without phrases and without a model this goal must miss"
+            resolve_deep(&nodes, goal, false).choice.is_err(),
+            "without phrases no expansion names this label, so the goal must miss"
         );
 
         let deep = resolve_deep_with(
             &nodes,
-            "click the next button",
+            goal,
             false,
             vec!["Weiter".to_string()],
             Some("stub · remembered".to_string()),

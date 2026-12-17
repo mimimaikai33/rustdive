@@ -495,6 +495,50 @@ pub fn configured() -> (Option<Model>, &'static str) {
     (model, source)
 }
 
+/// The caption request body: the prompt and the screenshot as a data URI.
+///
+/// Thinking is off under both field names servers use — llama.cpp reads
+/// `chat_template_kwargs`, Ollama's `/v1` surface reads `reasoning_effort`
+/// (measured: qwen3 with it leaves `content` empty and answers into
+/// `reasoning`). A vision model that thinks first costs more than the answer it
+/// thinks about, and the answer is a list.
+fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> String {
+    let system = "You list the interactive elements of a screenshot of a macOS window. \
+                  Answer with a JSON array and nothing else. Each element is one object: \
+                  {\"role\": \"button|link|text_field|checkbox|menu_item|tab|image|text|other\", \
+                  \"label\": \"the visible text, or a short name for an icon\", \
+                  \"x\": 0, \"y\": 0, \"w\": 0, \"h\": 0} — x and y are the top-left corner, \
+                  w and h the size, all in pixels of the image you are shown. No prose, no \
+                  markdown, no explanation.";
+    let mut user = format!(
+        "The image is {}x{} pixels and shows a window of {:.0}x{:.0} points. List every \
+         element a person could click, with the text it shows.",
+        frame.pixels.0,
+        frame.pixels.1,
+        frame.pixels.0 as f64 / frame.ratio,
+        frame.pixels.1 as f64 / frame.ratio
+    );
+    if let Some(goal) = goal {
+        user.push_str(&format!("\nThe person is looking for: {goal}"));
+    }
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": [
+                {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": data_uri(png)}},
+            ]},
+        ],
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "none",
+        "max_tokens": 2048,
+        "stream": false,
+    })
+    .to_string()
+}
+
 /// A connected vision endpoint.
 pub struct Vision {
     conn: Conn,
@@ -519,44 +563,7 @@ impl Vision {
         frame: &Frame,
         goal: Option<&str>,
     ) -> Result<Vec<Element>, String> {
-        let system = "You list the interactive elements of a screenshot of a macOS window. \
-                      Answer with a JSON array and nothing else. Each element is one object: \
-                      {\"role\": \"button|link|text_field|checkbox|menu_item|tab|image|text|other\", \
-                      \"label\": \"the visible text, or a short name for an icon\", \
-                      \"x\": 0, \"y\": 0, \"w\": 0, \"h\": 0} — x and y are the top-left corner, \
-                      w and h the size, all in pixels of the image you are shown. No prose, no \
-                      markdown, no explanation.";
-        let mut user = format!(
-            "The image is {}x{} pixels and shows a window of {:.0}x{:.0} points. List every \
-             element a person could click, with the text it shows.",
-            frame.pixels.0,
-            frame.pixels.1,
-            frame.pixels.0 as f64 / frame.ratio,
-            frame.pixels.1 as f64 / frame.ratio
-        );
-        if let Some(goal) = goal {
-            user.push_str(&format!("\nThe person is looking for: {goal}"));
-        }
-
-        let body = json!({
-            "model": self.model.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": [
-                    {"type": "text", "text": user},
-                    {"type": "image_url", "image_url": {"url": data_uri(png)}},
-                ]},
-            ],
-            "temperature": 0.0,
-            // A vision model that thinks first costs more than the answer it
-            // thinks about, and the answer is a list. Servers that do not know
-            // the field ignore it.
-            "chat_template_kwargs": {"enable_thinking": false},
-            "max_tokens": 2048,
-            "stream": false,
-        })
-        .to_string();
-
+        let body = caption_body(&self.model.model, frame, png, goal);
         let raw = self.conn.post_json("/v1/chat/completions", &body)?;
         let text = answer_text(&raw)?;
         parse_elements(&text, frame.pixels)
@@ -1590,6 +1597,26 @@ mod tests {
         assert!(parse_elements("I cannot see a window here.", (100, 100)).is_err());
         assert!(parse_elements("[]", (100, 100)).is_err());
         assert!(parse_elements(r#"[{"x": 1}]"#, (100, 100)).is_err());
+    }
+
+    #[test]
+    fn the_caption_request_turns_reasoning_off_for_both_server_families() {
+        // Same pair as the chat request: a local qwen3-vl running through
+        // Ollama leaves `content` empty unless reasoning_effort is "none".
+        let f = frame();
+        let body: serde_json::Value =
+            serde_json::from_str(&caption_body("qwen3-vl:2b", &f, b"png", Some("Save")))
+                .expect("json");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["messages"][0]["role"], "system");
+        let parts = &body["messages"][1]["content"];
+        assert!(
+            parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
     }
 
     #[test]

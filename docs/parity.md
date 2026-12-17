@@ -34,7 +34,8 @@ genuinely better, this file says so.
 | Model-agnostic | cloud only | any endpoint that speaks plain HTTP: `embed`, `llm`, `vision` (caption or embed), env or config file, local by default | README |
 | Spoken replies | not offered (silent text bubbles) | `rustdive say TEXT` — the system voice, no model and no network; presses nothing | `crates/rustdive-cli/src/say.rs` |
 | Voice from another device | account and cloud | `rustdive relay --bind ADDR:PORT --pid P`: `POST /goal` with the session token; the goal takes the same brake, gate and journal; 202 queues it | `crates/rustdive-cli/src/relay.rs` |
-| On-device model | cloud only | a question with no chat role configured goes to Apple's on-device model (`/usr/bin/fm`, macOS 26+); 1.6 s end to end on the test M4 | `crates/rustdive-cli/src/llm.rs` |
+| On-device model | cloud only | a question with no chat role configured goes to Apple's on-device model (`/usr/bin/fm`, macOS 26+); 1.6 s end to end on the test M4; it also answers label expansion when no chat role is set | `crates/rustdive-cli/src/llm.rs` |
+| MacBook without a server | cloud account required | nothing needs a server: tree + local `embeddinggemma`; Apple's model answers and expands wording; a 1.4 GB local chat model (`qwen3:1.7b`) and a local vision model (`qwen3-vl:2b-instruct`) plug into the `llm` and `vision` roles on `127.0.0.1:11434` | README, `llm.rs` |
 | Windows / Linux | neither | **not implemented.** `rustdive-linux` compiles and returns `Unsupported`. macOS 13+ only | `crates/rustdive-linux` |
 | Unnotarized | not applicable | a Developer ID signature without the notarisation seal, documented with the exact `spctl` output | README |
 

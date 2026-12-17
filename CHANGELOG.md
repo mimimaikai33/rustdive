@@ -5,6 +5,41 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.19] – 2026-12-17
+
+A MacBook without a server is enough, and a small local model that thinks first
+now answers instead of going silent.
+
+### Fixed
+
+- **Reasoning is switched off for Ollama too, not only llama.cpp.** The chat
+  and caption requests carried `chat_template_kwargs.enable_thinking=false`,
+  which llama.cpp honours and Ollama's `/v1` surface ignores: measured on
+  Ollama 0.40 with `qwen3:1.7b`, `content` came back empty and the answer sat in
+  `reasoning`. Both requests now also send `reasoning_effort="none"`; a reply
+  with an empty `content` is reported as no text instead of being handed on as
+  an empty answer.
+- **Apple's on-device model now answers label expansion when no chat role is
+  configured.** `expand_with` asks the configured chat model first and falls
+  through to `/usr/bin/fm` when there is none or it cannot be reached — the
+  same path `answer_with` already took. Measured on the M4: 1.5 s for three
+  labels, 2.7 s for `qwen3:1.7b` through Ollama (which returns `["öffnen",
+  "open", "window"]` for "mach das Fenster zu"). With neither present, a miss
+  still costs nothing.
+
+### Added
+
+- **The MacBook-without-Spark setup is documented and measured** (README, "No
+  Spark? A MacBook is enough"): Apple Intelligence on device is a
+  language-and-image model with no action surface — it answers and suggests
+  words, never clicks; `qwen3:1.7b` (1.4 GB) covers the `llm` role;
+  `qwen3-vl:2b-instruct` (1.9 GB) or a GUI-agent specialist (MAI-UI 2B,
+  UI-TARS-1.5-7B, GUI-Owl on Ollama) covers the optional `vision` role. Do not
+  use the plain `qwen3-vl:2b` tag: it is the thinking variant and on Ollama
+  0.40 neither `think:false` nor `reasoning_effort=none` stopped it — measured
+  against a live window: 69.5 s of reasoning, 2048 tokens, empty `content`,
+  "no array in the answer". The `-instruct` tag is the non-thinking variant.
+
 ## [0.0.18] – 2026-12-17
 
 ### Fixed

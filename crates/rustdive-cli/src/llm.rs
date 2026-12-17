@@ -44,22 +44,7 @@ impl Llm {
     /// chat-completions shape that nearly every server speaks, `/completion` is llama.cpp's
     /// own. Whichever answers is the one used.
     pub fn chat(&mut self, system: &str, user: &str) -> Result<String, String> {
-        let body = json!({
-            "model": self.model.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "temperature": 0.2,
-            // Reasoning is the difference between 5.2 s and 1.2 s on a 35B model,
-            // and the answer here is three words long: thinking costs more than
-            // the thing it thinks about. Servers that do not know the field ignore
-            // it; measured on llama.cpp with Qwen4 it is honoured.
-            "chat_template_kwargs": {"enable_thinking": false},
-            "max_tokens": 512,
-            "stream": false,
-        })
-        .to_string();
+        let body = chat_body(&self.model.model, system, user);
 
         let first = self.conn.post_json("/v1/chat/completions", &body);
         let raw = match first {
@@ -79,28 +64,62 @@ impl Llm {
             Err(e) => return Err(e),
         };
 
-        let v: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("reply not readable: {e}"))?;
-        if let Some(text) = v["choices"][0]["message"]["content"].as_str() {
-            return Ok(text.to_string());
-        }
-        if let Some(text) = v["content"].as_str() {
-            return Ok(text.to_string());
-        }
-        Err(format!("no text in the reply: {}", first_line(&raw)))
+        reply_text(&raw)
     }
+}
+
+/// The chat-completions request, with reasoning switched off.
+///
+/// Reasoning is the difference between 5.2 s and 1.2 s on a 35B model, and the
+/// answer here is three words long: thinking costs more than the thing it
+/// thinks about. Two field names, because two servers exist: llama.cpp reads
+/// `chat_template_kwargs`, Ollama's `/v1` surface reads `reasoning_effort` —
+/// measured on Ollama 0.40 with qwen3:1.7b, which leaves `content` empty and
+/// answers only into `reasoning` without it. Servers that do not know a field
+/// ignore it.
+fn chat_body(model: &str, system: &str, user: &str) -> String {
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "none",
+        "max_tokens": 512,
+        "stream": false,
+    })
+    .to_string()
+}
+
+/// The text of one reply, in either shape: the chat-completions envelope or
+/// llama.cpp's bare `{"content": …}`.
+///
+/// An empty `content` is not a text: a thinking model that hit the token limit
+/// in its reasoning lands there, and handing "" upstream would look like an
+/// answer. It is an error with the first line of the raw reply in it.
+fn reply_text(raw: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
+    if let Some(text) = v["choices"][0]["message"]["content"].as_str()
+        && !text.trim().is_empty()
+    {
+        return Ok(text.to_string());
+    }
+    if let Some(text) = v["content"].as_str()
+        && !text.trim().is_empty()
+    {
+        return Ok(text.to_string());
+    }
+    Err(format!("no text in the reply: {}", first_line(raw)))
 }
 
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(160).collect()
 }
 
-/// Other phrasings a goal could have.
-///
-/// Up to three, each short. Everything about the answer is untrusted: a model
-/// that returns prose, a list in words, or six sentences gets an `Err` or is cut
-/// down here, not downstream.
-pub fn expand(llm: &mut Llm, goal: &str) -> Result<Vec<String>, String> {
+/// The two prompts every expansion asks for, chat model or Apple's.
+fn expand_prompts(goal: &str) -> (&'static str, String) {
     let system = "You turn a goal into the labels a desktop application shows. \
                   Answer with a JSON array of three short strings and nothing else.";
     let user = format!(
@@ -109,8 +128,74 @@ pub fn expand(llm: &mut Llm, goal: &str) -> Result<Vec<String>, String> {
          One in the language of the goal, one in English, one as the noun a menu uses. \
          Each at most five words. JSON array only."
     );
+    (system, user)
+}
+
+/// Other phrasings a goal could have.
+///
+/// Up to three, each short. Everything about the answer is untrusted: a model
+/// that returns prose, a list in words, or six sentences gets an `Err` or is cut
+/// down here, not downstream.
+pub fn expand(llm: &mut Llm, goal: &str) -> Result<Vec<String>, String> {
+    let (system, user) = expand_prompts(goal);
     let raw = llm.chat(system, &user)?;
     parse_phrases(&raw)
+}
+
+/// The model's phrasings: the chat role first, Apple's on-device model second.
+///
+/// `Ok` names who answered — the model's name, or "Apple Intelligence
+/// on-device" — so the caller can report it. A configured model that cannot be
+/// reached falls through to Apple's model instead of failing, the same way
+/// `answer_with` does: a question of wording should not die because a server is
+/// asleep. Still only words: the ranking and the gate run over them as over the
+/// goal itself.
+pub fn expand_with(
+    goal: &str,
+    model: Option<Model>,
+    fm: Option<std::path::PathBuf>,
+) -> Result<(Vec<String>, String), String> {
+    let mut tried: Vec<String> = Vec::new();
+    if let Some(model) = model {
+        match Llm::connect(model.clone()).and_then(|mut llm| expand(&mut llm, goal)) {
+            Ok(phrases) => return Ok((phrases, model.model)),
+            Err(e) => tried.push(format!("{}: {e}", model.model)),
+        }
+    }
+    if let Some(fm) = fm {
+        let (system, user) = expand_prompts(goal);
+        match std::process::Command::new(&fm)
+            .arg("respond")
+            .arg("--greedy")
+            .arg("--instructions")
+            .arg(system)
+            .arg(&user)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                match parse_phrases(&raw) {
+                    Ok(phrases) => {
+                        return Ok((phrases, "Apple Intelligence on-device".to_string()));
+                    }
+                    Err(e) => tried.push(format!("Apple Intelligence: {e}")),
+                }
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                tried.push(format!(
+                    "Apple Intelligence: fm exited {}: {}",
+                    out.status,
+                    first_line(&err)
+                ));
+            }
+            Err(e) => tried.push(format!("Apple Intelligence: fm did not start: {e}")),
+        }
+    }
+    if tried.is_empty() {
+        return Err("no chat model configured and no Apple Intelligence on this Mac".into());
+    }
+    Err(tried.join("; "))
 }
 
 /// Pulls the phrases out of whatever the model said.
@@ -356,6 +441,87 @@ mod tests {
     fn with_neither_a_model_nor_apple_there_is_no_answer() {
         let err = answer_with("what is this?", None, None).unwrap_err();
         assert!(err.contains("no chat role"), "{err}");
+    }
+
+    #[test]
+    fn the_chat_request_turns_reasoning_off_for_both_server_families() {
+        // Measured on Ollama 0.40: qwen3:1.7b answers into `reasoning` and leaves
+        // `content` empty unless `reasoning_effort` is "none"; llama.cpp reads
+        // `chat_template_kwargs`. A body that carries only one of them stays
+        // silent on the other server.
+        let body: Value =
+            serde_json::from_str(&chat_body("qwen3:1.7b", "sys", "user")).expect("json");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["messages"][1]["content"], "user");
+    }
+
+    #[test]
+    fn a_reply_is_read_from_both_shapes_and_an_empty_one_is_not_an_answer() {
+        assert_eq!(
+            reply_text(r#"{"choices":[{"message":{"content":"hello"}}]}"#).expect("read"),
+            "hello"
+        );
+        assert_eq!(reply_text(r#"{"content":"hello"}"#).expect("read"), "hello");
+        // Thinking without an answer: content is empty, the words sit in
+        // `reasoning`. That is not a reply to hand to a caller.
+        let thinking =
+            r#"{"choices":[{"message":{"role":"assistant","content":"","reasoning":"hmm"}}]}"#;
+        let err = reply_text(thinking).unwrap_err();
+        assert!(err.contains("no text"), "{err}");
+    }
+
+    #[test]
+    fn without_a_model_or_apple_there_is_nothing_to_expand() {
+        let err = expand_with("close the window", None, None).unwrap_err();
+        assert!(err.contains("no chat model"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_expands_a_goal_on_device_and_a_dead_model_falls_through() {
+        let Some(fm) = apple_fm() else { return };
+        let (phrases, who) =
+            expand_with("close the window", None, Some(fm.clone())).expect("Apple answers");
+        assert_eq!(who, "Apple Intelligence on-device");
+        assert!(!phrases.is_empty(), "{phrases:?}");
+        let dead = Model {
+            url: "127.0.0.1:1".into(),
+            model: "nothing".into(),
+            api_key: None,
+            enabled: true,
+            kind: String::new(),
+        };
+        let (phrases, who) = expand_with("close the window", Some(dead), Some(fm))
+            .expect("Apple answers when the model is unreachable");
+        assert_eq!(who, "Apple Intelligence on-device");
+        assert!(!phrases.is_empty(), "{phrases:?}");
+    }
+
+    /// Live check against a local Ollama with `qwen3:1.7b` pulled.
+    /// `cargo test -p rustdive --lib llm:: -- --ignored live_ollama`.
+    ///
+    /// `fm` is passed as `None` on purpose: an `Ok` here can only come from the
+    /// Ollama route, so it also proves the request shape Ollama accepts.
+    #[test]
+    #[ignore]
+    fn live_ollama_expands_a_goal() {
+        let model = Model {
+            url: "127.0.0.1:11434".into(),
+            model: "qwen3:1.7b".into(),
+            api_key: None,
+            enabled: true,
+            kind: String::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let (phrases, who) =
+            expand_with("mach das Fenster zu", Some(model), None).expect("local model answers");
+        eprintln!(
+            "who={who} phrases={phrases:?} {:.0} ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!(who, "qwen3:1.7b");
+        assert!(!phrases.is_empty());
     }
 
     #[cfg(target_os = "macos")]

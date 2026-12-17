@@ -250,12 +250,44 @@ is disabled in that app.
 
 What the model does not do: decide. It supplies words; the same ranking and the
 same gate run over them. A goal that already matches literally costs no round
-trip, and with no `llm` configured nothing is slower than before.
+trip, and with no `llm` configured and no on-device model present nothing is
+slower than before.
 
 Limits: plain HTTP/1.1 only — no TLS, so a local or tailnet address (put a proxy
-in front if you need HTTPS). The chat role needs two fields the server may
-ignore: `chat_template_kwargs.enable_thinking=false` is sent, which took a 35B
-answer from 5.2 s to 1.2 s where it is honoured.
+in front if you need HTTPS). The chat role needs fields the server may ignore:
+`chat_template_kwargs.enable_thinking=false` (llama.cpp; took a 35B answer from
+5.2 s to 1.2 s) and `reasoning_effort=none` (Ollama's `/v1` surface; measured
+on 0.40 with qwen3:1.7b, which leaves `content` empty and answers only into
+`reasoning` without it). The same pair is sent with the caption request.
+
+### No Spark? A MacBook is enough
+
+Nothing needs a server. The default path — the accessibility tree and the local
+`embeddinggemma` — runs with no chat model at all. A MacBook adds the rest from
+`127.0.0.1:11434` (Ollama), or not, as the owner chooses:
+
+- **Apple Intelligence, zero setup (macOS 26+).** With no `llm` configured, a
+  question in the Chat view and a wording miss in `expand` go to Apple's
+  on-device model through the system `fm` tool — no endpoint, no key, no
+  network. Measured on an M4: 1.6 s for an answer, 1.5 s for three labels.
+  `fm respond --image` also works (a red test image came back "Red"), so the
+  model can see a screenshot. What it is not: a computer-use model. It has no
+  action or coordinate surface — it cannot click, type or press anything. It
+  answers and suggests words; the ranker and the gate decide as always.
+- **A small local chat model for phrasing and `do` plans.**
+  `ollama pull qwen3:1.7b` (1.4 GB), then
+  `rustdive config set --role llm --url http://127.0.0.1:11434 --model qwen3:1.7b`.
+  With `reasoning_effort=none` the expansion returns in 2.7 s on the M4
+  without touching the network.
+- **A vision model for the pixel path (optional).** `qwen3-vl:2b-instruct`
+  (1.9 GB) or `qwen3-vl:4b-instruct` (3.3 GB) as `--kind caption` — the
+  non-thinking tags. Do not use the plain `qwen3-vl:2b`: on Ollama it is the
+  thinking variant (renderer `qwen3-vl-thinking`), and on Ollama 0.40 neither
+  `think:false` nor `reasoning_effort=none` stopped it — measured: 69.5 s,
+  2048 tokens of reasoning, empty `content`, "no array in the answer". GUI-agent
+  specialists exist on Ollama too (`maternion/mai-ui:2b` 2.6 GB — 73.5 %
+  ScreenSpot-Pro at 8B, UI-TARS-1.5-7B, GUI-Owl). The pixel path still reads OCR
+  first; a model is the second opinion.
 
 ## The menu bar and the HUD
 
