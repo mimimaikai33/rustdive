@@ -213,15 +213,15 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     // goes to the human — otherwise `--confirm` would be a license for
     // everything the heuristic does not understand.
     let decision = pick.decision;
-    if decision == Decision::Preview || decision == Decision::Ask {
+    // A spoken or typed command is already the person's decision. The table's
+    // "unknown" no longer blocks it; only an irreversible target (preview)
+    // still stops. Without --confirm the run stays a dry preview either way.
+    if decision == Decision::Preview {
         if !node.enabled {
             // A disabled item is not a risk question. `AXPress` answers with
             // success and does nothing, and calling that "preview" told the
             // user the wrong reason.
             eprintln!("Gate: the item is disabled — pressing it would do nothing.");
-        } else if decision == Decision::Ask {
-            eprintln!("Gate: I did not understand this — I ask instead of guessing.");
-            eprintln!("Reason: {} is unknown.", pick.risk.tag());
         } else {
             eprintln!("Gate: preview. Without --confirm nothing happens.");
             eprintln!("Reason: {} is not reversible.", pick.risk.tag());

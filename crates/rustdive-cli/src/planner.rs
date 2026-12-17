@@ -1174,8 +1174,11 @@ fn one_step(
 
     let stop = match decision_now {
         Decision::Allow | Decision::AllowWithUndo => None,
+        // A spoken command is the person's decision: an element the table
+        // does not know is acted on without asking again (the risk stays in
+        // the journal). Only an irreversible step pauses for a question.
+        Decision::Ask => None,
         Decision::Preview => Some(Stop::Irreversible),
-        Decision::Ask => Some(Stop::Unknown),
     };
     if let Some(stop) = stop {
         if let Some(ask) = settings.approval {
@@ -2808,25 +2811,26 @@ mod tests {
         assert!(journal_text(&path).contains("end=irreversible"));
     }
 
-    /// An unknown risk is a question, and a question nobody answered is not a
-    /// permission: `Ask` stops as well.
+    /// A spoken command is the person's decision: an element the table does
+    /// not know is pressed without a second question, and the risk still lands
+    /// in the journal.
     #[test]
-    fn unbekanntes_risiko_haelt_an() {
+    fn unbekanntes_risiko_wird_ohne_rueckfrage_gedrueckt() {
         let path = journal("unbekannt");
         // A dialog with a short label: the classification does not know what
-        // "Continue" does in there, so it asks.
+        // "Continue" does in there.
         let mut sheet = knopf("");
         sheet.role = "AXSheet".into();
         sheet.id = NodeId::derive("app", "win", "AXSheet", "", &[0]);
         let mut host = Attrappe::neu(vec![sheet, knopf("Continue")]);
-        let mut model = Skript::neu(vec![step("Continue")]);
+        let mut model = Skript::neu(vec![step("Continue"), done()]);
         let s = einstellungen(&path, true, false, &kein_halt);
 
         let summary = drive(&mut host, "go on", Some(&mut model), &s);
 
-        assert_eq!(summary.stop, Stop::Unknown);
-        assert!(host.gedrueckt.is_empty());
-        assert!(journal_text(&path).contains("end=unknown"));
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(host.gedrueckt.len(), 1);
+        assert!(journal_text(&path).contains("risk=unknown"));
     }
 
     /// A red step ends the loop. The next proposal is never bought — that is the
@@ -3325,8 +3329,8 @@ mod tests {
     fn a_person_can_answer_the_gate() {
         for answer in [true, false] {
             let path = journal(if answer { "gate-yes" } else { "gate-no" });
-            let mut host = Attrappe::neu(vec![knopf("Save")]);
-            let mut model = Skript::neu(vec![step("Save"), done()]);
+            let mut host = Attrappe::neu(vec![knopf("Delete all")]);
+            let mut model = Skript::neu(vec![step("Delete all"), done()]);
             let mut settings = einstellungen(&path, true, false, &kein_halt);
             let asked = Cell::new(0usize);
             let ask = |_a: &ApprovalAsk| {
@@ -3334,7 +3338,7 @@ mod tests {
                 answer
             };
             settings.approval = Some(&ask);
-            let summary = drive(&mut host, "save", Some(&mut model), &settings);
+            let summary = drive(&mut host, "delete all", Some(&mut model), &settings);
             assert_eq!(asked.get(), 1);
             if answer {
                 assert_eq!(summary.stop, Stop::Done);

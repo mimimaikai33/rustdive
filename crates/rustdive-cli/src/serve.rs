@@ -2999,7 +2999,10 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
             // resolved this way: `Preview` with the irreversible flag, `Ask`
             // never. A present-but-wrong nonce is a refusal, not a reason to mint
             // a fresh question — otherwise a typo would hand out a licence.
-            if decision.asks_a_human() {
+            // A spoken or typed command is the person's decision: the gate's
+            // "unknown" is acted on without another question. Only an
+            // irreversible preview still needs a person's approval nonce.
+            if decision == Decision::Preview {
                 match consume_approval(req, pid, id, risk, decision) {
                     Ok(Some(approval)) => {
                         if let Err(e) = record(
@@ -4812,13 +4815,11 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     // the condition was never true for irreversible targets, and only the
     // service one level deeper stopped them. The verdict now comes finished
     // from `task::resolve` and is the same on both paths.
-    if decision == "preview" || decision == "ask" {
-        // Three different reasons used to share one sentence, so "Drucken …"
-        // read as "not speculative" although it was simply greyed out.
+    // A spoken or typed command is the person's decision: "unknown" no longer
+    // asks again, only an irreversible preview does.
+    if decision == "preview" {
         if target["enabled"].as_bool() == Some(false) {
             eprintln!("Gate: the item is disabled — pressing it would do nothing.");
-        } else if decision == "ask" {
-            eprintln!("Gate: {risk} is unknown — I ask instead of guessing.");
         } else {
             eprintln!("Gate: preview — {risk} is not reversible.");
         }
