@@ -157,6 +157,23 @@ impl Capture {
         }
     }
 
+    /// A 16x16 luminance grid (256 bytes, row-major) of the captured image.
+    ///
+    /// Cheap perceptual signature for the live stream: a pure visual change
+    /// (chart redrawn, image swapped, page colour changed) moves these numbers
+    /// even when not a single word changed, and no PNG has to be encoded.
+    pub fn grid16(&self) -> Result<Vec<u8>, SourceError> {
+        #[cfg(target_os = "macos")]
+        {
+            imp::pixel_grid(self.image.0)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &self.image;
+            Err(SourceError::Unsupported("pixel grids exist only on macOS"))
+        }
+    }
+
     /// The text lines Vision finds, rects in image pixels.
     pub fn text(&self) -> Result<Vec<TextLine>, SourceError> {
         self.text_in(Rect::new(
@@ -394,6 +411,19 @@ mod imp {
         fn CGImageGetHeight(image: CGImageRef) -> usize;
         fn CGImageCreateWithImageInRect(image: CGImageRef, rect: CGRect) -> CGImageRef;
         fn CGPreflightScreenCaptureAccess() -> u8;
+        fn CGBitmapContextCreate(
+            data: *mut std::ffi::c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut std::ffi::c_void,
+            bitmap_info: u32,
+        ) -> *mut std::ffi::c_void;
+        fn CGContextDrawImage(context: *mut std::ffi::c_void, rect: CGRect, image: CGImageRef);
+        fn CGContextRelease(context: *mut std::ffi::c_void);
+        fn CGColorSpaceCreateDeviceRGB() -> *mut std::ffi::c_void;
+        fn CGColorSpaceRelease(space: *mut std::ffi::c_void);
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -764,6 +794,53 @@ mod imp {
         } else {
             SourceError::PermissionDenied("Screen Recording")
         }
+    }
+
+    /// Draws the image into a 16x16 RGBA bitmap and returns its luminance grid.
+    pub fn pixel_grid(image: CGImageRef) -> Result<Vec<u8>, SourceError> {
+        const SIDE: usize = 16;
+        let mut buffer = vec![0u8; SIDE * SIDE * 4];
+        // SAFETY: the buffer lives for the whole call, the context is checked
+        // for null, and every object created here is released below.
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            if space.is_null() {
+                return Err(SourceError::Os("no RGB colour space".into()));
+            }
+            // RGBA8, premultiplied last, 32-bit big-endian components = byte order 4<<12.
+            let ctx = CGBitmapContextCreate(
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                SIDE,
+                SIDE,
+                8,
+                SIDE * 4,
+                space,
+                (4 << 12) | 1,
+            );
+            if ctx.is_null() {
+                CGColorSpaceRelease(space);
+                return Err(SourceError::Os("no bitmap context for pixel grid".into()));
+            }
+            CGContextDrawImage(
+                ctx,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: SIDE as f64,
+                        height: SIDE as f64,
+                    },
+                },
+                image,
+            );
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(space);
+        }
+        let mut grid = Vec::with_capacity(SIDE * SIDE);
+        for px in buffer.as_chunks::<4>().0 {
+            let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
+            grid.push(lum);
+        }
+        Ok(grid)
     }
 
     pub fn png(image: CGImageRef) -> Result<Vec<u8>, SourceError> {

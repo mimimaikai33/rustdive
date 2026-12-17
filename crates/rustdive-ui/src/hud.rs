@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rustdive::intent::{self, Route};
+use rustdive::intent::{self, Done, Plan, Route};
 use serde_json::{Value, json};
 
 /// Panel size while only the orb and its pill are visible.
@@ -298,6 +298,176 @@ fn hud_lock() -> Option<std::fs::File> {
     Some(file)
 }
 
+/// How long a partial transcript must stay unchanged before a complete fast
+/// command in it is executed while the person is still speaking.
+const EARLY_STABLE: Duration = Duration::from_millis(240);
+
+fn trace_lines(trace: &[Done]) -> Vec<String> {
+    trace
+        .iter()
+        .map(|d| format!("{} {}", if d.ok { "✓" } else { "✗" }, d.label))
+        .collect()
+}
+
+/// Reads `rustdive do --json` output: step lines and the summary line.
+fn parse_planner_json(stdout: &str) -> Option<(String, String, Vec<String>)> {
+    let mut steps: Vec<String> = Vec::new();
+    let mut summary: Option<Value> = None;
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if v.get("summary").and_then(Value::as_bool) == Some(true) {
+            summary = Some(v);
+        } else if let Some(goal) = v.get("goal").and_then(Value::as_str) {
+            let result = v.get("result").and_then(Value::as_str).unwrap_or("");
+            let mark = if result == "green" { "✓" } else { "✗" };
+            steps.push(format!("{mark} {goal}"));
+        }
+    }
+    let summary = summary?;
+    let stop = summary.get("stop").and_then(Value::as_str).unwrap_or("?");
+    let count = summary.get("steps").and_then(Value::as_u64).unwrap_or(0);
+    let green = summary.get("green").and_then(Value::as_u64).unwrap_or(0);
+    let ms = summary.get("ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let trips = summary
+        .get("model_round_trips")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let (text, note) = if stop == "done" {
+        (
+            format!("Planned and done — {green} of {count} step(s)."),
+            format!("Planned · {trips} model call(s) · {ms:.0} ms"),
+        )
+    } else {
+        (
+            format!("Plan stopped at {stop} — {green} of {count} step(s)."),
+            format!("Planner · {stop} · {ms:.0} ms"),
+        )
+    };
+    Some((text, note, steps))
+}
+
+/// Runs the deeper LLM planner (`rustdive do`) for an open-ended goal that
+/// neither the router nor the single-step ranker could complete. The planner
+/// presses only through the same gate, brake and journal as everything else.
+fn planner_fallback(goal: &str) -> Option<(String, String, Vec<String>)> {
+    let pid = rustdive_mac::ax::frontmost_pid()?;
+    let (model, _) = rustdive::llm::configured();
+    model?;
+    let cli = crate::live::producer()?;
+    let out = std::process::Command::new(cli)
+        .args([
+            "do",
+            "--pid",
+            &pid.to_string(),
+            "--confirm",
+            "--json",
+            "--max-steps",
+            "5",
+            "--settle",
+            "2500",
+            goal,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_planner_json(&stdout)
+}
+
+/// Handles one sentence on its own thread so the card keeps drawing and keeps
+/// taking "stop". With `pre`, the plan's leading steps already ran while the
+/// person was still speaking; only the remaining steps execute here.
+fn spawn_work(goal: String, pre: Option<(Plan, Vec<Done>)>, tx: mpsc::Sender<Msg>) {
+    std::thread::spawn(move || {
+        let mut text: String;
+        let mut note: String;
+        let mut speak: bool;
+        let mut trace: Vec<String> = Vec::new();
+        if let Some((plan, prefix)) = pre {
+            let outcome = intent::execute_steps(&plan.steps, &plan.summary, prefix);
+            trace = trace_lines(&outcome.trace);
+            text = outcome.text;
+            note = outcome.note;
+            speak = outcome.ok;
+            if !outcome.ok
+                && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal)
+            {
+                text = ptext;
+                note = pnote;
+                trace.extend(ptrace);
+                speak = true;
+            }
+        } else {
+            match intent::route(&goal) {
+                Route::Empty => {
+                    text = String::new();
+                    note = String::new();
+                    speak = false;
+                }
+                Route::Help => {
+                    text = intent::help_answer();
+                    note = "Help · no model".into();
+                    speak = true;
+                }
+                Route::Answer(q) => {
+                    // On-device screen text gives a question about "what
+                    // is on screen" something to look at. Best effort: a
+                    // missing permission costs one failed capture, nothing
+                    // else.
+                    let screen = rustdive::stream::read_once_text(None);
+                    let lined = match screen {
+                        Some(ctx) if !ctx.is_empty() => {
+                            format!("Visible text on screen right now: {ctx}\n\nQuestion: {q}")
+                        }
+                        _ => q,
+                    };
+                    match rustdive::llm::answer(&lined) {
+                        Ok((a, source)) => {
+                            text = a;
+                            note = format!("Answered · {source}");
+                            speak = true;
+                        }
+                        Err(e) => {
+                            text = format!("No answer: {e}");
+                            note = "No chat model and no on-device answer".into();
+                            speak = false;
+                        }
+                    }
+                }
+                Route::Act(plan) => {
+                    let outcome = intent::execute(&plan);
+                    trace = trace_lines(&outcome.trace);
+                    text = outcome.text;
+                    note = outcome.note;
+                    speak = outcome.ok;
+                    if !outcome.ok
+                        && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal)
+                    {
+                        text = ptext;
+                        note = pnote;
+                        trace.extend(ptrace);
+                        speak = true;
+                    }
+                }
+                Route::Stop => {
+                    let _ = rustdive::serve::stop_once();
+                    text = "Stopped.".into();
+                    note = String::new();
+                    speak = false;
+                }
+            }
+        }
+        let _ = tx.send(Msg::Work {
+            text,
+            note,
+            speak,
+            trace,
+        });
+    });
+}
+
 /// Runs the composer. Returns when the panel is closed.
 pub fn run() -> std::process::ExitCode {
     let Some(_only_one) = hud_lock() else {
@@ -323,6 +493,10 @@ pub fn run() -> std::process::ExitCode {
         suggestions: suggestions_for(front0.as_deref()),
         trace: Vec::new(),
     });
+
+    // Load the local natural voices now, while the orb is idle: the first
+    // answer then speaks without paying the model load.
+    rustdive::voice::prewarm();
 
     let (tx, rx) = mpsc::channel::<Msg>();
     spawn_pinger(tx.clone());
@@ -369,6 +543,13 @@ pub fn run() -> std::process::ExitCode {
         });
     }
 
+    // Early execution while the person is still speaking: the latest partial
+    // transcript and when it last changed, plus what already ran for the
+    // current listener (serial, executed plan, outcome with cumulative trace).
+    let mut partial_text = String::new();
+    let mut partial_at = std::time::Instant::now();
+    let mut early_fired: Option<(u64, Plan, intent::Outcome)> = None;
+
     // The window size follows the card, not the other way round: every tick
     // moves the frame a step toward the size this state asks for, so the panel
     // unfolds around the orb instead of jumping between two rectangles.
@@ -387,81 +568,16 @@ pub fn run() -> std::process::ExitCode {
         // A sentence is handled on its own thread: answering may talk to a model
         // for a second and acting may take longer, and the panel must keep
         // drawing and keep taking "stop".
-        let handle_goal = |goal: String,
-                           listener: &mut Option<Listener>,
-                           tx: &mpsc::Sender<Msg>,
-                           mode: &mut &'static str| {
+        let start_work = |goal: String,
+                          pre: Option<(Plan, Vec<Done>)>,
+                          listener: &mut Option<Listener>,
+                          tx: &mpsc::Sender<Msg>,
+                          mode: &mut &'static str| {
             if let Some(mut l) = listener.take() {
                 l.stop();
             }
             *mode = "working";
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let text: String;
-                let note: String;
-                let speak: bool;
-                let mut trace: Vec<String> = Vec::new();
-                match intent::route(&goal) {
-                    Route::Empty => {
-                        text = String::new();
-                        note = String::new();
-                        speak = false;
-                    }
-                    Route::Help => {
-                        text = intent::help_answer();
-                        note = "Help · no model".into();
-                        speak = true;
-                    }
-                    Route::Answer(q) => {
-                        // On-device screen text gives a question about "what
-                        // is on screen" something to look at. Best effort: a
-                        // missing permission costs one failed capture, nothing
-                        // else.
-                        let screen = rustdive::stream::read_once_text(None);
-                        let lined = match screen {
-                            Some(ctx) if !ctx.is_empty() => {
-                                format!("Visible text on screen right now: {ctx}\n\nQuestion: {q}")
-                            }
-                            _ => q,
-                        };
-                        match rustdive::llm::answer(&lined) {
-                            Ok((a, source)) => {
-                                text = a;
-                                note = format!("Answered · {source}");
-                                speak = true;
-                            }
-                            Err(e) => {
-                                text = format!("No answer: {e}");
-                                note = "No chat model and no on-device answer".into();
-                                speak = false;
-                            }
-                        }
-                    }
-                    Route::Act(plan) => {
-                        let outcome = intent::execute(&plan);
-                        trace = outcome
-                            .trace
-                            .iter()
-                            .map(|d| format!("{} {}", if d.ok { "✓" } else { "✗" }, d.label))
-                            .collect();
-                        text = outcome.text;
-                        note = outcome.note;
-                        speak = outcome.ok;
-                    }
-                    Route::Stop => {
-                        let _ = rustdive::serve::stop_once();
-                        text = "Stopped.".into();
-                        note = String::new();
-                        speak = false;
-                    }
-                }
-                let _ = tx.send(Msg::Work {
-                    text,
-                    note,
-                    speak,
-                    trace,
-                });
-            });
+            spawn_work(goal, pre, tx.clone());
         };
 
         while let Ok(msg) = rx.try_recv() {
@@ -503,6 +619,9 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Msg::Speech(g, Event::Ready) if Some(g) == current => {
+                    partial_text.clear();
+                    partial_at = std::time::Instant::now();
+                    early_fired = None;
                     if mode == "starting" {
                         mode = "listening";
                         patch(&fenster, &state, |s| s.mode = "listening");
@@ -515,6 +634,10 @@ pub fn run() -> std::process::ExitCode {
                             patch(&fenster, &state, |s| s.mode = "listening");
                         }
                         let shown = t.trim().to_string();
+                        if shown != partial_text {
+                            partial_text = shown.clone();
+                            partial_at = std::time::Instant::now();
+                        }
                         patch(&fenster, &state, |s| {
                             s.transcript = shown.clone();
                         });
@@ -536,6 +659,7 @@ pub fn run() -> std::process::ExitCode {
                     if t.is_empty() {
                         continue;
                     }
+                    partial_text.clear();
                     patch(&fenster, &state, |s| {
                         s.transcript = t.clone();
                         s.text.clear();
@@ -550,7 +674,46 @@ pub fn run() -> std::process::ExitCode {
                         }
                         continue;
                     }
-                    handle_goal(t, &mut listener, &tx, &mut mode);
+                    // Some steps may already have run while the sentence was
+                    // still being spoken. If the final sentence names the same
+                    // prefix, only the rest is left to do; if it is identical,
+                    // nothing runs twice.
+                    if let Some((_, early_plan_done, early_outcome)) = early_fired.take()
+                        && let Route::Act(full) = intent::route(&t)
+                        && let Some(rest) = intent::steps_after(&early_plan_done.steps, &full.steps)
+                    {
+                        if rest.is_empty() {
+                            if let Some(mut l) = listener.take() {
+                                l.stop();
+                            }
+                            let _ = tx.send(Msg::Work {
+                                text: early_outcome.text,
+                                note: format!("{} · acted while listening", early_outcome.note),
+                                speak: early_outcome.ok,
+                                trace: trace_lines(&early_outcome.trace),
+                            });
+                            continue;
+                        }
+                        let pre_plan = Plan {
+                            steps: rest,
+                            summary: full.summary,
+                        };
+                        let early_lines = trace_lines(&early_outcome.trace);
+                        start_work(
+                            t,
+                            Some((pre_plan, early_outcome.trace)),
+                            &mut listener,
+                            &tx,
+                            &mut mode,
+                        );
+                        patch(&fenster, &state, |s| {
+                            s.mode = "working";
+                            s.note = "Working…".into();
+                            s.trace = early_lines;
+                        });
+                        continue;
+                    }
+                    start_work(t, None, &mut listener, &tx, &mut mode);
                     patch(&fenster, &state, |s| {
                         s.mode = "working";
                         s.note = "Working…".into();
@@ -572,14 +735,14 @@ pub fn run() -> std::process::ExitCode {
                         s.transcript.clear();
                     });
                     mode = if speak { "speaking" } else { "idle" };
-                    if speak && rustdive::say::available() {
+                    if speak && rustdive::voice::available() {
                         // The voice runs on its own thread: the answer is on
                         // screen before the first word is spoken, and the
                         // microphone stays shut until `Spoke` comes back.
                         let tx = tx.clone();
                         std::thread::spawn(move || {
                             let short: String = text.chars().take(600).collect();
-                            let _ = rustdive::say::run(&short);
+                            let _ = rustdive::voice::speak(&short);
                             let _ = tx.send(Msg::Spoke);
                         });
                     } else if live && start_listen(&mut listener, &tx) {
@@ -683,7 +846,7 @@ pub fn run() -> std::process::ExitCode {
                             std::thread::sleep(Duration::from_millis(150));
                         }
                         patch(&fenster, &state, |s| s.transcript = goal.clone());
-                        handle_goal(goal, &mut listener, &tx, &mut mode);
+                        start_work(goal, None, &mut listener, &tx, &mut mode);
                         patch(&fenster, &state, |s| {
                             s.mode = "working";
                             s.text.clear();
@@ -774,6 +937,59 @@ pub fn run() -> std::process::ExitCode {
                         s.note = suggestion(f.as_deref());
                     }
                 });
+            }
+        }
+
+        // Live execution while speaking: the moment a partial transcript has
+        // contained a complete fast command long enough to be stable, it runs —
+        // without closing the microphone. A sentence that keeps growing runs
+        // only the newly added steps; the final result then repeats nothing.
+        if mode == "listening" && !partial_text.trim().is_empty() {
+            let serial_now = listener.as_ref().map(|l| l.serial).unwrap_or(0);
+            if let Some(plan) = intent::early_plan(&partial_text) {
+                let already = early_fired
+                    .as_ref()
+                    .filter(|(g, _, _)| *g == serial_now)
+                    .map(|(_, p, _)| p.clone());
+                match already {
+                    None => {
+                        if partial_at.elapsed() >= EARLY_STABLE {
+                            let outcome =
+                                intent::execute_steps(&plan.steps, &plan.summary, Vec::new());
+                            let lines = trace_lines(&outcome.trace);
+                            let note = format!("Acted while listening · {}", outcome.note);
+                            patch(&fenster, &state, |s| {
+                                s.trace = lines;
+                                s.note = note;
+                            });
+                            early_fired = Some((serial_now, plan, outcome));
+                        }
+                    }
+                    Some(done) if done.steps != plan.steps => {
+                        if let Some(rest) = intent::steps_after(&done.steps, &plan.steps)
+                            && !rest.is_empty()
+                            && let Some((_, _, prev)) = early_fired.take()
+                        {
+                            let more =
+                                intent::execute_steps(&rest, &plan.summary, prev.trace.clone());
+                            let merged = intent::Outcome {
+                                ok: prev.ok && more.ok,
+                                text: more.text,
+                                note: more.note,
+                                trace: more.trace,
+                                ms: prev.ms + more.ms,
+                            };
+                            let lines = trace_lines(&merged.trace);
+                            let note = format!("Acted while listening · {}", merged.note);
+                            patch(&fenster, &state, |s| {
+                                s.trace = lines;
+                                s.note = note;
+                            });
+                            early_fired = Some((serial_now, plan, merged));
+                        }
+                    }
+                    Some(_) => {}
+                }
             }
         }
 
@@ -870,6 +1086,15 @@ fn hud_seite() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planner_json_becomes_a_card_result() {
+        let out = "{\"step\":1,\"goal\":\"Save\",\"result\":\"green\"}\n{\"summary\":true,\"goal\":\"x\",\"stop\":\"done\",\"steps\":1,\"green\":1,\"model_round_trips\":2,\"model_ms\":120.0,\"ms\":900.0}\n";
+        let (text, note, trace) = parse_planner_json(out).expect("parsed");
+        assert!(text.contains("Planned and done"), "{text}");
+        assert!(note.contains("2 model call(s)"), "{note}");
+        assert_eq!(trace, vec!["✓ Save".to_string()]);
+    }
 
     #[test]
     fn listener_lines_become_events() {

@@ -982,7 +982,7 @@ fn main() -> ExitCode {
                 eprintln!("Usage: rustdive say \"sentence\"   speaks it with the system voice");
                 return ExitCode::from(64);
             }
-            match rustdive::say::run(&text) {
+            match rustdive::voice::speak(&text) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("{e}");

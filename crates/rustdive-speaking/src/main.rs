@@ -353,11 +353,11 @@ unsafe fn make_tap_block() -> Id {
 /// How long partial results may stay unchanged before the sentence counts as
 /// finished and the request is closed with `endAudio`.
 #[cfg(target_os = "macos")]
-const TURN_SILENCE_S: f64 = 1.4;
+const TURN_SILENCE_S: f64 = 0.65;
 /// After `endAudio`, how long the recognizer gets to send its final result
 /// before the last partial is taken as the sentence.
 #[cfg(target_os = "macos")]
-const FINAL_GRACE_S: f64 = 4.0;
+const FINAL_GRACE_S: f64 = 2.5;
 
 /// Live recognition from the microphone, one utterance.
 ///

@@ -330,6 +330,159 @@ pub fn answer(question: &str) -> Result<(String, &'static str), String> {
     answer_with(question, model, apple_fm())
 }
 
+const ANSWER_SYSTEM: &str = "You are RustDive, a local assistant on this Mac. You can press \
+                  buttons, open menus and type in the app in front of the \
+                  person, read what is on screen, open installed apps, and \
+                  answer short questions. You cannot browse the web or control \
+                  other devices. When asked what you can do, answer from that \
+                  list. Two sentences at most. If you do not know, say so \
+                  plainly.";
+
+/// One question to Apple's on-device model, optionally with instructions.
+fn fm_reply(
+    fm: &std::path::Path,
+    instructions: Option<&str>,
+    question: &str,
+) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(fm);
+    cmd.arg("respond");
+    if let Some(system) = instructions {
+        cmd.arg("--instructions").arg(system);
+    }
+    let out = cmd
+        .arg(question)
+        .output()
+        .map_err(|e| format!("fm did not start: {e}"))?;
+    if out.status.success() {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let text = clean_answer(&raw);
+        if !text.is_empty() {
+            return Ok(text);
+        }
+        return Err("Apple Intelligence gave no answer".into());
+    }
+    Err(format!("fm exited {}", out.status))
+}
+
+enum Got {
+    Chat(Result<String, String>),
+    Fm(Result<String, String>),
+}
+
+/// Race the configured chat model against Apple's on-device model.
+///
+/// The chat model is preferred when it answers within `chat_wait_ms` (it is
+/// the stronger writer), but it no longer delays a short spoken question behind
+/// a slow or sleeping server: Apple's model starts in the same instant, and its
+/// answer is used the moment the chat model misses its window.
+fn complete_with(
+    system: &str,
+    question: &str,
+    model: Option<Model>,
+    fm: Option<std::path::PathBuf>,
+    fm_instructions: bool,
+    chat_wait_ms: u64,
+) -> Result<(String, &'static str), String> {
+    if model.is_none() && fm.is_none() {
+        return Err("no chat role configured and no Apple Intelligence on this Mac".into());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Got>();
+    let chat_on = model.is_some();
+    if let Some(m) = model {
+        let tx = tx.clone();
+        let sys = system.to_string();
+        let q = question.to_string();
+        std::thread::spawn(move || {
+            let r = Llm::connect_timeout(m, Duration::from_secs(6))
+                .and_then(|mut chat| chat.chat(&sys, &q))
+                .map(|raw| clean_answer(&raw))
+                .and_then(|t| {
+                    if t.is_empty() {
+                        Err("empty answer".into())
+                    } else {
+                        Ok(t)
+                    }
+                });
+            let _ = tx.send(Got::Chat(r));
+        });
+    }
+    let fm_on = fm.is_some();
+    if let Some(f) = fm {
+        let tx = tx.clone();
+        let sys = fm_instructions.then(|| system.to_string());
+        let q = question.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(Got::Fm(fm_reply(&f, sys.as_deref(), &q)));
+        });
+    }
+    drop(tx);
+
+    let started = std::time::Instant::now();
+    let chat_deadline = started + Duration::from_millis(chat_wait_ms);
+    let overall = started + Duration::from_secs(6);
+    let mut chat_open = chat_on;
+    let mut fm_open = fm_on;
+    let mut chat_preferred = chat_on;
+    let mut held_fm: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    while chat_open || fm_open {
+        if !(chat_open && chat_preferred)
+            && let Some(text) = held_fm.take()
+        {
+            return Ok((text, "Apple Intelligence on-device"));
+        }
+        if held_fm.is_none() && !chat_open && !fm_open {
+            break;
+        }
+        let now = std::time::Instant::now();
+        if now >= overall {
+            break;
+        }
+        let until = if chat_open && chat_preferred {
+            chat_deadline.min(overall)
+        } else {
+            overall
+        };
+        let wait = until.saturating_duration_since(now);
+        if wait.is_zero() {
+            chat_preferred = false;
+            continue;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(Got::Chat(Ok(t))) => return Ok((t, "chat model")),
+            Ok(Got::Chat(Err(e))) => {
+                errors.push(format!("chat: {e}"));
+                chat_open = false;
+            }
+            Ok(Got::Fm(Ok(t))) => {
+                if chat_open && chat_preferred {
+                    held_fm = Some(t);
+                } else {
+                    return Ok((t, "Apple Intelligence on-device"));
+                }
+            }
+            Ok(Got::Fm(Err(e))) => {
+                errors.push(format!("Apple Intelligence: {e}"));
+                fm_open = false;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if chat_open && chat_preferred && std::time::Instant::now() >= chat_deadline {
+                    chat_preferred = false;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if let Some(text) = held_fm {
+        return Ok((text, "Apple Intelligence on-device"));
+    }
+    if errors.is_empty() {
+        Err("no answer from the chat model or Apple Intelligence".into())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// The answer path with its two inputs passed in, so a test can hand it a dead
 /// model without touching the configuration. A model that cannot be reached is
 /// not an answer: the path falls through to Apple's model instead of failing.
@@ -338,38 +491,40 @@ pub fn answer_with(
     model: Option<Model>,
     fm: Option<std::path::PathBuf>,
 ) -> Result<(String, &'static str), String> {
-    let system = "You are RustDive, a local assistant on this Mac. You can press \
-                  buttons, open menus and type in the app in front of the \
-                  person, read what is on screen, open installed apps, and \
-                  answer short questions. You cannot browse the web or control \
-                  other devices. When asked what you can do, answer from that \
-                  list. Two sentences at most. If you do not know, say so \
-                  plainly.";
-    if let Some(model) = model
-        && let Ok(mut chat) = Llm::connect_timeout(model, Duration::from_secs(6))
-        && let Ok(raw) = chat.chat(system, question)
-    {
-        let text = clean_answer(&raw);
-        if !text.is_empty() {
-            return Ok((text, "chat model"));
-        }
-    }
-    if let Some(fm) = fm {
-        let out = std::process::Command::new(fm)
-            .arg("respond")
-            .arg(question)
-            .output()
-            .map_err(|e| format!("fm did not start: {e}"))?;
-        if out.status.success() {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let text = clean_answer(&raw);
-            if !text.is_empty() {
-                return Ok((text, "Apple Intelligence on-device"));
-            }
-        }
-        return Err("Apple Intelligence gave no answer".into());
-    }
-    Err("no chat role configured and no Apple Intelligence on this Mac".into())
+    complete_with(
+        ANSWER_SYSTEM,
+        question,
+        model,
+        fm,
+        false,
+        ANSWER_CHAT_WAIT_MS,
+    )
+}
+
+/// How long the chat model may take on a spoken question before Apple's
+/// on-device model, which started at the same instant, wins the answer.
+const ANSWER_CHAT_WAIT_MS: u64 = 1400;
+
+/// Drafts a short post for a social platform. Used by the composer's
+/// "write a LinkedIn post about …" step; the draft is typed into the platform's
+/// composer and never posted automatically.
+pub fn draft_post(platform: &str, topic: &str) -> Result<String, String> {
+    let system = "You write short social media posts in the voice of a builder: \
+                  concrete, specific, no hype, no emojis, no hashtags unless natural. \
+                  Answer with the post text only, at most 600 characters.";
+    let topic = if topic.trim().is_empty() {
+        "RustDive, a local voice-first macOS assistant that executes spoken commands \
+         on the Mac and keeps everything on-device"
+    } else {
+        topic.trim()
+    };
+    let user = format!(
+        "Write one {platform} post about: {topic}. Match the language of the topic \
+         (German topic: German post; English: English). Only the post text."
+    );
+    let (model, _) = configured();
+    let (text, _) = complete_with(system, &user, model, apple_fm(), true, 3000)?;
+    Ok(text.chars().take(700).collect())
 }
 
 #[cfg(test)]

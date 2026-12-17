@@ -179,6 +179,7 @@ platzieren "$APP/Contents/MacOS/rustdive-ui" target/release/rustdive-ui \
   target/x86_64-apple-darwin/release/rustdive-ui
 install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html"
 install -m 644 crates/rustdive-ui/ui/hud.html "$APP/Contents/Resources/hud.html"
+install -m 644 scripts/voice_worker.py "$APP/Contents/Resources/voice_worker.py"
 # The name has to be the one the Info.plist carries under CFBundleIconFile,
 # without the extension. The Dock, the Finder, the application menu and the
 # About panel all resolve the icon through that key.

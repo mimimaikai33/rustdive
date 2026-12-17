@@ -9,6 +9,7 @@
 //! router only names the keys, `run` and the service still press through the
 //! gate, the brake and the journal.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -27,6 +28,13 @@ pub enum Step {
     Scroll { dx: i32, dy: i32 },
     /// One goal through `run` in the app in front: rank, gate, press, verify.
     Run { goal: String },
+    /// Compose a post in the LinkedIn or X composer and fill it with the text
+    /// (dictated or drafted); the human reviews and posts. Nothing is published.
+    Post {
+        platform: String,
+        topic: String,
+        body: Option<String>,
+    },
 }
 
 impl Step {
@@ -39,6 +47,7 @@ impl Step {
             Step::Scroll { dy, .. } if *dy > 0 => "scroll up".into(),
             Step::Scroll { .. } => "scroll".into(),
             Step::Run { goal } => goal.clone(),
+            Step::Post { platform, .. } => format!("compose {platform} post"),
         }
     }
 }
@@ -543,10 +552,30 @@ fn resolve_app(name: &str) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    let canonical = app_alias(&cleaned).map(str::to_string);
-    let mut candidates = vec![canonical.clone().unwrap_or_else(|| cleaned.clone())];
+    let key = cleaned.to_lowercase();
+    if let Ok(cache) = resolve_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.clone();
+    }
+    let found = resolve_app_uncached(&cleaned);
+    if let Ok(mut cache) = resolve_cache().lock() {
+        cache.insert(key, found.clone());
+    }
+    found
+}
+
+fn resolve_cache() -> &'static std::sync::Mutex<HashMap<String, Option<String>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn resolve_app_uncached(cleaned: &str) -> Option<String> {
+    let canonical = app_alias(cleaned).map(str::to_string);
+    let mut candidates = vec![canonical.clone().unwrap_or_else(|| cleaned.to_string())];
     if candidates[0] != cleaned {
-        candidates.push(cleaned.clone());
+        candidates.push(cleaned.to_string());
     }
     for c in &candidates {
         let out = std::process::Command::new("/usr/bin/open")
@@ -591,6 +620,93 @@ fn resolve_app(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// "Schreib einen LinkedIn-Beitrag: …" / "Verfasse einen Post auf X über …" /
+/// "write a LinkedIn post about …". The body after a colon or quotes is used
+/// verbatim; otherwise the topic is drafted by the chat model at execution.
+fn post_cmd(low: &str, original: &str) -> Option<Plan> {
+    let has_any = |words: &[&str]| words.iter().any(|w| low.contains(w));
+    let platform = if low.contains("linkedin") {
+        "LinkedIn"
+    } else if low.contains("twitter")
+        || low.contains("tweet")
+        || low.contains(" auf x ")
+        || low.contains(" bei x ")
+        || low.starts_with("x post")
+        || low.starts_with("post auf x")
+        || low.ends_with(" auf x")
+    {
+        "X"
+    } else {
+        return None;
+    };
+    let verb = [
+        "schreib",
+        "schreibe",
+        "verfasse",
+        "formuliere",
+        "poste",
+        "write",
+        "draft",
+        "compose",
+    ]
+    .iter()
+    .any(|v| low.starts_with(v))
+        || low.ends_with(" schreiben")
+        || low.ends_with(" verfassen");
+    let noun = has_any(&["beitrag", "post", "tweet", "artikel", "update"]);
+    if !verb || !noun {
+        return None;
+    }
+    // Dictated body after a colon, or inside quotes.
+    let mut body: Option<String> = None;
+    if let Some((_, after)) = original.split_once(':') {
+        let b = after.trim().trim_matches('"').trim();
+        if !b.is_empty() {
+            body = Some(b.to_string());
+        }
+    }
+    if body.is_none()
+        && let Some(open) = original.find('"')
+    {
+        let rest = &original[open + 1..];
+        if let Some(close) = rest.rfind('"') {
+            let b = rest[..close].trim();
+            if !b.is_empty() {
+                body = Some(b.to_string());
+            }
+        }
+    }
+    // Topic after "über ", "zu ", "zum thema ", "about ".
+    let mut topic = String::new();
+    let low_orig = original.to_lowercase();
+    for key in [
+        " über ",
+        " zum thema ",
+        " zum thema:",
+        " zu ",
+        " about ",
+        " on ",
+    ] {
+        if let Some(i) = low_orig.find(key) {
+            let candidate = original[i + key.len()..]
+                .trim()
+                .trim_end_matches(['.', '?', '!']);
+            if !candidate.is_empty() && candidate.len() < original.len() {
+                topic = candidate.to_string();
+                break;
+            }
+        }
+    }
+    Some(Plan {
+        steps: vec![Step::Post {
+            platform: platform.to_string(),
+            topic,
+            body,
+        }],
+        summary: format!("Draft on {platform}"),
+    })
 }
 
 fn single_step(part: &str) -> Option<Plan> {
@@ -687,6 +803,10 @@ fn single_step(part: &str) -> Option<Plan> {
                 summary: format!("Quit {name}"),
             });
         }
+    }
+
+    if let Some(plan) = post_cmd(&low, trimmed) {
+        return Some(plan);
     }
 
     // Typing: "schreib hallo", "type hello into …". A trailing "und …" is
@@ -864,6 +984,63 @@ pub fn route(text: &str) -> Route {
     Route::Answer(trimmed.to_string())
 }
 
+/// A complete, immediately executable prefix of a spoken sentence, for acting
+/// while the person is still talking. Only steps with no text payload and no
+/// slow lookup qualify: shortcuts, scrolls and app launches. A sentence that
+/// keeps growing is extended on the final result instead of being repeated.
+pub fn early_plan(text: &str) -> Option<Plan> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match route(trimmed) {
+        Route::Act(plan)
+            if !plan.steps.is_empty()
+                && plan.steps.iter().all(|s| {
+                    matches!(
+                        s,
+                        Step::Key { .. } | Step::Scroll { .. } | Step::Launch { .. }
+                    )
+                }) =>
+        {
+            Some(plan)
+        }
+        _ => None,
+    }
+}
+
+/// A comparable key for one step: two routes that mean the same action match
+/// even when the recognizer changed its capitalisation or filler words.
+pub fn step_key(step: &Step) -> String {
+    match step {
+        Step::Launch { app, .. } => format!("launch:{}", clean_app_name(app).to_lowercase()),
+        Step::Key { combo } => format!("key:{}", combo.to_lowercase()),
+        Step::Type { text } => format!("type:{}", text.trim()),
+        Step::Scroll { dx, dy } => format!("scroll:{dx}:{dy}"),
+        Step::Run { goal } => format!("run:{}", plain(goal)),
+        Step::Post {
+            platform,
+            topic,
+            body,
+        } => format!(
+            "post:{}:{}:{}",
+            platform.to_lowercase(),
+            plain(topic),
+            body.as_deref().unwrap_or("").trim()
+        ),
+    }
+}
+
+/// How many leading steps of `earlier` the `later` plan repeats (0 when the
+/// first action differs). The suffix after this count is what still has to run.
+pub fn common_prefix(earlier: &[Step], later: &[Step]) -> usize {
+    earlier
+        .iter()
+        .zip(later.iter())
+        .take_while(|(a, b)| step_key(a) == step_key(b))
+        .count()
+}
+
 // ---------------------------------------------------------------- execution
 
 fn front_pid() -> Option<i32> {
@@ -877,21 +1054,21 @@ fn wait_for_front(previous: Option<i32>, want_name: &str) {
         let now = front_pid();
         if now != previous && now.is_some() {
             // Avoid racing the app's first window: give it a beat.
-            std::thread::sleep(Duration::from_millis(160));
+            std::thread::sleep(Duration::from_millis(70));
             return;
         }
         if let Some(p) = now
             && let Some((_, name)) = rustdive_mac::ax::apps().into_iter().find(|(q, _)| *q == p)
             && name.to_lowercase().contains(&want)
         {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(50));
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn launch_step(app: &str, goal: &str) -> (bool, String, Option<String>) {
+fn launch_step(app: &str, goal: &str, wait: bool) -> (bool, String, Option<String>) {
     let previous = front_pid();
     let Some(resolved) = resolve_app(app) else {
         // Not an installed app: the same goal may still live in the app in
@@ -923,7 +1100,9 @@ fn launch_step(app: &str, goal: &str) -> (bool, String, Option<String>) {
             rustdive_core::journal::Kind::Act,
             format!("action=launch app={shown}"),
         );
-        wait_for_front(previous, &shown);
+        if wait {
+            wait_for_front(previous, &shown);
+        }
     }
     (opened, shown, Some(resolved))
 }
@@ -936,15 +1115,31 @@ fn service_ok(v: Option<Value>) -> bool {
 /// Runs one plan step by step and reports what happened in a sentence a
 /// person can hear.
 pub fn execute(plan: &Plan) -> Outcome {
-    let started = Instant::now();
-    let mut trace: Vec<Done> = Vec::new();
-    let mut failure: Option<String> = None;
-    let mut all_ok = true;
+    execute_steps(&plan.steps, &plan.summary, Vec::new())
+}
 
-    for step in &plan.steps {
+/// Runs `steps` with a summary and results already produced by an earlier
+/// partial execution (acting while the person was still speaking). Returns
+/// only the steps that have not run yet.
+pub fn steps_after(early: &[Step], full: &[Step]) -> Option<Vec<Step>> {
+    let n = common_prefix(early, full);
+    (n == early.len() && n <= full.len()).then(|| full[n..].to_vec())
+}
+
+/// Executes an explicit step list; `summary` is the sentence shown on success
+/// and `prefix` is the trace of steps that already ran.
+pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcome {
+    let started = Instant::now();
+    let mut trace: Vec<Done> = prefix;
+    let early_ok = trace.iter().all(|d| d.ok);
+    let mut failure: Option<String> = trace.iter().rev().find(|d| !d.ok).map(|d| d.label.clone());
+    let mut all_ok = early_ok;
+
+    for (i, step) in steps.iter().enumerate() {
+        let last = i + 1 == steps.len();
         let (ok, detail) = match step {
             Step::Launch { app, goal } => {
-                let (ok, shown, _resolved) = launch_step(app, goal);
+                let (ok, shown, _resolved) = launch_step(app, goal, !last);
                 if ok {
                     (true, format!("Opened {shown}"))
                 } else {
@@ -995,6 +1190,11 @@ pub fn execute(plan: &Plan) -> Outcome {
                 };
                 (ok, format!("Action {goal}"))
             }
+            Step::Post {
+                platform,
+                topic,
+                body,
+            } => compose_post(platform, topic, body.as_deref()),
         };
         trace.push(Done {
             label: detail.clone(),
@@ -1007,18 +1207,18 @@ pub fn execute(plan: &Plan) -> Outcome {
         }
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let single_launch = plan.steps.len() == 1 && matches!(plan.steps[0], Step::Launch { .. });
+    let single_launch = steps.len() == 1 && matches!(steps[0], Step::Launch { .. });
     let (text, note) = if all_ok {
         if single_launch {
             let shown = trace
-                .first()
+                .last()
                 .map(|d| d.label.trim_start_matches("Opened ").to_string())
                 .unwrap_or_default();
             (format!("Opened {shown}."), format!("Done · {ms:.0} ms"))
         } else {
             (
-                format!("Done — {}.", plan.summary),
-                format!("Done · {} step(s) · {ms:.0} ms", plan.steps.len()),
+                format!("Done — {summary}."),
+                format!("Done · {} step(s) · {ms:.0} ms", steps.len()),
             )
         }
     } else {
@@ -1037,12 +1237,70 @@ pub fn execute(plan: &Plan) -> Outcome {
     }
 }
 
+/// Opens the platform's composer in the default browser and types the post
+/// text there. The post is not submitted: the person reads it and presses the
+/// platform's own button.
+fn compose_post(platform: &str, topic: &str, body: Option<&str>) -> (bool, String) {
+    let url = match platform {
+        "LinkedIn" => "https://www.linkedin.com/feed/?shareActive=true",
+        _ => "https://x.com/compose/post",
+    };
+    let previous = front_pid();
+    let opened = std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !opened {
+        return (false, format!("opening {platform} composer"));
+    }
+    let _ = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Act,
+        format!("action=compose platform={platform}"),
+    );
+    // The browser takes the front and loads the composer; wait until its
+    // window is up before keystrokes would land nowhere.
+    std::thread::sleep(Duration::from_millis(1400));
+    let _ = previous;
+    let text = match body {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => match crate::llm::draft_post(platform, topic) {
+            Ok(t) => t,
+            Err(e) => {
+                return (true, format!("{platform} composer open — no draft ({e})"));
+            }
+        },
+    };
+    let pid = front_pid();
+    let ok = match pid {
+        Some(pid) => match crate::serve::type_text(&text, pid) {
+            Ok(v) => service_ok(v),
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if ok {
+        (
+            true,
+            format!(
+                "{platform} draft composed ({} chars) — review and post",
+                text.chars().count()
+            ),
+        )
+    } else {
+        (false, format!("typing the {platform} draft"))
+    }
+}
+
 /// The built-in capability answer, no model involved.
 pub fn help_answer() -> String {
     "I open apps, press buttons, type, scroll, send shortcuts like new tab or \
-     close window, and answer questions about your screen. Say what you want, \
-     for example \"open Safari and new tab\" or \"scroll down\", or ask anything. \
-     I stop when you say stop, and anything risky asks first."
+     close window, and answer questions about your screen. I act while you are \
+     still speaking, plan open multi-step goals with a model when the fast path \
+     cannot, and can draft a LinkedIn or X post into the composer for you to \
+     review. Say what you want, for example \"open Safari and new tab\", \
+     \"scroll down\", or ask anything. I stop when you say stop, and anything \
+     risky asks first."
         .into()
 }
 
@@ -1197,6 +1455,68 @@ mod tests {
                     combo: "cmd+q".into()
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn posts_route_to_compose_with_body_or_topic() {
+        match route("Schreib einen LinkedIn-Beitrag: Hallo Welt") {
+            Route::Act(p) => assert_eq!(
+                p.steps,
+                vec![Step::Post {
+                    platform: "LinkedIn".into(),
+                    topic: String::new(),
+                    body: Some("Hallo Welt".into())
+                }]
+            ),
+            other => panic!("expected post, got {other:?}"),
+        }
+        match route("Verfasse einen Post auf X über RustDive") {
+            Route::Act(p) => assert_eq!(
+                p.steps,
+                vec![Step::Post {
+                    platform: "X".into(),
+                    topic: "RustDive".into(),
+                    body: None
+                }]
+            ),
+            other => panic!("expected post, got {other:?}"),
+        }
+        match route("write a LinkedIn post about local AI") {
+            Route::Act(p) => assert!(matches!(p.steps[0], Step::Post { .. })),
+            other => panic!("expected post, got {other:?}"),
+        }
+        // Plain typing mentioning an app is still typing.
+        assert_eq!(
+            steps("schreib Hallo"),
+            vec![Step::Type {
+                text: "Hallo".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn early_plans_are_only_fast_steps_and_extend_cleanly() {
+        let early = early_plan("Öffne Safari").expect("launch acts early");
+        let full = match route("Öffne Safari und mach einen neuen Tab") {
+            Route::Act(p) => p,
+            other => panic!("expected chain, got {other:?}"),
+        };
+        let rest = steps_after(&early.steps, &full.steps).expect("prefix matches");
+        assert_eq!(
+            rest,
+            vec![Step::Key {
+                combo: "cmd+t".into()
+            }]
+        );
+        assert!(early_plan("schreib Hallo").is_none());
+        assert!(early_plan("klick Speichern").is_none());
+        assert!(early_plan("Wie geht es dir?").is_none());
+        assert_eq!(
+            step_key(&Step::Key {
+                combo: "CMD+T".into()
+            }),
+            "key:cmd+t"
         );
     }
 

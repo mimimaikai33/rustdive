@@ -37,4 +37,5 @@ pub mod serve;
 pub mod stream;
 pub mod task;
 pub mod text;
+pub mod voice;
 pub mod watch;

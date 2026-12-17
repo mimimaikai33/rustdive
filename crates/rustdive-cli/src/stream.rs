@@ -1,21 +1,23 @@
 //! `rustdive stream` — the screen as a live stream, without video and without a model.
 //!
 //! The reference product streams pixels as video to a model. This module streams
-//! what the pixels *say*, cheaply: capture the front window, run on-device OCR,
-//! hash the text, and emit one JSON line per change. No frame goes to a model,
-//! nothing goes over the network, and pixels never leave the machine.
+//! what the pixels *say* and how they *look*, cheaply: capture the front window,
+//! run on-device OCR, hash the text, and keep a 16x16 luminance grid of the
+//! image. No frame goes to a model, nothing goes over the network, and pixels
+//! never leave the machine.
 //!
 //! Cost per frame is one capture (~60–120 ms) plus one OCR pass (~230 ms warm on
 //! an M4), so the honest rate is a few frames per second at most; `--hz` is a
 //! ceiling, not a promise. Unchanged frames emit nothing.
 //!
-//! Limit, stated plainly: [`Capture`](rustdive_mac::screen::Capture) does not
-//! expose raw pixels or image bytes without encoding a PNG (80–150 ms, and
-//! `screen.rs` is not ours to change), so the signature is built from the OCR
-//! lines plus the captured pixel dimensions. A pure visual change with no text
-//! change (a chart redrawn, an image swapped, a cursor moving) is therefore
-//! *not* seen here; it is still caught on demand by `rustdive see`, which does
-//! the PNG and optional vision model when asked.
+//! Two kinds of change count: text changes (OCR lines or window size) and pure
+//! visual changes (chart redrawn, image swapped, a colour or layout shift with
+//! the same words). The visual side is the mean absolute luminance difference
+//! between two 16x16 grids, thresholded so cursor movement and compression
+//! noise do not fire. A frame that changed only visually is emitted with empty
+//! `added`/`removed` and `"visual": true`. `rustdive see` remains the on-demand
+//! deep look (PNG, full-resolution OCR, optional vision model) for anything
+//! that needs to be read rather than noticed.
 
 use std::time::{Duration, Instant};
 
@@ -37,6 +39,10 @@ const DIFF_CAP: usize = 8;
 const HEARTBEAT: Duration = Duration::from_secs(5);
 /// Below this OCR confidence the recogniser is guessing (same floor as `see`).
 const MIN_CONFIDENCE: f64 = 0.5;
+/// Mean absolute luminance difference (0–255) between two 16x16 grids at which
+/// a frame counts as visually changed. Cursor motion stays well below 0.2;
+/// a swapped image or a redrawn chart lands in the tens.
+pub const VISUAL_DIFF_MIN: f64 = 1.2;
 
 /// Usage line printed on bad input.
 const USAGE: &str = "Usage: rustdive stream [--pid P] [--seconds S] [--hz N] [--json] [--once]";
@@ -60,6 +66,8 @@ pub struct Snapshot {
     pub h: u32,
     pub lines: Vec<String>,
     pub sig: String,
+    /// 16x16 luminance grid, empty when the capture exposed none.
+    pub visual: Vec<u8>,
     pub capture_ms: f64,
     pub ocr_ms: f64,
 }
@@ -101,6 +109,28 @@ pub fn text_signature(lines: &[String]) -> String {
         h.update(b"\n");
     }
     h.finalize().to_hex().to_string()
+}
+
+/// Mean absolute luminance difference between two 16x16 grids (0–255).
+/// Different shapes are treated as maximally different (returns 255).
+pub fn visual_diff(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a.len() != b.len() {
+        return 255.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| x.abs_diff(*y) as u64)
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// Does the luminance grid move enough to call the frame visually changed?
+pub fn visual_changed(a: &[u8], b: &[u8]) -> bool {
+    !a.is_empty() && !b.is_empty() && visual_diff(a, b) >= VISUAL_DIFF_MIN
 }
 
 /// The signature of a full frame: text hash domain-separated with the pixel size,
@@ -200,12 +230,14 @@ pub fn snapshot(pid: i32) -> Result<Snapshot, String> {
     let (w, h) = cap.pixels;
     let lines = usable_text(&raw);
     let sig = frame_signature(&lines, w, h);
+    let visual = cap.grid16().unwrap_or_default();
     Ok(Snapshot {
         pid,
         w,
         h,
         lines,
         sig,
+        visual,
         capture_ms,
         ocr_ms,
     })
@@ -271,6 +303,7 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_event(
     json_out: bool,
     started: Instant,
@@ -279,6 +312,8 @@ fn emit_event(
     removed: &[String],
     switched: bool,
     from: Option<i32>,
+    visual: bool,
+    vdiff: f64,
 ) {
     let t_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
     if json_out {
@@ -289,6 +324,8 @@ fn emit_event(
             "w": snap.w,
             "h": snap.h,
             "changed": true,
+            "visual": visual,
+            "visual_diff": round1(vdiff),
             "added": added,
             "removed": removed,
             "lines": lines,
@@ -312,8 +349,13 @@ fn emit_event(
             head.push_str(&format!("  switch from {}", from.unwrap_or(0)));
         }
         let preview = capped_join(&snap.lines, 4, 140);
+        let mark = if visual && added.is_empty() && removed.is_empty() {
+            format!("~visual {vdiff:.1}  ")
+        } else {
+            String::new()
+        };
         println!(
-            "{head}  +{} −{}  {:.0} ms  {preview}",
+            "{head}  +{} −{}  {mark}{:.0} ms  {preview}",
             added.len(),
             removed.len(),
             snap.capture_ms + snap.ocr_ms
@@ -350,7 +392,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
                 return false;
             }
         };
-        emit_event(json, started, &snap, &[], &[], false, None);
+        emit_event(json, started, &snap, &[], &[], false, None, false, 0.0);
         return true;
     }
 
@@ -381,6 +423,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
     let mut prev_pid: Option<i32> = pid;
     let mut prev_sig = String::new();
     let mut prev_lines: Vec<String> = Vec::new();
+    let mut prev_visual: Vec<u8> = Vec::new();
     let mut frames = 0usize;
     let mut changes = 0usize;
     let mut last_emit = Instant::now();
@@ -402,6 +445,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
         if from != Some(target) {
             prev_sig.clear();
             prev_lines.clear();
+            prev_visual.clear();
         }
         prev_pid = Some(target);
 
@@ -415,7 +459,13 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
         frames += 1;
 
         let first = prev_sig.is_empty();
-        let changed = first || snap.sig != prev_sig;
+        let vdiff = if first || switched {
+            0.0
+        } else {
+            visual_diff(&prev_visual, &snap.visual)
+        };
+        let visual = !first && !switched && visual_changed(&prev_visual, &snap.visual);
+        let changed = first || snap.sig != prev_sig || visual;
         if changed || switched {
             changes += 1;
             let (added, removed) = if first || switched {
@@ -423,7 +473,9 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
             } else {
                 diff_lines(&prev_lines, &snap.lines)
             };
-            emit_event(json, started, &snap, &added, &removed, switched, from);
+            emit_event(
+                json, started, &snap, &added, &removed, switched, from, visual, vdiff,
+            );
             last_emit = Instant::now();
         } else if json && last_emit.elapsed() >= HEARTBEAT {
             let t_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
@@ -435,6 +487,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
         }
         prev_sig = snap.sig;
         prev_lines = snap.lines;
+        prev_visual = snap.visual;
 
         // Sleep only what is left of the period: a capture slower than the
         // period must not be followed by another pause.
@@ -623,6 +676,26 @@ mod tests {
         assert_eq!(removed.len(), 3);
         assert_eq!(added[0], "new 0");
         assert_eq!(removed[0], "old 0");
+    }
+
+    #[test]
+    fn visual_diff_sees_pure_picture_changes_and_ignores_noise() {
+        let a = vec![100u8; 256];
+        let mut noise = a.clone();
+        for (i, v) in noise.iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 100 } else { 101 };
+        }
+        assert!(!visual_changed(&a, &noise));
+        assert!(visual_diff(&a, &noise) <= 0.5);
+        let mut swapped = a.clone();
+        for v in swapped.iter_mut().take(128) {
+            *v = 200;
+        }
+        assert!(visual_changed(&a, &swapped));
+        assert!(visual_diff(&a, &swapped) >= 40.0);
+        // Missing grids never count as a visual change.
+        assert!(!visual_changed(&[], &swapped));
+        assert_eq!(visual_diff(&a, &noise[..10]), 255.0);
     }
 
     #[test]

@@ -5,9 +5,65 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
-## [Unreleased]
+## [0.0.20] – 2026-12-17
 
-The floating composer, and the speech pipeline it stands on made to work again.
+Acts while you are still speaking, speaks with natural local voices, sees
+picture-only changes, and lets the model plan open-ended goals from the orb.
+
+### Added
+
+- **Live execution while speaking.** The composer no longer waits for the
+  sentence to end: a partial transcript that stays stable for 240 ms and names
+  a complete fast command (shortcut, scroll, app launch) runs immediately,
+  without closing the microphone. If the sentence keeps growing, only the newly
+  added steps run (chains extend live); when the final result arrives, steps
+  that already ran are not repeated — identical finals just show the earlier
+  outcome. Answer-while-listening remains a spoken sentence.
+- **Natural local voices.** `rustdive::voice` runs a persistent TTS worker
+  (`scripts/voice_worker.py`) against engines already installed on the machine:
+  Supertonic 3 (ONNX, German + English, ~0.8–1.1 s warm) and Kokoro-82M
+  (`af_heart`, English, ~0.25 s warm). English uses Kokoro when present,
+  German uses Supertonic; anything missing falls back to the system `say`
+  voice, never silence. Workers are pre-warmed by the HUD so the first answer
+  does not pay the load. `RUSTDIVE_TTS=off|say|supertonic|kokoro` and
+  `RUSTDIVE_TTS_VOICE` override.
+- **Faster end of speech.** The recognizer's silence window dropped from 1.4 s
+  to 0.65 s (final grace 2.5 s) — the sentence closes ~0.75 s sooner, and the
+  early-execution path acts before it closes.
+- **Answers race the models.** `llm::answer_with` starts the chat model and
+  Apple's on-device model at the same instant: the chat model wins if it answers
+  within 1.4 s, otherwise Apple's answer (about 1.3 s) is used the moment its
+  window passes — a slow endpoint costs 1.4 s, never 6 s. The same race powers
+  `llm::draft_post`.
+- **Deeper planning in the orb.** When the router and the single-step ranker
+  cannot complete a goal, the HUD runs `rustdive do` (LLM planner through the
+  same gate, brake and journal, up to 5 steps) and shows the plan trace on the
+  card.
+- **Post drafting on LinkedIn and X.** "Schreib einen LinkedIn-Beitrag: …",
+  "Verfasse einen Post auf X über …", "write a LinkedIn post about …" open the
+  platform's composer in the browser and fill it with the dictated text or an
+  LLM draft (≤600 chars, matching the topic language). Nothing is posted
+  automatically — the person reviews and presses the platform's own button.
+- **Visual changes without text.** `Capture::grid16()` renders a 16×16
+  luminance grid via CoreGraphics (no PNG, no model); `rustdive stream` compares
+  grids (mean absolute difference ≥ 1.2 of 255) and emits frames that changed
+  only visually with `"visual": true`, `"visual_diff"`, and empty
+  added/removed. `see` stays the on-demand deep look.
+- **Fast launch path.** App launches skip `wait_for_front` when no step
+  follows, app resolution is cached, and the front-wait sleeps dropped from
+  160/120/50 ms to 70/50/20 ms.
+
+### Changed
+
+- `rustdive say` now uses the natural local voices when available.
+- The composer's help answer mentions live acting, planning and post drafts.
+
+### Fixed
+
+- Stream no longer misses chart redraws, swapped images or colour-only layout
+  changes: the text hash alone had ignored them.
+
+
 
 ### Added
 
@@ -69,7 +125,7 @@ The floating composer, and the speech pipeline it stands on made to work again.
 - **Live microphone recognition in the Rust speech helper**
   (`rustdive-speaking`): `AVAudioEngine` input tap feeding an
   `SFSpeechAudioBufferRecognitionRequest`; partial results are emitted while
-  the sentence is spoken, the sentence ends after 1.4 s without a new partial,
+  the sentence is spoken, the sentence ends after 0.65 s without a new partial,
   and `endAudio` collects the final result. The speech permission is requested
   by the helper itself when the system has not asked yet (`requestAuthorization:`
   plus polling) instead of failing with "notDetermined".

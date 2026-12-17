@@ -156,8 +156,9 @@ rustdive watch [--pid P]      continuous run over one connection, with percentil
 rustdive live --pid P          the tree as a stream: one JSON line per change, with
                               capture percentiles (--seconds S, --hz N)
 rustdive stream [--pid P]     the screen as a live stream: capture the front window,
-                              OCR, hash, one JSON line per text change (--once,
-                              --seconds S, --hz N, --json); pixels stay local
+                              OCR + 16×16 luminance grid, one JSON line per text or
+                              visual change (--once, --seconds S, --hz N, --json);
+                              pixels stay local
 rustdive text [--pid P]       what the window says, one line per readable thing;
                               --focus names the element that takes the next keystroke
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
@@ -183,7 +184,9 @@ rustdive scroll --pid P --confirm [--dy -5] [--at X,Y]   a wheel event in that
 rustdive drag --pid P --confirm --from X,Y --to X,Y      a drag, for what has no
                               node to press: a scrollbar, an icon, a canvas
 rustdive speech --file FILE   speech to text, locally, through the service
-rustdive say TEXT             speak a sentence with the system voice; presses nothing
+rustdive say TEXT             speak a sentence with the local natural voice
+                              (Kokoro/Supertonic when installed, else system say);
+                              presses nothing
 rustdive relay --bind ADDR:PORT --pid P   a goal from another device: POST /goal
                               with Authorization: Bearer <session token>
 rustdive listen [--file F]    speech while it happens: partial results as they arrive,
@@ -402,9 +405,14 @@ first second — live microphone recognition in the Rust speech helper
 (`rustdive listen --json --follow`): the orb turns with a halo, pulses and
 shows equalizer bars while the microphone is open. The moment a sentence starts,
 the window unfolds around the orb into a glass card and the live transcript
-appears word by word; when the sentence settles (1.4 s without a new partial),
-the card shows the answer and the system voice reads it aloud while the
-microphone is closed. Then the orb listens again.
+appears word by word. **Complete fast commands act while you are still
+speaking**: a partial transcript that stays stable for 240 ms (shortcuts, scroll,
+app launches) runs at once without closing the microphone, chains extend as more
+words arrive, and the final result never repeats a step that already ran. The
+sentence closes after 0.65 s without a new partial; questions are shown and
+read aloud with a natural local voice (Kokoro for English, Supertonic 3 for
+German, system `say` as fallback) while the microphone is closed, then the orb
+listens again.
 
 A sentence is routed to an action first, and to a question only when it is one.
 The fast router works in microseconds; everything it names still runs through the
@@ -416,8 +424,10 @@ service, the gate, the brake and the journal. It speaks German and English:
 | "Mach das Fenster zu", "neuer Tab", "rückgängig", "Vollbild", "speichern", "geh zurück" | the matching macOS shortcut (`cmd+w`, `cmd+t`, `cmd+z`, `ctrl+cmd+f`, `cmd+s`, `cmd+[`) posted through the service |
 | "scroll runter", "nach oben", "seite runter" | a wheel event in the front window through the service |
 | "schreib Hallo", "drück Enter", "click Speichern" | typing, one key, or `run`'s ranker and gate in the app in front |
-| "Öffne Safari und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled |
-| a question | answered by the chat model (6 s timeout), or Apple's on-device model; the visible screen text is included when it can be read; the system voice reads the answer |
+| "Öffne Safari und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled, fast steps already running while you speak |
+| "Schreib einen LinkedIn-Beitrag: …", "Verfasse einen Post auf X über …" | opens the platform's composer in the browser and fills it with the dictated text or an LLM draft (never auto-posted; you review and publish) |
+| an open multi-step goal the router cannot finish | `rustdive do` LLM planner (same gate, brake, journal, ≤5 steps), trace shown on the card |
+| a question | answered by the chat model or Apple's on-device model, raced in parallel (chat wins if it answers within 1.4 s, otherwise Apple at ~1.3 s); visible screen text is included when it can be read; the natural voice reads the answer |
 | "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
 | "stop" | ends the step in flight (`stop --once`), no brake |
 
@@ -426,18 +436,23 @@ tab", "Save", "Undo" …); a tap sends the same phrase a spoken sentence takes.
 The panel shows "Starting…" until the recognizer reports the microphone
 attached and "Listening" only once it is recording. After an answer the card
 stays with its suggestion chips for a few seconds while the microphone re-opens,
-then folds back to the orb. The chat model gets six seconds for a spoken
-question before the answer falls through to Apple's on-device model — a busy or
-asleep endpoint costs a pause, not half a minute.
+then folds back to the orb.
 
-The voice is chosen per language from the installed system voices
-(`RUSTDIVE_VOICE` overrides it): Anna for German, Samantha for English on a
-stock Mac.
+The voice is natural and local: English speaks through Kokoro-82M (`af_heart`,
+~0.25 s warm) and German through Supertonic 3 (~0.8–1.1 s warm) when those
+engines are present in `~/.venvs/supertonic` / `~/.venvs/kokoro-v4`; workers are
+pre-warmed at HUD start and fall back to the system voice (`say`) when an
+engine is missing. `RUSTDIVE_TTS=off|say|supertonic|kokoro` and
+`RUSTDIVE_TTS_VOICE` override; `RUSTDIVE_VOICE` still picks the system
+fallback voice (Anna/Samantha here).
 
 `rustdive stream` is the live visual stream: capture the front window, read its
-text with the system OCR, hash it, and emit one JSON line per change — pixels
+text with the system OCR, hash it, and keep a 16×16 luminance grid, emitting one
+JSON line per text **or pure visual** change (`"visual": true` when only the
+picture moved: chart redraws, swapped images, colour/layout shifts) — pixels
 stay on the machine and no model is called per frame. `--once` gives one
-snapshot; the composer uses it for questions about the screen.
+snapshot; the composer uses it for questions about the screen, and `rustdive
+see` remains the on-demand deep look with PNG + optional vision model.
 
 Say it or type it: the small keyboard chip beside the orb opens the same card
 with a text field; the panel only becomes active and takes the keyboard while
