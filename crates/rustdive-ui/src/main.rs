@@ -301,6 +301,21 @@ fn main() -> std::process::ExitCode {
                             };
                         });
                     }
+                    Cmd::Setting { key, value } => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match rustdive::config::apply_setting(&key, value.as_deref()) {
+                            Ok(what) => {
+                                ws.note = format!("Saved · {what}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                ws.note = format!("Not saved: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
                     Cmd::Refresh => {}
                 }
             } else if let Some((pid, goal)) = auftrag(&url) {
@@ -373,6 +388,13 @@ fn settings_json() -> serde_json::Value {
         "vision": mask(&cfg.vision),
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
         "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "prefs": {
+            "instructions": rustdive::config::instructions().unwrap_or_default(),
+            "pace": rustdive::config::setting("pace").unwrap_or_else(|| "normal".into()),
+            "mode": rustdive::config::setting("mode").unwrap_or_else(|| "balanced".into()),
+            "speak": rustdive::config::setting("speak").unwrap_or_else(|| "never".into()),
+            "proactive": rustdive::config::setting("proactive").unwrap_or_else(|| "card".into()),
+        },
         "error": err,
     })
 }
@@ -447,6 +469,11 @@ enum Cmd {
         pid: i32,
         goal: String,
     },
+    /// Change one of the personal preferences from the Settings view.
+    Setting {
+        key: String,
+        value: Option<String>,
+    },
     Refresh,
 }
 
@@ -500,6 +527,21 @@ fn cmd(url: &str) -> Option<Cmd> {
                 return None;
             }
             Some(Cmd::Run { pid, goal })
+        }
+        "setting" => {
+            let key = json.get("key")?.as_str()?.trim().to_string();
+            let known = matches!(
+                key.as_str(),
+                "instructions" | "pace" | "mode" | "speak" | "proactive"
+            );
+            if !known {
+                return None;
+            }
+            let value = match json.get("value") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_str()?.to_string()),
+            };
+            Some(Cmd::Setting { key, value })
         }
         "refresh" => Some(Cmd::Refresh),
         _ => None,
@@ -820,6 +862,21 @@ mod tests {
         let stop = "file:///x#rd-cmd:%7B%22op%22%3A%22stop%22%2C%22clear%22%3Atrue%7D";
         assert_eq!(cmd(stop), Some(Cmd::Stop { clear: true }));
         assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+        let setting = "file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22pace%22%2C%22value%22%3A%22fast%22%7D";
+        assert_eq!(
+            cmd(setting),
+            Some(Cmd::Setting {
+                key: "pace".into(),
+                value: Some("fast".into())
+            })
+        );
+        // Only the five personal preferences are editable, not model roles.
+        assert_eq!(
+            cmd(
+                "file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22llm%22%2C%22value%22%3A%22x%22%7D"
+            ),
+            None
+        );
         // A question has no pid: the picker can be empty and the sentence still
         // reaches the classifier. Only a negative pid is malformed.
         assert_eq!(

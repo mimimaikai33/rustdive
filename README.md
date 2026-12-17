@@ -266,6 +266,11 @@ rustdive config set --proactive off|card|voice         # suggestion after silenc
 rustdive config unset --instructions                   # or --pace, --mode, …
 ```
 
+The same five preferences can be edited in the `rustdive ui` window under
+**Settings** (instructions text field, four selects); both write the same local
+`config.json` through the same value table. Card colours set by voice
+(`hud_bg`/`hud_fg`) are stored there too and come back on the next start.
+
 Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with
 `LLM` and `VISION`), then `~/Library/Application Support/rustdive/config.json`,
 then the local default. `rustdive models` prints the endpoint, which source won,
@@ -386,7 +391,7 @@ A real window and an agent workspace in one, six views:
 | **Plan** | the steps that would run, each with the element it would touch, the risk the gate assigned and the decision it would take |
 | **Approvals** | what is waiting for you: allow or deny, one card per pending action, the irreversible ones marked as such |
 | **History** | the journal as it is written — sequence number, kind, payload, chain |
-| **Settings** | the model roles with the source each one came from, the in-front rule, the write budget |
+| **Settings** | the model roles with the source each one came from, the in-front rule, the write budget — and the five personal preferences (instructions, pace, mode, speak, proactive), editable in the page |
 | **Permissions** | onboarding for the two rights, with the current state and the button that asks for the missing one |
 
 One window at a time, enforced: a second instance takes no lock, says so and
@@ -471,7 +476,12 @@ service, the gate, the brake and the journal. It speaks German and English:
 | "Schreibe ein Gedicht über den Herbst", "schreib eine E-Mail an Max" | the model drafts the content (same language, content only) and types it into the app in front; literal "schreib Hallo" / "type …" still types exactly those words |
 | "Öffne Safari und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled, fast steps already running while you speak |
 | "Schreib einen LinkedIn-Beitrag: …", "Verfasse einen Post auf X über …" | opens the platform's composer in the browser and fills it with the dictated text or an LLM draft (never auto-posted; you review and publish) |
-| an open multi-step goal the router cannot finish, or a natural imperative ("prüfe meine E-Mails", "check my mail") | `rustdive do` LLM planner (same gate, brake, journal, ≤8 steps), each step streamed into the trace on the card as it lands |
+| an open multi-step goal the router cannot finish, or a natural imperative ("räume die Notizen auf") | `rustdive do` LLM planner (same gate, brake, journal, ≤12 steps), each step streamed into the trace on the card as it lands |
+| "prüfe meine E-Mails", "check my mail" | reads the visible mailbox with the local model and recommends which message to answer first and what the reply should say |
+| "antworte auf die erste E-Mail", "reply to the first email" | drafts the reply body on the local model (same language, steered by what you add) and puts it on the clipboard, shown on the card |
+| "sende die Antwort", "send the reply"; "antworte … und sende sie ab" | puts this session's own reply draft into a focused reply field (AX-checked, `⌘V`), confirms it on screen, and presses Send through the ranked gate; the chain form runs draft, paste and send together |
+| "wechsle zum Fenster X", "switch to the window X" | raises that window of the app in front (`AXRaise`), refuses when zero or several titles match, and confirms it is focused before the next step presses; chains with a following shortcut |
+| "weiter", "continue", "mach weiter" | resumes the plan a person interrupted, with its landed steps kept as history and the step counter continued |
 | a question, "was empfiehlst du?", "was soll ich antworten?" | answered by the chat model or Apple's on-device model, raced in parallel (chat wins if it answers within 1.4 s, otherwise Apple at ~1.3 s); visible screen text and the last result are included when they can be read; the answer streams as text on the card |
 | "lies das vor", "read it aloud" | the last result on the card is read again, no model involved (audible when the voice is enabled) |
 | "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
@@ -594,6 +604,7 @@ nothing here is rounded in the flattering direction.
 | Service memory | 3.6 MB (`vmmap`, physical footprint) |
 | `rustdive-app` | 956,192 bytes |
 | `rustdive` | 1,454,192 bytes |
+| Task suite, 7 deterministic tasks on a local fixture | 21 of 21 green over 3 repetitions; each task 0.1–1.2 s; see `docs/measurements/tasks.md` |
 
 Read cost is not one number, because the app answers at its own speed: the same
 walk that takes 76 ms against a WebKit window takes 0.6 ms per element against

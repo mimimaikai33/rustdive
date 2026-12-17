@@ -375,6 +375,14 @@ impl Listener {
     }
 }
 
+/// A plan a person took over from, kept so "continue" can pick it up: the goal
+/// and the steps that already succeeded.
+#[derive(Clone, Debug)]
+struct ResumeState {
+    goal: String,
+    done: Vec<String>,
+}
+
 enum Msg {
     Speech(u64, Event),
     /// stderr of the listener, or its end.
@@ -391,6 +399,8 @@ enum Msg {
         theme: Option<intent::ThemeRequest>,
         /// Clear the session's remembered context after this result.
         reset: bool,
+        /// Set when the planner was interrupted by a person and can be resumed.
+        resume: Option<ResumeState>,
     },
     /// The voice has finished this sentence (serial); a spoken-over sentence
     /// arrives with an older serial and is ignored.
@@ -600,6 +610,16 @@ fn planner_step_line(line: &str) -> Option<String> {
     Some(format!("{mark} {goal}"))
 }
 
+/// What one planner run produced.
+struct PlannerRun {
+    text: String,
+    note: String,
+    trace: Vec<String>,
+    /// The goal and the steps that already ran, when a person interrupted the
+    /// plan (stop `human-input`). "continue" resumes from here.
+    resume: Option<ResumeState>,
+}
+
 /// Runs the deeper LLM planner (`rustdive do`) for an open-ended goal that
 /// neither the router nor the single-step ranker could complete. The planner
 /// presses only through the same gate, brake and journal as everything else.
@@ -607,27 +627,33 @@ fn planner_step_line(line: &str) -> Option<String> {
 /// so the card streams the trace while the plan is still running.
 fn planner_fallback(
     goal: &str,
+    done: &[String],
     tx: &mpsc::Sender<Msg>,
     prefix: &[String],
-) -> Option<(String, String, Vec<String>)> {
+) -> Option<PlannerRun> {
     let pid = rustdive_mac::ax::frontmost_pid()?;
     let (model, _) = rustdive::llm::configured();
     model?;
     let cli = crate::live::producer()?;
+    let mut args: Vec<String> = vec![
+        "do".into(),
+        "--pid".into(),
+        pid.to_string(),
+        "--confirm".into(),
+        "--json".into(),
+        "--ask-stdin".into(),
+        "--max-steps".into(),
+        "0".into(),
+        "--settle".into(),
+        "2500".into(),
+    ];
+    for g in done {
+        args.push("--done".into());
+        args.push(g.clone());
+    }
+    args.push(goal.to_string());
     let mut child = std::process::Command::new(cli)
-        .args([
-            "do",
-            "--pid",
-            &pid.to_string(),
-            "--confirm",
-            "--json",
-            "--ask-stdin",
-            "--max-steps",
-            "0",
-            "--settle",
-            "2500",
-            goal,
-        ])
+        .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -636,6 +662,7 @@ fn planner_fallback(
     let mut stdin = Some(child.stdin.take()?);
     let stdout = child.stdout.take()?;
     let mut steps: Vec<String> = Vec::new();
+    let mut done_goals: Vec<String> = done.to_vec();
     let mut summary: Option<Value> = None;
     let mut asked = Vec::<String>::new();
     for line in BufReader::new(stdout).lines() {
@@ -666,6 +693,13 @@ fn planner_fallback(
                 summary = Some(v);
                 continue;
             }
+            if v.get("result").and_then(Value::as_str) == Some("green")
+                && let Some(g) = v.get("goal").and_then(Value::as_str)
+                && !g.trim().is_empty()
+                && !done_goals.iter().any(|d| d == g)
+            {
+                done_goals.push(g.to_string());
+            }
         }
         if let Some(entry) = planner_step_line(trimmed) {
             steps.push(entry);
@@ -679,8 +713,22 @@ fn planner_fallback(
         *slot = None;
     }
     let summary = summary?;
+    let stop = summary.get("stop").and_then(Value::as_str).unwrap_or("");
+    let resume = if stop == "human-input" {
+        Some(ResumeState {
+            goal: goal.to_string(),
+            done: done_goals,
+        })
+    } else {
+        None
+    };
     let (text, note) = planner_summary_text(&summary);
-    Some((text, note, steps))
+    Some(PlannerRun {
+        text,
+        note,
+        trace: steps,
+        resume,
+    })
 }
 
 /// Handles one sentence on its own thread so the card keeps drawing and keeps
@@ -694,6 +742,7 @@ fn spawn_work(
     goal: String,
     pre: Option<(Plan, Vec<Done>)>,
     last: Option<String>,
+    resume_seed: Option<ResumeState>,
     tx: mpsc::Sender<Msg>,
 ) {
     std::thread::spawn(move || {
@@ -704,18 +753,38 @@ fn spawn_work(
         let mut trace: Vec<String> = Vec::new();
         let theme: Option<intent::ThemeRequest> = None;
         let mut reset = false;
-        if let Some((plan, prefix)) = pre {
+        let mut resume_out: Option<ResumeState> = None;
+        if let Some(seed) = resume_seed {
+            // "Weiter": run the planner again with the interrupted goal and the
+            // steps that already landed as history.
+            match planner_fallback(&seed.goal, &seed.done, &tx, &[]) {
+                Some(run) => {
+                    trace = run.trace;
+                    text = run.text;
+                    note = run.note;
+                    speak = intent::speaks_actions(mode);
+                    resume_out = run.resume;
+                }
+                None => {
+                    text =
+                        "The plan could not be resumed (no chat model or no app in front).".into();
+                    note = "Resume failed".into();
+                    speak = false;
+                }
+            }
+        } else if let Some((plan, prefix)) = pre {
             let outcome = intent::execute_steps(&plan.steps, &plan.summary, prefix);
             trace = trace_lines(&outcome.trace);
             text = outcome.text;
             note = outcome.note;
             speak = outcome.ok && intent::speaks_actions(mode);
             if !outcome.ok
-                && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal, &tx, &trace)
+                && let Some(run) = planner_fallback(&goal, &[], &tx, &trace)
             {
-                text = ptext;
-                note = pnote;
-                trace.extend(ptrace);
+                text = run.text;
+                note = run.note;
+                trace.extend(run.trace);
+                resume_out = run.resume;
                 speak = intent::speaks_actions(mode);
             }
         } else if let Some(change) = intent::theme_request(&goal) {
@@ -740,6 +809,7 @@ fn spawn_work(
                 trace: Vec::new(),
                 theme: Some(change),
                 reset,
+                resume: None,
             });
             return;
         } else {
@@ -839,11 +909,12 @@ fn spawn_work(
                     speak = outcome.ok && intent::speaks_actions(mode);
                     if !outcome.ok
                         && allow_planner
-                        && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal, &tx, &trace)
+                        && let Some(run) = planner_fallback(&goal, &[], &tx, &trace)
                     {
-                        text = ptext;
-                        note = pnote;
-                        trace.extend(ptrace);
+                        text = run.text;
+                        note = run.note;
+                        trace.extend(run.trace);
+                        resume_out = run.resume;
                         speak = intent::speaks_actions(mode);
                     }
                 }
@@ -871,6 +942,7 @@ fn spawn_work(
             trace,
             theme,
             reset,
+            resume: resume_out,
         });
     });
 }
@@ -899,8 +971,8 @@ pub fn run() -> std::process::ExitCode {
         reachable: false,
         suggestions: suggestions_for(front0.as_deref()),
         trace: Vec::new(),
-        bg: None,
-        fg: None,
+        bg: rustdive::config::setting("hud_bg"),
+        fg: rustdive::config::setting("hud_fg"),
     });
 
     // Load the local natural voices now, while the orb is idle: the first
@@ -979,6 +1051,9 @@ pub fn run() -> std::process::ExitCode {
     let mut proactive_checked: u64 = 0;
     // The gate's question while the planner waits for a yes or no.
     let mut approval_question: Option<String> = None;
+    // A plan a person interrupted: "continue" resumes it, and after they pause
+    // it resumes on its own.
+    let mut resume_state: Option<ResumeState> = None;
 
     // The window size follows the card, not the other way round: every tick
     // moves the frame a step toward the size this state asks for, so the panel
@@ -1186,6 +1261,41 @@ pub fn run() -> std::process::ExitCode {
                         }
                         continue;
                     }
+                    // "mach weiter" / "continue": resume the plan a person just
+                    // interrupted, with the steps that already landed as history.
+                    if intent::resume_request(&t) {
+                        match resume_state.take() {
+                            Some(seed) => {
+                                partial_text.clear();
+                                debug(&format!("resume: {}", seed.goal));
+                                mode = "working";
+                                patch(&fenster, &state, |s| {
+                                    s.transcript.clear();
+                                    s.mode = "working";
+                                    s.note = "Resuming…".into();
+                                });
+                                spawn_work(
+                                    "resume".into(),
+                                    None,
+                                    last_result.clone(),
+                                    Some(seed),
+                                    tx.clone(),
+                                );
+                            }
+                            None => {
+                                let _ = tx.send(Msg::Work {
+                                    text: "There is no interrupted plan to resume.".into(),
+                                    note: "Resume".into(),
+                                    speak: false,
+                                    trace: Vec::new(),
+                                    theme: None,
+                                    reset: false,
+                                    resume: None,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     if mode == "speaking" {
                         // Barge-in: the person spoke over the answer.
                         rustdive::voice::stop_speaking();
@@ -1215,6 +1325,7 @@ pub fn run() -> std::process::ExitCode {
                                 trace: trace_lines(&early_outcome.trace),
                                 theme: None,
                                 reset: false,
+                                resume: None,
                             });
                             continue;
                         }
@@ -1228,6 +1339,7 @@ pub fn run() -> std::process::ExitCode {
                             t,
                             Some((pre_plan, early_outcome.trace)),
                             last_result.clone(),
+                            None,
                             tx.clone(),
                         );
                         patch(&fenster, &state, |s| {
@@ -1238,7 +1350,7 @@ pub fn run() -> std::process::ExitCode {
                         continue;
                     }
                     mode = "working";
-                    spawn_work(t, None, last_result.clone(), tx.clone());
+                    spawn_work(t, None, last_result.clone(), None, tx.clone());
                     patch(&fenster, &state, |s| {
                         s.mode = "working";
                         s.note = "Working…".into();
@@ -1253,9 +1365,21 @@ pub fn run() -> std::process::ExitCode {
                     trace,
                     theme,
                     reset,
+                    resume,
                 } => {
                     approval_question = None;
                     if let Some(change) = theme {
+                        if change.reset {
+                            let _ = rustdive::config::set_setting("hud_bg", None);
+                            let _ = rustdive::config::set_setting("hud_fg", None);
+                        } else {
+                            if let Some(bg) = &change.background {
+                                let _ = rustdive::config::set_setting("hud_bg", Some(bg));
+                            }
+                            if let Some(fg) = &change.foreground {
+                                let _ = rustdive::config::set_setting("hud_fg", Some(fg));
+                            }
+                        }
                         patch(&fenster, &state, |s| {
                             if change.reset {
                                 s.bg = None;
@@ -1274,7 +1398,7 @@ pub fn run() -> std::process::ExitCode {
                         // The work in flight was steered by a newer sentence;
                         // that sentence runs now and its result is the one shown.
                         mode = "working";
-                        spawn_work(next, None, last_result.clone(), tx.clone());
+                        spawn_work(next, None, last_result.clone(), None, tx.clone());
                         patch(&fenster, &state, |s| {
                             s.mode = "working";
                             s.text.clear();
@@ -1283,6 +1407,7 @@ pub fn run() -> std::process::ExitCode {
                         });
                         continue;
                     }
+                    resume_state = resume;
                     if text.trim().is_empty() && trace.is_empty() && note.trim().is_empty() {
                         // Nothing to show (the classifier read plain talk, or
                         // a step produced no report): the card stays as it is.
@@ -1297,6 +1422,7 @@ pub fn run() -> std::process::ExitCode {
                     debug(&format!("work speak={speak}: {text}"));
                     if reset {
                         last_result = None;
+                        resume_state = None;
                     } else {
                         last_result = Some(text.clone());
                     }
@@ -1518,7 +1644,7 @@ pub fn run() -> std::process::ExitCode {
                         }
                         patch(&fenster, &state, |s| s.transcript = goal.clone());
                         mode = "working";
-                        spawn_work(goal, None, last_result.clone(), tx.clone());
+                        spawn_work(goal, None, last_result.clone(), None, tx.clone());
                         patch(&fenster, &state, |s| {
                             s.mode = "working";
                             s.text.clear();
@@ -1702,6 +1828,35 @@ pub fn run() -> std::process::ExitCode {
             proactive_checked = last_task;
             let last = last_result.clone().unwrap_or_default();
             spawn_proactive(last_task, last, tx.clone());
+        }
+
+        // A plan a person took over resumes when they pause: no partial
+        // sentence, nothing pending, the person's own input quiet for 1.5 s
+        // and the interruption 2.2 s old.
+        if let Some(seed) = resume_state.clone()
+            && partial_text.trim().is_empty()
+            && pending.is_empty()
+            && approval_question.is_none()
+            && !typing
+            && matches!(mode, "listening" | "idle")
+            && last_work_at.elapsed() >= Duration::from_millis(2200)
+            && rustdive_mac::input::seconds_since_last_human_input().is_none_or(|s| s >= 1.5)
+        {
+            resume_state = None;
+            debug(&format!("auto-resume: {}", seed.goal));
+            mode = "working";
+            patch(&fenster, &state, |s| {
+                s.mode = "working";
+                s.note = "Resuming…".into();
+            });
+            spawn_work(
+                "resume".into(),
+                None,
+                last_result.clone(),
+                Some(seed),
+                tx.clone(),
+            );
+            continue;
         }
 
         // Window geometry: one step toward the size this state asks for.

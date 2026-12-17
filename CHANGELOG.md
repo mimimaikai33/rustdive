@@ -5,6 +5,47 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.23] – 2026-12-17
+
+The composer keeps what a person takes over from, the workspace edits the
+preferences, mail replies get sent, windows are named and raised, and a small
+fixture suite puts a number on end-to-end success.
+
+### Added
+
+- **Resume after a person takes over.** A chain `do` ended with `human-input`
+  stays in the composer; "weiter"/"continue" — or simply pausing for a moment —
+  runs the planner again on the same goal with the steps that already landed as
+  done history (`do --done STEP`…): the model sees what is done, does not repeat
+  it, and the step counter continues after them. "vergiss alles" clears it.
+- **Preferences in the workspace Settings view.** The page edits standing
+  instructions, pace, model speed, spoken replies and proactive cards through a
+  `setting` workspace command with the same value table as
+  `rustdive config set`; only those five keys are accepted. Card colours set by
+  voice (`hud_bg`/`hud_fg`) persist and come back on the next start.
+- **Send the reply.** "sende die Antwort"/"send the reply" — and "antworte … und
+  sende sie ab" as one chain — puts the reply draft this process wrote onto the
+  clipboard into a focused reply field (AX-checked first, `⌘V` only when the
+  paste cannot land in a search box), confirms it by reading the window again,
+  and presses Send through the ranked gate. Without a draft from this process
+  it only presses Send on what the person composed; text copied from elsewhere
+  is never typed into an app.
+- **Named windows.** "wechsle zum Fenster X"/"switch to the window X" raises
+  that window of the app in front (`AXRaise`), refuses when zero or several
+  titles match (naming them), and confirms the app reports it as the focused
+  window before the next step runs; chains with a following shortcut.
+- **Task suite.** `bench/tasks.py` + `bench/fixture.swift`: seven deterministic
+  tasks on a local AppKit fixture, judged by the fixture's state file and not by
+  RustDive's verdict, measured **21 of 21** over three repetitions; see
+  `docs/measurements/tasks.md`.
+
+### Fixed
+
+- Safety wording in this file, README and `docs/parity.md`: a spoken or typed
+  confirmed command is the person's decision for an unknown or irreversible
+  control (the risk stays journaled); without `--confirm` nothing is pressed and
+  a policy file can still refuse outright.
+
 ## [0.0.22] – 2026-12-17
 
 A whole session: unclassified speech asks the local model what it is, German and
@@ -21,16 +62,17 @@ draws the target ring and marks is back in Rust.
   instruction still becomes a goal for `run`/the planner — the model never picks
   an element or a risk.
 - **Planner chains across apps** (`70f25a5`, `a6a9166`). `do` gained `launch` and
-  `switch_app` steps, a prompt a small model can follow, and a gate that asks the
-  person (yes/no through the composer) instead of silently ending the run. A
-  spoken command is the decision for an unknown control (`ba37100`): no second
-  allow question for a control the person just named.
+  `switch_app` steps and a prompt a small model can follow. A spoken command is
+  the decision for an unknown control (`ba37100`): no second allow question for
+  a control the person just named; the yes/no path behind `--ask-stdin` remains
+  for a custom approval hook.
 - **Mail triage and reply drafting on the local model** (`706d0a0`). "prüfe meine
   E-Mails" reads the mailbox on screen and recommends which message to answer
   first and what the reply should say; "antworte auf die erste E-Mail" drafts the
   reply body (same language, steered by what the person adds) and puts it on the
-  clipboard. Sending goes through the planner and the irreversible gate, which
-  pauses for a person first.
+  clipboard. Sending is a spoken command like any other: through the gate, the
+  brake and the journal, the risk recorded; without `--confirm` nothing is
+  pressed.
 - **Bilingual recognition, German and English in their own lanes** (`fb1413e`,
   `57b5ba2`). Both languages are heard equally by the same microphone; a command
   in either language routes without switching the input source. Live tasks just

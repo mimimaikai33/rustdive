@@ -1043,6 +1043,119 @@ impl AppHandle {
     }
 }
 
+/// Picks the one window title that means `want`.
+///
+/// Exact (case-insensitive) wins; otherwise a title that contains the words or
+/// is contained in them. More than one candidate is refused, naming them: the
+/// same rule the ranker follows, because a window is as wrong a guess as a
+/// button. `Err` carries the sentence the caller can show.
+pub fn match_window_title(titles: &[String], want: &str) -> Result<usize, String> {
+    let w = want
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_lowercase();
+    if w.is_empty() {
+        return Err("no window title given".into());
+    }
+    let low: Vec<String> = titles.iter().map(|t| t.to_lowercase()).collect();
+    let named = |list: &[String]| -> String {
+        list.iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let exact: Vec<usize> = (0..titles.len()).filter(|&i| low[i] == w).collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    let partial: Vec<usize> = (0..titles.len())
+        .filter(|&i| !low[i].is_empty() && (low[i].contains(&w) || w.contains(&low[i])))
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0]),
+        0 => Err(format!(
+            "no window matches {want:?}; open: {}",
+            named(titles)
+        )),
+        _ => Err(format!(
+            "{} windows match {want:?}: {}",
+            partial.len(),
+            named(
+                &partial
+                    .iter()
+                    .map(|&i| titles[i].clone())
+                    .collect::<Vec<_>>()
+            )
+        )),
+    }
+}
+
+impl AppHandle {
+    /// Titles and elements of the app's windows, in the order the app lists
+    /// them (front to back).
+    pub fn windows(&self) -> Vec<(String, Cf)> {
+        // SAFETY: pure query on the retained application element.
+        unsafe {
+            attr(self.app.raw(), "AXWindows")
+                .and_then(|v| v.as_array_owned())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|w| {
+                    let title = attr_string(w.raw(), "AXTitle").unwrap_or_default();
+                    (title, w)
+                })
+                .collect()
+        }
+    }
+
+    /// Title of the window the app itself calls focused, read now.
+    pub fn focused_window_title(&self) -> Option<String> {
+        // SAFETY: attribute read on the retained application element.
+        unsafe {
+            let focused = attr(self.app.raw(), "AXFocusedWindow")?;
+            attr_string(focused.raw(), "AXTitle")
+        }
+    }
+
+    /// Raises the one window matching `want` and confirms the app then reports
+    /// that same window as focused. A raise that is not confirmed is refused:
+    /// the next step presses into whatever window is in front.
+    pub fn raise_window(&self, want: &str) -> Result<String, SourceError> {
+        let wins = self.windows();
+        let titles: Vec<String> = wins.iter().map(|(t, _)| t.clone()).collect();
+        let idx = match_window_title(&titles, want).map_err(SourceError::Os)?;
+        let (title, window) = &wins[idx];
+        // SAFETY: the window element is retained by `wins`, action is constant.
+        let performed = unsafe {
+            match cfstring("AXRaise") {
+                Some(a) => AXUIElementPerformAction(window.raw(), a.raw()) == 0,
+                None => false,
+            }
+        };
+        if !performed {
+            return Err(SourceError::Os(format!(
+                "the window {title:?} did not accept AXRaise"
+            )));
+        }
+        let started = std::time::Instant::now();
+        loop {
+            let now = self.focused_window_title();
+            if now.as_deref() == Some(title.as_str()) {
+                return Ok(title.clone());
+            }
+            if started.elapsed() > std::time::Duration::from_millis(450) {
+                return Err(SourceError::Os(format!(
+                    "raised {title:?}, but the app still reports {:?} as focused",
+                    now.unwrap_or_default()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+}
+
 /// Like `capture_tree_for_pid`, but with switches for special cases.
 pub fn capture_with_options(
     pid: Pid,
@@ -2376,5 +2489,25 @@ mod tests {
             "no number in the sentence: {text}"
         );
         assert!(set_failure(-25299).to_string().contains("-25299"));
+    }
+
+    /// Window titles: exact wins, one partial is taken, two partials refuse,
+    /// nothing names what is open.
+    #[test]
+    fn a_window_title_picks_one_window_or_refuses() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let titles = t(&["Inbox", "Rechnung Mai", "Rechnung Juni", "Entwurf"]);
+        assert_eq!(match_window_title(&titles, "inbox"), Ok(0));
+        assert_eq!(match_window_title(&titles, "Entwurf"), Ok(3));
+        assert_eq!(match_window_title(&titles, "\"Rechnung Mai\""), Ok(1));
+        let amb = match_window_title(&titles, "Rechnung").unwrap_err();
+        assert!(amb.contains("2 windows match"), "{amb}");
+        assert!(amb.contains("Rechnung Mai") && amb.contains("Rechnung Juni"));
+        let none = match_window_title(&titles, "Kalender").unwrap_err();
+        assert!(none.contains("no window matches"), "{none}");
+        assert!(none.contains("Inbox"), "{none}");
+        assert!(match_window_title(&titles, "  ").is_err());
+        // An empty title (a panel) never matches anything, not even "".
+        assert!(match_window_title(&t(&["", "Inbox"]), "panel").is_err());
     }
 }

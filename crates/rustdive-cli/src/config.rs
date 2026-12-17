@@ -78,6 +78,78 @@ pub fn setting(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Writes one non-role setting into the file, or removes it when `value` is
+/// `None`/empty. Used for state the composer persists (card colours). Refuses
+/// the keys that belong to the model roles and instructions.
+pub fn set_setting(key: &str, value: Option<&str>) -> Result<PathBuf, String> {
+    if matches!(key, "version" | "embed" | "llm" | "vision" | "instructions") {
+        return Err(format!("{key} is not a free setting"));
+    }
+    let (mut cfg, _) = Config::load();
+    cfg.set_extra(key, value);
+    cfg.save()
+}
+
+/// Validated values for the settings a person edits by voice or in the
+/// workspace. One table so the CLI, the composer and the page agree.
+pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
+    match key {
+        "pace" => Some(&["slow", "normal", "fast"]),
+        "mode" => Some(&["fast", "balanced", "accurate"]),
+        "speak" => Some(&["never", "asked", "always"]),
+        "proactive" => Some(&["off", "card", "voice"]),
+        _ => None,
+    }
+}
+
+/// Applies one preference (`instructions`, `pace`, `mode`, `speak`,
+/// `proactive`) to the config file. An empty value clears it. Returns the
+/// phrase the caller can show; refuses anything outside the table above.
+pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
+    let (mut cfg, _) = Config::load();
+    let key = key.trim();
+    let value = value.map(str::trim).filter(|v| !v.is_empty());
+    let changed = match key {
+        "instructions" => match value {
+            None => {
+                cfg.instructions = None;
+                "instructions cleared".to_string()
+            }
+            Some(text) => {
+                if text
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t')
+                {
+                    return Err("instructions contain control characters".into());
+                }
+                let bounded: String = text.chars().take(MAX_INSTRUCTIONS).collect();
+                cfg.instructions = Some(bounded);
+                "instructions set".to_string()
+            }
+        },
+        "pace" | "mode" | "speak" | "proactive" => {
+            let allowed = allowed_setting_values(key).unwrap_or(&[]);
+            match value {
+                None => {
+                    cfg.extra.remove(key);
+                    format!("{key} cleared")
+                }
+                Some(v) => {
+                    let low = v.to_lowercase();
+                    if !allowed.contains(&low.as_str()) {
+                        return Err(format!("{key} must be one of {}", allowed.join("|")));
+                    }
+                    cfg.extra.insert(key.to_string(), json!(low));
+                    format!("{key} = {low}")
+                }
+            }
+        }
+        other => return Err(format!("{other} is not a setting that can be edited here")),
+    };
+    cfg.save()?;
+    Ok(changed)
+}
+
 /// The standing instructions, trimmed and bounded, or `None` when empty.
 pub fn instructions() -> Option<String> {
     let (cfg, _) = Config::load();
@@ -146,6 +218,18 @@ impl Config {
                 Config::default(),
                 Some(format!("{} is not readable: {e}", path.display())),
             ),
+        }
+    }
+
+    /// Sets or removes one top-level non-role setting on this document.
+    pub fn set_extra(&mut self, key: &str, value: Option<&str>) {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(v) => {
+                self.extra.insert(key.to_string(), json!(v));
+            }
+            None => {
+                self.extra.remove(key);
+            }
         }
     }
 
@@ -926,5 +1010,33 @@ mod tests {
         assert!(cfg.instructions.is_none());
         let v = cfg.to_json();
         assert!(v.get("instructions").is_none());
+    }
+
+    #[test]
+    fn set_extra_sets_and_removes_a_setting() {
+        let mut cfg =
+            Config::from_json(&json!({"llm": {"url": "127.0.0.1:11434", "model": "qwen3:1.7b"}}));
+        cfg.set_extra("hud_bg", Some("#173a7a"));
+        cfg.set_extra("hud_fg", None);
+        let v = cfg.to_json();
+        assert_eq!(v["hud_bg"], json!("#173a7a"));
+        assert!(v.get("hud_fg").is_none());
+        assert_eq!(v["llm"]["model"], json!("qwen3:1.7b"));
+        cfg.set_extra("hud_bg", Some("   "));
+        assert!(cfg.to_json().get("hud_bg").is_none());
+    }
+
+    #[test]
+    fn apply_setting_validates_and_clears() {
+        // Value table only: the file write is exercised by the CLI test.
+        let allowed = allowed_setting_values("pace").unwrap();
+        assert!(allowed.contains(&"fast"));
+        assert!(!allowed.contains(&"warp"));
+        assert!(allowed_setting_values("llm").is_none());
+        // A bad value and an unknown key are refused before anything is written.
+        assert!(apply_setting("pace", Some("warp")).is_err());
+        assert!(apply_setting("hud_bg", Some("#000000")).is_err());
+        assert!(apply_setting("llm", None).is_err());
+        assert!(apply_setting("instructions", Some("a\u{0}b")).is_err());
     }
 }

@@ -8,3 +8,6 @@ demo-*.mp4
 # Local design records: planning and architecture decisions stay on the
 # machine. The public repo carries what a person needs to use the program.
 docs/adr/
+
+# Bench fixture build output
+bench/.build/

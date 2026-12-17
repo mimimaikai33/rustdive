@@ -10,6 +10,7 @@
 //! gate, the brake and the journal.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -46,6 +47,13 @@ pub enum Step {
     /// Draft a reply to the email on screen and put it on the clipboard: the
     /// person pastes it into the reply field or reads it on the card.
     MailReply { instruction: String },
+    /// Put the reply draft this process wrote into a focused reply field (when
+    /// it is not there yet) and press the window's Send control.
+    MailSend,
+    /// Bring the one window of the app in front whose title matches to the
+    /// front, and confirm it is the focused window before anything is pressed
+    /// in it.
+    FocusWindow { title: String },
     /// Highlight where an element is on screen: points, presses nothing.
     Show { goal: String },
 }
@@ -67,6 +75,8 @@ impl Step {
             Step::OpenUrl { url } => format!("open {}", web_site(url)),
             Step::MailCheck => "check mail".into(),
             Step::MailReply { .. } => "draft reply".into(),
+            Step::MailSend => "send reply".into(),
+            Step::FocusWindow { title } => format!("window {title}"),
             Step::Show { goal } => format!("show {}", goal.chars().take(24).collect::<String>()),
         }
     }
@@ -1042,6 +1052,14 @@ fn single_step(part: &str) -> Option<Plan> {
         return None;
     }
 
+    if let Some(title) = window_request(trimmed) {
+        return Some(Plan {
+            steps: vec![Step::FocusWindow {
+                title: title.clone(),
+            }],
+            summary: format!("Window {title}"),
+        });
+    }
     if let Some((combo, summary)) = shortcut(&low) {
         return Some(Plan {
             steps: vec![Step::Key {
@@ -1542,6 +1560,113 @@ pub fn mail_reply_request(low: &str) -> Option<String> {
     Some(String::new())
 }
 
+/// "sende die Antwort", "send the reply": sentences that only press Send.
+const SEND_PHRASES: &[&str] = &[
+    "sende sie ab",
+    "sende sie",
+    "sende ab",
+    "sende die antwort",
+    "sende die antwort ab",
+    "sende die e-mail",
+    "sende die e-mail ab",
+    "sende die mail",
+    "sende die mail ab",
+    "sende die email",
+    "sende die email ab",
+    "schick sie ab",
+    "schicke sie ab",
+    "schick die antwort ab",
+    "schicke die antwort ab",
+    "schick die e-mail ab",
+    "schicke die e-mail ab",
+    "schick die mail ab",
+    "schicke die mail ab",
+    "abschicken",
+    "absenden",
+    "antwort abschicken",
+    "antwort absenden",
+    "antwort senden",
+    "mail abschicken",
+    "e-mail abschicken",
+    "send it",
+    "send it off",
+    "send the reply",
+    "send the answer",
+    "send the email",
+    "send the e-mail",
+    "send the mail",
+    "send reply",
+    "send",
+];
+
+/// Is this whole sentence a send command? Filler at the ends is ignored.
+pub fn is_send_command(text: &str) -> bool {
+    let mut p = plain(strip_wake(text));
+    for tail in [
+        " bitte", " mal", " doch", " jetzt", " please", " now", " gleich",
+    ] {
+        if let Some(stripped) = p.strip_suffix(tail) {
+            p = stripped.trim().to_string();
+            break;
+        }
+    }
+    SEND_PHRASES.contains(&p.as_str())
+}
+
+/// "sende die Antwort", "send the reply": press Send on the reply that is in
+/// the app (or on the draft this process wrote, see `send_mail_reply`).
+pub fn mail_send_request(text: &str) -> bool {
+    is_send_command(text)
+}
+
+/// "wechsle zum Fenster Einkaufsliste", "switch to the window Invoices": bring
+/// that window of the app in front to the front. The title is the rest of the
+/// sentence; whether it names exactly one window is decided when the step runs,
+/// against the app's own window list.
+pub fn window_request(text: &str) -> Option<String> {
+    let low = text.trim().to_lowercase();
+    const PREFIXES: &[&str] = &[
+        "wechsle zum fenster ",
+        "wechsle ins fenster ",
+        "wechsle in das fenster ",
+        "wechsle zu dem fenster ",
+        "geh zum fenster ",
+        "gehe zum fenster ",
+        "geh in das fenster ",
+        "gehe in das fenster ",
+        "aktiviere das fenster ",
+        "fokussiere das fenster ",
+        "switch to the window ",
+        "switch to window ",
+        "focus the window ",
+        "focus window ",
+        "raise the window ",
+        "bring up the window ",
+    ];
+    for p in PREFIXES {
+        if low.starts_with(p) {
+            let rest = &text[p.len()..];
+            let mut title = rest
+                .trim()
+                .trim_end_matches(['.', '!', '?', '…'])
+                .trim()
+                .trim_matches(['"', '\''])
+                .trim();
+            let low_t = title.to_lowercase();
+            for tail in [" bitte", " please", " mal"] {
+                if low_t.ends_with(tail) {
+                    title = title[..title.len() - tail.len()].trim();
+                    break;
+                }
+            }
+            if !title.is_empty() {
+                return Some(title.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Shares of the "reply" and "mail" vocabulary, for a Draft step that should
 /// read the visible email instead of inventing from the instruction alone.
 pub fn mail_draft_request(text: &str) -> bool {
@@ -1551,6 +1676,13 @@ pub fn mail_draft_request(text: &str) -> bool {
             .iter()
             .any(|w| low.contains(w))
 }
+
+/// The last reply draft this process wrote for the mailbox on screen.
+///
+/// Only a draft that came from here is ever pasted into a reply field on
+/// "send the reply": text the person copied from somewhere else is never
+/// typed into an app.
+static LAST_DRAFT: Mutex<Option<String>> = Mutex::new(None);
 
 /// Puts a text on the macOS clipboard through `pbcopy`.
 fn copy_to_clipboard(text: &str) -> bool {
@@ -1625,6 +1757,32 @@ pub fn reset_request(text: &str) -> bool {
     PHRASES.iter().any(|p| {
         low == *p || low.starts_with(&format!("{p} ")) || low.starts_with(&format!("{p},"))
     })
+}
+
+/// "mach weiter", "continue", "resume": pick up the plan a person interrupted.
+/// Whole-sentence only, so "scroll weiter" stays a scroll command.
+pub fn resume_request(text: &str) -> bool {
+    let low = plain(text);
+    const PHRASES: &[&str] = &[
+        "mach weiter",
+        "mach weiter bitte",
+        "weiter",
+        "weiter bitte",
+        "weiter machen",
+        "fortsetzen",
+        "setz fort",
+        "setze fort",
+        "fahre fort",
+        "fahr fort",
+        "continue",
+        "continue please",
+        "resume",
+        "resume it",
+        "go on",
+        "keep going",
+        "carry on",
+    ];
+    PHRASES.contains(&low.as_str())
 }
 
 /// A change of the composer's colours, asked for in words.
@@ -1864,9 +2022,28 @@ pub fn route(text: &str) -> Route {
         });
     }
     if let Some(instruction) = mail_reply_request(&low) {
+        // "antworte auf die E-Mail und sende sie ab": draft, then send.
+        let send = is_send_command(&instruction);
+        if send {
+            return Route::Act(Plan {
+                steps: vec![
+                    Step::MailReply {
+                        instruction: String::new(),
+                    },
+                    Step::MailSend,
+                ],
+                summary: "Reply + send".into(),
+            });
+        }
         return Route::Act(Plan {
             steps: vec![Step::MailReply { instruction }],
             summary: "Reply draft".into(),
+        });
+    }
+    if mail_send_request(trimmed) {
+        return Route::Act(Plan {
+            steps: vec![Step::MailSend],
+            summary: "Send reply".into(),
         });
     }
     if let Some(goal) = show_request(trimmed) {
@@ -2056,6 +2233,8 @@ pub fn step_key(step: &Step) -> String {
         Step::OpenUrl { url } => format!("url:{url}"),
         Step::MailCheck => "mail:check".into(),
         Step::MailReply { instruction } => format!("mail:reply:{}", plain(instruction)),
+        Step::MailSend => "mail:send".into(),
+        Step::FocusWindow { title } => format!("window:{}", plain(title)),
         Step::Show { goal } => format!("show:{}", plain(goal)),
     }
 }
@@ -2257,11 +2436,32 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                     match crate::llm::draft_reply(&screen, instruction) {
                         Ok(draft) if !draft.trim().is_empty() => {
                             let copied = copy_to_clipboard(&draft);
+                            if let Ok(mut slot) = LAST_DRAFT.lock() {
+                                *slot = Some(draft.clone());
+                            }
                             let note = if copied { "" } else { " (clipboard failed)" };
                             (true, format!("Reply draft{note}:\n{draft}"))
                         }
                         Ok(_) => (false, "empty reply".into()),
                         Err(e) => (false, format!("no reply ({e})")),
+                    }
+                }
+            }
+            Step::MailSend => send_mail_reply(),
+            Step::FocusWindow { title } => {
+                let pid = front_pid();
+                match pid {
+                    None => (false, "No window: no app in front".into()),
+                    Some(pid) => {
+                        let scale = rustdive_mac::display_info()
+                            .map(|d| d.scale)
+                            .unwrap_or_default();
+                        match rustdive_mac::ax::AppHandle::attach(pid, scale)
+                            .and_then(|h| h.raise_window(title))
+                        {
+                            Ok(shown) => (true, format!("Window {shown}")),
+                            Err(e) => (false, format!("Window {title}: {e}")),
+                        }
                     }
                 }
             }
@@ -2333,8 +2533,11 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let single_launch = steps.len() == 1 && matches!(steps[0], Step::Launch { .. });
-    let single_mail =
-        steps.len() == 1 && matches!(steps[0], Step::MailCheck | Step::MailReply { .. });
+    let single_mail = steps.len() == 1
+        && matches!(
+            steps[0],
+            Step::MailCheck | Step::MailReply { .. } | Step::MailSend
+        );
     let (text, note) = if all_ok {
         if single_mail {
             let detail = trace
@@ -2367,6 +2570,95 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
         note,
         trace,
         ms,
+    }
+}
+
+/// Is a text field focused in the window? Asked before a paste so the draft
+/// cannot land in a search box; answered from the tree, fail-closed when the
+/// window cannot be read.
+fn focused_text_field(pid: i32) -> bool {
+    let scale = rustdive_mac::display_info()
+        .map(|d| d.scale)
+        .unwrap_or_default();
+    let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
+        return false;
+    };
+    let Ok(tree) = handle.capture() else {
+        return false;
+    };
+    tree.nodes.iter().any(|n| {
+        n.focused
+            && matches!(
+                n.role.as_str(),
+                "AXTextArea" | "AXTextField" | "AXSearchField"
+            )
+    })
+}
+
+/// Puts the reply draft into the reply field when it is not there yet, then
+/// presses the window's Send control through `run` (rank, gate, press,
+/// verify). Without a draft from this process the sentence only presses Send
+/// on what the person composed themselves.
+fn send_mail_reply() -> (bool, String) {
+    let Some(pid) = front_pid() else {
+        return (false, "no app in front".into());
+    };
+    let draft = LAST_DRAFT.lock().ok().and_then(|d| d.clone());
+    if let Some(draft) = draft {
+        // The first few words are enough to tell whether the draft is in the
+        // window; OCR may break lines, so whitespace is normalised on both sides.
+        let first: String = draft
+            .split_whitespace()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let norm = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let wanted = norm(&first);
+        let visible = |snap: &crate::stream::Snapshot| -> bool {
+            !wanted.is_empty() && norm(&snap.lines.join(" ")).contains(&wanted)
+        };
+        let snap = match crate::stream::snapshot(pid) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    false,
+                    format!("cannot read the screen to confirm the draft ({e})"),
+                );
+            }
+        };
+        if !visible(&snap) {
+            if !focused_text_field(pid) {
+                return (
+                    false,
+                    "the reply field is not focused — open the reply and put the cursor in its body"
+                        .into(),
+                );
+            }
+            if !crate::serve::press_key("cmd+v", pid)
+                .map(service_ok)
+                .unwrap_or(false)
+            {
+                return (false, "could not paste the draft".into());
+            }
+            std::thread::sleep(Duration::from_millis(450));
+            let after = crate::stream::snapshot(pid).ok();
+            if !after.as_ref().is_some_and(visible) {
+                return (false, "the reply field did not take the draft".into());
+            }
+        }
+    }
+    if crate::run::run_with(pid, "send", true, 180, true) {
+        if let Ok(mut slot) = LAST_DRAFT.lock() {
+            *slot = None;
+        }
+        (true, "Reply sent".into())
+    } else {
+        (false, "no Send control pressed — nothing was sent".into())
     }
 }
 
@@ -2612,6 +2904,46 @@ mod tests {
                 other => panic!("{phrase}: expected an action, got {other:?}"),
             }
         }
+        // "sende die Antwort" presses Send (on the draft this process wrote, or
+        // on what the person composed); a reply sentence with a send tail runs
+        // both steps in order.
+        for phrase in [
+            "sende die Antwort",
+            "Sende die Antwort bitte",
+            "sende sie ab",
+            "send the reply",
+            "send it",
+            "absenden",
+        ] {
+            match route(phrase) {
+                Route::Act(p) => assert_eq!(
+                    p.steps,
+                    vec![Step::MailSend],
+                    "{phrase}: expected send step, got {p:?}"
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        for phrase in [
+            "antworte auf die erste E-Mail und sende sie ab",
+            "reply to the first email and send it",
+        ] {
+            match route(phrase) {
+                Route::Act(p) => assert_eq!(
+                    p.steps,
+                    vec![
+                        Step::MailReply {
+                            instruction: String::new()
+                        },
+                        Step::MailSend,
+                    ],
+                    "{phrase}: expected draft then send, got {p:?}"
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        // "sende eine E-Mail an Max" is a compose goal, not a send command.
+        assert!(!mail_send_request("sende eine E-Mail an Max"));
         match route("antworte auf die E-Mail und sag dass ich morgen komme") {
             Route::Act(p) => match &p.steps[0] {
                 Step::MailReply { instruction } => assert!(instruction.contains("morgen")),
@@ -2621,6 +2953,42 @@ mod tests {
         }
         // "lies das vor" stays a read-back, answered without a planner.
         assert!(matches!(route("Lies das vor"), Route::Answer(_)));
+    }
+
+    #[test]
+    fn switching_windows_is_a_step_of_its_own() {
+        for (phrase, title) in [
+            ("wechsle zum Fenster Einkaufsliste", "Einkaufsliste"),
+            ("Wechsle ins Fenster \"Rechnung Mai\" bitte", "Rechnung Mai"),
+            ("switch to the window Invoices", "Invoices"),
+            ("focus the window Draft", "Draft"),
+        ] {
+            assert_eq!(
+                steps(phrase),
+                vec![Step::FocusWindow {
+                    title: title.into()
+                }],
+                "{phrase}"
+            );
+        }
+        // Chained: raise the window, then a shortcut runs in it.
+        match route("wechsle zum Fenster Notizen und drück cmd+s") {
+            Route::Act(p) => assert_eq!(
+                p.steps,
+                vec![
+                    Step::FocusWindow {
+                        title: "Notizen".into()
+                    },
+                    Step::Key {
+                        combo: "cmd+s".into()
+                    },
+                ]
+            ),
+            other => panic!("expected window chain, got {other:?}"),
+        }
+        // A sentence that only mentions a window is not a switch.
+        assert_eq!(window_request("mach das Fenster zu"), None);
+        assert_eq!(window_request("wechsle zum fenster "), None);
     }
 
     #[test]
@@ -2952,5 +3320,15 @@ mod tests {
             Route::Act(p) => assert!(matches!(p.steps.as_slice(), [Step::Show { .. }])),
             other => panic!("expected a show plan, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resume_is_a_whole_sentence_request() {
+        for phrase in ["mach weiter", "Weiter!", "continue", "resume", "fortsetzen"] {
+            assert!(resume_request(phrase), "{phrase}");
+        }
+        assert!(!resume_request("scroll weiter"));
+        assert!(!resume_request("mach das Fenster weiter"));
+        assert!(!resume_request("öffne Safari"));
     }
 }

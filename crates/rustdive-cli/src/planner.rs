@@ -416,6 +416,10 @@ pub struct Options {
     /// Ask on stdin when the gate stops at a person's decision; the reply
     /// line "allow" lets that one step through.
     pub ask_stdin: bool,
+    /// Steps that already succeeded in an earlier run of the same goal. They
+    /// are shown to the model as done history so a resumed plan does not
+    /// repeat them, and the step counter continues after them.
+    pub done: Vec<String>,
 }
 
 /// `rustdive do --pid P GOAL …` — the entry from the command line.
@@ -549,7 +553,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
     };
 
     let model: Option<&mut dyn Model> = chat.as_mut().map(|l| l as &mut dyn Model);
-    drive(&mut host, goal, model, &settings).ok()
+    drive_with(&mut host, goal, model, &settings, &options.done).ok()
 }
 
 /// The loop.
@@ -563,8 +567,25 @@ pub fn drive(
     model: Option<&mut dyn Model>,
     settings: &Settings<'_>,
 ) -> Summary {
+    drive_with(host, goal, model, settings, &[])
+}
+
+/// Like [`drive`], with steps that already succeeded in an earlier run of the
+/// same goal. A person who took over and later said "continue" gets the rest of
+/// the plan: the model sees what is done and does not repeat it, and the step
+/// counter continues after those steps instead of starting at one.
+pub fn drive_with(
+    host: &mut dyn Host,
+    goal: &str,
+    model: Option<&mut dyn Model>,
+    settings: &Settings<'_>,
+    prior: &[String],
+) -> Summary {
     let t0 = Instant::now();
-    let bound = steps_for(goal, settings.max_steps);
+    let mut bound = steps_for(goal, settings.max_steps);
+    if !prior.is_empty() {
+        bound = bound.max(prior.len() + 1).min(task::MAX_STEPS);
+    }
     let on = !settings.json;
 
     let mut summary = Summary {
@@ -577,6 +598,23 @@ pub fn drive(
         model_ms: 0.0,
         total_ms: 0.0,
     };
+
+    // Steps from an interrupted earlier run: history for the model, never
+    // journaled again as if they ran in this one.
+    let mut history: Vec<Report> = prior
+        .iter()
+        .enumerate()
+        .map(|(i, g)| Report {
+            index: i + 1,
+            goal: g.clone(),
+            why: String::new(),
+            target: None,
+            result: "green",
+            note: String::new(),
+            model_ms: 0.0,
+            step_ms: 0.0,
+        })
+        .collect();
 
     // Fail-closed as in `task`: without a journal nothing is done, because a
     // step nobody can attest is one that later cannot be told from an accident.
@@ -610,7 +648,7 @@ pub fn drive(
         return summary;
     };
 
-    let mut k = 0usize;
+    let mut k = history.len();
     while k < bound {
         let n = k + 1;
 
@@ -637,7 +675,7 @@ pub fn drive(
                 k: n,
                 bound,
                 goal,
-                history: &summary.steps,
+                history: &history,
             };
             one_step(host, settings, model, &round, t0)
         };
@@ -646,12 +684,14 @@ pub fn drive(
             Ok(StepEnd::Next(report)) => {
                 summary.round_trips += 1;
                 summary.model_ms += report.model_ms;
+                history.push(report.clone());
                 summary.steps.push(report);
                 k += 1;
             }
             Ok(StepEnd::Stop(report, stop)) => {
                 summary.round_trips += 1;
                 summary.model_ms += report.model_ms;
+                history.push(report.clone());
                 summary.steps.push(report);
                 let payload = format!("do step={n}/{bound} end={}", stop.tag());
                 if let Err(e) = record(settings.journal, Kind::Decide, payload) {
@@ -2796,6 +2836,41 @@ mod tests {
         let text = journal_text(&path);
         assert!(text.contains("end=stopped"), "{text}");
         assert!(text.contains("human-input"), "{text}");
+    }
+
+    /// A plan a person took over from resumes with the steps that already
+    /// landed in its history: the model is told what is done, the counter
+    /// continues after them, and the summary only counts the new steps.
+    #[test]
+    fn resumed_plan_sees_done_steps_and_continues_the_counter() {
+        let path = journal("resume");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Save"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let prior = vec!["Open".to_string(), "Click New".to_string()];
+
+        let summary = drive_with(&mut host, "open and save", Some(&mut model), &s, &prior);
+
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(summary.green, 1, "only the new step is counted");
+        assert_eq!(summary.steps.len(), 1);
+        assert_eq!(summary.steps[0].goal, "Save");
+        let first = &model.asked[0];
+        assert!(
+            first.contains("1. \"Open\" -> green") && first.contains("2. \"Click New\" -> green"),
+            "{first}"
+        );
+        let text = journal_text(&path);
+        assert!(
+            text.contains("do step=3/"),
+            "the counter continues after the prior steps: {text}"
+        );
+        assert!(
+            summary.bound >= 3,
+            "the bound leaves room after the prior steps: {}",
+            summary.bound
+        );
+        assert_eq!(host.gedrueckt.len(), 1);
     }
 
     /// The keystroke that started `do` is the command, not an intervention — the

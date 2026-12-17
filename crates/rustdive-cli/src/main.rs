@@ -251,7 +251,8 @@ fn main() -> ExitCode {
                 .unwrap_or(0);
             // One goal, glued together: `do` breaks it down itself, so the
             // words belong to the same sentence.
-            let goal = positional(&args, &["--pid", "--settle", "--max-steps"])
+            let done = flag_values(&args, "--done");
+            let goal = positional(&args, &["--pid", "--settle", "--max-steps", "--done"])
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -264,6 +265,7 @@ fn main() -> ExitCode {
                         budget_ms: settle,
                         max_steps,
                         ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
+                        done,
                     };
                     if rustdive::planner::run(p, goal.trim(), &options) {
                         ExitCode::SUCCESS
@@ -274,7 +276,7 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
-                         [--max-steps 0=auto] [--ask-stdin] [--settle 180]"
+                         [--max-steps 0=auto] [--ask-stdin] [--settle 180] [--done STEP]…"
                     );
                     ExitCode::from(64)
                 }
@@ -1117,6 +1119,22 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Every value of a repeatable flag, in order: `--done A --done B`.
+fn flag_values(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == name {
+            if let Some(v) = it.next() {
+                out.push(v.clone());
+            }
+        } else if let Some(rest) = a.strip_prefix(&format!("{name}=")) {
+            out.push(rest.to_string());
+        }
+    }
+    out
 }
 
 /// Writes or removes a LaunchAgent, so the menu bar is there after a login.
