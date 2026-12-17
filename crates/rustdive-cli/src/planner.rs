@@ -114,7 +114,7 @@
 //! reason it could not be.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustdive_core::{Decision, Journal, Kind, Node, Risk};
 use serde_json::{Value, json};
@@ -272,6 +272,8 @@ pub enum Stop {
     /// The person typed or moved the mouse while a step was running.
     HumanInput,
     Repeat,
+    /// The gate asked a person and the answer was no.
+    Denied,
     Unverified,
     Unparsed,
     Model,
@@ -302,6 +304,7 @@ impl Stop {
             Stop::BargeIn => rustdive_core::kill::BARGE_IN,
             Stop::HumanInput => rustdive_core::StopReason::HumanInput.tag(),
             Stop::Repeat => "repeat",
+            Stop::Denied => "denied",
             Stop::Unverified => "unverified",
             Stop::Unparsed => "unparsed",
             Stop::Model => "model",
@@ -378,6 +381,21 @@ pub struct Settings<'a> {
     /// How recent a human's own input has to be to end the loop, in
     /// milliseconds. `task::YIELD_MS` unless a test says otherwise.
     pub yield_ms: u64,
+    /// Asked when the gate stops at a person's decision (unknown or
+    /// irreversible). `None` keeps the gate's refusal; `Some` returns the
+    /// person's answer, and a `false` ends the run as denied.
+    pub approval: Option<&'a dyn Fn(&ApprovalAsk) -> bool>,
+}
+
+/// What a person is asked before the gate would otherwise stop the step.
+pub struct ApprovalAsk {
+    pub step: usize,
+    pub bound: usize,
+    pub action: String,
+    pub goal: String,
+    pub risk: Risk,
+    pub decision: Decision,
+    pub why: String,
 }
 
 /// What the command line passes in.
@@ -390,6 +408,9 @@ pub struct Options {
     pub json: bool,
     pub budget_ms: u64,
     pub max_steps: usize,
+    /// Ask on stdin when the gate stops at a person's decision; the reply
+    /// line "allow" lets that one step through.
+    pub ask_stdin: bool,
 }
 
 /// `rustdive do --pid P GOAL …` — the entry from the command line.
@@ -461,6 +482,50 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
     };
 
     let path = crate::serve::journal_path();
+    let ask = |a: &ApprovalAsk| -> bool {
+        use std::io::Write;
+        if options.json {
+            println!(
+                "{}",
+                json!({
+                    "event": "approval",
+                    "step": a.step,
+                    "bound": a.bound,
+                    "action": a.action,
+                    "goal": a.goal,
+                    "risk": a.risk.tag(),
+                    "decision": a.decision.tag(),
+                    "why": a.why,
+                })
+            );
+        } else {
+            println!(
+                "Approve step {}/{}: {} {:?} (risk {} → {})? Type allow or deny.",
+                a.step,
+                a.bound,
+                a.action,
+                a.goal,
+                a.risk.tag(),
+                a.decision.tag()
+            );
+        }
+        let _ = std::io::stdout().flush();
+        // A reply cannot block the run forever: a person who walked away has
+        // not said yes.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let got = std::io::stdin().read_line(&mut line).is_ok();
+            let _ = tx.send(if got { line } else { String::new() });
+        });
+        match rx.recv_timeout(Duration::from_secs(40)) {
+            Ok(line) => matches!(
+                line.trim().to_ascii_lowercase().as_str(),
+                "allow" | "yes" | "y" | "ja" | "ok" | "confirm"
+            ),
+            Err(_) => false,
+        }
+    };
     let settings = Settings {
         confirm: options.confirm,
         dry: options.dry,
@@ -475,6 +540,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
         barge_in: crate::serve::barge_in_path(),
         human_input: rustdive_mac::input::seconds_since_last_human_input,
         yield_ms: task::YIELD_MS,
+        approval: if options.ask_stdin { Some(&ask) } else { None },
     };
 
     let model: Option<&mut dyn Model> = chat.as_mut().map(|l| l as &mut dyn Model);
@@ -755,7 +821,7 @@ fn one_step(
         });
     }
 
-    let before = host
+    let mut before = host
         .capture()
         .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
 
@@ -1048,6 +1114,9 @@ fn one_step(
         choice.decision.tag()
     );
 
+    let mut node_id = choice.node.id;
+    let enabled = choice.node.enabled;
+    let decision_now = choice.decision;
     let target = Target {
         role: choice.node.role_short().to_string(),
         // The name that matched, not the label: for an element the platform names
@@ -1055,7 +1124,7 @@ fn one_step(
         // says it pressed an element called "" cannot be checked against the
         // screen. It is the name the journal has kept all along.
         label: choice.name.to_string(),
-        id: choice.node.id.0,
+        id: node_id.0,
         risk: choice.risk,
         decision: choice.decision,
     };
@@ -1073,9 +1142,9 @@ fn one_step(
             proposal.why,
             choice.name,
             choice.node.role_short(),
-            choice.node.id.0,
-            choice.risk.tag(),
-            choice.decision.tag()
+            node_id.0,
+            target.risk.tag(),
+            target.decision.tag()
         ),
     )
     .map_err(Fail::Journal)?;
@@ -1083,7 +1152,7 @@ fn one_step(
     // A disabled element is not a risk question: AXPress answers with success
     // and does nothing. Named apart, because "the gate says no" and "this cannot
     // be pressed" are different sentences to the person reading them.
-    if !choice.node.enabled {
+    if !enabled {
         say!(on, "  Gate     stops: disabled");
         return Ok(StepEnd::Stop(
             report(
@@ -1098,17 +1167,99 @@ fn one_step(
         ));
     }
 
-    let stop = match choice.decision {
+    let stop = match decision_now {
         Decision::Allow | Decision::AllowWithUndo => None,
         Decision::Preview => Some(Stop::Irreversible),
         Decision::Ask => Some(Stop::Unknown),
     };
     if let Some(stop) = stop {
-        say!(on, "  Gate     stops: {}", stop.tag());
-        return Ok(StepEnd::Stop(
-            report(round, &proposal, Some(target), stop.tag(), model_ms, t_step),
-            stop,
-        ));
+        if let Some(ask) = settings.approval {
+            // A visible question with a real answer: the gate's "I do not
+            // know" and "this is irreversible" go to the person instead of
+            // ending the run, and only an explicit yes lets this one step
+            // through.
+            let question = ApprovalAsk {
+                step: n,
+                bound,
+                action: proposal.action.clone(),
+                goal: target.label.clone(),
+                risk: target.risk,
+                decision: target.decision,
+                why: proposal.why.clone(),
+            };
+            let allowed = ask(&question);
+            record(
+                settings.journal,
+                Kind::Decide,
+                format!(
+                    "do step={n}/{bound} approval={} action={} goal={:?} id={} risk={} decision={}",
+                    if allowed { "allowed" } else { "denied" },
+                    proposal.action,
+                    target.label,
+                    target.id,
+                    target.risk.tag(),
+                    target.decision.tag()
+                ),
+            )
+            .map_err(Fail::Journal)?;
+            if !allowed {
+                say!(on, "  Gate     denied by the person");
+                return Ok(StepEnd::Stop(
+                    report(
+                        round,
+                        &proposal,
+                        Some(target),
+                        Stop::Denied.tag(),
+                        model_ms,
+                        t_step,
+                    ),
+                    Stop::Denied,
+                ));
+            }
+            say!(on, "  Gate     approved by the person");
+            // The person may have taken seconds to answer. Resolve the same
+            // goal again on the screen as it is now, or refuse if it is gone.
+            let fresh = host
+                .capture()
+                .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
+            before = fresh;
+            let fresh_id: Option<rustdive_core::NodeId> = match pick(&before.nodes, &proposal.goal)
+            {
+                Pick::Node(c) => Some(c.node.id),
+                Pick::Nothing if !menus.is_empty() => {
+                    let mut all = before.nodes.clone();
+                    all.extend(menus.iter().cloned());
+                    match pick(&all, &proposal.goal) {
+                        Pick::Node(c) => Some(c.node.id),
+                        tie => {
+                            return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
+                        }
+                    }
+                }
+                tie => {
+                    return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
+                }
+            };
+            match fresh_id {
+                Some(id) => node_id = id,
+                None => {
+                    return Ok(refused(
+                        round,
+                        &proposal,
+                        model_ms,
+                        t_step,
+                        &Pick::Nothing,
+                        on,
+                    ));
+                }
+            }
+        } else {
+            say!(on, "  Gate     stops: {}", stop.tag());
+            return Ok(StepEnd::Stop(
+                report(round, &proposal, Some(target), stop.tag(), model_ms, t_step),
+                stop,
+            ));
+        }
     }
 
     // Nothing is pressed: a dry run, or a call without --confirm. The loop goes
@@ -1124,8 +1275,8 @@ fn one_step(
             format!(
                 "do step={n}/{bound} plan={:?} dryrun id={} risk={}",
                 proposal.goal,
-                choice.node.id.0,
-                choice.risk.tag()
+                target.id,
+                target.risk.tag()
             ),
         )
         .map_err(Fail::Journal)?;
@@ -1198,12 +1349,12 @@ fn one_step(
         Kind::Decide,
         format!(
             "intent do step={n}/{bound} action={} plan={:?} id={} confirm=true",
-            proposal.action, proposal.goal, choice.node.id.0
+            proposal.action, proposal.goal, node_id.0
         ),
     )
     .map_err(Fail::Journal)?;
     let pressed = match proposal.action.as_str() {
-        "click" => host.click(choice.node.id),
+        "click" => host.click(node_id),
         "scroll" => {
             let amount = proposal.amount.unwrap_or(3).clamp(1, 2000) as i32;
             let (dx, dy) = match proposal.direction.as_deref() {
@@ -1212,7 +1363,7 @@ fn one_step(
                 Some("right") => (amount, 0),
                 _ => (0, amount),
             };
-            host.scroll(choice.node.id, dx, dy)
+            host.scroll(node_id, dx, dy)
         }
         "drag" => {
             let to_goal = proposal.to.as_deref().unwrap_or("");
@@ -1229,11 +1380,11 @@ fn one_step(
                 })
                 .map(|n| n.id);
             match to_node {
-                Some(id) => host.drag(choice.node.id, id),
+                Some(id) => host.drag(node_id, id),
                 None => Err(format!("drag target not found: {to_goal:?}")),
             }
         }
-        _ => host.press(choice.node.id),
+        _ => host.press(node_id),
     }
     .map_err(|e| Fail::Tree(format!("Action failed: {e}")))?;
     record(
@@ -1241,7 +1392,7 @@ fn one_step(
         Kind::Act,
         format!(
             "do step={n}/{bound} plan={:?} id={} action={} sent={}",
-            proposal.goal, choice.node.id.0, pressed.action, pressed.performed
+            proposal.goal, node_id.0, pressed.action, pressed.performed
         ),
     )
     .map_err(Fail::Journal)?;
@@ -1289,7 +1440,7 @@ fn one_step(
     let verdict = match task::settle_in_pieces(
         host,
         &before,
-        choice.node.id,
+        node_id,
         front_before,
         settings.budget_ms,
         None,
@@ -2347,6 +2498,7 @@ mod tests {
             // rule is silent in every test that is not about it.
             human_input: || None,
             yield_ms: 1,
+            approval: None,
         }
     }
 
@@ -3160,5 +3312,32 @@ mod tests {
         );
         assert_eq!(steps_for("open Notes then create a note", 4), 4);
         assert_eq!(steps_for("open Notes", 99), MAX_STEPS);
+    }
+
+    /// The gate's "I do not know" goes to the person when there is somebody to
+    /// ask: yes presses the element once, no presses nothing and says denied.
+    #[test]
+    fn a_person_can_answer_the_gate() {
+        for answer in [true, false] {
+            let path = journal(if answer { "gate-yes" } else { "gate-no" });
+            let mut host = Attrappe::neu(vec![knopf("Save")]);
+            let mut model = Skript::neu(vec![step("Save"), done()]);
+            let mut settings = einstellungen(&path, true, false, &kein_halt);
+            let asked = Cell::new(0usize);
+            let ask = |_a: &ApprovalAsk| {
+                asked.set(asked.get() + 1);
+                answer
+            };
+            settings.approval = Some(&ask);
+            let summary = drive(&mut host, "save", Some(&mut model), &settings);
+            assert_eq!(asked.get(), 1);
+            if answer {
+                assert_eq!(summary.stop, Stop::Done);
+                assert_eq!(host.gedrueckt.len(), 1);
+            } else {
+                assert_eq!(summary.stop, Stop::Denied);
+                assert!(host.gedrueckt.is_empty());
+            }
+        }
     }
 }

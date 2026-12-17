@@ -931,6 +931,24 @@ fn state_from(vals: &[Option<Cf>], scale: Scale) -> Option<NodeState> {
     })
 }
 
+/// The live state of an element: the same attributes as `state_from`, with the
+/// actions read the way the tree walk reads them.
+///
+/// macOS 27 answers the `AXActions` attribute with an empty list for some apps
+/// (Calculator's buttons) while `AXUIElementCopyActionNames` still lists
+/// `AXPress`. A revalidation that compared the tree's actions against that
+/// attribute refused every press with "element changed between resolution and
+/// press".
+#[cfg(target_os = "macos")]
+fn live_state(element: &Cf, scale: Scale) -> Option<NodeState> {
+    // SAFETY: element is retained by the caller; returned objects are released
+    // exactly once through `Cf`.
+    let vals = unsafe { attr_bulk(element.raw(), &STATE_ATTRS) };
+    let mut state = state_from(&vals, scale)?;
+    state.actions = unsafe { actions_of(element.raw()) };
+    Some(state)
+}
+
 pub struct AppHandle {
     pid: Pid,
     app: Cf,
@@ -1712,8 +1730,7 @@ impl AppHandle {
         let held = map.get(&target.0)?;
         // SAFETY: the handle holds the element for the length of the borrow, and
         // every returned object is released exactly once through `Cf`.
-        let vals = unsafe { attr_bulk(held.el.raw(), &STATE_ATTRS) };
-        state_from(&vals, self.scale)
+        live_state(&held.el, self.scale)
     }
 
     /// The value of one node, read from its element in one round trip.
@@ -1742,8 +1759,7 @@ impl AppHandle {
         // retained by `Cf` and released exactly once.
         unsafe {
             let focused = attr(self.app.raw(), "AXFocusedUIElement")?;
-            let vals = attr_bulk(focused.raw(), &STATE_ATTRS);
-            state_from(&vals, self.scale)
+            live_state(&focused, self.scale)
         }
     }
 
@@ -1847,11 +1863,7 @@ impl AppHandle {
         // that has moved or changed its action set is not the thing that was
         // resolved.
         // SAFETY: element is retained by the caller; returned objects are released.
-        let live = state_from(
-            &unsafe { attr_bulk(element.raw(), &STATE_ATTRS) },
-            self.scale,
-        )
-        .ok_or_else(|| perform_failure(-25202))?;
+        let live = live_state(element, self.scale).ok_or_else(|| perform_failure(-25202))?;
         match live.drift_from(node) {
             Drift::Same => {}
             Drift::Moved => {
@@ -1860,6 +1872,21 @@ impl AppHandle {
                 ));
             }
             Drift::Changed => {
+                if std::env::var_os("RUSTDIVE_AX_DEBUG").is_some() {
+                    eprintln!(
+                        "ax drift: live role={:?} label={:?} enabled={} actions={:?} bounds={:?} vs node role={:?} label={:?} enabled={} actions={:?} bounds={:?}",
+                        live.role,
+                        live.label,
+                        live.enabled,
+                        live.actions,
+                        live.bounds,
+                        node.role,
+                        node.label,
+                        node.enabled,
+                        node.actions,
+                        node.bounds
+                    );
+                }
                 return Err(SourceError::Os(
                     "element changed between resolution and press (role, label, frame, state or actions) — nothing pressed".into(),
                 ));

@@ -41,6 +41,93 @@ const PROACTIVE_SILENCE: Duration = Duration::from_millis(2400);
 /// How long a result or recommendation stays on the card after the voice ends.
 const CARD_HOLD: Duration = Duration::from_millis(5500);
 
+/// The stdin of the planner run that is waiting for a person's answer.
+/// One planner at a time: the composer runs the next goal only after the last
+/// one reported back.
+static APPROVAL_IN: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
+
+fn answer_approval(allow: bool) -> bool {
+    use std::io::Write;
+    let mut guard = APPROVAL_IN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(stdin) = guard.as_mut() else {
+        return false;
+    };
+    let line = if allow { "allow\n" } else { "deny\n" };
+    let _ = stdin.write_all(line.as_bytes());
+    let _ = stdin.flush();
+    true
+}
+
+/// A short answer to a yes/no question, or `None` when the sentence is
+/// something else. "mach das Fenster zu" is no yes although it contains "mach".
+fn yes_no(text: &str) -> Option<bool> {
+    let words: Vec<String> = tokens(text);
+    if words.is_empty() || words.len() > 5 {
+        return None;
+    }
+    const YES: &[&str] = &[
+        "ja",
+        "yes",
+        "allow",
+        "erlauben",
+        "freigeben",
+        "ok",
+        "okay",
+        "weiter",
+        "sicher",
+        "bitte",
+        "confirm",
+        "bestätigen",
+        "bestaetigen",
+        "natürlich",
+        "natuerlich",
+        "gerne",
+        "genau",
+        "klar",
+        "mach",
+        "machen",
+        "stimmt",
+        "passt",
+        "gut",
+    ];
+    const NO: &[&str] = &[
+        "nein",
+        "no",
+        "deny",
+        "stop",
+        "stopp",
+        "abbrechen",
+        "cancel",
+        "nicht",
+        "niemals",
+        "nee",
+        "abbruch",
+        "verweigern",
+    ];
+    const FILLER: &[&str] = &[
+        "es", "mal", "das", "ist", "schon", "in", "ordnung", "so", "bitte",
+    ];
+    let mut yes = false;
+    let mut no = false;
+    for w in &words {
+        let w = w.as_str();
+        if NO.contains(&w) {
+            no = true;
+        } else if YES.contains(&w) {
+            yes = true;
+        } else if !FILLER.contains(&w) {
+            return None;
+        }
+    }
+    if no {
+        Some(false)
+    } else if yes {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// The words of a text, lowercased, punctuation dropped.
 /// Diagnostics on stderr only when `RUSTDIVE_HUD_DEBUG` is set: which words
 /// were heard, what was matched as echo, what the voice was asked to say.
@@ -306,6 +393,9 @@ enum Msg {
     Progress(Vec<String>, String),
     /// A recommendation fetched after a silence; empty text means none.
     Proactive(u64, String),
+    /// The planner's gate asks a person: the question line and whether this
+    /// is an irreversible step.
+    Approval(String, bool),
     /// The answer card has been visible long enough; fold back to the orb.
     Expire(u64),
     Reachable(bool),
@@ -446,6 +536,11 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
             format!("Planned and done — {green} of {count} step(s)."),
             format!("Planned · {trips} model call(s) · {ms:.0} ms"),
         )
+    } else if stop == "denied" {
+        (
+            "Denied — nothing was pressed.".to_string(),
+            format!("Denied · {ms:.0} ms"),
+        )
     } else {
         (
             format!("Plan stopped at {stop} — {green} of {count} step(s)."),
@@ -510,28 +605,51 @@ fn planner_fallback(
             &pid.to_string(),
             "--confirm",
             "--json",
+            "--ask-stdin",
             "--max-steps",
             "0",
             "--settle",
             "2500",
             goal,
         ])
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
+    let mut stdin = Some(child.stdin.take()?);
     let stdout = child.stdout.take()?;
     let mut steps: Vec<String> = Vec::new();
     let mut summary: Option<Value> = None;
+    let mut asked = Vec::<String>::new();
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
-            && v.get("summary").and_then(Value::as_bool) == Some(true)
-        {
-            summary = Some(v);
-            continue;
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if v.get("event").and_then(Value::as_str) == Some("approval") {
+                let action = v.get("action").and_then(Value::as_str).unwrap_or("press");
+                let goal = v.get("goal").and_then(Value::as_str).unwrap_or("");
+                let risk = v.get("risk").and_then(Value::as_str).unwrap_or("unknown");
+                let irreversible = risk == "irreversible";
+                let question = if irreversible {
+                    format!("Approve irreversible step: {action} {goal:?}? Say yes or no.")
+                } else {
+                    format!("Allow {action} {goal:?}? Say yes or no.")
+                };
+                debug(&format!("planner asks: {question}"));
+                if let Ok(mut slot) = APPROVAL_IN.lock()
+                    && slot.is_none()
+                {
+                    *slot = stdin.take();
+                }
+                asked.push(question.clone());
+                let _ = tx.send(Msg::Approval(question, irreversible));
+                continue;
+            }
+            if v.get("summary").and_then(Value::as_bool) == Some(true) {
+                summary = Some(v);
+                continue;
+            }
         }
         if let Some(entry) = planner_step_line(trimmed) {
             steps.push(entry);
@@ -541,6 +659,9 @@ fn planner_fallback(
         }
     }
     let _ = child.wait();
+    if let Ok(mut slot) = APPROVAL_IN.lock() {
+        *slot = None;
+    }
     let summary = summary?;
     let (text, note) = planner_summary_text(&summary);
     Some((text, note, steps))
@@ -773,6 +894,8 @@ pub fn run() -> std::process::ExitCode {
     let mut last_task: u64 = 0;
     let mut last_work_at = Instant::now();
     let mut proactive_checked: u64 = 0;
+    // The gate's question while the planner waits for a yes or no.
+    let mut approval_question: Option<String> = None;
 
     // The window size follows the card, not the other way round: every tick
     // moves the frame a step toward the size this state asks for, so the panel
@@ -797,7 +920,9 @@ pub fn run() -> std::process::ExitCode {
             let current = listener.as_ref().map(|l| l.serial);
             match msg {
                 Msg::Reachable(ok) => patch(&fenster, &state, |s| s.reachable = ok),
-                Msg::Progress(lines, note) if mode == "working" && pending.is_empty() => {
+                Msg::Progress(lines, note)
+                    if mode == "working" && pending.is_empty() && approval_question.is_none() =>
+                {
                     patch(&fenster, &state, |s| {
                         s.trace = lines.clone();
                         s.note = note.clone();
@@ -925,6 +1050,37 @@ pub fn run() -> std::process::ExitCode {
                     }
                     debug(&format!("final [{mode}]: {t}"));
                     spoken = None;
+                    if approval_question.is_some() {
+                        // The gate is waiting for a person's answer, and this
+                        // sentence is it. Anything else is not an answer.
+                        match yes_no(&t) {
+                            Some(allow) => {
+                                approval_question = None;
+                                let sent = answer_approval(allow);
+                                debug(&format!(
+                                    "approval answer: {}",
+                                    if allow { "allow" } else { "deny" }
+                                ));
+                                patch(&fenster, &state, |s| {
+                                    s.transcript.clear();
+                                    s.note = if !sent {
+                                        "The question timed out.".into()
+                                    } else if allow {
+                                        "Allowed.".into()
+                                    } else {
+                                        "Denied.".into()
+                                    };
+                                });
+                            }
+                            None => {
+                                patch(&fenster, &state, |s| {
+                                    s.transcript = t.clone();
+                                    s.note = "Say yes or no.".into();
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     let route = intent::route(&t);
                     if route == Route::Empty {
                         // An acknowledgement or a filler is not a request: no
@@ -1011,6 +1167,7 @@ pub fn run() -> std::process::ExitCode {
                     speak,
                     trace,
                 } => {
+                    approval_question = None;
                     if let Some(next) = pending.pop_front() {
                         // The work in flight was steered by a newer sentence;
                         // that sentence runs now and its result is the one shown.
@@ -1097,6 +1254,17 @@ pub fn run() -> std::process::ExitCode {
                         mode = "idle";
                         patch(&fenster, &state, |s| s.mode = "idle");
                     }
+                }
+                Msg::Approval(question, irreversible) => {
+                    approval_question = Some(question.clone());
+                    patch(&fenster, &state, |s| {
+                        s.text = question.clone();
+                        s.note = if irreversible {
+                            "Irreversible — say yes to allow or no to stop".into()
+                        } else {
+                            "Say yes to allow or no to stop".into()
+                        };
+                    });
                 }
                 Msg::Proactive(task, line)
                     if task == last_task
@@ -1203,6 +1371,25 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Cmd::Send(goal) => {
+                    if approval_question.is_some() {
+                        if let Some(allow) = yes_no(&goal) {
+                            approval_question = None;
+                            let sent = answer_approval(allow);
+                            patch(&fenster, &state, |s| {
+                                s.transcript.clear();
+                                s.note = if !sent {
+                                    "The question timed out.".into()
+                                } else if allow {
+                                    "Allowed.".into()
+                                } else {
+                                    "Denied.".into()
+                                };
+                            });
+                        } else {
+                            patch(&fenster, &state, |s| s.note = "Say yes or no.".into());
+                        }
+                        continue;
+                    }
                     if mode == "working" {
                         // Typed while working steers like a spoken sentence.
                         let _ = rustdive::serve::stop_once();
@@ -1235,6 +1422,12 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Cmd::Stop => {
+                    if approval_question.take().is_some() {
+                        answer_approval(false);
+                        let _ = rustdive::serve::stop_once();
+                        patch(&fenster, &state, |s| s.note = "Denied.".into());
+                        continue;
+                    }
                     if mode == "listening" || mode == "starting" {
                         live = false;
                         if let Some(mut l) = listener.take() {
@@ -1642,5 +1835,18 @@ mod tests {
             None
         );
         assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+    }
+
+    #[test]
+    fn a_short_yes_or_no_is_recognized_and_nothing_else() {
+        assert_eq!(yes_no("ja"), Some(true));
+        assert_eq!(yes_no("Ja, bitte."), Some(true));
+        assert_eq!(yes_no("yes"), Some(true));
+        assert_eq!(yes_no("mach weiter"), Some(true));
+        assert_eq!(yes_no("nein"), Some(false));
+        assert_eq!(yes_no("No, stop"), Some(false));
+        assert_eq!(yes_no("mach das Fenster zu"), None);
+        assert_eq!(yes_no("Öffne Notes"), None);
+        assert_eq!(yes_no(""), None);
     }
 }

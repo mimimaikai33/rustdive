@@ -261,6 +261,7 @@ fn main() -> ExitCode {
                         json,
                         budget_ms: settle,
                         max_steps,
+                        ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
                     };
                     if rustdive::planner::run(p, goal.trim(), &options) {
                         ExitCode::SUCCESS
@@ -271,7 +272,7 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
-                         [--max-steps 0=auto] [--settle 180]"
+                         [--max-steps 0=auto] [--ask-stdin] [--settle 180]"
                     );
                     ExitCode::from(64)
                 }
