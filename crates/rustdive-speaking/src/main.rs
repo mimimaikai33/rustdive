@@ -208,16 +208,22 @@ struct SpeechState {
 }
 
 #[cfg(target_os = "macos")]
-static SPEECH: std::sync::Mutex<Option<SpeechState>> = std::sync::Mutex::new(None);
+static SPEECH_0: std::sync::Mutex<Option<SpeechState>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static SPEECH_1: std::sync::Mutex<Option<SpeechState>> = std::sync::Mutex::new(None);
 
 #[cfg(target_os = "macos")]
-fn speech_state() -> std::sync::MutexGuard<'static, Option<SpeechState>> {
-    SPEECH.lock().unwrap_or_else(|e| e.into_inner())
+fn speech_state_at(slot: usize) -> std::sync::MutexGuard<'static, Option<SpeechState>> {
+    if slot == 0 {
+        SPEECH_0.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        SPEECH_1.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn take_result() -> (String, Option<String>, bool) {
-    let mut guard = speech_state();
+fn take_result_at(slot: usize) -> (String, Option<String>, bool) {
+    let mut guard = speech_state_at(slot);
     let Some(state) = guard.as_mut() else {
         return (String::new(), None, false);
     };
@@ -229,8 +235,13 @@ fn take_result() -> (String, Option<String>, bool) {
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn recognition_task(rec: Id, request: Id) -> Id {
-    let block = unsafe { make_block() };
+fn take_result() -> (String, Option<String>, bool) {
+    take_result_at(0)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn recognition_task_at(rec: Id, request: Id, slot: usize) -> Id {
+    let block = unsafe { make_block_slot(slot) };
     unsafe {
         s_id_id_id(
             rec,
@@ -239,6 +250,12 @@ unsafe fn recognition_task(rec: Id, request: Id) -> Id {
             block,
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+unsafe fn recognition_task(rec: Id, request: Id) -> Id {
+    unsafe { recognition_task_at(rec, request, 0) }
 }
 
 /// The layout of an Objective-C block. Every block here captures nothing, so
@@ -297,41 +314,53 @@ unsafe fn global_block(invoke: *const c_void) -> Id {
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn make_block() -> Id {
-    extern "C" fn invoke(_block: Id, result: Id, error: Id) {
-        unsafe {
-            let mut guard = speech_state();
-            let state = guard.get_or_insert_with(SpeechState::default);
-            if !error.is_null() {
-                let d = s_id(error, "localizedDescription");
-                if let Some(s) = nsstring_to_string(d) {
-                    state.error = Some(s);
-                }
+unsafe fn handle_result(slot: usize, result: Id, error: Id) {
+    unsafe {
+        let mut guard = speech_state_at(slot);
+        let state = guard.get_or_insert_with(SpeechState::default);
+        if !error.is_null() {
+            let d = s_id(error, "localizedDescription");
+            if let Some(s) = nsstring_to_string(d) {
+                state.error = Some(s);
+            }
+            state.final_flag = true;
+            return;
+        }
+        if result.is_null() {
+            return;
+        }
+        let final_flag = s_bool(result, "isFinal");
+        let best = s_id(result, "bestTranscription");
+        let text = s_id(best, "formattedString");
+        if let Some(t) = nsstring_to_string(text) {
+            state.text = Some(t);
+            if final_flag {
                 state.final_flag = true;
-                return;
-            }
-            if result.is_null() {
-                return;
-            }
-            let final_flag = s_bool(result, "isFinal");
-            let best = s_id(result, "bestTranscription");
-            let text = s_id(best, "formattedString");
-            if let Some(t) = nsstring_to_string(text) {
-                state.text = Some(t);
-                if final_flag {
-                    state.final_flag = true;
-                }
             }
         }
     }
-    unsafe { global_block(invoke as extern "C" fn(Id, Id, Id) as *const c_void) }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn make_block_slot(slot: usize) -> Id {
+    extern "C" fn invoke0(_block: Id, result: Id, error: Id) {
+        unsafe { handle_result(0, result, error) };
+    }
+    extern "C" fn invoke1(_block: Id, result: Id, error: Id) {
+        unsafe { handle_result(1, result, error) };
+    }
+    let f: extern "C" fn(Id, Id, Id) = if slot == 0 { invoke0 } else { invoke1 };
+    unsafe { global_block(f as *const c_void) }
 }
 
 /// The request the audio tap appends buffers to. A global because the tap
 /// block captures nothing, and the block ABI for a capture would need a
 /// descriptor and a copy helper.
 #[cfg(target_os = "macos")]
-static TAP_REQUEST: std::sync::atomic::AtomicPtr<c_void> =
+static TAP_REQUEST_0: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+#[cfg(target_os = "macos")]
+static TAP_REQUEST_1: std::sync::atomic::AtomicPtr<c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 #[cfg(target_os = "macos")]
@@ -341,11 +370,14 @@ unsafe fn make_tap_block() -> Id {
         if buffer.is_null() {
             return;
         }
-        let req = TAP_REQUEST.load(Ordering::SeqCst);
-        if req.is_null() {
-            return;
+        for req in [
+            TAP_REQUEST_0.load(Ordering::SeqCst),
+            TAP_REQUEST_1.load(Ordering::SeqCst),
+        ] {
+            if !req.is_null() {
+                unsafe { s_void_id(req, "appendAudioPCMBuffer:", buffer) };
+            }
         }
-        unsafe { s_void_id(req, "appendAudioPCMBuffer:", buffer) };
     }
     unsafe { global_block(invoke as extern "C" fn(Id, Id, Id) as *const c_void) }
 }
@@ -361,31 +393,49 @@ const FINAL_GRACE_S: f64 = 2.5;
 
 /// Live recognition from the microphone, one utterance.
 ///
-/// The audio engine's input node feeds an `SFSpeechAudioBufferRecognitionRequest`
-/// buffer by buffer; partial results are printed as they arrive, and the
-/// sentence ends after `TURN_SILENCE_S` without a new partial or when the
-/// recognizer closes the request itself. The last line always carries
+/// The audio engine's input node feeds one `SFSpeechAudioBufferRecognitionRequest`
+/// per locale buffer by buffer; partial results are printed as they arrive, and
+/// the sentence ends after `TURN_SILENCE_S` without a new partial or when the
+/// recognizers close the requests themselves. With two locales (e.g.
+/// `de-DE,en-US`) both listen to the same audio and the transcript with the
+/// stronger fit in its own language leads. The last line always carries
 /// `"final": true`, so the service never waits for a line that will not come.
 #[cfg(target_os = "macos")]
-fn stream_microphone(locale: &str) -> ! {
+fn stream_microphone(locale_arg: &str) -> ! {
     use std::sync::atomic::Ordering;
     let started = Instant::now();
-    let Some(rec) = recognizable(locale) else {
-        fail(&format!("No speech recognizer for {locale}"), true);
-    };
-    if !supports_on_device(rec) {
-        fail(&format!("No on-device recognition for {locale}"), true);
+    let mut locales: Vec<&str> = locale_arg
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .collect();
+    if locales.is_empty() {
+        locales.push(locale_arg);
     }
+    let n = locales.len();
 
     let request_cls = class("SFSpeechAudioBufferRecognitionRequest");
-    let alloc = unsafe { s_id(request_cls, "alloc") };
-    let request = unsafe { s_id(alloc, "init") };
-    if request.is_null() {
-        fail("Speech request could not be created", true);
-    }
-    unsafe {
-        s_void_bool(request, "setShouldReportPartialResults:", true);
-        s_void_bool(request, "setRequiresOnDeviceRecognition:", true);
+    let mut recs: Vec<Id> = Vec::new();
+    let mut requests: Vec<Id> = Vec::new();
+    for loc in &locales {
+        let Some(rec) = recognizable(loc) else {
+            fail(&format!("No speech recognizer for {loc}"), true);
+        };
+        if !supports_on_device(rec) {
+            fail(&format!("No on-device recognition for {loc}"), true);
+        }
+        let alloc = unsafe { s_id(request_cls, "alloc") };
+        let request = unsafe { s_id(alloc, "init") };
+        if request.is_null() {
+            fail("Speech request could not be created", true);
+        }
+        unsafe {
+            s_void_bool(request, "setShouldReportPartialResults:", true);
+            s_void_bool(request, "setRequiresOnDeviceRecognition:", true);
+        }
+        recs.push(rec);
+        requests.push(request);
     }
 
     let engine_cls = class("AVAudioEngine");
@@ -413,7 +463,14 @@ fn stream_microphone(locale: &str) -> ! {
         fail("No microphone input is available", true);
     }
 
-    TAP_REQUEST.store(request as *mut c_void, Ordering::SeqCst);
+    TAP_REQUEST_0.store(requests[0] as *mut c_void, Ordering::SeqCst);
+    if n == 2 {
+        TAP_REQUEST_1.store(requests[1] as *mut c_void, Ordering::SeqCst);
+    }
+    let clear_taps = || {
+        TAP_REQUEST_0.store(std::ptr::null_mut(), Ordering::SeqCst);
+        TAP_REQUEST_1.store(std::ptr::null_mut(), Ordering::SeqCst);
+    };
     let tap = unsafe { make_tap_block() };
     unsafe {
         s_void_tap(
@@ -429,7 +486,7 @@ fn stream_microphone(locale: &str) -> ! {
     let mut nserr: Id = std::ptr::null();
     let ok = unsafe { s_bool_err(engine, "startAndReturnError:", &mut nserr) };
     if !ok {
-        TAP_REQUEST.store(std::ptr::null_mut(), Ordering::SeqCst);
+        clear_taps();
         let why = if nserr.is_null() {
             "the audio engine refused to start".to_string()
         } else {
@@ -439,7 +496,10 @@ fn stream_microphone(locale: &str) -> ! {
         fail(&format!("Microphone could not start: {why}"), true);
     }
 
-    let task = unsafe { recognition_task(rec, request) };
+    let mut tasks: Vec<Id> = Vec::new();
+    for (i, req) in requests.iter().enumerate() {
+        tasks.push(unsafe { recognition_task_at(recs[i], *req, i) });
+    }
     // The same first line the Swift helper sent: the stream is open and the
     // microphone is live, nothing heard yet. Starting the audio engine is also
     // what shows the microphone dialog on the first run — macOS asks for the
@@ -449,11 +509,24 @@ fn stream_microphone(locale: &str) -> ! {
         true,
     );
 
-    let mut transcript = String::new();
-    let mut last_emitted = String::new();
-    let mut last_change = Instant::now();
-    let mut heard = false;
+    struct Run {
+        text: String,
+        heard: bool,
+        ended: bool,
+        failed: bool,
+    }
+    let mut runs: Vec<Run> = (0..n)
+        .map(|_| Run {
+            text: String::new(),
+            heard: false,
+            ended: false,
+            failed: false,
+        })
+        .collect();
     let mut end_sent: Option<Instant> = None;
+    let mut last_emitted = String::new();
+    let mut change_at = Instant::now();
+    let mut leader = 0usize;
     let mut failure: Option<String> = None;
     let mut finished = false;
 
@@ -462,28 +535,51 @@ fn stream_microphone(locale: &str) -> ! {
     // two minutes and drop the first word of the sentence that follows.
     while started.elapsed().as_secs_f64() < 3600.0 {
         run_loop(0.02);
-        let (text, err, ended) = take_result();
-        if let Some(e) = err {
-            failure = Some(e);
+        let mut changed = false;
+        for (i, run) in runs.iter_mut().enumerate() {
+            let (text, err, ended) = take_result_at(i);
+            if let Some(e) = err {
+                run.failed = true;
+                run.ended = true;
+                failure = Some(e);
+            }
+            if !text.is_empty() && text != run.text {
+                run.text = text;
+                run.heard = true;
+                changed = true;
+            }
+            if ended {
+                run.ended = true;
+            }
+        }
+        if changed {
+            change_at = Instant::now();
+        }
+        if runs.iter().all(|r| r.failed) {
             break;
         }
-        if !text.is_empty() && text != last_emitted {
-            last_emitted = text.clone();
-            transcript = text;
-            last_change = Instant::now();
-            heard = true;
+        let texts: Vec<String> = runs.iter().map(|r| r.text.clone()).collect();
+        leader = pick_leader(&locales, &texts, leader);
+        let cur = texts[leader].clone();
+        if !cur.is_empty() && cur != last_emitted {
+            last_emitted = cur.clone();
+            change_at = Instant::now();
             let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
             emit(
-                &json!({"ok": true, "final": false, "text": transcript, "ms": ms}),
+                &json!({"ok": true, "final": false, "text": cur, "ms": ms, "locale": locales[leader]}),
                 true,
             );
         }
-        if ended {
+        let alive: Vec<&Run> = runs.iter().filter(|r| !r.failed).collect();
+        if !alive.is_empty() && alive.iter().all(|r| r.ended) {
             finished = true;
             break;
         }
-        if heard && end_sent.is_none() && last_change.elapsed().as_secs_f64() > TURN_SILENCE_S {
-            unsafe { s_void(request, "endAudio") };
+        let heard = runs.iter().any(|r| r.heard);
+        if heard && end_sent.is_none() && change_at.elapsed().as_secs_f64() > TURN_SILENCE_S {
+            for req in &requests {
+                unsafe { s_void(*req, "endAudio") };
+            }
             end_sent = Some(Instant::now());
         }
         if let Some(at) = end_sent
@@ -494,27 +590,208 @@ fn stream_microphone(locale: &str) -> ! {
         }
     }
 
-    TAP_REQUEST.store(std::ptr::null_mut(), Ordering::SeqCst);
+    clear_taps();
     unsafe {
         s_void(engine, "stop");
         s_void_u64(input, "removeTapOnBus:", 0);
-        s_void(request, "endAudio");
-        if !task.is_null() {
-            s_void(task, "cancel");
+        for req in &requests {
+            s_void(*req, "endAudio");
+        }
+        for task in &tasks {
+            if !task.is_null() {
+                s_void(*task, "cancel");
+            }
         }
     }
-    if let Some(e) = failure {
+    if runs.iter().all(|r| r.failed) {
+        let e = failure.unwrap_or_else(|| "recognition failed".into());
         fail(&format!("Recognition failed: {e}"), true);
     }
     if !finished {
         fail("No result within 3600 s", true);
     }
+    let texts: Vec<String> = runs.iter().map(|r| r.text.clone()).collect();
+    leader = pick_leader(&locales, &texts, leader);
+    let text = if texts[leader].is_empty() {
+        texts
+            .iter()
+            .find(|t| !t.is_empty())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        texts[leader].clone()
+    };
     let ms = (started.elapsed().as_secs_f64() * 1000.0).round() / 10.0;
     emit(
-        &json!({"ok": true, "final": true, "text": transcript, "ms": ms}),
+        &json!({"ok": true, "final": true, "text": text, "ms": ms, "locale": locales[leader]}),
         true,
     );
     std::process::exit(0);
+}
+
+/// How strongly a text looks like the language of its locale.
+///
+/// Plain word cues: the recognizers transcribe the same speech in their own
+/// locale, and the one whose transcript reads like its own language wins.
+#[cfg(target_os = "macos")]
+fn fit(locale: &str, text: &str) -> i32 {
+    let loc = locale.to_ascii_lowercase();
+    let low = text.to_lowercase();
+    let words: Vec<String> = low
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    const DE: &[&str] = &[
+        "ich",
+        "du",
+        "bitte",
+        "mach",
+        "mache",
+        "öffne",
+        "oeffne",
+        "schließe",
+        "schliesse",
+        "zeige",
+        "zeig",
+        "lies",
+        "schreibe",
+        "erstelle",
+        "entwirf",
+        "sende",
+        "antworte",
+        "was",
+        "wie",
+        "wo",
+        "wann",
+        "warum",
+        "wer",
+        "welche",
+        "welcher",
+        "den",
+        "dem",
+        "der",
+        "die",
+        "das",
+        "ein",
+        "eine",
+        "einen",
+        "einem",
+        "nicht",
+        "und",
+        "oder",
+        "mit",
+        "für",
+        "fuer",
+        "auf",
+        "aus",
+        "im",
+        "am",
+        "ist",
+        "sind",
+        "kannst",
+        "kann",
+        "mal",
+        "jetzt",
+        "noch",
+        "schon",
+        "auch",
+        "danke",
+        "ja",
+        "nein",
+        "weiter",
+        "zurück",
+        "zurueck",
+        "fenster",
+        "notiz",
+        "notizen",
+        "rechner",
+        "mail",
+        "mails",
+        "klick",
+        "drücke",
+        "druecke",
+        "tippe",
+        "suche",
+        "finde",
+        "stelle",
+        "stell",
+        "beende",
+        "starte",
+        "öffnen",
+        "schließen",
+        "schliessen",
+        "nach",
+        "seite",
+        "seitenleiste",
+        "neuen",
+        "neue",
+        "neues",
+        "dann",
+        "danach",
+    ];
+    const EN: &[&str] = &[
+        "i", "you", "please", "open", "close", "show", "tell", "read", "write", "draft", "send",
+        "reply", "answer", "the", "a", "an", "to", "of", "in", "on", "for", "with", "and", "or",
+        "not", "is", "are", "was", "how", "what", "where", "when", "why", "who", "which", "can",
+        "could", "would", "do", "does", "make", "click", "press", "type", "search", "find", "set",
+        "quit", "start", "launch", "create", "new", "note", "notes", "mail", "email", "emails",
+        "window", "page", "sidebar", "this", "that", "it", "my", "me", "yes", "no", "okay", "ok",
+        "thanks", "thank", "then", "after", "again", "down", "up", "left", "right", "side",
+    ];
+    let is_en = loc.starts_with("en");
+    if loc.starts_with("de") {
+        let mut score = words.iter().filter(|w| DE.contains(&w.as_str())).count() as i32;
+        if low.chars().any(|c| matches!(c, 'ä' | 'ö' | 'ü' | 'ß')) {
+            score += 2;
+        }
+        score
+    } else if is_en {
+        words.iter().filter(|w| EN.contains(&w.as_str())).count() as i32
+    } else {
+        0
+    }
+}
+
+/// Which locale's transcript leads: the one whose text fits its own locale
+/// better; a tie keeps the previous leader when it has text.
+#[cfg(target_os = "macos")]
+fn pick_leader(locales: &[&str], texts: &[String], prev: usize) -> usize {
+    let n = locales.len().min(texts.len());
+    if n <= 1 {
+        return 0;
+    }
+    let scores: Vec<Option<i32>> = (0..n)
+        .map(|i| {
+            if texts[i].trim().is_empty() {
+                None
+            } else {
+                Some(fit(locales[i], &texts[i]))
+            }
+        })
+        .collect();
+    let nonempty: Vec<usize> = (0..n).filter(|i| scores[*i].is_some()).collect();
+    if nonempty.len() == 1 {
+        return nonempty[0];
+    }
+    if nonempty.is_empty() {
+        return prev.min(n - 1);
+    }
+    let mut best = prev.min(n - 1);
+    if scores[best].is_none() {
+        best = nonempty[0];
+    }
+    for i in nonempty {
+        if i == best {
+            continue;
+        }
+        let a = scores[best].unwrap_or(0);
+        let b = scores[i].unwrap_or(0);
+        if b > a {
+            best = i;
+        }
+    }
+    best
 }
 
 #[cfg(target_os = "macos")]
@@ -676,4 +953,35 @@ fn main() {
 unsafe fn make_ask_block() -> Id {
     extern "C" fn invoke(_block: Id, _status: Id) {}
     unsafe { global_block(invoke as extern "C" fn(Id, Id) as *const c_void) }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_leader_is_the_transcript_that_fits_its_own_language() {
+        let locales = ["de-DE", "en-US"];
+        let de = vec!["Öffne den Kalender".to_string(), String::new()];
+        assert_eq!(pick_leader(&locales, &de, 0), 0);
+        let en = vec![
+            "Ohne den Kalender".to_string(),
+            "open the calendar".to_string(),
+        ];
+        assert_eq!(pick_leader(&locales, &en, 0), 1);
+        let both_empty = vec![String::new(), String::new()];
+        assert_eq!(pick_leader(&locales, &both_empty, 1), 1);
+        let single = ["de-DE"];
+        assert_eq!(pick_leader(&single, &["was".to_string()], 0), 0);
+    }
+
+    #[test]
+    fn german_cues_beat_english_cues_on_german_speech() {
+        let g = fit("de-DE", "Bitte öffne die Notizen");
+        let e = fit("en-US", "Bitte öffne die Notizen");
+        assert!(g > e, "de={g} en={e}");
+        let en = fit("en-US", "please open the notes");
+        let de = fit("de-DE", "please open the notes");
+        assert!(en > de, "en={en} de={de}");
+    }
 }

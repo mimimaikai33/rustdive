@@ -1540,6 +1540,19 @@ fn first_quoted(raw: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+/// The locale list for live listening: the system locale plus the other one
+/// of German/English, comma-separated for the helper's dual recognizer.
+fn bilingual_pair(system: &str) -> String {
+    let base = system.to_ascii_lowercase();
+    if base.starts_with("de") {
+        format!("{system},en-US")
+    } else if base.starts_with("en") {
+        format!("{system},de-DE")
+    } else {
+        format!("{system},en-US")
+    }
+}
+
 /// `de_DE` becomes `de-DE`; anything that is not a locale becomes `None`.
 ///
 /// The check lives here so that a bad `--locale` falls back to the system
@@ -3962,11 +3975,20 @@ fn stream_listen_once(
     report_silence: bool,
 ) -> Result<bool, String> {
     let file = req.get("file").and_then(|v| v.as_str()).unwrap_or("");
-    let (locale, _) =
-        match normalize_locale(req.get("locale").and_then(|v| v.as_str()).unwrap_or("")) {
-            Some(l) => (l, "given"),
-            None => locale_choice(),
-        };
+    let given = normalize_locale(req.get("locale").and_then(|v| v.as_str()).unwrap_or(""));
+    let (locale, _) = match &given {
+        Some(l) => (l.clone(), "given"),
+        None => locale_choice(),
+    };
+    // Listening without an explicit locale runs two recognizers (the system
+    // language and the other one of German/English) over the same audio, so a
+    // German sentence and an English one are recognised equally well. A file
+    // with a named locale keeps exactly that one.
+    let locale = if given.is_some() {
+        locale
+    } else {
+        bilingual_pair(&locale)
+    };
 
     let helper = std::env::current_exe()
         .ok()
@@ -5316,6 +5338,13 @@ mod tests {
         assert_eq!(normalize_locale(""), None);
         assert_eq!(normalize_locale("deutsch"), None);
         assert_eq!(normalize_locale("de-DE-x"), None);
+    }
+
+    #[test]
+    fn listening_without_a_locale_pairs_german_and_english() {
+        assert_eq!(bilingual_pair("de-DE"), "de-DE,en-US");
+        assert_eq!(bilingual_pair("en-GB"), "en-GB,de-DE");
+        assert_eq!(bilingual_pair("fr-FR"), "fr-FR,en-US");
     }
 
     #[test]
