@@ -1,7 +1,7 @@
 //! The floating composer: an orb at the top of the screen that listens first
 //! and answers or acts on what it heard. When a sentence starts it blooms open
 //! into a glass card: the live transcript appears while the words are still
-//! being spoken, then the answer replaces it.
+//! being spoken, then the result replaces it.
 //!
 //! The window asks the service; the composer is its voice-first sibling and
 //! makes no decision of its own either. Speech comes from `rustdive listen
@@ -11,17 +11,133 @@
 //! either answered by `llm::answer` or run through `run::run`, the same gate
 //! the command line and the window use.
 //!
-//! The microphone is closed while the composer works or speaks, so the
-//! recognizer never hears the answer it gave. When the work is done the stream
-//! is opened again — unless the person paused it on purpose.
+//! The microphone stays open across the whole session: commands act while the
+//! person is still speaking, a new sentence steers work in flight, and talking
+//! over the voice stops it at once. What was heard while the voice was open is
+//! matched against what was said (`is_echo`) so the recognizer does not answer
+//! its own loudspeaker.
+//!
+//! An executed action is shown on the card and not read aloud; a question is
+//! answered in a voice (`intent::VoiceMode`). When the person falls silent
+//! after a task and the screen offers something (an open email, for example),
+//! a short recommendation is fetched and offered — as text, and spoken when
+//! `Proactive::Voice` allows it.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::sync::Mutex;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustdive::intent::{self, Done, Plan, Route};
 use serde_json::{Value, json};
+
+/// How long a sentence read back from our own speaker is still recognised as
+/// echo after the voice stopped (turn silence 0.65 s + helper start-up + slack).
+const ECHO_TAIL: Duration = Duration::from_secs(4);
+/// How long the person must be silent after a task before a recommendation is
+/// fetched — long enough to say "stop" or give the next command.
+const PROACTIVE_SILENCE: Duration = Duration::from_millis(2400);
+/// How long a result or recommendation stays on the card after the voice ends.
+const CARD_HOLD: Duration = Duration::from_millis(5500);
+
+/// The words of a text, lowercased, punctuation dropped.
+/// Diagnostics on stderr only when `RUSTDIVE_HUD_DEBUG` is set: which words
+/// were heard, what was matched as echo, what the voice was asked to say.
+fn debug(line: &str) {
+    if std::env::var_os("RUSTDIVE_HUD_DEBUG").is_some() {
+        eprintln!("hud: {line}");
+    }
+}
+
+fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Is what the recognizer heard our own spoken answer coming back through the
+/// microphone? While the voice is open the mic hears the speaker, and the
+/// recognizer's words are a straight window into what was just said.
+pub fn is_echo(heard: &str, spoken: &str) -> bool {
+    let h = tokens(heard);
+    if h.is_empty() {
+        return true;
+    }
+    let s = tokens(spoken);
+    if s.is_empty() {
+        return false;
+    }
+    let hs = h.join(" ");
+    let ss = s.join(" ");
+    if ss.contains(&hs) {
+        return true;
+    }
+    let hits = h.iter().filter(|w| s.contains(w)).count();
+    hits * 4 >= h.len() * 3
+}
+
+/// Should a recommendation for the last finished task be fetched now?
+pub fn proactive_due(
+    mode: &str,
+    since_work: Duration,
+    last_task: u64,
+    checked: u64,
+    option: intent::Proactive,
+) -> bool {
+    option != intent::Proactive::Off
+        && mode == "listening"
+        && last_task > 0
+        && checked != last_task
+        && since_work >= PROACTIVE_SILENCE
+}
+
+/// One line, whitespace collapsed, at most `max` characters.
+fn one_line(raw: &str, max: usize) -> String {
+    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// The recommendation for the screen in front, or empty when the screen offers
+/// nothing (or no model answers). Only an email/thread on screen qualifies:
+/// the suggestion is what one could reply, and it is a text first.
+fn proactive_line(last: &str, screen: Option<&str>) -> String {
+    let Some(screen) = screen else {
+        return String::new();
+    };
+    if !intent::looks_like_email(screen) {
+        return String::new();
+    }
+    let prompt = format!(
+        "Visible text on the screen right now (an email or message):\n{screen}\n\nThe user's last command was: {last}\n\nIn the language of the visible text, suggest in ONE short sentence (max 20 words) what the user could do next — for example what to reply to this email. Reply with the suggestion only."
+    );
+    match rustdive::llm::answer(&prompt) {
+        Ok((a, _)) => one_line(&a, 240),
+        Err(_) => String::new(),
+    }
+}
+
+fn spawn_proactive(task: u64, last: String, tx: mpsc::Sender<Msg>) {
+    std::thread::spawn(move || {
+        let screen = rustdive::stream::read_once_text(None);
+        let line = proactive_line(&last, screen.as_deref());
+        let _ = tx.send(Msg::Proactive(task, line));
+    });
+}
+
+fn schedule_expire(g: u64, tx: mpsc::Sender<Msg>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(CARD_HOLD);
+        let _ = tx.send(Msg::Expire(g));
+    });
+}
 
 /// Panel size while only the orb and its pill are visible.
 const COL_W: f64 = 136.0;
@@ -182,8 +298,14 @@ enum Msg {
         speak: bool,
         trace: Vec<String>,
     },
-    /// The voice has finished; the microphone may open again.
-    Spoke,
+    /// The voice has finished this sentence (serial); a spoken-over sentence
+    /// arrives with an older serial and is ignored.
+    Spoke(u64),
+    /// Live trace of a planner run: one entry per step as it lands, so the
+    /// card streams text while the plan is still working.
+    Progress(Vec<String>, String),
+    /// A recommendation fetched after a silence; empty text means none.
+    Proactive(u64, String),
     /// The answer card has been visible long enough; fold back to the orb.
     Expire(u64),
     Reachable(bool),
@@ -309,7 +431,31 @@ fn trace_lines(trace: &[Done]) -> Vec<String> {
         .collect()
 }
 
+/// The result line and note for the summary record of `rustdive do --json`.
+fn planner_summary_text(summary: &Value) -> (String, String) {
+    let stop = summary.get("stop").and_then(Value::as_str).unwrap_or("?");
+    let count = summary.get("steps").and_then(Value::as_u64).unwrap_or(0);
+    let green = summary.get("green").and_then(Value::as_u64).unwrap_or(0);
+    let ms = summary.get("ms").and_then(Value::as_f64).unwrap_or(0.0);
+    let trips = summary
+        .get("model_round_trips")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if stop == "done" {
+        (
+            format!("Planned and done — {green} of {count} step(s)."),
+            format!("Planned · {trips} model call(s) · {ms:.0} ms"),
+        )
+    } else {
+        (
+            format!("Plan stopped at {stop} — {green} of {count} step(s)."),
+            format!("Planner · {stop} · {ms:.0} ms"),
+        )
+    }
+}
+
 /// Reads `rustdive do --json` output: step lines and the summary line.
+#[cfg(test)]
 fn parse_planner_json(stdout: &str) -> Option<(String, String, Vec<String>)> {
     let mut steps: Vec<String> = Vec::new();
     let mut summary: Option<Value> = None;
@@ -326,37 +472,38 @@ fn parse_planner_json(stdout: &str) -> Option<(String, String, Vec<String>)> {
         }
     }
     let summary = summary?;
-    let stop = summary.get("stop").and_then(Value::as_str).unwrap_or("?");
-    let count = summary.get("steps").and_then(Value::as_u64).unwrap_or(0);
-    let green = summary.get("green").and_then(Value::as_u64).unwrap_or(0);
-    let ms = summary.get("ms").and_then(Value::as_f64).unwrap_or(0.0);
-    let trips = summary
-        .get("model_round_trips")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let (text, note) = if stop == "done" {
-        (
-            format!("Planned and done — {green} of {count} step(s)."),
-            format!("Planned · {trips} model call(s) · {ms:.0} ms"),
-        )
-    } else {
-        (
-            format!("Plan stopped at {stop} — {green} of {count} step(s)."),
-            format!("Planner · {stop} · {ms:.0} ms"),
-        )
-    };
+    let (text, note) = planner_summary_text(&summary);
     Some((text, note, steps))
+}
+
+/// One `do --json` line as a trace entry: `Some("✓ goal")` for a step,
+/// `Some(summarymarker)` handled by the caller.
+fn planner_step_line(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("summary").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let goal = v.get("goal").and_then(Value::as_str)?;
+    let result = v.get("result").and_then(Value::as_str).unwrap_or("");
+    let mark = if result == "green" { "✓" } else { "✗" };
+    Some(format!("{mark} {goal}"))
 }
 
 /// Runs the deeper LLM planner (`rustdive do`) for an open-ended goal that
 /// neither the router nor the single-step ranker could complete. The planner
 /// presses only through the same gate, brake and journal as everything else.
-fn planner_fallback(goal: &str) -> Option<(String, String, Vec<String>)> {
+/// Its stdout is read line by line: every landed step is sent as `Progress`
+/// so the card streams the trace while the plan is still running.
+fn planner_fallback(
+    goal: &str,
+    tx: &mpsc::Sender<Msg>,
+    prefix: &[String],
+) -> Option<(String, String, Vec<String>)> {
     let pid = rustdive_mac::ax::frontmost_pid()?;
     let (model, _) = rustdive::llm::configured();
     model?;
     let cli = crate::live::producer()?;
-    let out = std::process::Command::new(cli)
+    let mut child = std::process::Command::new(cli)
         .args([
             "do",
             "--pid",
@@ -364,23 +511,56 @@ fn planner_fallback(goal: &str) -> Option<(String, String, Vec<String>)> {
             "--confirm",
             "--json",
             "--max-steps",
-            "5",
+            "8",
             "--settle",
             "2500",
             goal,
         ])
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_planner_json(&stdout)
+    let stdout = child.stdout.take()?;
+    let mut steps: Vec<String> = Vec::new();
+    let mut summary: Option<Value> = None;
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.get("summary").and_then(Value::as_bool) == Some(true)
+        {
+            summary = Some(v);
+            continue;
+        }
+        if let Some(entry) = planner_step_line(trimmed) {
+            steps.push(entry);
+            let mut shown: Vec<String> = prefix.to_vec();
+            shown.extend(steps.iter().cloned());
+            let _ = tx.send(Msg::Progress(shown, "Planning…".into()));
+        }
+    }
+    let _ = child.wait();
+    let summary = summary?;
+    let (text, note) = planner_summary_text(&summary);
+    Some((text, note, steps))
 }
 
 /// Handles one sentence on its own thread so the card keeps drawing and keeps
 /// taking "stop". With `pre`, the plan's leading steps already ran while the
 /// person was still speaking; only the remaining steps execute here.
-fn spawn_work(goal: String, pre: Option<(Plan, Vec<Done>)>, tx: mpsc::Sender<Msg>) {
+///
+/// What may be spoken is decided here by `intent::speaks_actions` / `speaks_answer`:
+/// an executed action stays silent on the card, a question is answered aloud
+/// unless muted, and the last result is context for follow-up questions.
+fn spawn_work(
+    goal: String,
+    pre: Option<(Plan, Vec<Done>)>,
+    last: Option<String>,
+    tx: mpsc::Sender<Msg>,
+) {
     std::thread::spawn(move || {
+        let mode = intent::voice_mode();
         let mut text: String;
         let mut note: String;
         let mut speak: bool;
@@ -390,14 +570,14 @@ fn spawn_work(goal: String, pre: Option<(Plan, Vec<Done>)>, tx: mpsc::Sender<Msg
             trace = trace_lines(&outcome.trace);
             text = outcome.text;
             note = outcome.note;
-            speak = outcome.ok;
+            speak = outcome.ok && intent::speaks_actions(mode);
             if !outcome.ok
-                && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal)
+                && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal, &tx, &trace)
             {
                 text = ptext;
                 note = pnote;
                 trace.extend(ptrace);
-                speak = true;
+                speak = intent::speaks_actions(mode);
             }
         } else {
             match intent::route(&goal) {
@@ -409,30 +589,46 @@ fn spawn_work(goal: String, pre: Option<(Plan, Vec<Done>)>, tx: mpsc::Sender<Msg
                 Route::Help => {
                     text = intent::help_answer();
                     note = "Help · no model".into();
-                    speak = true;
+                    speak = intent::speaks_answer(mode);
                 }
                 Route::Answer(q) => {
-                    // On-device screen text gives a question about "what
-                    // is on screen" something to look at. Best effort: a
-                    // missing permission costs one failed capture, nothing
-                    // else.
-                    let screen = rustdive::stream::read_once_text(None);
-                    let lined = match screen {
-                        Some(ctx) if !ctx.is_empty() => {
-                            format!("Visible text on screen right now: {ctx}\n\nQuestion: {q}")
-                        }
-                        _ => q,
-                    };
-                    match rustdive::llm::answer(&lined) {
-                        Ok((a, source)) => {
-                            text = a;
-                            note = format!("Answered · {source}");
-                            speak = true;
-                        }
-                        Err(e) => {
-                            text = format!("No answer: {e}");
-                            note = "No chat model and no on-device answer".into();
-                            speak = false;
+                    if intent::readback_request(&q)
+                        && let Some(prev) = last.as_deref().filter(|p| !p.trim().is_empty())
+                    {
+                        // "Lies das vor" is a request for the voice, not a
+                        // question for a model: read what is on the card.
+                        text = prev.to_string();
+                        note = "Readback · no model".into();
+                        speak = intent::speaks_answer(mode);
+                    } else {
+                        // On-device screen text gives a question about "what
+                        // is on screen" something to look at. Best effort: a
+                        // missing permission costs one failed capture, nothing
+                        // else.
+                        let screen = rustdive::stream::read_once_text(None);
+                        let lined = match screen {
+                            Some(ctx) if !ctx.is_empty() => {
+                                format!("Visible text on screen right now: {ctx}\n\nQuestion: {q}")
+                            }
+                            _ => q,
+                        };
+                        // What just happened gives "what do you recommend?"
+                        // something to stand on.
+                        let lined = match last.as_deref().filter(|p| !p.trim().is_empty()) {
+                            Some(prev) => format!("What I just did on this Mac: {prev}\n\n{lined}"),
+                            None => lined,
+                        };
+                        match rustdive::llm::answer(&lined) {
+                            Ok((a, source)) => {
+                                text = a;
+                                note = format!("Answered · {source}");
+                                speak = intent::speaks_answer(mode);
+                            }
+                            Err(e) => {
+                                text = format!("No answer: {e}");
+                                note = "No chat model and no on-device answer".into();
+                                speak = false;
+                            }
                         }
                     }
                 }
@@ -441,14 +637,14 @@ fn spawn_work(goal: String, pre: Option<(Plan, Vec<Done>)>, tx: mpsc::Sender<Msg
                     trace = trace_lines(&outcome.trace);
                     text = outcome.text;
                     note = outcome.note;
-                    speak = outcome.ok;
+                    speak = outcome.ok && intent::speaks_actions(mode);
                     if !outcome.ok
-                        && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal)
+                        && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal, &tx, &trace)
                     {
                         text = ptext;
                         note = pnote;
                         trace.extend(ptrace);
-                        speak = true;
+                        speak = intent::speaks_actions(mode);
                     }
                 }
                 Route::Stop => {
@@ -550,6 +746,19 @@ pub fn run() -> std::process::ExitCode {
     let mut partial_at = std::time::Instant::now();
     let mut early_fired: Option<(u64, Plan, intent::Outcome)> = None;
 
+    // Live session state: the voice's serial (so a spoken-over sentence is not
+    // reported as finished), the words it is reading (to recognise them as echo
+    // from the speakers), sentences that arrived while work was in flight, and
+    // what the last finished task was (context for follow-up questions and the
+    // recommendation after a silence).
+    let mut speak_serial: u64 = 0;
+    let mut spoken: Option<(String, Instant)> = None;
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut last_result: Option<String> = None;
+    let mut last_task: u64 = 0;
+    let mut last_work_at = Instant::now();
+    let mut proactive_checked: u64 = 0;
+
     // The window size follows the card, not the other way round: every tick
     // moves the frame a step toward the size this state asks for, so the panel
     // unfolds around the orb instead of jumping between two rectangles.
@@ -567,23 +776,18 @@ pub fn run() -> std::process::ExitCode {
 
         // A sentence is handled on its own thread: answering may talk to a model
         // for a second and acting may take longer, and the panel must keep
-        // drawing and keep taking "stop".
-        let start_work = |goal: String,
-                          pre: Option<(Plan, Vec<Done>)>,
-                          listener: &mut Option<Listener>,
-                          tx: &mpsc::Sender<Msg>,
-                          mode: &mut &'static str| {
-            if let Some(mut l) = listener.take() {
-                l.stop();
-            }
-            *mode = "working";
-            spawn_work(goal, pre, tx.clone());
-        };
-
+        // drawing and keep taking "stop". The microphone stays open across it:
+        // the listener is never stopped for work or speech.
         while let Ok(msg) = rx.try_recv() {
             let current = listener.as_ref().map(|l| l.serial);
             match msg {
                 Msg::Reachable(ok) => patch(&fenster, &state, |s| s.reachable = ok),
+                Msg::Progress(lines, note) if mode == "working" && pending.is_empty() => {
+                    patch(&fenster, &state, |s| {
+                        s.trace = lines.clone();
+                        s.note = note.clone();
+                    });
+                }
                 Msg::SpeechNote(g, line) if Some(g) == current => {
                     // Only a hint; a running session prints statistics on stderr.
                     if line.to_lowercase().contains("no service")
@@ -593,29 +797,37 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Msg::SpeechEnded(g) if Some(g) == current => {
-                    if mode == "listening" || mode == "starting" {
-                        let lived = listener
-                            .take()
-                            .map(|l| l.started.elapsed())
-                            .unwrap_or_default();
-                        // A stream that dies within two seconds died of a
-                        // reason that will not go away by starting it again —
-                        // a refused permission, a missing helper. Restarting
-                        // would be a fork loop; one attempt is enough.
-                        if live && lived >= Duration::from_secs(2) {
-                            if !start_listen(&mut listener, &tx) {
-                                live = false;
-                                mode = "idle";
-                                patch(&fenster, &state, |s| {
-                                    s.mode = "idle";
-                                    s.note = "Speech helper is not next to the composer.".into();
-                                });
+                    let lived = listener
+                        .take()
+                        .map(|l| l.started.elapsed())
+                        .unwrap_or_default();
+                    let was_idle_mode = mode == "listening" || mode == "starting";
+                    // A stream that dies within two seconds died of a reason
+                    // that will not go away by starting it again — a refused
+                    // permission, a missing helper. Restarting would be a fork
+                    // loop; one attempt is enough.
+                    if live && lived >= Duration::from_secs(2) {
+                        if start_listen(&mut listener, &tx) {
+                            if was_idle_mode {
+                                mode = "starting";
+                                patch(&fenster, &state, |s| s.mode = "starting");
                             }
                         } else {
                             live = false;
-                            mode = "idle";
-                            patch(&fenster, &state, |s| s.mode = "idle");
+                            if was_idle_mode {
+                                mode = "idle";
+                            }
+                            patch(&fenster, &state, |s| {
+                                if was_idle_mode {
+                                    s.mode = "idle";
+                                }
+                                s.note = "Speech helper is not next to the composer.".into();
+                            });
                         }
+                    } else if was_idle_mode {
+                        live = false;
+                        mode = "idle";
+                        patch(&fenster, &state, |s| s.mode = "idle");
                     }
                 }
                 Msg::Speech(g, Event::Ready) if Some(g) == current => {
@@ -628,15 +840,41 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Msg::Speech(g, Event::Partial(t)) if Some(g) == current => {
+                    let shown = t.trim().to_string();
+                    // Our own voice from the speakers is not the person talking.
+                    let echo = spoken.as_ref().is_some_and(|(s, at)| {
+                        (mode == "speaking" || at.elapsed() < ECHO_TAIL) && is_echo(&shown, s)
+                    });
+                    if echo {
+                        continue;
+                    }
+                    if mode == "speaking" {
+                        debug(&format!("barge-in on partial: {shown}"));
+                        // Barge-in: the person spoke over the answer. Stop the
+                        // voice at once and keep listening to the new sentence.
+                        rustdive::voice::stop_speaking();
+                        speak_serial += 1;
+                        spoken = None;
+                        mode = "listening";
+                        partial_text = shown.clone();
+                        partial_at = Instant::now();
+                        patch(&fenster, &state, |s| {
+                            s.mode = "listening";
+                            s.transcript = shown.clone();
+                            s.text.clear();
+                            s.trace.clear();
+                        });
+                        continue;
+                    }
                     if mode == "listening" || mode == "starting" {
                         if mode == "starting" {
                             mode = "listening";
                             patch(&fenster, &state, |s| s.mode = "listening");
                         }
-                        let shown = t.trim().to_string();
                         if shown != partial_text {
                             partial_text = shown.clone();
-                            partial_at = std::time::Instant::now();
+                            partial_at = Instant::now();
+                            debug(&format!("heard: {shown}"));
                         }
                         patch(&fenster, &state, |s| {
                             s.transcript = shown.clone();
@@ -660,36 +898,66 @@ pub fn run() -> std::process::ExitCode {
                         continue;
                     }
                     partial_text.clear();
+                    // A segment of our own voice that the recognizer closed
+                    // after the voice already stopped is echo too, not a command.
+                    let echo = spoken.as_ref().is_some_and(|(s, at)| {
+                        (mode == "speaking" || at.elapsed() < ECHO_TAIL) && is_echo(&t, s)
+                    });
+                    if echo {
+                        debug(&format!("echo final ignored: {t}"));
+                        patch(&fenster, &state, |s| s.transcript.clear());
+                        continue;
+                    }
+                    debug(&format!("final [{mode}]: {t}"));
+                    spoken = None;
+                    let route = intent::route(&t);
+                    if route == Route::Empty {
+                        // An acknowledgement or a filler is not a request: no
+                        // model, no sentence, the card stays as it is.
+                        partial_text.clear();
+                        patch(&fenster, &state, |s| s.transcript.clear());
+                        continue;
+                    }
+                    if mode == "working" {
+                        patch(&fenster, &state, |s| s.transcript = t.clone());
+                        if route == Route::Stop {
+                            let _ = rustdive::serve::stop_once();
+                            patch(&fenster, &state, |s| s.note = "Stopped.".into());
+                        } else {
+                            // Steering: the newest instruction ends the step in
+                            // flight and runs as soon as that work reports back.
+                            let _ = rustdive::serve::stop_once();
+                            pending.push_back(t.clone());
+                            patch(&fenster, &state, |s| s.note = "Next…".into());
+                        }
+                        continue;
+                    }
+                    if mode == "speaking" {
+                        // Barge-in: the person spoke over the answer.
+                        rustdive::voice::stop_speaking();
+                        speak_serial += 1;
+                        spoken = None;
+                        mode = "listening";
+                    }
                     patch(&fenster, &state, |s| {
                         s.transcript = t.clone();
                         s.text.clear();
                         s.trace.clear();
                     });
-                    // Words heard while already working: only "stop" is acted
-                    // on, everything else waits (the mic is normally shut then).
-                    if mode == "working" || mode == "speaking" {
-                        if intent::route(&t) == Route::Stop {
-                            let _ = rustdive::serve::stop_once();
-                            patch(&fenster, &state, |s| s.note = "Stopped.".into());
-                        }
-                        continue;
-                    }
                     // Some steps may already have run while the sentence was
                     // still being spoken. If the final sentence names the same
                     // prefix, only the rest is left to do; if it is identical,
                     // nothing runs twice.
                     if let Some((_, early_plan_done, early_outcome)) = early_fired.take()
-                        && let Route::Act(full) = intent::route(&t)
+                        && let Route::Act(full) = route
                         && let Some(rest) = intent::steps_after(&early_plan_done.steps, &full.steps)
                     {
                         if rest.is_empty() {
-                            if let Some(mut l) = listener.take() {
-                                l.stop();
-                            }
                             let _ = tx.send(Msg::Work {
                                 text: early_outcome.text,
                                 note: format!("{} · acted while listening", early_outcome.note),
-                                speak: early_outcome.ok,
+                                speak: early_outcome.ok
+                                    && intent::speaks_actions(intent::voice_mode()),
                                 trace: trace_lines(&early_outcome.trace),
                             });
                             continue;
@@ -699,12 +967,12 @@ pub fn run() -> std::process::ExitCode {
                             summary: full.summary,
                         };
                         let early_lines = trace_lines(&early_outcome.trace);
-                        start_work(
+                        mode = "working";
+                        spawn_work(
                             t,
                             Some((pre_plan, early_outcome.trace)),
-                            &mut listener,
-                            &tx,
-                            &mut mode,
+                            last_result.clone(),
+                            tx.clone(),
                         );
                         patch(&fenster, &state, |s| {
                             s.mode = "working";
@@ -713,7 +981,8 @@ pub fn run() -> std::process::ExitCode {
                         });
                         continue;
                     }
-                    start_work(t, None, &mut listener, &tx, &mut mode);
+                    mode = "working";
+                    spawn_work(t, None, last_result.clone(), tx.clone());
                     patch(&fenster, &state, |s| {
                         s.mode = "working";
                         s.note = "Working…".into();
@@ -727,55 +996,116 @@ pub fn run() -> std::process::ExitCode {
                     speak,
                     trace,
                 } => {
+                    if let Some(next) = pending.pop_front() {
+                        // The work in flight was steered by a newer sentence;
+                        // that sentence runs now and its result is the one shown.
+                        mode = "working";
+                        spawn_work(next, None, last_result.clone(), tx.clone());
+                        patch(&fenster, &state, |s| {
+                            s.mode = "working";
+                            s.text.clear();
+                            s.trace.clear();
+                            s.note = "Working…".into();
+                        });
+                        continue;
+                    }
+                    debug(&format!("work speak={speak}: {text}"));
+                    last_result = Some(text.clone());
+                    last_task += 1;
+                    last_work_at = Instant::now();
                     patch(&fenster, &state, |s| {
-                        s.mode = if speak { "speaking" } else { "idle" };
                         s.text = text.clone();
                         s.note = note.clone();
                         s.trace = trace.clone();
                         s.transcript.clear();
                     });
-                    mode = if speak { "speaking" } else { "idle" };
                     if speak && rustdive::voice::available() {
                         // The voice runs on its own thread: the answer is on
-                        // screen before the first word is spoken, and the
-                        // microphone stays shut until `Spoke` comes back.
+                        // screen before the first word is spoken. The
+                        // microphone stays open, so the person can talk over it.
+                        speak_serial += 1;
+                        let mine = speak_serial;
+                        let short: String = text.chars().take(600).collect();
+                        spoken = Some((short.clone(), Instant::now()));
+                        mode = "speaking";
+                        patch(&fenster, &state, |s| s.mode = "speaking");
                         let tx = tx.clone();
                         std::thread::spawn(move || {
-                            let short: String = text.chars().take(600).collect();
                             let _ = rustdive::voice::speak(&short);
-                            let _ = tx.send(Msg::Spoke);
+                            let _ = tx.send(Msg::Spoke(mine));
                         });
-                    } else if live && start_listen(&mut listener, &tx) {
-                        // Nothing to speak: the answer stays on the card and
-                        // the microphone opens again at once.
-                        mode = "starting";
-                        patch(&fenster, &state, |s| s.mode = "starting");
+                    } else if live && listener.is_some() {
+                        // Nothing to read aloud: the card carries the result,
+                        // and the microphone has been listening the whole time.
+                        mode = "listening";
+                        patch(&fenster, &state, |s| s.mode = "listening");
+                        let g = listener.as_ref().map(|l| l.serial).unwrap_or(0);
+                        schedule_expire(g, tx.clone());
                     } else {
                         mode = "idle";
                         patch(&fenster, &state, |s| s.mode = "idle");
                     }
                 }
-                Msg::Spoke if mode == "speaking" => {
-                    if live && start_listen(&mut listener, &tx) {
-                        mode = "starting";
+                Msg::Spoke(s) if s == speak_serial => {
+                    debug("voice finished");
+                    if let Some((text, _)) = spoken.take() {
+                        // The echo guard outlives the voice for a moment: the
+                        // recognizer closes the last words of our own sentence
+                        // a beat after the speakers went silent.
+                        spoken = Some((text, Instant::now()));
+                    }
+                    if live && listener.is_some() {
+                        mode = "listening";
                         let front = front_name();
                         patch(&fenster, &state, |s| {
-                            s.mode = "starting";
+                            s.mode = "listening";
                             // The answer stays on the card with its suggestion
-                            // chips for a few seconds while the microphone
-                            // re-opens; Expire folds the card back to the orb.
+                            // chips for a few seconds; Expire folds the card
+                            // back to the orb.
                             s.suggestions = suggestions_for(front.as_deref());
                             s.note = suggestion(front.as_deref());
                         });
                         let g = listener.as_ref().map(|l| l.serial).unwrap_or(0);
-                        let tx2 = tx.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(5500));
-                            let _ = tx2.send(Msg::Expire(g));
-                        });
+                        schedule_expire(g, tx.clone());
                     } else {
                         mode = "idle";
                         patch(&fenster, &state, |s| s.mode = "idle");
+                    }
+                }
+                Msg::Proactive(task, line)
+                    if task == last_task
+                        && !line.trim().is_empty()
+                        && mode == "listening"
+                        && partial_text.trim().is_empty()
+                        && spoken
+                            .as_ref()
+                            .is_none_or(|(_, at)| at.elapsed() >= ECHO_TAIL) =>
+                {
+                    let line = one_line(&line, 240);
+                    debug(&format!("proactive suggestion: {line}"));
+                    last_result = Some(line.clone());
+                    let voice_on = intent::proactive_mode() == intent::Proactive::Voice
+                        && rustdive::voice::available();
+                    patch(&fenster, &state, |s| {
+                        s.text = line.clone();
+                        s.note = "Suggestion".into();
+                        s.trace.clear();
+                    });
+                    if voice_on {
+                        speak_serial += 1;
+                        let mine = speak_serial;
+                        let short: String = line.chars().take(600).collect();
+                        spoken = Some((short.clone(), Instant::now()));
+                        mode = "speaking";
+                        patch(&fenster, &state, |s| s.mode = "speaking");
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = rustdive::voice::speak(&short);
+                            let _ = tx.send(Msg::Spoke(mine));
+                        });
+                    } else {
+                        let g = listener.as_ref().map(|l| l.serial).unwrap_or(0);
+                        schedule_expire(g, tx.clone());
                     }
                 }
                 Msg::Expire(g) if current == Some(g) && mode == "listening" => {
@@ -786,7 +1116,8 @@ pub fn run() -> std::process::ExitCode {
                         }
                     });
                 }
-                // Events of a listener that has already been replaced.
+                // Events of a listener that has already been replaced, and a
+                // `Spoke` for a sentence that was already spoken over.
                 _ => {}
             }
         }
@@ -800,7 +1131,18 @@ pub fn run() -> std::process::ExitCode {
                     fit_h = h.clamp(150.0, 460.0);
                 }
                 Cmd::Talk => {
-                    if mode != "working" && mode != "speaking" {
+                    if mode == "speaking" {
+                        // A click on the orb while it talks stops the voice.
+                        rustdive::voice::stop_speaking();
+                        speak_serial += 1;
+                        spoken = None;
+                        mode = if live && listener.is_some() {
+                            "listening"
+                        } else {
+                            "idle"
+                        };
+                        patch(&fenster, &state, |s| s.mode = mode);
+                    } else if mode != "working" {
                         typing = false;
                         live = true;
                         let front = front_name();
@@ -835,7 +1177,17 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Cmd::Send(goal) => {
-                    if mode != "working" && mode != "speaking" {
+                    if mode == "working" {
+                        // Typed while working steers like a spoken sentence.
+                        let _ = rustdive::serve::stop_once();
+                        pending.push_back(goal);
+                        patch(&fenster, &state, |s| s.note = "Next…".into());
+                    } else {
+                        if mode == "speaking" {
+                            rustdive::voice::stop_speaking();
+                            speak_serial += 1;
+                            spoken = None;
+                        }
                         typing = false;
                         live = true;
                         // Hand the keyboard back before acting: a typed
@@ -846,7 +1198,8 @@ pub fn run() -> std::process::ExitCode {
                             std::thread::sleep(Duration::from_millis(150));
                         }
                         patch(&fenster, &state, |s| s.transcript = goal.clone());
-                        start_work(goal, None, &mut listener, &tx, &mut mode);
+                        mode = "working";
+                        spawn_work(goal, None, last_result.clone(), tx.clone());
                         patch(&fenster, &state, |s| {
                             s.mode = "working";
                             s.text.clear();
@@ -867,6 +1220,17 @@ pub fn run() -> std::process::ExitCode {
                             s.note = "Paused — click the orb or type.".into();
                         });
                     } else {
+                        if mode == "speaking" {
+                            rustdive::voice::stop_speaking();
+                            speak_serial += 1;
+                            spoken = None;
+                            mode = if live && listener.is_some() {
+                                "listening"
+                            } else {
+                                "idle"
+                            };
+                            patch(&fenster, &state, |s| s.mode = mode);
+                        }
                         let _ = rustdive::serve::stop_once();
                         patch(&fenster, &state, |s| s.note = "Stopped.".into());
                     }
@@ -896,16 +1260,19 @@ pub fn run() -> std::process::ExitCode {
                 }
                 Cmd::Dismiss => {
                     typing = false;
+                    if mode == "speaking" {
+                        rustdive::voice::stop_speaking();
+                        speak_serial += 1;
+                        spoken = None;
+                    }
                     if let Some(p) = prev_front.take() {
                         crate::objc::app_aktivieren(p);
                     }
-                    if mode == "listening" || mode == "starting" {
-                        live = false;
-                        if let Some(mut l) = listener.take() {
-                            l.stop();
-                        }
-                        mode = "idle";
+                    live = false;
+                    if let Some(mut l) = listener.take() {
+                        l.stop();
                     }
+                    mode = "idle";
                     let front = front_name();
                     patch(&fenster, &state, |s| {
                         s.mode = "idle";
@@ -917,6 +1284,7 @@ pub fn run() -> std::process::ExitCode {
                     });
                 }
                 Cmd::Hide => {
+                    rustdive::voice::stop_speaking();
                     if let Some(mut l) = listener.take() {
                         l.stop();
                     }
@@ -991,6 +1359,24 @@ pub fn run() -> std::process::ExitCode {
                     Some(_) => {}
                 }
             }
+        }
+
+        // After a task and a pause in speech: one recommendation for what is
+        // still on screen (an open email, a draft), fetched once per task. It
+        // never fires while a partial sentence is forming, so nothing talks
+        // over the person; the voice reads it only when `Proactive::Voice`.
+        if partial_text.trim().is_empty()
+            && proactive_due(
+                mode,
+                last_work_at.elapsed(),
+                last_task,
+                proactive_checked,
+                intent::proactive_mode(),
+            )
+        {
+            proactive_checked = last_task;
+            let last = last_result.clone().unwrap_or_default();
+            spawn_proactive(last_task, last, tx.clone());
         }
 
         // Window geometry: one step toward the size this state asks for.
@@ -1144,6 +1530,32 @@ mod tests {
             Route::Act(p) => assert!(matches!(p.steps[0], Step::Launch { .. })),
             other => panic!("app launch must be an action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn own_voice_from_the_speakers_is_recognised_as_echo() {
+        let spoken = "Der Bericht ist fertig und liegt auf dem Tisch.";
+        assert!(is_echo("Der Bericht ist fertig", spoken));
+        assert!(is_echo("Bericht ist fertig und liegt", spoken));
+        assert!(is_echo("   ", spoken));
+        assert!(!is_echo("öffne Safari", spoken));
+        assert!(!is_echo("Stop", spoken));
+        assert!(!is_echo("irgendwas", ""));
+    }
+
+    #[test]
+    fn a_recommendation_waits_for_silence_and_one_task() {
+        use rustdive::intent::Proactive;
+        let quiet = Duration::from_secs(3);
+        let short = Duration::from_millis(500);
+        assert!(proactive_due("listening", quiet, 3, 2, Proactive::Voice));
+        assert!(!proactive_due("listening", short, 3, 2, Proactive::Voice));
+        assert!(!proactive_due("working", quiet, 3, 2, Proactive::Voice));
+        assert!(!proactive_due("speaking", quiet, 3, 2, Proactive::Voice));
+        assert!(!proactive_due("listening", quiet, 3, 3, Proactive::Voice));
+        assert!(!proactive_due("listening", quiet, 0, 0, Proactive::Voice));
+        assert!(!proactive_due("listening", quiet, 3, 2, Proactive::Off));
+        assert!(proactive_due("listening", quiet, 3, 2, Proactive::Card));
     }
 
     #[test]

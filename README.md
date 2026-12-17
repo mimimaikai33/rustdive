@@ -409,10 +409,25 @@ appears word by word. **Complete fast commands act while you are still
 speaking**: a partial transcript that stays stable for 240 ms (shortcuts, scroll,
 app launches) runs at once without closing the microphone, chains extend as more
 words arrive, and the final result never repeats a step that already ran. The
-sentence closes after 0.65 s without a new partial; questions are shown and
-read aloud with a natural local voice (Kokoro for English, Supertonic 3 for
-German, system `say` as fallback) while the microphone is closed, then the orb
-listens again.
+sentence closes after 0.65 s without a new partial.
+
+**The microphone stays open the whole session.** Work runs while it listens, and
+the voice does too: talking over the answer stops it at once (barge-in) and the
+new sentence is acted on; a new sentence while work is in flight ends the step
+in flight and runs next; "sei still", "be quiet", "stop talking" stop the voice
+and the step. What the recognizer hears from the assistant's own speakers is
+matched word-for-word against what was just said and dropped, so the composer
+never answers itself.
+
+**The composer stays silent by default.** It only listens: actions, answers and
+recommendations arrive as streamed text on the card, nothing is read into the
+microphone — the recognizer can never mistake its own voice for an instruction.
+Execute an action and the card shows the result line and the live step trace;
+ask a question and the answer streams as text. Asking "lies das vor" /
+"read it aloud" is ready for when `RUSTDIVE_SPEAK=asked` or `always` enables the
+voice. Acknowledgements ("okay", "danke", "alles klar") and passing remarks that
+ask for nothing ("… ob das Sinn macht …", a fragment like "Drücke") are ignored,
+not answered.
 
 A sentence is routed to an action first, and to a question only when it is one.
 The fast router works in microseconds; everything it names still runs through the
@@ -424,19 +439,35 @@ service, the gate, the brake and the journal. It speaks German and English:
 | "Mach das Fenster zu", "neuer Tab", "rückgängig", "Vollbild", "speichern", "geh zurück" | the matching macOS shortcut (`cmd+w`, `cmd+t`, `cmd+z`, `ctrl+cmd+f`, `cmd+s`, `cmd+[`) posted through the service |
 | "scroll runter", "nach oben", "seite runter" | a wheel event in the front window through the service |
 | "schreib Hallo", "drück Enter", "click Speichern" | typing, one key, or `run`'s ranker and gate in the app in front |
+| "Schreibe ein Gedicht über den Herbst", "schreib eine E-Mail an Max" | the model drafts the content (same language, content only) and types it into the app in front; literal "schreib Hallo" / "type …" still types exactly those words |
 | "Öffne Safari und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled, fast steps already running while you speak |
 | "Schreib einen LinkedIn-Beitrag: …", "Verfasse einen Post auf X über …" | opens the platform's composer in the browser and fills it with the dictated text or an LLM draft (never auto-posted; you review and publish) |
-| an open multi-step goal the router cannot finish | `rustdive do` LLM planner (same gate, brake, journal, ≤5 steps), trace shown on the card |
-| a question | answered by the chat model or Apple's on-device model, raced in parallel (chat wins if it answers within 1.4 s, otherwise Apple at ~1.3 s); visible screen text is included when it can be read; the natural voice reads the answer |
+| an open multi-step goal the router cannot finish, or a natural imperative ("prüfe meine E-Mails", "check my mail") | `rustdive do` LLM planner (same gate, brake, journal, ≤8 steps), each step streamed into the trace on the card as it lands |
+| a question, "was empfiehlst du?", "was soll ich antworten?" | answered by the chat model or Apple's on-device model, raced in parallel (chat wins if it answers within 1.4 s, otherwise Apple at ~1.3 s); visible screen text and the last result are included when they can be read; the answer streams as text on the card |
+| "lies das vor", "read it aloud" | the last result on the card is read again, no model involved (audible when the voice is enabled) |
 | "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
-| "stop" | ends the step in flight (`stop --once`), no brake |
+| "stop", "sei still", "be quiet" | stops the voice and ends the step in flight (`stop --once`), no brake |
 
 While the card is open it suggests what makes sense in the app in front ("New
 tab", "Save", "Undo" …); a tap sends the same phrase a spoken sentence takes.
 The panel shows "Starting…" until the recognizer reports the microphone
-attached and "Listening" only once it is recording. After an answer the card
-stays with its suggestion chips for a few seconds while the microphone re-opens,
+attached and "Listening" only once it is recording. After an answer or a silent
+action the card stays with its result and suggestion chips for a few seconds,
 then folds back to the orb.
+
+**A recommendation after a silence.** When the person has been quiet for about
+2.4 s after a task and the screen still offers something — an open email or
+thread — the composer asks the model for one short suggestion in the language
+of the screen (for example what to reply) and shows it on the card as a small
+popup. It is offered once per task, never while a sentence is forming, and it
+is text first.
+
+**The speech policy is an option**: `RUSTDIVE_SPEAK=never|asked|always` (or
+`"speak"` in `config.json`) — `never` is the default (text only, nothing read
+into the microphone), `asked` answers questions aloud but keeps actions silent,
+`always` reads every result aloud. `RUSTDIVE_PROACTIVE=card|voice|off`
+(or `"proactive"` in `config.json`) picks how a recommendation is delivered:
+text popup (default), spoken, or not at all.
 
 The voice is natural and local: English speaks through Kokoro-82M (`af_heart`,
 ~0.25 s warm) and German through Supertonic 3 (~0.8–1.1 s warm) when those

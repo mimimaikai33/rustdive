@@ -35,6 +35,9 @@ pub enum Step {
         topic: String,
         body: Option<String>,
     },
+    /// Write content the person asked for (a poem, a message, a summary): the
+    /// model drafts it and the text is typed into the app in front.
+    Draft { prompt: String },
 }
 
 impl Step {
@@ -48,6 +51,9 @@ impl Step {
             Step::Scroll { .. } => "scroll".into(),
             Step::Run { goal } => goal.clone(),
             Step::Post { platform, .. } => format!("compose {platform} post"),
+            Step::Draft { prompt } => {
+                format!("write {}", prompt.chars().take(24).collect::<String>())
+            }
         }
     }
 }
@@ -101,7 +107,191 @@ const STOP_WORDS: &[&str] = &[
     "abbrechen",
     "abbruch",
     "ruhe",
+    "sei still",
+    "still",
+    "sei leise",
+    "nicht sprechen",
+    "nicht vorlesen",
+    "hör auf zu sprechen",
+    "hoer auf zu sprechen",
+    "aufhören zu sprechen",
+    "be quiet",
+    "be silent",
+    "silence",
+    "shut up",
+    "stop talking",
+    "stop speaking",
 ];
+
+/// Whole-sentence acknowledgements: words a person says back while working
+/// that are not a request. Answering "Okay." with a model and a voice is the
+/// assistant talking to itself, so these stay silent.
+const ACK_WORDS: &[&str] = &[
+    "ok",
+    "okay",
+    "okey",
+    "alright",
+    "all right",
+    "danke",
+    "danke schön",
+    "danke schoen",
+    "dankeschön",
+    "vielen dank",
+    "thanks",
+    "thank you",
+    "genau",
+    "stimmt",
+    "passt",
+    "gut",
+    "super",
+    "perfekt",
+    "perfect",
+    "great",
+    "nice",
+    "cool",
+    "alles klar",
+    "klar",
+    "ja",
+    "jep",
+    "jup",
+    "yes",
+    "yep",
+    "nein",
+    "nope",
+    "no",
+    "hmm",
+    "hm",
+    "äh",
+    "aeh",
+    "uh",
+    "ach so",
+    "verstehe",
+    "sicher",
+    "bitte",
+];
+
+/// When the composer may read something aloud.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceMode {
+    /// Default: the composer only listens. Answers, results and recommendations
+    /// stay text on the card; nothing is read into the microphone.
+    Never,
+    /// Answers to questions are spoken, executed actions are not.
+    Asked,
+    /// Every result is read aloud.
+    Always,
+}
+
+/// Whether a recommendation is offered after the user has been silent, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proactive {
+    Off,
+    Card,
+    Voice,
+}
+
+fn option_from_config(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(crate::config::config_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.get(key).and_then(|k| k.as_str()).map(str::to_string)
+}
+
+/// `RUSTDIVE_SPEAK=asked|always|never`, else `"speak"` in config.json, else
+/// `Never` — the composer stays quiet unless told otherwise. An unknown value
+/// falls back to the default rather than guessing.
+pub fn voice_mode_from(env: Option<&str>, config: Option<&str>) -> VoiceMode {
+    let pick = env.or(config).unwrap_or("").trim().to_lowercase();
+    match pick.as_str() {
+        "always" | "all" | "narrate" => VoiceMode::Always,
+        "asked" | "answers" | "auto" => VoiceMode::Asked,
+        _ => VoiceMode::Never,
+    }
+}
+
+pub fn voice_mode() -> VoiceMode {
+    let env = std::env::var("RUSTDIVE_SPEAK").ok();
+    let cfg = option_from_config("speak");
+    voice_mode_from(env.as_deref(), cfg.as_deref())
+}
+
+/// An executed action is read aloud only in `Always` mode — never by default.
+pub fn speaks_actions(mode: VoiceMode) -> bool {
+    mode == VoiceMode::Always
+}
+
+/// A question or an explicit request is answered in a voice unless muted.
+pub fn speaks_answer(mode: VoiceMode) -> bool {
+    mode != VoiceMode::Never
+}
+
+/// `RUSTDIVE_PROACTIVE=off|card|voice`, else `"proactive"` in config.json,
+/// else `Card`: a recommendation after a silence is a small text popup, never
+/// read into the microphone unless asked for.
+pub fn proactive_from(env: Option<&str>, config: Option<&str>) -> Proactive {
+    let pick = env.or(config).unwrap_or("").trim().to_lowercase();
+    match pick.as_str() {
+        "off" | "none" | "0" => Proactive::Off,
+        "voice" | "speak" | "on" => Proactive::Voice,
+        _ => Proactive::Card,
+    }
+}
+
+pub fn proactive_mode() -> Proactive {
+    let env = std::env::var("RUSTDIVE_PROACTIVE").ok();
+    let cfg = option_from_config("proactive");
+    proactive_from(env.as_deref(), cfg.as_deref())
+}
+
+/// "lies das vor", "read it", "sag mir was du gemacht hast": a request to have
+/// the last result read back instead of asking a model about it.
+pub fn readback_request(text: &str) -> bool {
+    let low = plain(text);
+    let keys: &[&str] = &[
+        "lies vor",
+        "lies das vor",
+        "lies es vor",
+        "lies mir das vor",
+        "vorlesen",
+        "read it",
+        "read that",
+        "read it aloud",
+        "read that aloud",
+        "say it",
+        "say it again",
+        "sag es",
+        "sag es nochmal",
+        "sag mir was du gemacht hast",
+        "what did you do",
+        "what have you done",
+    ];
+    keys.iter()
+        .any(|k| low == *k || low.starts_with(&format!("{k} ")) || low.contains(&format!(" {k}")))
+}
+
+/// Does this screen text read like an email someone is looking at? Two distinct
+/// header/compose markers — one word alone ("Mail", "to:") is everywhere.
+pub fn looks_like_email(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let markers: &[&str] = &[
+        "betreff",
+        "subject:",
+        "subject ",
+        "antworten",
+        "reply",
+        "weiterleiten",
+        "forward",
+        "von:",
+        "gesendet:",
+        "an:",
+        "from:",
+        "sent:",
+        "to:",
+        "cc:",
+        "inbox",
+        "posteingang",
+    ];
+    markers.iter().filter(|m| low.contains(**m)).count() >= 2
+}
 
 const HELP_WORDS: &[&str] = &[
     "help",
@@ -208,6 +398,7 @@ fn looks_like_command(low: &str) -> bool {
         "drück",
         "druecke",
         "klick",
+        "klicke",
         "wähle",
         "waehle",
         "scroll",
@@ -216,6 +407,36 @@ fn looks_like_command(low: &str) -> bool {
         "kopiere",
         "füge",
         "fuege",
+        "prüfe",
+        "pruefe",
+        "prüf",
+        "lies",
+        "lese",
+        "antworte",
+        "beantworte",
+        "entwirf",
+        "entwerfe",
+        "verfasse",
+        "sende",
+        "schicke",
+        "erstelle",
+        "erzeuge",
+        "fülle",
+        "fuelle",
+        "trage",
+        "spiele",
+        "pausiere",
+        "mache",
+        "erledige",
+        "zeige",
+        "zeig",
+        "öffne",
+        "oeffne",
+        "suche",
+        "finde",
+        "gehe",
+        "springe",
+        "wische",
         "speichere",
         "lösche",
         "loesche",
@@ -260,6 +481,45 @@ fn looks_like_command(low: &str) -> bool {
         "fill",
         "goto",
         "go",
+        "check",
+        "read",
+        "reply",
+        "answer",
+        "draft",
+        "compose",
+        "send",
+        "search",
+        "look",
+        "play",
+        "pause",
+        "resume",
+        "create",
+        "make",
+        "fill",
+        "book",
+        "order",
+        "buy",
+        "pay",
+        "call",
+        "download",
+        "upload",
+        "share",
+        "forward",
+        "archive",
+        "summarize",
+        "summarise",
+        "translate",
+        "find",
+        "show",
+        "bring",
+        "switch",
+        "close",
+        "print",
+        "add",
+        "remove",
+        "edit",
+        "open",
+        "start",
     ];
     if crate::chat::wants_action(low) {
         return true;
@@ -715,7 +975,12 @@ fn single_step(part: &str) -> Option<Plan> {
         return None;
     }
     let low = plain(trimmed);
-    if low.is_empty() || STOP_WORDS.contains(&low.as_str()) || HELP_WORDS.contains(&low.as_str()) {
+    if low.is_empty()
+        || STOP_WORDS.contains(&low.as_str())
+        || HELP_WORDS.contains(&low.as_str())
+        || readback_request(trimmed)
+        || wants_spoken_answer(&low)
+    {
         return None;
     }
 
@@ -830,6 +1095,16 @@ fn single_step(part: &str) -> Option<Plan> {
             }
             body = body.trim_matches('"').to_string();
             if !body.is_empty() {
+                // "Schreib ein Gedicht über …" asks for content to be written,
+                // not for the instruction to be typed literally. "type …" and
+                // "tippe …" stay literal dictation.
+                let literal = matches!(prefix, "type " | "tippe ");
+                if !literal && draft_request(&body) {
+                    return Some(Plan {
+                        steps: vec![Step::Draft { prompt: body }],
+                        summary: "Drafted".into(),
+                    });
+                }
                 return Some(Plan {
                     steps: vec![Step::Type { text: body }],
                     summary: "Typed".into(),
@@ -930,6 +1205,11 @@ pub fn route(text: &str) -> Route {
     if low.is_empty() {
         return Route::Empty;
     }
+    // Words a person says back while work is happening are not a request:
+    // no model call, no spoken answer.
+    if ACK_WORDS.contains(&low.as_str()) {
+        return Route::Empty;
+    }
     if STOP_WORDS.contains(&low.as_str()) {
         return Route::Stop;
     }
@@ -970,7 +1250,14 @@ pub fn route(text: &str) -> Route {
     if let Some(plan) = single_step(trimmed) {
         return Route::Act(plan);
     }
-    if is_question(&low) || low.ends_with('?') {
+    // A question, a read-back, or an explicit ask ("erzähl mir …") is answered;
+    // it is checked before the imperative list so "lies das vor" is a read-back
+    // and not a planner goal.
+    if is_question(&low)
+        || low.ends_with('?')
+        || readback_request(trimmed)
+        || wants_spoken_answer(&low)
+    {
         return Route::Answer(trimmed.to_string());
     }
     if looks_like_command(&low) {
@@ -981,7 +1268,83 @@ pub fn route(text: &str) -> Route {
             summary: "Action".into(),
         });
     }
-    Route::Answer(trimmed.to_string())
+    // What is left is neither a fast command nor a question. Talking back to
+    // plain talk — a passing remark, a fragment cut from the recognizer — is
+    // the assistant answering when it was not asked. It stays silent.
+    Route::Empty
+}
+
+/// Does "schreib …" ask for content to be generated (a poem, a message, a
+/// summary) rather than for a literal string to be typed?
+fn draft_request(body: &str) -> bool {
+    let low = body.to_lowercase();
+    const CONTENT: &[&str] = &[
+        "gedicht",
+        "geschichte",
+        "brief",
+        "email",
+        "e-mail",
+        "nachricht",
+        "zusammenfassung",
+        "artikel",
+        "lied",
+        "tweet",
+        "absatz",
+        "eintrag",
+        "beitrag",
+        "text über",
+        "text zum",
+        "texte über",
+        "liste mit",
+        "poem",
+        "story",
+        "letter",
+        "message",
+        "summary",
+        "article",
+        "song",
+        "essay",
+        "list of",
+        "text about",
+    ];
+    CONTENT.iter().any(|c| low.contains(c))
+}
+
+/// A sentence that asks to be told something without being a question:
+/// "erzähl mir einen Witz", "erkläre mir …", "give me a recipe".
+fn wants_spoken_answer(low: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "erzähl",
+        "erzähle",
+        "erkläre",
+        "erklär",
+        "beschreibe",
+        "beschreib",
+        "fass zusammen",
+        "fasse zusammen",
+        "gib mir",
+        "nenne",
+        "nenn",
+        "rechne",
+        "übersetze",
+        "übersetz",
+        "empfiehl",
+        "empfehle",
+        "mach einen vorschlag",
+        "schlage vor",
+        "tell me",
+        "explain",
+        "describe",
+        "answer",
+        "translate",
+        "summarize",
+        "suggest",
+        "recommend",
+        "give me",
+        "list ",
+    ];
+    ASKS.iter()
+        .any(|a| low == a.trim() || low.starts_with(&format!("{a} ")))
 }
 
 /// A complete, immediately executable prefix of a spoken sentence, for acting
@@ -1028,6 +1391,7 @@ pub fn step_key(step: &Step) -> String {
             plain(topic),
             body.as_deref().unwrap_or("").trim()
         ),
+        Step::Draft { prompt } => format!("draft:{}", plain(prompt)),
     }
 }
 
@@ -1195,6 +1559,43 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                 topic,
                 body,
             } => compose_post(platform, topic, body.as_deref()),
+            Step::Draft { prompt } => {
+                let pid = front_pid();
+                match crate::llm::draft_text(prompt) {
+                    Ok(drafted) if !drafted.trim().is_empty() => {
+                        let mut ok = pid.is_some();
+                        if let Some(pid) = pid {
+                            // A posted unicode string carries no paragraph
+                            // breaks in most apps: each line is typed and the
+                            // breaks between them are a real Return key.
+                            let lines: Vec<&str> = drafted
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .collect();
+                            let accepted = |r: Result<Option<Value>, String>| -> bool {
+                                match r {
+                                    Ok(v) => service_ok(v),
+                                    Err(_) => false,
+                                }
+                            };
+                            for (i, line) in lines.iter().enumerate() {
+                                if i > 0 && !accepted(crate::serve::press_key("return", pid)) {
+                                    ok = false;
+                                    break;
+                                }
+                                if !accepted(crate::serve::type_text(line, pid)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        (ok, format!("Wrote {} chars", drafted.chars().count()))
+                    }
+                    Ok(_) => (false, "draft was empty".into()),
+                    Err(e) => (false, format!("no draft ({e})")),
+                }
+            }
         };
         trace.push(Done {
             label: detail.clone(),
@@ -1334,6 +1735,74 @@ mod tests {
             route("what is the capital of France"),
             Route::Answer("what is the capital of France".into())
         );
+    }
+
+    #[test]
+    fn writing_requests_draft_instead_of_typing_the_instruction() {
+        match route("Schreibe jetzt ein Gedicht in den Notizen von Shakespeare") {
+            Route::Act(p) => {
+                assert!(matches!(&p.steps[0], Step::Draft { prompt } if prompt.contains("Gedicht")))
+            }
+            other => panic!("expected a draft, got {other:?}"),
+        }
+        match route("schreib eine E-Mail an Max") {
+            Route::Act(p) => assert!(matches!(p.steps[0], Step::Draft { .. })),
+            other => panic!("expected a draft, got {other:?}"),
+        }
+        // Literal dictation stays literal.
+        assert_eq!(
+            steps("schreib Hallo"),
+            vec![Step::Type {
+                text: "Hallo".into()
+            }]
+        );
+        assert_eq!(
+            steps("tippe ein Gedicht"),
+            vec![Step::Type {
+                text: "ein Gedicht".into()
+            }]
+        );
+        // A draft needs a model round trip: never an early plan.
+        assert!(early_plan("schreib ein Gedicht über Paris").is_none());
+    }
+
+    #[test]
+    fn plain_talk_is_not_answered_aloud() {
+        // A passing remark and a recognizer fragment are not a request.
+        assert_eq!(
+            route("Für mal ob das Sinn machen das funktioniert"),
+            Route::Empty
+        );
+        assert_eq!(route("Drücke"), Route::Empty);
+        assert_eq!(route("ja das ist schön"), Route::Empty);
+        // An explicit ask to be told something is answered.
+        assert!(matches!(route("Erzähl mir einen Witz"), Route::Answer(_)));
+        assert!(matches!(
+            route("erkläre mir kurz was ein Tab ist"),
+            Route::Answer(_)
+        ));
+        assert!(matches!(route("tell me a joke"), Route::Answer(_)));
+    }
+
+    #[test]
+    fn natural_imperatives_go_to_the_planner() {
+        for phrase in [
+            "prüfe meine E-Mails",
+            "check my mail",
+            "antworte auf die erste E-Mail",
+            "lies mir die Nachrichten vor",
+            "reply to the first email",
+        ] {
+            match route(phrase) {
+                Route::Act(p) => assert!(
+                    matches!(p.steps[0], Step::Run { .. }),
+                    "{phrase}: expected run step, got {p:?}"
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        // "lies das vor" stays a read-back, answered without a planner.
+        assert!(matches!(route("Lies das vor"), Route::Answer(_)));
     }
 
     #[test]
@@ -1526,5 +1995,63 @@ mod tests {
         assert_eq!(app_alias("Taschenrechner"), Some("Calculator"));
         assert_eq!(app_alias("Safari"), Some("Safari"));
         assert_eq!(app_alias("etwas ganz anderes"), None);
+    }
+
+    #[test]
+    fn acknowledgements_stay_silent() {
+        assert_eq!(route("Okay."), Route::Empty);
+        assert_eq!(route("Danke"), Route::Empty);
+        assert_eq!(route("alles klar"), Route::Empty);
+        assert_eq!(route("thank you"), Route::Empty);
+        // A filler plus a real command is still a command.
+        assert!(matches!(route("Okay öffne Safari"), Route::Act(_)));
+    }
+
+    #[test]
+    fn asking_for_silence_stops_the_voice() {
+        assert_eq!(route("Sei still"), Route::Stop);
+        assert_eq!(route("be quiet"), Route::Stop);
+        assert_eq!(route("stop talking"), Route::Stop);
+        assert_eq!(route("nicht vorlesen"), Route::Stop);
+    }
+
+    #[test]
+    fn speech_policy_defaults_to_silence() {
+        // Default: the composer only listens. Nothing is read into the mic.
+        assert_eq!(voice_mode_from(None, None), VoiceMode::Never);
+        assert_eq!(voice_mode_from(Some("asked"), None), VoiceMode::Asked);
+        assert_eq!(voice_mode_from(Some("always"), None), VoiceMode::Always);
+        assert_eq!(voice_mode_from(None, Some("asked")), VoiceMode::Asked);
+        assert_eq!(voice_mode_from(Some("bogus"), None), VoiceMode::Never);
+        assert!(!speaks_actions(VoiceMode::Asked));
+        assert!(speaks_answer(VoiceMode::Asked));
+        assert!(!speaks_answer(VoiceMode::Never));
+        assert!(!speaks_actions(VoiceMode::Never));
+        assert!(speaks_actions(VoiceMode::Always));
+        assert_eq!(proactive_from(None, None), Proactive::Card);
+        assert_eq!(proactive_from(Some("off"), None), Proactive::Off);
+        assert_eq!(proactive_from(Some("voice"), None), Proactive::Voice);
+        assert_eq!(proactive_from(Some("x"), None), Proactive::Card);
+    }
+
+    #[test]
+    fn readback_requests_are_understood_de_en() {
+        assert!(readback_request("Lies das vor"));
+        assert!(readback_request("lies es vor"));
+        assert!(readback_request("read it aloud"));
+        assert!(readback_request("What did you do?"));
+        assert!(!readback_request("Öffne Safari"));
+        assert!(!readback_request("wie ist das Wetter"));
+    }
+
+    #[test]
+    fn email_context_is_recognised() {
+        assert!(looks_like_email(
+            "Posteingang\nBetreff: Angebot\nVon: Chef\nAn: mich"
+        ));
+        assert!(looks_like_email(
+            "Subject: Hello\nFrom: Alex\nTo: me\nReply"
+        ));
+        assert!(!looks_like_email("Safari Startseite Favoriten Verlauf"));
     }
 }

@@ -5,6 +5,72 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.21] – 2026-12-17
+
+A silent live session: the composer listens, acts, streams text — and reads nothing into the microphone.
+
+### Added
+
+- **Full-duplex live session in the composer.** The microphone stays open while
+  work runs. A new sentence during work ends the step in flight (`stop --once`)
+  and runs next; a typed line during work steers the same way. When a voice is
+  enabled (`RUSTDIVE_SPEAK=asked|always`), talking over it stops it at once
+  (barge-in), and what the recognizer hears from the assistant's own speakers is
+  matched word-for-word against the text being read (`hud::is_echo`) and
+  dropped, including the tail that finalizes up to 4 s after the voice stopped.
+- **Silent by default.** `intent::VoiceMode::Never` is the default: answers,
+  results and recommendations stay text on the card; nothing is spoken, so the
+  recognizer never hears the assistant. `RUSTDIVE_SPEAK=asked|always` (or
+  `"speak"` in `config.json`) enables the local voice again — `asked` answers
+  questions aloud but keeps actions silent, `always` reads every result;
+  `VoiceMode::Never` and `Always` behave as before.
+- **Interruptible voice** (when enabled). `voice::stop_speaking()` bumps an
+  epoch and ends the playing process (`afplay`, fallback `say` via
+  `say::run_watched`); a sentence whose epoch moved on is dropped before its
+  first sound, and an interrupted sentence is a normal end, never a retried
+  failure.
+- **Streamed planner trace.** `rustdive do --json` (up to 8 steps) is read line
+  by line: every landed step is sent as `Msg::Progress` and appears in the
+  card's trace while the plan is still working, instead of only at the end.
+- **Natural imperatives reach the planner.** The router's verb list grew with
+  the words people actually say ("prüfe", "lies", "antworte", "entwirf",
+  "erstelle", "sende", "check", "reply", "draft", "send", "search", "create" …)
+  so an unhandled instruction goes to `run`/`do` instead of falling to prose or
+  silence. "lies das vor" is checked before the verb list and stays a read-back.
+- **A recommendation after a silence.** About 2.4 s after a task, if the
+  screen in front reads like an email or thread (`intent::looks_like_email`),
+  the composer asks the model for one short suggestion in the language of the
+  screen and shows it on the card as a small popup
+  (`intent::Proactive::Card` default; `voice` speaks it, `off` disables).
+  Offered once per task, never while a sentence is forming.
+- **Read-back without a model.** "lies das vor", "lies es vor", "read it
+  aloud", "what did you do" (`intent::readback_request`) read the last result
+  aloud. Questions now carry the last result as context ("was empfiehlst du?").
+- **Acknowledgement filter.** Whole-sentence fillers ("okay", "danke", "alles
+  klar", "thank you") route to `Empty`: no model call, no answer.
+- **Plain talk stays silent.** A sentence that is neither a fast command, nor an
+  imperative for `run`, nor a question, nor an explicit ask ("erzähl …",
+  "erkläre …", "tell me …") routes to `Empty` instead of falling through to the
+  chat model — the assistant no longer answers passing remarks ("… ob das Sinn
+  macht …" got "I cannot process that request." spoken back). Recognizer
+  fragments like "Drücke" are ignored the same way.
+- **Writing requests draft instead of typing the instruction.** "Schreibe jetzt
+  ein Gedicht in den Notizen von Shakespeare", "schreib eine E-Mail an Max" name
+  content to generate: `Step::Draft` calls `llm::draft_text` (chat model or Apple
+  on-device, content only, same language) and types the result into the app in
+  front, line by line with real Return keys, through the same service path as
+  `type`. Literal `schreib Hallo`, `tippe …` and `type …` stay literal; a draft
+  is never an early plan.
+- **Silence commands.** "sei still", "be quiet", "stop talking", "nicht
+  vorlesen" end the voice and the step in flight.
+
+### Changed
+
+- The default speech policy is text only; the card holds a silent result or
+  answer for ~5.5 s and folds back to the orb.
+- The listener is still never stopped for work (or speech when enabled); only an
+  explicit pause (orb click / Esc / collapse) closes the microphone.
+
 ## [0.0.20] – 2026-12-17
 
 Acts while you are still speaking, speaks with natural local voices, sees

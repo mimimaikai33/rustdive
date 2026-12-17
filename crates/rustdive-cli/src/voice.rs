@@ -14,11 +14,39 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::say::{self, Lang};
 
 const AFPLAY: &str = "/usr/bin/afplay";
+
+/// The voice process playing right now (0 when silent), so a sentence can be
+/// interrupted the way a person interrupts another: by speaking.
+static PLAYING: AtomicI32 = AtomicI32::new(0);
+/// Bumped by every interruption. A sentence started under an older epoch stops
+/// before its first sound instead of talking over the person.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn speech_epoch() -> u64 {
+    EPOCH.load(Ordering::SeqCst)
+}
+
+/// Ends the sentence being spoken, if any. The speaking thread returns as if
+/// it had finished; the caller decides what comes next.
+pub fn stop_speaking() {
+    EPOCH.fetch_add(1, Ordering::SeqCst);
+    let pid = PLAYING.swap(0, Ordering::SeqCst);
+    if pid > 0 {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGTERM: i32 = 15;
+        unsafe {
+            kill(pid, SIGTERM);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Engine {
@@ -233,7 +261,9 @@ fn workers() -> &'static Mutex<HashMap<Engine, Worker>> {
 }
 
 /// Renders one line through the chosen local engine, plays it, and cleans up.
-fn speak_natural(text: &str, lang: Lang) -> Result<(), String> {
+/// `epoch` is the interruption epoch this sentence started in; an epoch that
+/// moved on means the person spoke first, so the sentence is dropped.
+fn speak_natural(text: &str, lang: Lang, epoch: u64) -> Result<(), String> {
     let override_value = std::env::var("RUSTDIVE_TTS").ok();
     let engine = choose_engine(
         override_value.as_deref(),
@@ -242,7 +272,9 @@ fn speak_natural(text: &str, lang: Lang) -> Result<(), String> {
         engine_ready(Engine::Supertonic),
     );
     if engine == Engine::Say {
-        return say::run(text);
+        return say::run_watched(text, &|pid| PLAYING.store(pid, Ordering::SeqCst), &|| {
+            speech_epoch() != epoch
+        });
     }
     let voice = std::env::var("RUSTDIVE_TTS_VOICE").ok();
     let voice = voice.as_deref().map(str::trim).filter(|v| !v.is_empty());
@@ -268,14 +300,36 @@ fn speak_natural(text: &str, lang: Lang) -> Result<(), String> {
             }
         }
     };
-    let status = Command::new(AFPLAY)
+    // The person spoke while the line was still being synthesized: drop it
+    // before it makes a sound.
+    if speech_epoch() != epoch {
+        let _ = std::fs::remove_file(&wav);
+        return Ok(());
+    }
+    let mut child = match Command::new(AFPLAY)
         .arg(&wav)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&wav);
+            return Err(format!("afplay did not start: {e}"));
+        }
+    };
+    if speech_epoch() != epoch {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&wav);
+        return Ok(());
+    }
+    PLAYING.store(child.id() as i32, Ordering::SeqCst);
+    let status = child.wait();
+    PLAYING.store(0, Ordering::SeqCst);
     let _ = std::fs::remove_file(&wav);
     match status {
-        Ok(s) if s.success() => Ok(()),
+        Ok(s) if s.success() || speech_epoch() != epoch => Ok(()),
         Ok(s) => Err(format!("afplay exited {s}")),
         Err(e) => Err(format!("afplay did not start: {e}")),
     }
@@ -307,15 +361,24 @@ pub fn prewarm() {
 
 /// Speaks the text with the best voice this machine has. A natural engine
 /// that fails falls back to the system voice, which never leaves silence.
+/// A sentence cut short by `stop_speaking` is a normal end, never a retry.
 pub fn speak(text: &str) -> Result<(), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("nothing to say".into());
     }
     let lang = say::detect_language(trimmed);
-    match speak_natural(trimmed, lang) {
+    let epoch = speech_epoch();
+    let interrupted = || speech_epoch() != epoch;
+    match speak_natural(trimmed, lang, epoch) {
         Ok(()) => Ok(()),
-        Err(e) => say::run(trimmed).map_err(|fallback| format!("{e}; fallback: {fallback}")),
+        Err(_) if interrupted() => Ok(()),
+        Err(e) => say::run_watched(
+            trimmed,
+            &|pid| PLAYING.store(pid, Ordering::SeqCst),
+            &interrupted,
+        )
+        .map_err(|fallback| format!("{e}; fallback: {fallback}")),
     }
 }
 
@@ -354,6 +417,13 @@ mod tests {
             choose_engine(Some("kokoro"), Lang::De, true, true),
             Engine::Supertonic
         );
+    }
+
+    #[test]
+    fn interrupting_bumps_the_epoch_so_a_sentence_cannot_win() {
+        let before = speech_epoch();
+        stop_speaking();
+        assert!(speech_epoch() > before);
     }
 
     #[test]

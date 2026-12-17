@@ -212,14 +212,35 @@ pub fn command(text: &str) -> Option<Command> {
 /// Speaks the text and waits for it to finish. Returns what went wrong, if so.
 /// If a chosen voice fails, one retry uses the system default voice.
 pub fn run(text: &str) -> Result<(), String> {
+    run_watched(text, &|_| {}, &|| false)
+}
+
+/// Speaks like `run`, but spawns each voice process so a caller can interrupt
+/// it: `publish` receives the pid while it plays (0 when done), and
+/// `interrupted` is asked after a non-zero exit to tell a stop by the person
+/// from a refused voice. An interrupted sentence is not a failure and is not
+/// retried.
+pub fn run_watched(
+    text: &str,
+    publish: &dyn Fn(i32),
+    interrupted: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let Some(mut cmd) = command(text) else {
         return Err("nothing to say".into());
     };
     let had_voice = cmd.get_args().any(|a| a == "-v");
-    let status = cmd
-        .status()
+    let mut child = cmd.spawn().map_err(|e| format!("say did not start: {e}"))?;
+    if interrupted() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(());
+    }
+    publish(child.id() as i32);
+    let status = child
+        .wait()
         .map_err(|e| format!("say did not start: {e}"))?;
-    if status.success() {
+    publish(0);
+    if status.success() || interrupted() {
         return Ok(());
     }
     if !had_voice {
@@ -228,10 +249,20 @@ pub fn run(text: &str) -> Result<(), String> {
     let Some(mut fallback) = build_command(text, None) else {
         return Err("nothing to say".into());
     };
-    let status = fallback
-        .status()
+    let mut child = fallback
+        .spawn()
         .map_err(|e| format!("say did not start: {e}"))?;
-    if status.success() {
+    if interrupted() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(());
+    }
+    publish(child.id() as i32);
+    let status = child
+        .wait()
+        .map_err(|e| format!("say did not start: {e}"))?;
+    publish(0);
+    if status.success() || interrupted() {
         Ok(())
     } else {
         Err("the system voice refused".into())

@@ -527,6 +527,20 @@ pub fn draft_post(platform: &str, topic: &str) -> Result<String, String> {
     Ok(text.chars().take(700).collect())
 }
 
+/// Drafts the text a person asked to be written (a poem, a message, a
+/// summary) for `intent::Step::Draft`. The reply is the content only, in the
+/// language of the request.
+pub fn draft_text(instruction: &str) -> Result<String, String> {
+    let system = "You write the text the user asks for on their Mac (a poem, a \
+                  short message, a summary, a list). Concrete, no preamble, no \
+                  quotes around the whole text. Reply with the text only, at \
+                  most 1200 characters, in the language of the request.";
+    let user = format!("Write: {}", instruction.trim());
+    let (model, _) = configured();
+    let (text, _) = complete_with(system, &user, model, apple_fm(), true, 3000)?;
+    Ok(text.trim().chars().take(1200).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
