@@ -5,6 +5,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.17] – 2026-12-17
+
+### Fixed
+
+- **A question no longer fails when the configured chat model is down.**
+  `llm::answer` used to return the model's connection error instead of falling
+  through to Apple's on-device model, so a chat role pointing at an unreachable
+  endpoint turned every question into an error. `answer_with` now treats an
+  unreachable model as no answer and asks Apple's model next; a test with a
+  dead endpoint proves the fallback against the real `/usr/bin/fm`.
+
 ## [0.0.16] – 2026-12-17
 
 The window answers questions, speaks, and takes a goal from another device.

@@ -234,18 +234,30 @@ pub fn apple_fm() -> Option<std::path::PathBuf> {
 /// Answers a plain question. The configured chat role first; otherwise Apple's
 /// on-device model. Never used for an action — the gate is not involved here.
 pub fn answer(question: &str) -> Result<(String, &'static str), String> {
+    let (model, _) = configured();
+    answer_with(question, model, apple_fm())
+}
+
+/// The answer path with its two inputs passed in, so a test can hand it a dead
+/// model without touching the configuration. A model that cannot be reached is
+/// not an answer: the path falls through to Apple's model instead of failing.
+pub fn answer_with(
+    question: &str,
+    model: Option<Model>,
+    fm: Option<std::path::PathBuf>,
+) -> Result<(String, &'static str), String> {
     let system = "You answer a short question from a person at their Mac. \
                   Two sentences at most. If you do not know, say so plainly.";
-    let (model, _) = configured();
-    if let Some(model) = model {
-        let mut chat = Llm::connect(model)?;
-        let raw = chat.chat(system, question)?;
+    if let Some(model) = model
+        && let Ok(mut chat) = Llm::connect(model)
+        && let Ok(raw) = chat.chat(system, question)
+    {
         let text = clean_answer(&raw);
         if !text.is_empty() {
             return Ok((text, "chat model"));
         }
     }
-    if let Some(fm) = apple_fm() {
+    if let Some(fm) = fm {
         let out = std::process::Command::new(fm)
             .arg("respond")
             .arg(question)
@@ -338,5 +350,30 @@ mod tests {
             apple_fm().is_some(),
             "/usr/bin/fm should exist on macOS 26+"
         );
+    }
+
+    #[test]
+    fn with_neither_a_model_nor_apple_there_is_no_answer() {
+        let err = answer_with("what is this?", None, None).unwrap_err();
+        assert!(err.contains("no chat role"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dead_model_falls_back_to_apple_instead_of_failing() {
+        // Port 1 refuses at once: a configured model that is down must not
+        // take the answer down with it when Apple's model is right here.
+        let Some(fm) = apple_fm() else { return };
+        let dead = Model {
+            url: "127.0.0.1:1".into(),
+            model: "nothing".into(),
+            api_key: None,
+            enabled: true,
+            kind: String::new(),
+        };
+        let (text, source) = answer_with("Say the word hello.", Some(dead), Some(fm))
+            .expect("Apple answers when the model is unreachable");
+        assert_eq!(source, "Apple Intelligence on-device");
+        assert!(!text.is_empty());
     }
 }
