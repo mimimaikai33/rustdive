@@ -5,6 +5,19 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.18] – 2026-12-17
+
+### Fixed
+
+- **A question in the Chat view can be sent without an app selected.** The page
+  refused to submit without a pid in the app picker, and the host dropped a
+  `plan` with pid 0 — but a question needs no target. With only the window
+  open, `apps` returns just the tool's own window, which the page filters out,
+  so the picker stayed empty and Ask did nothing. The picker requirement is
+  gone for questions (an action still needs an app and says so), the Plan tab
+  no longer steals the view on submit, and a live click-through in the
+  installed 0.0.17 window found the bug.
+
 ## [0.0.17] – 2026-12-17
 
 ### Fixed

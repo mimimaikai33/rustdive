@@ -402,7 +402,7 @@ window.rd = {
     else { $("llm").textContent = "not configured"; $("llm-s").textContent = "rustdive config set --role llm …"; }
     $("brakenote").textContent = s.brake ? "stopped — nothing is pressed" : "";
     $("run").disabled = !s.reachable || s.brake || !$("app").value;
-    $("ask").disabled = !s.reachable || s.brake || !$("app").value;
+    $("ask").disabled = !s.reachable || s.brake;
     $("brake-text").textContent = s.brake ? "Stopped" : "Running";
     $("brake-card").className = s.brake ? "brake on" : "brake";
     $("brake-btn").textContent = s.brake ? "Stopped" : "Stop";
@@ -438,12 +438,14 @@ window.rd = {
 function submit(action) {
   const goal = $("goal").value.trim();
   const pid = Number($("app").value || 0);
-  if (!goal || !pid) return;
+  if (!goal) return;
   if (action === "run") {
+    if (!pid) return;
     sendCmd({op: "run", pid: pid, goal: goal});
   } else {
+    // A question needs no app: it is answered in the chat. An action still
+    // needs a target, and the host says so when the picker is empty.
     sendCmd({op: "plan", pid: pid, goal: goal});
-    switchView("plan");
   }
   $("goal").value = "";
 }

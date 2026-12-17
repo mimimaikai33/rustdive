@@ -310,7 +310,7 @@ A real window and an agent workspace in one, six views:
 
 | View | What it is |
 |---|---|
-| **Chat** | write a sentence. It is classified as a question or an action: a question is answered by the configured chat model, an action becomes a dry plan — nothing is pressed from here without a confirmation |
+| **Chat** | write a sentence. It is classified as a question or an action: a question is answered by the configured chat model — or, with none set, by Apple's on-device model through the system `fm` tool (macOS 26+, no endpoint, no key, no network) — an action becomes a dry plan, and nothing is pressed from here without a confirmation |
 | **Plan** | the steps that would run, each with the element it would touch, the risk the gate assigned and the decision it would take |
 | **Approvals** | what is waiting for you: allow or deny, one card per pending action, the irreversible ones marked as such |
 | **History** | the journal as it is written — sequence number, kind, payload, chain |
@@ -349,6 +349,35 @@ Two facts the window made visible, and neither was in a document: the journal ha
 sequence numbers instead of an invented time; and a WebKit framework that nothing
 references is dropped by the linker, so `WKWebView` simply does not exist until
 one symbol from it is read.
+
+## A goal from another device
+
+```
+rustdive relay --bind 100.x.y.z:8787 --pid P
+```
+
+The relay turns one HTTP request into a goal for `run`: `POST /goal` with
+`Authorization: Bearer <session token>` — the token the service already writes
+to `rustdive.token` (0600) beside its socket — and the body is the sentence, or
+`{"goal": "..."}`. **202** means queued: the goal runs on its own thread through
+the same brake, gate and journal a typed one takes. Without the token the
+answer is **401**; a goal that matches nothing presses nothing, and the journal
+records the attempt (`relay pid=… goal=…`).
+
+Bind `127.0.0.1` (the default) behind an SSH tunnel, or the machine's tailnet
+address to reach it from a phone on the same tailnet:
+
+```
+# on the Mac (or from anywhere: ssh -N -L 8787:127.0.0.1:8787 mac)
+rustdive relay --bind 127.0.0.1:8787 --pid 1234
+
+# from the other device; TOK is the content of rustdive.token
+curl -s -X POST -H "Authorization: Bearer $TOK" \
+  --data "open the notes window" http://127.0.0.1:8787/goal
+```
+
+`rustdive say TEXT` speaks a sentence with the system voice for the way back —
+no model, no network, presses nothing.
 
 ## Measured
 

@@ -209,6 +209,14 @@ fn main() -> std::process::ExitCode {
                             }
                             continue;
                         }
+                        if pid <= 0 {
+                            // An action needs a target. The picker can be empty
+                            // when no other app has a window open.
+                            ws.note = "Choose an app first — an action needs a target.".to_string();
+                            let note = ws.note.clone();
+                            ws.push("assistant", &note, "error");
+                            continue;
+                        }
                         match plan_for(pid, &goal) {
                             Ok(plan) => {
                                 ws.last_plan = Some(plan.clone());
@@ -460,7 +468,7 @@ fn cmd(url: &str) -> Option<Cmd> {
         "plan" => {
             let pid = json.get("pid")?.as_i64()? as i32;
             let goal = json.get("goal")?.as_str()?.trim().to_string();
-            if pid <= 0 || goal.is_empty() {
+            if pid < 0 || goal.is_empty() {
                 return None;
             }
             Some(Cmd::Plan { pid, goal })
@@ -804,11 +812,16 @@ mod tests {
         let stop = "file:///x#rd-cmd:%7B%22op%22%3A%22stop%22%2C%22clear%22%3Atrue%7D";
         assert_eq!(cmd(stop), Some(Cmd::Stop { clear: true }));
         assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+        // A question has no pid: the picker can be empty and the sentence still
+        // reaches the classifier. Only a negative pid is malformed.
         assert_eq!(
             cmd(
                 "file:///x#rd-cmd:%7B%22op%22%3A%22plan%22%2C%22pid%22%3A0%2C%22goal%22%3A%22a%22%7D"
             ),
-            None
+            Some(Cmd::Plan {
+                pid: 0,
+                goal: "a".into()
+            })
         );
     }
 
