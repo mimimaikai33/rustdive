@@ -35,6 +35,13 @@ USAGE
     rustdive trust [--ask]       What the service may do; --ask asks the system
     rustdive latency --pid P ID  How late the system reports a change
     rustdive speech --file FILE  Speech to text, local, via the service
+    rustdive say TEXT            Speak a sentence with the system voice. Presses
+                                 nothing; no model and no network involved
+    rustdive relay --bind ADDR:PORT --pid P [--token T]
+                                 A goal from another device: POST /goal with
+                                 Authorization: Bearer TOKEN (the session token
+                                 by default). The goal runs through the same
+                                 brake, gate and journal as a typed one
     rustdive listen [--file F]   Speech as it happens, partial results; without
                                  --file the microphone; --pid acts on the final
                                  result, and only with --confirm. --json prints
@@ -930,6 +937,45 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        Some("say") => {
+            let text = args[1..].join(" ");
+            if text.trim().is_empty() {
+                eprintln!("Usage: rustdive say \"sentence\"   speaks it with the system voice");
+                return ExitCode::from(64);
+            }
+            match rustdive::say::run(&text) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("relay") => {
+            let bind = flag_value(&args, "--bind").unwrap_or_else(|| "127.0.0.1:8787".to_string());
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let token = flag_value(&args, "--token").or_else(|| {
+                std::fs::read_to_string(rustdive::serve::session_token_path())
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            });
+            match (pid, token) {
+                (Some(pid), Some(token)) if !token.is_empty() && pid > 0 => {
+                    if rustdive::relay::serve(&bind, &token, pid) {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "Usage: rustdive relay --bind ADDR:PORT --pid P [--token T]   \
+                         (token defaults to this session's)"
+                    );
+                    ExitCode::from(64)
+                }
             }
         }
         Some("models") => {

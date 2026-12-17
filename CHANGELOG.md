@@ -5,6 +5,43 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.16] – 2026-12-17
+
+The window answers questions, speaks, and takes a goal from another device.
+
+### Added
+
+- **A question in the window is answered, not planned.** `chat::wants_action`
+  decides: an action becomes a dry plan as before; anything else is a question
+  and goes to the configured chat role — or, when none is set, to Apple's
+  on-device model through the system `fm` tool (macOS 26+, no endpoint, no
+  key, no network; 1.6 s end to end on the M4 test machine). A leading question
+  word (`wie`, `was`, `warum`, `how`, `what`, …) wins over an action verb
+  inside the sentence: "Wie öffne ich ein Fenster?" was classified as an action
+  before and is a question now.
+
+- **`rustdive say TEXT`** — speaks a sentence with the system voice. It only
+  talks: no model, no network, presses nothing.
+
+- **`rustdive relay --bind ADDR:PORT --pid P`** — a goal from another device:
+  `POST /goal` with `Authorization: Bearer <token>` (the session token by
+  default), body the sentence or `{"goal": "..."}`; 202 queues it. The goal
+  runs through the same brake, gate and journal as a typed one, on its own
+  thread. Auth uses the same constant-time compare as the socket.
+
+### Changed
+
+- The release checklist needs no Swift, and `package.sh` removes a second
+  bundle only when installing into `~/Applications` or `/Applications` — a
+  staging build (`release.sh`) can no longer delete the installed app.
+- Help text and readme match the tree (the menu bar is Rust and shipped, the
+  pixel path is built, measurement notes no longer name a third-party test
+  window).
+
+### Not measured
+
+The relay end to end over a tailnet from a phone; `say` with non-default voices.
+
 ## [0.0.15] – 2026-12-16
 
 No Swift left in the bundle, a window that can be worked in, and an approval that

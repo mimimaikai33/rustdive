@@ -186,6 +186,29 @@ fn main() -> std::process::ExitCode {
                     Cmd::Plan { pid, goal } => {
                         let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
                         ws.push("user", &goal, "plan");
+                        if !rustdive::chat::wants_action(&goal) {
+                            // A question, not an action: the local chat model
+                            // answers it (or Apple's on-device model when no
+                            // role is set). Nothing is pressed, no plan.
+                            ws.note = "Answering…".to_string();
+                            drop(ws);
+                            let answered = rustdive::llm::answer(&goal);
+                            let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                            match answered {
+                                Ok((text, source)) => {
+                                    ws.note = format!("Answered · {source}");
+                                    let note = ws.note.clone();
+                                    ws.push("assistant", &text, "answer");
+                                    ws.push("system", &note, "answer");
+                                }
+                                Err(e) => {
+                                    ws.note = format!("No answer: {e}");
+                                    let note = ws.note.clone();
+                                    ws.push("assistant", &note, "error");
+                                }
+                            }
+                            continue;
+                        }
                         match plan_for(pid, &goal) {
                             Ok(plan) => {
                                 ws.last_plan = Some(plan.clone());

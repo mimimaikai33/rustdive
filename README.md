@@ -180,6 +180,9 @@ rustdive scroll --pid P --confirm [--dy -5] [--at X,Y]   a wheel event in that
 rustdive drag --pid P --confirm --from X,Y --to X,Y      a drag, for what has no
                               node to press: a scrollbar, an icon, a canvas
 rustdive speech --file FILE   speech to text, locally, through the service
+rustdive say TEXT             speak a sentence with the system voice; presses nothing
+rustdive relay --bind ADDR:PORT --pid P   a goal from another device: POST /goal
+                              with Authorization: Bearer <session token>
 rustdive listen [--file F]    speech while it happens: partial results as they arrive,
                               the microphone without --file; with --pid P --confirm the
                               final transcript runs as a goal. --follow keeps one stream

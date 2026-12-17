@@ -32,6 +32,9 @@ genuinely better, this file says so.
 | Safety | real-time probes, auto-pause | four risk classes, fail-closed on unknown on every path including `press --confirm`, a shared best score that refuses instead of picking, a latch that outranks every message, a one-shot interrupt, a journal chain that `replay` verifies, and a session token on every request (**1.7–3.4 ns** per compare) | `crates/rustdive-core/src/gate.rs`, `kill.rs`, `journal.rs` |
 | What is on screen | live video | the change stream, the target ring, the mark, the journal as it is written, in the window and the HUD | README |
 | Model-agnostic | cloud only | any endpoint that speaks plain HTTP: `embed`, `llm`, `vision` (caption or embed), env or config file, local by default | README |
+| Spoken replies | not offered (silent text bubbles) | `rustdive say TEXT` — the system voice, no model and no network; presses nothing | `crates/rustdive-cli/src/say.rs` |
+| Voice from another device | account and cloud | `rustdive relay --bind ADDR:PORT --pid P`: `POST /goal` with the session token; the goal takes the same brake, gate and journal; 202 queues it | `crates/rustdive-cli/src/relay.rs` |
+| On-device model | cloud only | a question with no chat role configured goes to Apple's on-device model (`/usr/bin/fm`, macOS 26+); 1.6 s end to end on the test M4 | `crates/rustdive-cli/src/llm.rs` |
 | Windows / Linux | neither | **not implemented.** `rustdive-linux` compiles and returns `Unsupported`. macOS 13+ only | `crates/rustdive-linux` |
 | Unnotarized | not applicable | a Developer ID signature without the notarisation seal, documented with the exact `spctl` output | README |
 

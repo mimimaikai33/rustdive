@@ -233,7 +233,7 @@ fn install_session_token(token: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
     if a.len() != b.len() {

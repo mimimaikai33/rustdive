@@ -212,6 +212,57 @@ pub fn configured() -> (Option<Model>, &'static str) {
     (model, source)
 }
 
+/// Longest answer a question may get in the workspace.
+pub const MAX_ANSWER_CHARS: usize = 800;
+
+/// One answer, trimmed and cut, so a chat bubble never carries a transcript.
+pub fn clean_answer(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.chars().take(MAX_ANSWER_CHARS).collect()
+}
+
+/// Apple's on-device model through the system `fm` tool, when this Mac has it.
+///
+/// The same Mac has run this since macOS 26: no endpoint, no key, no network.
+/// It is the fallback when no chat role is configured, so a question in the
+/// window is answered even with nothing set up.
+pub fn apple_fm() -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from("/usr/bin/fm");
+    path.exists().then_some(path)
+}
+
+/// Answers a plain question. The configured chat role first; otherwise Apple's
+/// on-device model. Never used for an action — the gate is not involved here.
+pub fn answer(question: &str) -> Result<(String, &'static str), String> {
+    let system = "You answer a short question from a person at their Mac. \
+                  Two sentences at most. If you do not know, say so plainly.";
+    let (model, _) = configured();
+    if let Some(model) = model {
+        let mut chat = Llm::connect(model)?;
+        let raw = chat.chat(system, question)?;
+        let text = clean_answer(&raw);
+        if !text.is_empty() {
+            return Ok((text, "chat model"));
+        }
+    }
+    if let Some(fm) = apple_fm() {
+        let out = std::process::Command::new(fm)
+            .arg("respond")
+            .arg(question)
+            .output()
+            .map_err(|e| format!("fm did not start: {e}"))?;
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let text = clean_answer(&raw);
+            if !text.is_empty() {
+                return Ok((text, "Apple Intelligence on-device"));
+            }
+        }
+        return Err("Apple Intelligence gave no answer".into());
+    }
+    Err("no chat role configured and no Apple Intelligence on this Mac".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +321,22 @@ mod tests {
         assert!(parse_phrases("I cannot help with that.").is_err());
         assert!(parse_phrases("[]").is_err());
         assert!(parse_phrases("[1, 2, 3]").is_err());
+    }
+
+    #[test]
+    fn a_models_answer_is_trimmed_and_bounded() {
+        assert_eq!(clean_answer("  Hello.\n\n"), "Hello.");
+        let long = "x".repeat(2000);
+        assert!(clean_answer(&long).chars().count() <= MAX_ANSWER_CHARS);
+        assert_eq!(clean_answer("   "), "");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_fm_is_found_on_this_mac() {
+        assert!(
+            apple_fm().is_some(),
+            "/usr/bin/fm should exist on macOS 26+"
+        );
     }
 }

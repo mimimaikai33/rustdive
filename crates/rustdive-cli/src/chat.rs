@@ -21,6 +21,17 @@ pub fn wants_action(text: &str) -> bool {
         return false;
     }
     // A question about the tool or the current screen is not an action request.
+    // "Wie öffne ich ein Fenster?" carries the verb "öffne" and is still a
+    // question: the leading word decides, not a verb somewhere inside.
+    const QUESTION_WORDS: &[&str] = &[
+        "wie", "was", "warum", "wann", "wo", "wer", "wieso", "weshalb", "welche", "welcher",
+        "welches", "how", "what", "why", "when", "where", "who", "which",
+    ];
+    if let Some(first) = trimmed.split_whitespace().next()
+        && QUESTION_WORDS.contains(&first)
+    {
+        return false;
+    }
     let action_verbs = [
         "open",
         "öffne",
@@ -137,4 +148,31 @@ pub fn preview_plan(pid: i32, goal: &str, nodes: &[Node], menus: &[Node]) -> Val
 /// A compact, provider-independent representation of a chat turn.
 pub fn message(role: &str, text: &str, kind: &str) -> Value {
     json!({"role": role, "text": text, "kind": kind})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_action_is_an_action() {
+        assert!(wants_action("open the settings window"));
+        assert!(wants_action("klick auf Speichern"));
+        assert!(wants_action("scrolle nach unten"));
+        assert!(wants_action("type hello into the field"));
+    }
+
+    #[test]
+    fn a_question_about_the_screen_is_not_an_action() {
+        assert!(!wants_action("Wie öffne ich ein Fenster?"));
+        assert!(!wants_action("What does this button do?"));
+        assert!(!wants_action("Was steht auf dem Bildschirm?"));
+        assert!(!wants_action("why is the window empty"));
+    }
+
+    #[test]
+    fn an_empty_message_is_not_an_action() {
+        assert!(!wants_action(""));
+        assert!(!wants_action("   "));
+    }
 }
