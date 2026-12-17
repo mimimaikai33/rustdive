@@ -413,6 +413,7 @@ fn settings_json() -> serde_json::Value {
             "mode": rustdive::config::setting("mode").unwrap_or_else(|| "balanced".into()),
             "speak": rustdive::config::setting("speak").unwrap_or_else(|| "never".into()),
             "proactive": rustdive::config::setting("proactive").unwrap_or_else(|| "card".into()),
+            "keep_focus": rustdive::config::setting("keep_focus").unwrap_or_else(|| "auto".into()),
             "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
         },
         "error": err,
@@ -554,7 +555,7 @@ fn cmd(url: &str) -> Option<Cmd> {
             let key = json.get("key")?.as_str()?.trim().to_string();
             let known = matches!(
                 key.as_str(),
-                "instructions" | "pace" | "mode" | "speak" | "proactive" | "hotkey"
+                "instructions" | "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "hotkey"
             );
             if !known {
                 return None;

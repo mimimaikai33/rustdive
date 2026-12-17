@@ -266,6 +266,7 @@ rustdive config set --pace slow|normal|fast            # cursor, click and key s
 rustdive config set --mode fast|balanced|accurate      # model wait and step budget
 rustdive config set --speak never|asked|always         # voice policy
 rustdive config set --proactive off|card|voice         # suggestion after silence
+rustdive config set --keep-focus auto|always|never     # where the keyboard returns after work
 rustdive config set --hotkey ctrl+space                # activation shortcut (default)
 rustdive config unset --instructions                   # or --pace, --mode, …
 
@@ -533,9 +534,13 @@ fallback voice (Anna/Samantha here).
 `rustdive stream` is the live visual stream: capture the front window, read its
 text with the system OCR, hash it, and keep a 16×16 luminance grid, emitting one
 JSON line per text **or pure visual** change (`"visual": true` when only the
-picture moved: chart redraws, swapped images, colour/layout shifts) — pixels
-stay on the machine and no model is called per frame. `--once` gives one
-snapshot; `--desktop` runs the same pipeline over the whole main display —
+picture moved: chart redraws, swapped images, colour/layout shifts). No model is
+called per frame. When a change is visual-only and a vision role is configured,
+one keyframe is handed to it on a worker thread (budgeted: at most one question
+per 8 s and three per run) and its one-sentence description arrives as a
+separate `{"event":"scene",…}` line — the frame loop keeps running while the
+model looks. Without a vision role, pixels stay on the machine. `--once` gives
+one snapshot; `--desktop` runs the same pipeline over the whole main display —
 every visible window in one capture and one change stream. The composer uses
 the whole desktop first for questions about the screen (front window as
 fallback), and `rustdive see` remains the on-demand deep look with PNG +
@@ -544,9 +549,17 @@ optional vision model.
 Say it or type it: the small keyboard chip beside the orb opens the same card
 with a text field; the panel only becomes active and takes the keyboard while
 that field is open, and hands focus back to the app you came from when the goal
-is sent. Clicking the orb pauses and resumes listening; the square button stops
-the step in flight; the ✕ closes the composer. One composer at a time, enforced
-by the same lock as the window.
+is sent. With `keep_focus` (`auto` default, `always`, `never`) the composer can
+keep or return the keyboard after work: `auto` returns it to the field after a
+typed turn while you are still in the app it acted on, `always` returns it after
+any finished turn, and `never` leaves it where the work ended. Clicking the orb
+is a mute toggle — while it listens it stops the recognizer and shows "Muted —
+click the orb to listen again."; clicking again reopens the microphone. Closing
+the composer (✕ or quit) stops the listener and the voice; the service ends the
+speech helper and its per-language recognizer processes as soon as the listener
+socket closes (the helper runs in its own process group and the whole group is
+stopped), so the microphone is released too. The square button stops the step in flight. One composer at a
+time, enforced by the same lock as the window.
 
 The microphone and speech permissions are asked once, when the first sentence
 is spoken, and the bundle carries the two hardened-runtime entitlements

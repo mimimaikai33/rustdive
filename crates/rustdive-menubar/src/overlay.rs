@@ -432,6 +432,7 @@ mod sys {
         let y0 = box_.origin.y + box_.size.height - pad;
         let x1 = box_.origin.x + box_.size.width - pad;
         let y1 = box_.origin.y + pad;
+        #[allow(clippy::too_many_arguments)]
         unsafe fn stroke(
             ctx: *mut c_void,
             x0: f64,

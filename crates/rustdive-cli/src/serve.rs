@@ -4078,6 +4078,71 @@ fn stream_listen(req: &Value, writer: &mut UnixStream) -> Result<(), String> {
     }
 }
 
+/// Stops the helper and every recognizer it spawned. The helper is a process
+/// group leader (see the spawn above); a negative pid addresses the group.
+/// SIGTERM first with a short grace, then SIGKILL for a hung recognizer.
+fn stop_helper(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = child.id() as i32;
+        if pid > 0 {
+            unsafe {
+                kill(-pid, 15);
+            }
+            let mut leader_gone = false;
+            for _ in 0..15 {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    leader_gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Even with the leader gone, a recognizer child may still sit in
+            // the same group; a group SIGKILL is what guarantees the microphone
+            // is released.
+            unsafe {
+                kill(-pid, 9);
+            }
+            if leader_gone {
+                return;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child.kill();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// True when the caller has closed its end of the socket. A silent
+/// recognizer writes nothing, so the write error that would tell us is never
+/// produced; without this probe the helper held the microphone until its
+/// deadline after the HUD stopped the listener.
+fn listen_peer_closed(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    // SAFETY: recv reads at most one byte into a stack buffer on a fd we own;
+    // MSG_PEEK leaves it in the socket and MSG_DONTWAIT never changes the
+    // shared file status flags (set_nonblocking on a clone would).
+    unsafe extern "C" {
+        fn recv(socket: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+    }
+    const MSG_PEEK: i32 = 0x02;
+    const MSG_DONTWAIT: i32 = 0x80;
+    let mut probe = 0u8;
+    let n = unsafe { recv(stream.as_raw_fd(), &mut probe, 1, MSG_PEEK | MSG_DONTWAIT) };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        return matches!(err, Some(54) | Some(9)); // ECONNRESET, EBADF
+    }
+    false
+}
+
 /// One utterance: start the recognizer, relay until it decides, stop it.
 ///
 /// `Ok(true)` means a final line went out, `Ok(false)` means the deadline won.
@@ -4130,6 +4195,25 @@ fn stream_listen_once(
     // the middle of a recording. Inherited, they land in the service log.
     cmd.stderr(std::process::Stdio::inherit());
 
+    // A bilingual helper is itself a parent: it spawns one recognizer per
+    // locale. Killing only the parent left those children alive and holding the
+    // microphone. The helper therefore starts in a process group of its own and
+    // stops as a group.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setpgid is async-signal-safe and only touches the child before
+        // exec; the child has not run any of our code yet.
+        unsafe extern "C" {
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = setpgid(0, 0);
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("helper cannot start: {e}"))?;
@@ -4173,7 +4257,8 @@ fn stream_listen_once(
             timed_out = true;
             break;
         }
-        match lines_rx.recv_timeout(left) {
+        let step = left.min(Duration::from_millis(100));
+        match lines_rx.recv_timeout(step) {
             Ok(Some(Ok(line))) => {
                 if line.trim().is_empty() {
                     continue;
@@ -4205,22 +4290,26 @@ fn stream_listen_once(
             }
             Ok(None) => break, // the helper ended on its own
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                timed_out = true;
-                break;
+                if listen_peer_closed(writer) {
+                    failure = Some("caller closed the stream".into());
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
     if let Some(e) = failure {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_helper(&mut child);
         return Err(e);
     }
 
     if timed_out {
-        let _ = child.kill();
-        let _ = child.wait();
+        stop_helper(&mut child);
         let reason = format!("no result within {max_s} s — the microphone heard nothing");
         // Said to the caller as an event, so a HUD can show why the panel went
         // quiet instead of looking broken. Returned as `Ok` because the error is

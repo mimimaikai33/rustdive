@@ -476,6 +476,9 @@ fn spawn_pinger(tx: mpsc::Sender<Msg>) {
 #[derive(Clone)]
 struct Show {
     mode: &'static str,
+    /// The person muted the microphone with the orb; the card says "Muted"
+    /// instead of "Ready" until the orb is clicked again.
+    muted: bool,
     transcript: String,
     text: String,
     note: String,
@@ -494,6 +497,7 @@ fn push(fenster: &crate::objc::Fenster, s: &Show) {
     fenster.durchlaessig(s.mode == "working");
     let v = json!({
         "mode": s.mode,
+        "muted": s.muted,
         "transcript": s.transcript,
         "text": s.text,
         "note": s.note,
@@ -965,6 +969,7 @@ pub fn run() -> std::process::ExitCode {
     let front0 = front_name();
     let state = Mutex::new(Show {
         mode: "idle",
+        muted: false,
         transcript: String::new(),
         text: String::new(),
         note: String::new(),
@@ -995,6 +1000,7 @@ pub fn run() -> std::process::ExitCode {
     let mut mode: &'static str = "idle";
     let mut typing = false;
     let mut prev_front: Option<i32> = None;
+    let mut typed_turn = false;
     let mut serial: u64 = 0;
     let mut fit_h: f64 = OPEN_H;
     let mut last_front: Option<String> = front0.clone();
@@ -1475,6 +1481,31 @@ pub fn run() -> std::process::ExitCode {
                         mode = "idle";
                         patch(&fenster, &state, |s| s.mode = "idle");
                     }
+                    // Keep focus: auto returns the keyboard to the composer
+                    // after a typed turn, as long as the person is still in
+                    // the app the composer handed it to; always returns it
+                    // unconditionally; never leaves it where the work ended.
+                    let keep =
+                        rustdive::config::setting("keep_focus").unwrap_or_else(|| "auto".into());
+                    let own = std::process::id() as i32;
+                    let front = rustdive_mac::ax::frontmost_pid();
+                    let still_with_owner = prev_front.is_some_and(|p| front == Some(p));
+                    let keep_now = match keep.as_str() {
+                        "always" => true,
+                        "never" => false,
+                        _ => typed_turn && (still_with_owner || front == Some(own)),
+                    };
+                    if keep_now && mode != "working" {
+                        if let Some(p) = front
+                            && p != own
+                        {
+                            prev_front = Some(p);
+                        }
+                        fenster.aktivieren();
+                        std::thread::sleep(Duration::from_millis(120));
+                        fenster.fokus_eingabe();
+                    }
+                    typed_turn = false;
                 }
                 Msg::Spoke(s) if s == speak_serial => {
                     debug("voice finished");
@@ -1583,6 +1614,19 @@ pub fn run() -> std::process::ExitCode {
                             "idle"
                         };
                         patch(&fenster, &state, |s| s.mode = mode);
+                    } else if mode == "listening" || mode == "starting" {
+                        // The orb is a mute toggle: a click while it listens
+                        // stops the recognizer, the next click opens it again.
+                        live = false;
+                        if let Some(mut l) = listener.take() {
+                            l.stop();
+                        }
+                        mode = "idle";
+                        patch(&fenster, &state, |s| {
+                            s.mode = "idle";
+                            s.muted = true;
+                            s.note = "Muted — click the orb to listen again.".into();
+                        });
                     } else if mode != "working" {
                         typing = false;
                         live = true;
@@ -1591,6 +1635,7 @@ pub fn run() -> std::process::ExitCode {
                             mode = "starting";
                             patch(&fenster, &state, |s| {
                                 s.mode = "starting";
+                                s.muted = false;
                                 s.text.clear();
                                 s.transcript.clear();
                                 s.trace.clear();
@@ -1613,7 +1658,8 @@ pub fn run() -> std::process::ExitCode {
                         mode = "idle";
                         patch(&fenster, &state, |s| {
                             s.mode = "idle";
-                            s.note = "Paused — click the orb or type.".into();
+                            s.muted = true;
+                            s.note = "Muted — click the orb to listen again.".into();
                         });
                     }
                 }
@@ -1640,6 +1686,7 @@ pub fn run() -> std::process::ExitCode {
                     if mode == "working" {
                         // Typed while working steers like a spoken sentence.
                         let _ = rustdive::serve::stop_once();
+                        typed_turn = typed_turn || typing;
                         pending.push_back(goal);
                         patch(&fenster, &state, |s| s.note = "Next…".into());
                     } else {
@@ -1648,12 +1695,15 @@ pub fn run() -> std::process::ExitCode {
                             speak_serial += 1;
                             spoken = None;
                         }
+                        typed_turn = typing;
                         typing = false;
                         live = true;
                         // Hand the keyboard back before acting: a typed
                         // "click Save" acts on the app the person was in,
-                        // not on this panel.
-                        if let Some(p) = prev_front.take() {
+                        // not on this panel. The owner stays remembered so
+                        // "keep focus" can decide where the keyboard returns
+                        // once the work is done.
+                        if let Some(p) = prev_front {
                             crate::objc::app_aktivieren(p);
                             std::thread::sleep(Duration::from_millis(150));
                         }
@@ -1683,7 +1733,8 @@ pub fn run() -> std::process::ExitCode {
                         mode = "idle";
                         patch(&fenster, &state, |s| {
                             s.mode = "idle";
-                            s.note = "Paused — click the orb or type.".into();
+                            s.muted = true;
+                            s.note = "Muted — click the orb to listen again.".into();
                         });
                     } else {
                         if mode == "speaking" {

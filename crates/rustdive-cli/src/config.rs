@@ -107,6 +107,7 @@ pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
         "mode" => Some(&["fast", "balanced", "accurate"]),
         "speak" => Some(&["never", "asked", "always"]),
         "proactive" => Some(&["off", "card", "voice"]),
+        "keep_focus" => Some(&["auto", "always", "never"]),
         _ => None,
     }
 }
@@ -181,7 +182,7 @@ pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
                 "instructions set".to_string()
             }
         },
-        "pace" | "mode" | "speak" | "proactive" => {
+        "pace" | "mode" | "speak" | "proactive" | "keep_focus" => {
             let allowed = allowed_setting_values(key).unwrap_or(&[]);
             match value {
                 None => {
@@ -674,7 +675,8 @@ pub fn cmd(args: &[String]) -> bool {
             eprintln!(
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
                  --mode fast|balanced|accurate | --speak never|asked|always | \
-                 --proactive off|card|voice | --hotkey ctrl+space"
+                 --proactive off|card|voice | --keep-focus auto|always|never | \
+                 --hotkey ctrl+space"
             );
             eprintln!(
                 "    rustdive config unset --role embed|llm|planner|vision|--instructions|--pace …"
@@ -804,6 +806,11 @@ fn set_settings(args: &[String]) -> bool {
         ("--mode", "mode", &["fast", "balanced", "accurate"][..]),
         ("--speak", "speak", &["never", "asked", "always"][..]),
         ("--proactive", "proactive", &["off", "card", "voice"][..]),
+        (
+            "--keep-focus",
+            "keep_focus",
+            &["auto", "always", "never"][..],
+        ),
     ] {
         let Some(value) = flag(args, flag_name) else {
             continue;
@@ -835,7 +842,7 @@ fn set_settings(args: &[String]) -> bool {
     }
     if changed.is_empty() {
         eprintln!(
-            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive or --hotkey."
+            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive, --keep-focus or --hotkey."
         );
         return false;
     }
@@ -957,6 +964,7 @@ fn unset(args: &[String]) -> bool {
             ("--mode", "mode"),
             ("--speak", "speak"),
             ("--proactive", "proactive"),
+            ("--keep-focus", "keep_focus"),
             ("--hotkey", "hotkey"),
         ];
         let asked: Vec<(&str, &str)> = keys
@@ -1236,6 +1244,8 @@ mod tests {
         assert!(allowed.contains(&"fast"));
         assert!(!allowed.contains(&"warp"));
         assert!(allowed_setting_values("llm").is_none());
+        let focus = allowed_setting_values("keep_focus").unwrap();
+        assert!(focus.contains(&"auto") && focus.contains(&"always") && focus.contains(&"never"));
         // A bad value and an unknown key are refused before anything is written.
         assert!(apply_setting("pace", Some("warp")).is_err());
         assert!(apply_setting("hud_bg", Some("#000000")).is_err());

@@ -194,6 +194,10 @@
               <label for="pref-proactive">Proactive cards</label>
               <select id="pref-proactive"><option value="off">off</option><option value="card">card</option><option value="voice">voice</option></select>
             </div>
+            <div>
+              <label for="pref-keep-focus">Keep focus in RustDive</label>
+              <select id="pref-keep-focus"><option value="auto">auto</option><option value="always">always</option><option value="never">never</option></select>
+            </div>
             <div class="full">
               <label>Session memory</label>
               <div class="row">
@@ -410,7 +414,7 @@ function renderPrefs(p) {
   if (!p) return;
   const box = $("pref-instructions");
   if (box && document.activeElement !== box && !prefsDirty) box.value = p.instructions || "";
-  for (const key of ["pace", "mode", "speak", "proactive"]) {
+  for (const key of ["pace", "mode", "speak", "proactive", "keep_focus"]) {
     const el = $("pref-" + key);
     if (el && document.activeElement !== el && p[key] && [...el.options].some(o => o.value === p[key])) el.value = p[key];
   }
@@ -529,7 +533,7 @@ $("pref-save").addEventListener("click", () => {
   $("pref-note").textContent = "Saving…";
   sendCmd({op: "setting", key: "instructions", value: $("pref-instructions").value});
 });
-for (const key of ["pace", "mode", "speak", "proactive"]) {
+for (const key of ["pace", "mode", "speak", "proactive", "keep_focus"]) {
   $("pref-" + key).addEventListener("change", (e) => {
     $("pref-note").textContent = "Saving " + key + "…";
     sendCmd({op: "setting", key: key, value: e.target.value});

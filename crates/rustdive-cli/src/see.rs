@@ -738,6 +738,49 @@ impl Vision {
         parse_elements(&text, frame.pixels)
     }
 
+    /// One short sentence about what is visibly on the image. Used by the
+    /// live stream when pixels changed and no text did: the grid says that
+    /// something moved, the vision role says what.
+    pub fn describe(
+        &mut self,
+        png: &[u8],
+        frame: &Frame,
+        question: &str,
+    ) -> Result<String, String> {
+        let system = "You look at a screenshot of a macOS window changed without text. \
+                      Answer with one short sentence (at most 25 words) describing what is \
+                      visibly on it now. No JSON, no markdown, no preamble.";
+        let user = format!(
+            "The image is {}x{} pixels. {}",
+            frame.pixels.0,
+            frame.pixels.1,
+            question.trim()
+        );
+        let body = json!({
+            "model": self.model.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": [
+                    {"type": "text", "text": user},
+                    {"type": "image_url", "image_url": {"url": data_uri(png)}},
+                ]},
+            ],
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": false},
+            "reasoning_effort": "none",
+            "max_tokens": 90,
+            "stream": false,
+        })
+        .to_string();
+        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        let text = answer_text(&raw)?;
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            return Err("vision role answered with no text".into());
+        }
+        Ok(line.chars().take(240).collect())
+    }
+
     /// Where one named element is, in image pixels — one box around the
     /// coordinate a grounding model returned.
     pub fn ground(
@@ -1643,8 +1686,10 @@ mod tests {
 
     #[test]
     fn ground_kind_is_recognised_and_carries_its_tag() {
-        let mut m = Model::default();
-        m.kind = "ground".into();
+        let mut m = Model {
+            kind: "ground".into(),
+            ..Default::default()
+        };
         assert_eq!(Kind::of(&m), Kind::Ground);
         assert_eq!(Kind::Ground.tag(), "ground");
         m.kind = "grounding".into();

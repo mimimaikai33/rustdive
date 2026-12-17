@@ -213,7 +213,11 @@
   .idot { background: var(--ok); box-shadow: 0 0 8px rgba(94, 194, 125, .75); }
   .odot { background: var(--warn); box-shadow: 0 0 8px rgba(255, 176, 32, .75); }
   .sdot { background: rgba(238, 242, 247, .4); }
-  #stage[data-state="idle"]:not([data-offline="1"]) .idot { display: block; }
+  #stage[data-state="idle"]:not([data-offline="1"]):not([data-muted="1"]) .idot { display: block; }
+  #stage[data-muted="1"] .bars,
+  #stage[data-muted="1"] .idot,
+  #stage[data-muted="1"] .sdot { display: none; }
+  #stage[data-muted="1"] #word { color: var(--dim); }
   #stage[data-state="starting"]:not([data-offline="1"]) .sdot {
     display: block; animation: dotpulse 2.2s ease-in-out infinite;
   }
@@ -493,7 +497,7 @@
   const traceEl = $("trace");
   const offchip = $("offchip");
 
-  let S = { mode: "starting", transcript: "", text: "", note: "", reachable: true, suggestions: [], trace: [] };
+  let S = { mode: "starting", muted: false, transcript: "", text: "", note: "", reachable: true, suggestions: [], trace: [] };
   let typing = false;
   let prevShown = null;
   let suggKey = "";
@@ -642,8 +646,9 @@
     stage.dataset.state = mode;
     stage.dataset.open = open ? "1" : "0";
     stage.dataset.offline = offline ? "1" : "0";
+    stage.dataset.muted = S.muted ? "1" : "0";
 
-    const w = WORDS[mode] || "Ready";
+    const w = S.muted ? "Muted" : (WORDS[mode] || "Ready");
     word.textContent = offline ? "Service offline" : w;
     liveword.textContent = w;
     offchip.hidden = !offline;
@@ -676,7 +681,8 @@
 
   /* ---- events ---- */
   $("orb").addEventListener("click", () => {
-    if ((S.mode || "idle") === "listening") sendCmd({ op: "halt" });
+    const m = S.mode || "idle";
+    if (m === "listening" || m === "starting") sendCmd({ op: "halt" });
     else sendCmd({ op: "talk" });
   });
 
@@ -725,7 +731,8 @@
 
   document.addEventListener("keydown", e => {
     if (e.key === "Escape" && document.activeElement !== input) {
-      if ((S.mode || "idle") === "listening") sendCmd({ op: "halt" });
+      const m = S.mode || "idle";
+      if (m === "listening" || m === "starting") sendCmd({ op: "halt" });
       else if ((S.text || "").trim() || typing) {
         typing = false;
         sendCmd({ op: "dismiss" });

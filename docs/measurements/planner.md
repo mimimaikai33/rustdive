@@ -374,3 +374,46 @@ cost is linear in file size and rotation happens only on a broken chain, never b
 size, so a file ten times the largest one measured here was not built and its
 cost is not measured. If it ever matters, size-based rotation belongs next to the
 existing rotation, under the same lock.
+
+## 8. A/B: local 4B vs Spark DeepSeek on a multi-step fixture goal
+
+Measured 2026-12-17 on the same M4, debug build (`target/debug/rustdive`), against
+`bench/.build/TaskFixture` (`bench/fixture.swift`: four buttons, one text field,
+state file oracle). Goal, verbatim: **"Press Save, then Clear, then Add"** — three
+distinct presses followed by the model's `done`, with `--confirm --max-steps 6`.
+Each repetition starts a fresh fixture; the oracle after every run is the state
+file, not RustDive's verdict.
+
+Roles compared through `RUSTDIVE_PLANNER_URL/_MODEL` (so no config file was
+edited):
+
+* local `qwen3.5:4b` on Ollama `127.0.0.1:11434` (the configured `llm`, which is
+  also the planner fallback);
+* Spark `deepseek-v4.1-flash` on `100.105.13.60:8080` (the endpoint answering
+  `/v1/models` with that id; port 8000 was closed at measurement time).
+
+| Model | Rep | Whole loop | Model | Round trips | Green steps | State oracle |
+|---|---|---|---|---|---|---|
+| `qwen3.5:4b` | 1 | 4838.0 ms | 3888 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+| `qwen3.5:4b` | 2 | 4764.0 ms | 3836 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+| `qwen3.5:4b` | 3 | 4278.6 ms | 3372 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+| `deepseek-v4.1-flash` | 1 | 10828.9 ms | 9887 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+| `deepseek-v4.1-flash` | 2 | 8973.4 ms | 7997 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+| `deepseek-v4.1-flash` | 3 | 8637.9 ms | 7698 ms | 4 | 3 of 3 | `{count:1, saved:true}` |
+
+Medians: local **4764.0 ms** whole loop / **3836 ms** model; Spark **8973.4 ms**
+whole loop / **7997 ms** model. Per round trip across the 12 local calls: median
+**963.5 ms** (range 709–1079 ms); Spark: median **2017 ms** (range 1768–3620 ms).
+The loop's own share is the difference, 20–87 ms per run — the same 55–70 ms
+figure as section 1.
+
+Both models followed the same three-step sequence and emitted `done` at step 4,
+with all three presses green and the oracle matching the sequence (`saved=true`,
+`count=1` after Save→Clear→Add). Depth therefore did not separate them on this
+fixture; the local model was about **1.9× faster** end to end because every round
+trip stays on the machine. An earlier probe with the ambiguous goal "Add two
+items and save the list" was not scored: local proposed a `type`/`Save` plan and
+ended `done` after 4 round trips (10.4 s), while Spark proposed `click`/`type`
+steps and hit the repeat guard at 6 round trips (16.3 s); both answers were
+plausible readings of the fixture, so only the explicit three-step goal is
+reported above.

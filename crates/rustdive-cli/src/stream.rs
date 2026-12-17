@@ -19,9 +19,12 @@
 //! deep look (PNG, full-resolution OCR, optional vision model) for anything
 //! that needs to be read rather than noticed.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use rustdive_mac::screen::{self, TextLine};
+
+use crate::see;
 
 /// At most this many usable OCR lines are kept per snapshot.
 const MAX_LINES: usize = 60;
@@ -43,6 +46,12 @@ const MIN_CONFIDENCE: f64 = 0.5;
 /// a frame counts as visually changed. Cursor motion stays well below 0.2;
 /// a swapped image or a redrawn chart lands in the tens.
 pub const VISUAL_DIFF_MIN: f64 = 1.2;
+/// A visual-only change asks the configured vision role for a keyframe
+/// description at most this often, and at most this many times per run.
+/// One model call is seconds (measured 0.8–2.9 s for local Holo 3.1 on a
+/// small window); an unbudgeted call per changed frame would stall the stream.
+pub const SCENE_GAP: Duration = Duration::from_secs(8);
+pub const SCENE_BUDGET: usize = 3;
 
 /// Usage line printed on bad input.
 const USAGE: &str =
@@ -325,6 +334,79 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+/// One in-flight keyframe question for the vision role. The stream keeps
+/// running while the model looks; the answer is emitted as its own `scene`
+/// line as soon as it lands.
+struct SceneAsk {
+    rx: Receiver<Result<(String, f64), String>>,
+    asked_at_ms: u64,
+    pid: i32,
+}
+
+fn start_scene_ask(desktop: bool, pid: i32, asked_at_ms: u64) -> Option<SceneAsk> {
+    let (model, _) = see::configured();
+    let model = model?;
+    let question = if desktop {
+        "The whole desktop changed visually and its text did not. Say what is visibly on screen now."
+    } else {
+        "This window changed visually and its text did not. Say what is visibly on it now."
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let outcome = (|| -> Result<String, String> {
+            let cap = if desktop {
+                screen::capture_desktop().map_err(|e| crate::see::describe_capture(&e))?
+            } else {
+                screen::capture(pid).map_err(|e| crate::see::describe_capture(&e))?
+            };
+            let frame = see::Frame::from_capture(&cap);
+            let png = cap.png().map_err(|e| e.to_string())?;
+            let mut vision = see::Vision::connect(model)?;
+            vision.describe(&png, &frame, question)
+        })();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = tx.send(outcome.map(|text| (text, ms)));
+    });
+    Some(SceneAsk {
+        rx,
+        asked_at_ms,
+        pid,
+    })
+}
+
+fn emit_scene(json_out: bool, ask: &SceneAsk, outcome: &Result<(String, f64), String>) {
+    match outcome {
+        Ok((scene, ms)) => {
+            if json_out {
+                let doc = serde_json::json!({
+                    "event": "scene",
+                    "t": ask.asked_at_ms,
+                    "pid": ask.pid,
+                    "scene": scene,
+                    "scene_ms": round1(*ms),
+                });
+                println!("{doc}");
+            } else {
+                println!("scene   pid {}  {:.0} ms  {scene}", ask.pid, ms);
+            }
+        }
+        Err(e) => {
+            if json_out {
+                let doc = serde_json::json!({
+                    "event": "scene",
+                    "t": ask.asked_at_ms,
+                    "pid": ask.pid,
+                    "scene_error": e,
+                });
+                println!("{doc}");
+            } else {
+                eprintln!("scene   no answer: {e}");
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_event(
     json_out: bool,
@@ -439,7 +521,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
 
     if !json {
         eprintln!(
-            "Stream   {} · up to {hz:.1} Hz · {seconds:.0} s · OCR + hash, pixels stay local",
+            "Stream   {} · up to {hz:.1} Hz · {seconds:.0} s · OCR + hash{}",
             if desktop {
                 "whole desktop".to_string()
             } else {
@@ -447,6 +529,11 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
                     Some(p) => format!("pid {p}"),
                     None => "frontmost app".to_string(),
                 }
+            },
+            if see::configured().0.is_some() {
+                " · budgeted keyframe to the vision role on visual-only changes"
+            } else {
+                " · pixels stay local (no vision role)"
             }
         );
     }
@@ -458,6 +545,9 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
     let mut frames = 0usize;
     let mut changes = 0usize;
     let mut last_emit = Instant::now();
+    let mut scene_ask: Option<SceneAsk> = None;
+    let mut scene_calls = 0usize;
+    let mut scene_last: Option<Instant> = None;
 
     while Instant::now() < deadline {
         let t0 = Instant::now();
@@ -505,6 +595,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
         };
         let visual = !first && !switched && visual_changed(&prev_visual, &snap.visual);
         let changed = first || snap.sig != prev_sig || visual;
+        let mut visual_only = false;
         if changed || switched {
             changes += 1;
             let (added, removed) = if first || switched {
@@ -512,6 +603,7 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
             } else {
                 diff_lines(&prev_lines, &snap.lines)
             };
+            visual_only = visual && added.is_empty() && removed.is_empty() && !switched;
             emit_event(
                 json, started, &snap, &added, &removed, switched, from, visual, vdiff,
             );
@@ -527,6 +619,33 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
         prev_sig = snap.sig;
         prev_lines = snap.lines;
         prev_visual = snap.visual;
+
+        // Collect a finished keyframe answer before deciding on a new one.
+        if let Some(ask) = &scene_ask {
+            match ask.rx.try_recv() {
+                Ok(outcome) => {
+                    if let Some(done) = scene_ask.take() {
+                        emit_scene(json, &done, &outcome);
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    scene_ask = None;
+                }
+            }
+        }
+        if visual_only
+            && scene_ask.is_none()
+            && scene_calls < SCENE_BUDGET
+            && scene_last.is_none_or(|t| t.elapsed() >= SCENE_GAP)
+        {
+            let asked_at_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
+            if let Some(ask) = start_scene_ask(desktop, target, asked_at_ms) {
+                scene_ask = Some(ask);
+                scene_calls += 1;
+                scene_last = Some(Instant::now());
+            }
+        }
 
         // Sleep only what is left of the period: a capture slower than the
         // period must not be followed by another pause.

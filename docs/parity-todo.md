@@ -7,11 +7,13 @@ has a paid Developer ID membership.
 
 ## A. Perception and computer-use quality
 
-- [ ] **A1 — No video/motion understanding.** `stream` / `stream --desktop`
-      are OCR plus a 16x16 luminance grid; canvas or game changes are only
-      "changed pixels" (`docs/parity.md`). *Next:* on a visual change with no
-      text, hand one keyframe to a vision model (Holo3.1 or a Spark vision
-      model), budgeted.
+- [x] **A1 — No video/motion understanding.** Done 2026-12-17: on a
+      visual-only change `stream` / `stream --desktop` hand one keyframe to the
+      configured vision role on a worker thread and emit a separate `scene`
+      line, budgeted at one question per 8 s and at most 3 per run; measured on
+      an animated textless canvas: description in 6.1 s, frame loop not stalled
+      (`pixels.md` §8.4). Requires a vision role; textless shapes need a
+      `ground` role in `run --pixels` (caption returns no element).
 - [x] **A2 — Pixel grounding instead of caption.** Done 2026-12-17:
       `ahmadwaqar/holo-3.1:4b-q4` behind `--kind ground` (`see.rs`,
       `config.rs`) answers one point in `[0,1000]`: **15/15** hits inside the
@@ -20,17 +22,24 @@ has a paid Developer ID membership.
       `see --goal` returns a 24×24 px box around the point; `run --pixels`
       asks a ground model also when OCR read other text, caption/embed stay
       limited to windows where OCR read nothing.
-- [ ] **A3 — Missing numbers.** No end-to-end measurement for a canvas/game
-      press, an app with no accessibility tree at all, and the throughput of
-      `stream --desktop` (`docs/parity.md`, `pixels.md` §7). *Next:* measure
-      each and put the numbers in the measurement docs.
+- [x] **A3 — Missing numbers.** Done 2026-12-17: `bench/canvas_fixture.swift`
+      gives a textless canvas and an AX-hidden mode. Canvas press **1483 ms**
+      end to end (ground 784 ms, click 108 ms, oracle 3/3, verdict `unverified`
+      because no text compares); app with no AX elements (**1 node, 0
+      windows**) **1500 ms**, oracle 3/3; `stream --desktop` **3.9 Hz** held over
+      three 6 s runs at `--hz 10` (24 frames / 6.1 s). Numbers in `pixels.md`
+      §8.1–8.3.
 
 ## B. Speech and controls
 
-- [ ] **B1 — "Acts while you are still talking".** The composer waits for the
-      sentence to end (`TURN_SILENCE_S = 1.2 s` in
-      `crates/rustdive-speaking/src/main.rs`). *Next:* early commit on a stable
-      partial with a clear imperative route; stop/steer still wins.
+- [x] **B1 — "Acts while you are still talking".** Done 2026-12-17 (verified
+      in the tree; shipped in 0.0.20): the speech helper streams partials while
+      `TURN_SILENCE_S = 1.2 s` closes the final; the composer runs
+      `intent::early_plan` after a partial is stable for 240 ms, restricted to
+      fast no-payload steps (keyboard shortcut, scroll, app launch), extends a
+      growing chain once without re-running steps (`steps_after`), and a
+      stop/steer sentence still wins (`hud.rs:1823`, `intent.rs:2390`, test
+      `early_plans_are_only_fast_steps_and_extend_cleanly`; README).
 - [x] **B2 — Configurable activation shortcut.** Done 2026-12-17: `hotkey`
       setting (default `ctrl+space`, canonical `ctrl/opt/shift/cmd+key`,
       `config set --hotkey`, Settings field) registered by the menu bar through
@@ -41,8 +50,15 @@ has a paid Developer ID membership.
       microphone with its button. The false paragraph is removed. *Next:* if
       hold-to-talk is wanted, an event tap with key-up is needed (Accessibility
       grant) or leave the always-listening HUD as the voice entry.
-- [ ] **B3 — Keep-focus not configurable.** The composer behaviour is fixed.
-      *Next:* a `keep_focus` setting (`auto|always|never`) in settings and UI.
+- [x] **B3 — Keep-focus configurable.** Done 2026-12-17: `keep_focus` setting
+      (`auto|always|never`, default `auto`) in config validation, `config set
+      --keep-focus`, the workspace Settings select and CLI/composer wiring.
+      Mapping from the reference wording ("type while it controls your apps"):
+      `auto` returns the keyboard to the composer after a typed turn while the
+      person is still in the app the composer handed it to; `always` returns it
+      after every finished turn; `never` leaves it where the work ended. The
+      composer never steals focus mid-work, because typing steps are posted to
+      the front app (`hud.rs`).
 - [x] **B4 — "Reset memory" in Settings.** Done 2026-12-17: the workspace
       Settings card has a Reset memory button (`reset_memory` workspace op);
       it clears the workspace conversation and writes a one-shot marker
@@ -55,9 +71,13 @@ has a paid Developer ID membership.
       (`planner` role, `resolve_planner`, `RUSTDIVE_PLANNER_URL/_MODEL/_KEY`,
       show/set/unset), `planner.rs` uses it and falls back to `llm`; the
       refusal line names both.
-- [ ] **C2 — Planner depth on open multi-app goals.** Bounded 6/12 steps, stops
-      on the first refusal. *Next:* A/B the local 4B against Spark DeepSeek on
-      a multi-step fixture goal and record the numbers.
+- [x] **C2 — Planner depth on open multi-app goals.** Done 2026-12-17: A/B on
+      the three-step fixture goal "Press Save, then Clear, then Add"
+      (`--confirm`, fresh TaskFixture per run, state-file oracle): local
+      `qwen3.5:4b` **4764 ms** median whole loop (3836 ms model, 3/3 green);
+      Spark `deepseek-v4.1-flash` **8973 ms** (7997 ms model, 3/3 green); both
+      4 round trips and the same oracle `{count:1, saved:true}`. Numbers in
+      `docs/measurements/planner.md` §8.
 - [x] **C3 — Docs stale after model change/cleanup.** Done 2026-12-17: README
       and `docs/parity.md` name `qwen3.5:4b` and `embeddinggemma-2:440m-local`
       with the measured trade-off (`qwen3.5:4b` 0.14–0.20 s classify, ~2.5 s

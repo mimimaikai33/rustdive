@@ -437,6 +437,10 @@ make a step greener than the whole window would.
 
 ## 7. What is not measured here, and why
 
+Later measurements (canvas press, no-tree app, whole-desktop throughput and the
+keyframe scene line) are in section 8; the bullets below are the state of the
+first packet and stay for the record.
+
 * **A pixel press decided from caption elements.** The caption stage was measured
   end to end (section 4), but the press that would follow was not posted — the
   window belonged to another task and a press cannot be taken back. The ranking
@@ -482,3 +486,92 @@ make a step greener than the whole window would.
   constructing the two `Second`s, not by clicking something that opens a document
   here — same reason, plus a press cannot be taken back from another worker's
   window.
+
+## 8. Measured 2026-12-17: canvas press, no-AX tree, stream throughput
+
+All three used the debug binary (`target/debug/rustdive`) on the M4, with the
+local grounding role `ahmadwaqar/holo-3.1:4b-q4` (`RUSTDIVE_VISION_*`, kind
+`ground`) and a fresh `bench/.build/CanvasFixture` per run
+(`bench/canvas_fixture.swift`, 420×320 pt / 840×640 px borderless window, a
+green circle and a red square drawn without text, a state file recording clicks
+and which shape was hit). The goal was **"click the red square"**; the oracle
+wrote `square_hits=1` from the app itself, independent of the verdict.
+
+### 8.1 A canvas window whose AX node has no actions
+
+The tree is one `AXWindow` with empty actions (the fixture overrides
+`accessibilityActionNames`), so the ranker has no target and the pixel path is
+the only one. OCR read 0 lines.
+
+| Event | 1 | 2 | 3 | median |
+|---|---|---|---|---|
+| whole command (wall) | 1483 ms | 1477 ms | 1502 ms | **1483 ms** |
+| grounding answer (`ground`) | 784 ms | 781 ms | 787 ms | **784 ms** |
+| posted click (`Action`) | 108.0 ms | 108.0 ms | 106.1 ms | **108.0 ms** |
+| post-check reading | 5.2 ms | 6.5 ms | 6.5 ms | 6.5 ms |
+| oracle | `square_hits=1` | `square_hits=1` | `square_hits=1` | 3 of 3 |
+
+The verdict was `unverified` each time (exit code 1) because there is no text to
+compare before/after — an honest result: the click landed by the oracle and the
+word-set check cannot prove it. Two captures + OCR passes cost 62/25, 48/21 and
+53/25 ms before the model; the warm grounding call is 0.78 s.
+
+### 8.2 A window that exposes no accessibility elements at all
+
+`CANVAS_NO_AX=1` makes the fixture call `setAccessibilityElement(false)` on the
+window and content view. `dump` then reads **1 node · depth 2 · 1 of 0 windows ·
+0 targets** (an `AXApplication` root, 18.3 ms), and `run --pixels` still reaches
+the pixel path: the tree says nothing, the screen is asked.
+
+| Event | 1 | 2 | 3 | median |
+|---|---|---|---|---|
+| whole command (wall) | 1500 ms | 1545 ms | 1460 ms | **1500 ms** |
+| grounding answer (`ground`) | 788 ms | 864 ms | 788 ms | **788 ms** |
+| posted click (`Action`) | 125.4 ms | 111.5 ms | 107.6 ms | **111.5 ms** |
+| post-check reading | 8.7 ms | 9.5 ms | 8.5 ms | 8.7 ms |
+| oracle | `square_hits=1` | `square_hits=1` | `square_hits=1` | 3 of 3 |
+
+Verdict again `unverified` (no text), exit code 1. With the package's default
+vision kind (`caption`, `qwen3-vl:2b-instruct`) the same goal on this tree gave
+`caption: the answer held no element` and did not click; a textless canvas needs
+the grounding kind for this path.
+
+### 8.3 `stream --desktop` throughput
+
+`rustdive stream --desktop --seconds 6 --hz 10`, three runs on the desktop with
+the fixture present (the 4.0 Hz clamp is built in — the summary says `up to 4.0
+Hz`):
+
+| Run | Frames | Wall | Held rate | Change events |
+|---|---|---|---|---|
+| 1 | 24 | 6.2 s | 3.9 Hz | 2 |
+| 2 | 24 | 6.1 s | 3.9 Hz | 2 |
+| 3 | 24 | 6.1 s | 3.9 Hz | 1 |
+
+So whole-display capture + OCR + text hash + 16×16 grid sustains **3.9 Hz**
+(period 0.25 s; each frame is ~0.25 s of work, not limited by `--hz 10`). A
+silent desktop costs a frame but emits nothing after the first; change events
+are 1–2 in 6 s.
+
+### 8.4 A keyframe on a visual-only change (A1)
+
+Animated canvas (`CANVAS_FLASH=1`, the circle toggles green/blue every 1.2 s,
+still no text), `stream --pid P --seconds 9 --hz 1 --json`, vision role
+`ahmadwaqar/holo-3.1:4b-q4`:
+
+```
+Stream   9 frame(s) in 9.0 s · 1.0 Hz held · 8 change(s)
+{"added":[],"changed":true,"lines":[],"removed":[],"t":1057,"visual":true,"visual_diff":2.4,...}
+...
+{"event":"scene","pid":42220,"scene":"A blue circle and a red square are displayed side by side on a white background.","scene_ms":6084.5,"t":1057}
+```
+
+One scene question was asked at the first visual-only change (`t=1057 ms`), the
+answer arrived **6084.5 ms** later (capture + PNG + the 4B vision model on the
+warm Ollama), and the stream kept emitting frames while it waited — the scene is
+a separate `scene` line, not a stall in the frame loop. Budget: at most one
+question per 8 s and at most 3 per run; the model was the local `holo-3.1:4b`
+(one-sentence description; a standalone warm call on the same image took 2.87 s,
+the difference being the in-stream capture/PNG stack and cache state). A
+configured `qwen3-vl:2b-instruct` caption call on the same image took **18.6 s**,
+which is why the keyframe question runs on its own thread and is budgeted.
