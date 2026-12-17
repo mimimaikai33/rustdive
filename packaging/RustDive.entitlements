@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The bundle is signed with the hardened runtime. Without these two
+	     entitlements macOS refuses the microphone (and the recognizer) without
+	     ever showing the dialog: "requires entitlement
+	     com.apple.security.device.audio-input but it is missing". The
+	     Info.plist usage strings alone are not enough. -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.personal-information.speech-recognition</key>
+	<true/>
+</dict>
+</plist>

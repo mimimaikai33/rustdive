@@ -33,7 +33,24 @@ mod ffi {
     }
     #[link(name = "Foundation", kind = "framework")]
     unsafe extern "C" {
-        pub fn NSDefaultRunLoopMode() -> Id;
+        /// An exported NSString constant, not a function. Declaring it as a
+        /// function made the run loop jump into the data and die with SIGBUS.
+        pub static NSDefaultRunLoopMode: Id;
+    }
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {
+        /// The media type for audio capture; read so the linker keeps
+        /// AVFoundation in the binary and `AVCaptureDevice` is registered.
+        pub static AVMediaTypeAudio: Id;
+    }
+    #[link(name = "Speech", kind = "framework")]
+    unsafe extern "C" {
+        /// A symbol from Speech, and the reason it is here: a framework that
+        /// nothing references is dropped by the linker, its classes are never
+        /// registered, and `objc_getClass("SFSpeechRecognizer")` returns null.
+        /// Every call on the null class then answers zero, which reads as
+        /// "notDetermined" forever and no dialog ever appears.
+        pub static SFSpeechErrorDomain: Id;
     }
 
     macro_rules! send {
@@ -54,6 +71,13 @@ mod ffi {
     send!(s_i64, () -> i64);
     send!(s_f64_f64, (a: f64) -> Id);
     send!(s_void_bool, (a: bool) -> ());
+    send!(s_void_id, (a: Id) -> ());
+    send!(s_bool_err, (err: *mut Id) -> bool);
+    send!(s_id_u64, (a: u64) -> Id);
+    send!(s_f64, () -> f64);
+    send!(s_u64, () -> u64);
+    send!(s_void_u64, (a: u64) -> ());
+    send!(s_void_tap, (bus: u64, size: u32, format: Id, block: Id) -> ());
 
     pub fn class(name: &str) -> Id {
         let Ok(c) = CString::new(name) else {
@@ -85,7 +109,7 @@ use ffi::*;
 
 #[cfg(target_os = "macos")]
 fn run_loop(seconds: f64) {
-    let mode = unsafe { NSDefaultRunLoopMode() };
+    let mode = unsafe { ffi::NSDefaultRunLoopMode };
     let until = unsafe { s_f64_f64(class("NSDate"), "dateWithTimeIntervalSinceNow:", seconds) };
     let obj = unsafe { s_id(class("NSRunLoop"), "currentRunLoop") };
     let sel = sel("runMode:beforeDate:");
@@ -98,6 +122,30 @@ fn run_loop(seconds: f64) {
 fn auth_status() -> i64 {
     let cls = class("SFSpeechRecognizer");
     unsafe { s_i64(cls, "authorizationStatus") }
+}
+
+/// Speech permission: when the system has not asked yet, ask now and wait for
+/// the answer. Reading the status alone returned "notDetermined" forever and
+/// the first sentence failed instead of showing the one dialog that grants it.
+#[cfg(target_os = "macos")]
+fn ensure_speech_allowed() -> i64 {
+    let mut status = auth_status();
+    if status == 0 {
+        let cls = class("SFSpeechRecognizer");
+        let block = unsafe { make_ask_block() };
+        unsafe {
+            let sel = sel("requestAuthorization:");
+            let f: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(ffi::objc_msgSend as unsafe extern "C" fn());
+            f(cls, sel, block);
+        }
+        let started = Instant::now();
+        while status == 0 && started.elapsed().as_secs_f64() < 60.0 {
+            run_loop(0.02);
+            status = auth_status();
+        }
+    }
+    status
 }
 
 #[cfg(target_os = "macos")]
@@ -193,16 +241,63 @@ unsafe fn recognition_task(rec: Id, request: Id) -> Id {
     }
 }
 
+/// The layout of an Objective-C block. Every block here captures nothing, so
+/// each one is a global block: shared, never copied, never freed.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct BlockLayout {
+    isa: Id,
+    flags: i32,
+    reserved: i32,
+    invoke: *const c_void,
+    descriptor: *const BlockDescriptor,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct BlockDescriptor {
+    reserved: u64,
+    size: u64,
+}
+
+#[cfg(target_os = "macos")]
+static BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<BlockLayout>() as u64,
+};
+
+/// BLOCK_IS_GLOBAL: what `_Block_copy` reads first. Without it a block is
+/// treated as a stack block and copied by reading its descriptor — which the
+/// old hand-built blocks did not have, so any framework that copies its
+/// handler would have read a null pointer.
+#[cfg(target_os = "macos")]
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// The class object every global block points at. `class("NSGlobalBlock")`
+    /// looks plausible and returned null here — `objc_retain` on the block
+    /// then died at address 0x20 inside
+    /// `recognitionTaskWithRequest:resultHandler:`. This symbol is the class
+    /// object the compiler itself uses for global blocks.
+    static _NSConcreteGlobalBlock: c_void;
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn global_block(invoke: *const c_void) -> Id {
+    let isa = std::ptr::addr_of!(_NSConcreteGlobalBlock) as Id;
+    let block = Box::leak(Box::new(BlockLayout {
+        isa,
+        flags: BLOCK_IS_GLOBAL,
+        reserved: 0,
+        invoke,
+        descriptor: &BLOCK_DESCRIPTOR,
+    }));
+    block as *const BlockLayout as Id
+}
+
 #[cfg(target_os = "macos")]
 unsafe fn make_block() -> Id {
-    #[repr(C)]
-    struct Block {
-        isa: Id,
-        flags: i32,
-        reserved: i32,
-        invoke: extern "C" fn(Id, Id, Id),
-        descriptor: Id,
-    }
     extern "C" fn invoke(_block: Id, result: Id, error: Id) {
         unsafe {
             let mut guard = speech_state();
@@ -229,15 +324,194 @@ unsafe fn make_block() -> Id {
             }
         }
     }
-    let global = class("NSGlobalBlock");
-    let block = Box::leak(Box::new(Block {
-        isa: global,
-        flags: 0,
-        reserved: 0,
-        invoke,
-        descriptor: std::ptr::null(),
-    }));
-    block as *const Block as Id
+    unsafe { global_block(invoke as extern "C" fn(Id, Id, Id) as *const c_void) }
+}
+
+/// The request the audio tap appends buffers to. A global because the tap
+/// block captures nothing, and the block ABI for a capture would need a
+/// descriptor and a copy helper.
+#[cfg(target_os = "macos")]
+static TAP_REQUEST: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(target_os = "macos")]
+unsafe fn make_tap_block() -> Id {
+    use std::sync::atomic::Ordering;
+    extern "C" fn invoke(_block: Id, buffer: Id, _when: Id) {
+        if buffer.is_null() {
+            return;
+        }
+        let req = TAP_REQUEST.load(Ordering::SeqCst);
+        if req.is_null() {
+            return;
+        }
+        unsafe { s_void_id(req, "appendAudioPCMBuffer:", buffer) };
+    }
+    unsafe { global_block(invoke as extern "C" fn(Id, Id, Id) as *const c_void) }
+}
+
+/// How long partial results may stay unchanged before the sentence counts as
+/// finished and the request is closed with `endAudio`.
+#[cfg(target_os = "macos")]
+const TURN_SILENCE_S: f64 = 1.4;
+/// After `endAudio`, how long the recognizer gets to send its final result
+/// before the last partial is taken as the sentence.
+#[cfg(target_os = "macos")]
+const FINAL_GRACE_S: f64 = 4.0;
+
+/// Live recognition from the microphone, one utterance.
+///
+/// The audio engine's input node feeds an `SFSpeechAudioBufferRecognitionRequest`
+/// buffer by buffer; partial results are printed as they arrive, and the
+/// sentence ends after `TURN_SILENCE_S` without a new partial or when the
+/// recognizer closes the request itself. The last line always carries
+/// `"final": true`, so the service never waits for a line that will not come.
+#[cfg(target_os = "macos")]
+fn stream_microphone(locale: &str) -> ! {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let Some(rec) = recognizable(locale) else {
+        fail(&format!("No speech recognizer for {locale}"), true);
+    };
+    if !supports_on_device(rec) {
+        fail(&format!("No on-device recognition for {locale}"), true);
+    }
+
+    let request_cls = class("SFSpeechAudioBufferRecognitionRequest");
+    let alloc = unsafe { s_id(request_cls, "alloc") };
+    let request = unsafe { s_id(alloc, "init") };
+    if request.is_null() {
+        fail("Speech request could not be created", true);
+    }
+    unsafe {
+        s_void_bool(request, "setShouldReportPartialResults:", true);
+        s_void_bool(request, "setRequiresOnDeviceRecognition:", true);
+    }
+
+    let engine_cls = class("AVAudioEngine");
+    let engine = unsafe { s_id(s_id(engine_cls, "alloc"), "init") };
+    if engine.is_null() {
+        fail("Audio engine could not be created", true);
+    }
+    let input = unsafe { s_id(engine, "inputNode") };
+    let format = if input.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { s_id_u64(input, "outputFormatForBus:", 0) }
+    };
+    let rate = if format.is_null() {
+        0.0
+    } else {
+        unsafe { s_f64(format, "sampleRate") }
+    };
+    let channels = if format.is_null() {
+        0
+    } else {
+        unsafe { s_u64(format, "channelCount") }
+    };
+    if rate <= 0.0 || channels == 0 {
+        fail("No microphone input is available", true);
+    }
+
+    TAP_REQUEST.store(request as *mut c_void, Ordering::SeqCst);
+    let tap = unsafe { make_tap_block() };
+    unsafe {
+        s_void_tap(
+            input,
+            "installTapOnBus:bufferSize:format:block:",
+            0,
+            1024,
+            format,
+            tap,
+        );
+        s_void(engine, "prepare");
+    }
+    let mut nserr: Id = std::ptr::null();
+    let ok = unsafe { s_bool_err(engine, "startAndReturnError:", &mut nserr) };
+    if !ok {
+        TAP_REQUEST.store(std::ptr::null_mut(), Ordering::SeqCst);
+        let why = if nserr.is_null() {
+            "the audio engine refused to start".to_string()
+        } else {
+            nsstring_to_string(unsafe { s_id(nserr, "localizedDescription") })
+                .unwrap_or_else(|| "the audio engine refused to start".into())
+        };
+        fail(&format!("Microphone could not start: {why}"), true);
+    }
+
+    let task = unsafe { recognition_task(rec, request) };
+    // The same first line the Swift helper sent: the stream is open and the
+    // microphone is live, nothing heard yet. Starting the audio engine is also
+    // what shows the microphone dialog on the first run — macOS asks for the
+    // right the moment the input is used, no separate request needed.
+    emit(
+        &json!({"ok": true, "final": false, "text": "", "listening": true}),
+        true,
+    );
+
+    let mut transcript = String::new();
+    let mut last_emitted = String::new();
+    let mut last_change = Instant::now();
+    let mut heard = false;
+    let mut end_sent: Option<Instant> = None;
+    let mut failure: Option<String> = None;
+    let mut finished = false;
+
+    while started.elapsed().as_secs_f64() < 120.0 {
+        run_loop(0.02);
+        let (text, err, ended) = take_result();
+        if let Some(e) = err {
+            failure = Some(e);
+            break;
+        }
+        if !text.is_empty() && text != last_emitted {
+            last_emitted = text.clone();
+            transcript = text;
+            last_change = Instant::now();
+            heard = true;
+            let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            emit(
+                &json!({"ok": true, "final": false, "text": transcript, "ms": ms}),
+                true,
+            );
+        }
+        if ended {
+            finished = true;
+            break;
+        }
+        if heard && end_sent.is_none() && last_change.elapsed().as_secs_f64() > TURN_SILENCE_S {
+            unsafe { s_void(request, "endAudio") };
+            end_sent = Some(Instant::now());
+        }
+        if let Some(at) = end_sent
+            && at.elapsed().as_secs_f64() > FINAL_GRACE_S
+        {
+            finished = true;
+            break;
+        }
+    }
+
+    TAP_REQUEST.store(std::ptr::null_mut(), Ordering::SeqCst);
+    unsafe {
+        s_void(engine, "stop");
+        s_void_u64(input, "removeTapOnBus:", 0);
+        s_void(request, "endAudio");
+        if !task.is_null() {
+            s_void(task, "cancel");
+        }
+    }
+    if let Some(e) = failure {
+        fail(&format!("Recognition failed: {e}"), true);
+    }
+    if !finished {
+        fail("No result within 120 s", true);
+    }
+    let ms = (started.elapsed().as_secs_f64() * 1000.0).round() / 10.0;
+    emit(
+        &json!({"ok": true, "final": true, "text": transcript, "ms": ms}),
+        true,
+    );
+    std::process::exit(0);
 }
 
 #[cfg(target_os = "macos")]
@@ -254,6 +528,10 @@ fn nsstring_to_string(o: Id) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    // Read so the Speech framework is linked in and its classes registered
+    // before `SFSpeechRecognizer` is looked up by name.
+    let _ = unsafe { ffi::SFSpeechErrorDomain };
+    let _ = unsafe { ffi::AVMediaTypeAudio };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let streaming = args.iter().any(|a| a == "--stream");
     let fast_feed = args.iter().any(|a| a == "--fast");
@@ -313,7 +591,7 @@ fn main() {
             streaming,
         );
     }
-    let status = auth_status();
+    let status = ensure_speech_allowed();
     if status != 3 {
         fail(
             &format!("Speech recognition not allowed: {}", status_name(status)),
@@ -331,10 +609,7 @@ fn main() {
     }
     let _ = fast_feed;
     if streaming && file.is_empty() {
-        fail(
-            "Streaming microphone recognition is not available in this Rust helper; use an audio file with --file",
-            true,
-        );
+        stream_microphone(&locale);
     }
 
     let nsurl = unsafe {
@@ -396,22 +671,6 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 unsafe fn make_ask_block() -> Id {
-    #[repr(C)]
-    struct Block {
-        isa: Id,
-        flags: i32,
-        reserved: i32,
-        invoke: extern "C" fn(Id, Id),
-        descriptor: Id,
-    }
     extern "C" fn invoke(_block: Id, _status: Id) {}
-    let global = class("NSGlobalBlock");
-    let block = Box::leak(Box::new(Block {
-        isa: global,
-        flags: 0,
-        reserved: 0,
-        invoke,
-        descriptor: std::ptr::null(),
-    }));
-    block as *const Block as Id
+    unsafe { global_block(invoke as extern "C" fn(Id, Id) as *const c_void) }
 }

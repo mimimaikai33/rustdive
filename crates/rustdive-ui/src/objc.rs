@@ -67,6 +67,8 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn object_getClass(obj: Id) -> Id;
+    fn class_replaceMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -371,9 +373,286 @@ impl Fenster {
         Ok(Fenster { app, window, web })
     }
 
+    /// The floating composer: a borderless, non-activating panel at the top
+    /// centre of the screen, floating above other windows.
+    ///
+    /// Same WebKit view as the window, a different shell: no title bar, no
+    /// Dock icon, and a click focuses the field without making this app the
+    /// active one — a panel that stole the front would break the app it is
+    /// meant to help with. The card is drawn in HTML; the view and the panel
+    /// behind it are clear so its rounded corners are corners.
+    pub fn hud(page: &str, width: f64, height: f64) -> Result<Fenster, &'static str> {
+        let _ = unsafe { WKErrorDomain };
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        let app = s_id(klasse("NSApplication"), "sharedApplication");
+        if app.is_null() {
+            unsafe { objc_autoreleasePoolPop(pool) };
+            return Err("NSApplication is not there");
+        }
+        // NSApplicationActivationPolicyAccessory: no Dock icon of its own.
+        s_id_i64_bool(app, "setActivationPolicy:", 1, false);
+        s_void(app, "finishLaunching");
+
+        // Hang under the menu bar, centred on the main screen.
+        let screen = s_id(klasse("NSScreen"), "mainScreen");
+        let visible: CGRect = if screen.is_null() {
+            rect(0.0, 0.0, 1440.0, 900.0)
+        } else {
+            send!(
+                unsafe extern "C" fn(Id, Sel) -> CGRect,
+                screen,
+                "visibleFrame"
+            )
+        };
+        let x = visible.origin.x + (visible.size.width - width) / 2.0;
+        let y = visible.origin.y + visible.size.height - height - 4.0;
+
+        // NSWindowStyleMaskNonactivatingPanel.
+        const NONACTIVATING_PANEL: usize = 1 << 7;
+        let panel = s_id(klasse("NSPanel"), "alloc");
+        let panel = send!(
+            unsafe extern "C" fn(Id, Sel, CGRect, usize, usize, i8) -> Id,
+            panel,
+            "initWithContentRect:styleMask:backing:defer:",
+            rect(x, y, width, height),
+            NONACTIVATING_PANEL,
+            BACKING,
+            false as i8
+        );
+        if panel.is_null() {
+            unsafe { objc_autoreleasePoolPop(pool) };
+            return Err("NSPanel could not be created");
+        }
+        // A borderless panel may not become the key window by default, and
+        // without key status the composer field never sees a keystroke.
+        // Answering YES here is what lets the panel take the keyboard while
+        // the app is active for typing.
+        extern "C" fn can_become_key(_this: Id, _cmd: Sel) -> bool {
+            true
+        }
+        let key_imp = can_become_key as extern "C" fn(Id, Sel) -> bool as *const c_void;
+        let b_types = CString::new("B@:").unwrap_or_default();
+        unsafe {
+            class_replaceMethod(
+                object_getClass(panel),
+                sel("canBecomeKeyWindow"),
+                key_imp,
+                b_types.as_ptr(),
+            );
+        }
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            panel,
+            "setReleasedWhenClosed:",
+            false as i8
+        );
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            panel,
+            "setOpaque:",
+            false as i8
+        );
+        let clear = s_id(klasse("NSColor"), "clearColor");
+        s_void_id(panel, "setBackgroundColor:", clear);
+        // NSFloatingWindowLevel: above normal windows, below the menu bar.
+        send!(unsafe extern "C" fn(Id, Sel, i64), panel, "setLevel:", 3);
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            panel,
+            "setMovableByWindowBackground:",
+            true as i8
+        );
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            panel,
+            "setHidesOnDeactivate:",
+            false as i8
+        );
+        // The system shadow of a transparent panel is one big dark smudge
+        // around whatever few pixels are opaque. The orb and the card draw
+        // their own glow and shadow in CSS, shaped exactly to them.
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            panel,
+            "setHasShadow:",
+            false as i8
+        );
+        // canJoinAllSpaces | stationary | fullScreenAuxiliary.
+        send!(
+            unsafe extern "C" fn(Id, Sel, u64),
+            panel,
+            "setCollectionBehavior:",
+            (1u64 << 0) | (1u64 << 4) | (1u64 << 7)
+        );
+
+        if klasse("WKWebView").is_null() {
+            unsafe { objc_autoreleasePoolPop(pool) };
+            return Err("WKWebView is not registered (WebKit not loaded)");
+        }
+        let config = s_id(klasse("WKWebViewConfiguration"), "alloc");
+        let config = s_id(config, "init");
+        let web = s_id(klasse("WKWebView"), "alloc");
+        let web = send!(
+            unsafe extern "C" fn(Id, Sel, CGRect, Id) -> Id,
+            web,
+            "initWithFrame:configuration:",
+            rect(0.0, 0.0, width, height),
+            config
+        );
+        if web.is_null() {
+            unsafe { objc_autoreleasePoolPop(pool) };
+            return Err("WKWebView could not be created");
+        }
+        // The click that makes the panel key also reaches the page.
+        //
+        // A view that answers NO to `acceptsFirstMouse:` only gets the mouse
+        // once its window is key; on a panel that loses key whenever another
+        // app is used, returning to the orb would cost two clicks — the first
+        // one only woke the panel. The method is added to the view's own
+        // class; `class_addMethod` never replaces an existing one.
+        extern "C" fn accepts_first_mouse(_this: Id, _cmd: Sel, _event: Id) -> bool {
+            true
+        }
+        let imp = accepts_first_mouse as extern "C" fn(Id, Sel, Id) -> bool as *const c_void;
+        let types = CString::new("B@:@").unwrap_or_default();
+        unsafe {
+            class_replaceMethod(
+                object_getClass(web),
+                sel("acceptsFirstMouse:"),
+                imp,
+                types.as_ptr(),
+            );
+        }
+        // The page is transparent outside its own shapes (the orb and its
+        // card). `underPageBackgroundColor` alone was not enough in a test on
+        // macOS 26: behind the transparent page the view still painted white.
+        // Switching the view's own document background off through KVC is what
+        // makes the transparent areas really transparent.
+        s_void_id(web, "setUnderPageBackgroundColor:", clear);
+        let key = text("drawsBackground");
+        let no = send!(
+            unsafe extern "C" fn(Id, Sel, i8) -> Id,
+            klasse("NSNumber"),
+            "numberWithBool:",
+            false as i8
+        );
+        if !key.id().is_null() && !no.is_null() {
+            s_void_id_id(web, "setValue:forKey:", no, key.id());
+        }
+        let path = text(page);
+        let file = s_id_id(klasse("NSURL"), "fileURLWithPath:", path.id());
+        if !file.is_null() {
+            let dir = text(
+                std::path::Path::new(page)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "/".into())
+                    .as_str(),
+            );
+            let base = s_id_id(klasse("NSURL"), "fileURLWithPath:", dir.id());
+            s_void_id_id(web, "loadFileURL:allowingReadAccessToURL:", file, base);
+        }
+        s_void_id(panel, "setContentView:", web);
+        s_void_id(panel, "makeKeyAndOrderFront:", std::ptr::null());
+        s_void(panel, "orderFrontRegardless");
+
+        unsafe { objc_autoreleasePoolPop(pool) };
+        Ok(Fenster {
+            app,
+            window: panel,
+            web,
+        })
+    }
+
     /// Pushes state into the page.
     pub fn js(&self, code: &str) {
         run_js(self.web, code);
+    }
+
+    /// Puts the keyboard into the composer field: the web view becomes the
+    /// window's first responder and the page focuses its input. Called after
+    /// the app was activated for typing; a focus() from the page alone lands
+    /// while the window is not key yet and is lost.
+    pub fn fokus_eingabe(&self) {
+        s_bool(self.web, "becomeFirstResponder");
+        run_js(
+            self.web,
+            "window.rd && window.rd.focusInput && window.rd.focusInput()",
+        );
+    }
+
+    /// Gives the panel the keyboard: the app becomes active and the panel the
+    /// key window. Only called when the composer is opened for typing — an
+    /// accessory app has no key window while it is not active, so a
+    /// non-activating panel can never take keystrokes on its own. Clicking the
+    /// orb or speaking never comes here and never steals the focus.
+    pub fn aktivieren(&self) {
+        s_void_id(self.window, "makeKeyAndOrderFront:", std::ptr::null());
+        // macOS 14 prefers `activate`; the old selector is kept as well for
+        // older systems and is checked first so it can never be an unknown one.
+        let name = sel("activate");
+        let responds =
+            send!(unsafe extern "C" fn(Id, Sel, Sel) -> i8, self.app, "respondsToSelector:", name)
+                != 0;
+        if responds {
+            send!(unsafe extern "C" fn(Id, Sel), self.app, "activate");
+        }
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            self.app,
+            "activateIgnoringOtherApps:",
+            true as i8
+        );
+        s_void(self.app, "activate");
+    }
+}
+
+/// Brings another app back to the front, by pid.
+///
+/// When the composer took the keyboard for typing, the app that was in front
+/// lost it. Closing the composer or sending the typed goal hands it back: a
+/// typed "click Save" must act on the app the person was in, and the frontmost
+/// check in `run` must see that app and not this one.
+pub fn app_aktivieren(pid: i32) {
+    let app = send!(
+        unsafe extern "C" fn(Id, Sel, i32) -> Id,
+        klasse("NSRunningApplication"),
+        "runningApplicationWithProcessIdentifier:",
+        pid
+    );
+    if app.is_null() {
+        return;
+    }
+    // NSApplicationActivateIgnoringOtherApps.
+    send!(
+        unsafe extern "C" fn(Id, Sel, u64) -> bool,
+        app,
+        "activateWithOptions:",
+        1u64 << 1
+    );
+}
+
+impl Fenster {
+
+    /// Resizes the panel to `w` × `h` points, keeping its top edge and its
+    /// horizontal centre where they are. The composer calls this every tick
+    /// while it opens around the orb, so the window unfolds instead of
+    /// jumping — and a panel the person dragged somewhere opens in place.
+    pub fn groesse(&self, w: f64, h: f64) {
+        let frame: CGRect = send!(
+            unsafe extern "C" fn(Id, Sel) -> CGRect,
+            self.window,
+            "frame"
+        );
+        let x = frame.origin.x + (frame.size.width - w) / 2.0;
+        let y = frame.origin.y + frame.size.height - h;
+        send!(
+            unsafe extern "C" fn(Id, Sel, CGRect, i8),
+            self.window,
+            "setFrame:display:",
+            rect(x, y, w, h),
+            true as i8
+        );
     }
 
     /// The page's current address, which carries the goal the person submitted.

@@ -21,6 +21,8 @@ fn main() {
 }
 
 #[cfg(target_os = "macos")]
+mod hud;
+#[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod objc;
@@ -54,6 +56,12 @@ fn window_lock() -> Option<std::fs::File> {
 fn main() -> std::process::ExitCode {
     use std::sync::mpsc;
     use std::time::Duration;
+
+    // The floating composer: one binary, two shells. `--hud` is the small
+    // voice-first panel; without it this is the window.
+    if std::env::args().skip(1).any(|a| a == "--hud") {
+        return hud::run();
+    }
 
     // Held for the life of the process, dropped only by the kernel.
     let Some(_only_window) = window_lock() else {

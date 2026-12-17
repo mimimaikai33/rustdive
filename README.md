@@ -200,6 +200,9 @@ rustdive rate --pid P TARGET  clicks per minute: resolve, press, verdict, per st
 rustdive latency --pid P ID   how late the system reports a change
 rustdive models               which models are present, and how fast
 rustdive ui                   the window: state, the change stream, models, journal
+rustdive hud                  the floating composer: an orb that listens first,
+                              opens on the first spoken word and answers or acts
+                              in the app in front — same brake, gate and journal
 rustdive bar                  the menu bar and the HUD; ⌥⌘D stops, ⌥⌘R shows it
 rustdive autostart [--off]    start the menu bar at login, and the service with it
 rustdive serve | status       the service
@@ -383,6 +386,44 @@ Two facts the window made visible, and neither was in a document: the journal ha
 sequence numbers instead of an invented time; and a WebKit framework that nothing
 references is dropped by the linker, so `WKWebView` simply does not exist until
 one symbol from it is read.
+
+## The composer
+
+```
+rustdive hud
+```
+
+An orb at the top of the screen in the product's rust hexagon, floating above
+other windows **without taking the focus** until you type. It listens from the
+first second — live microphone recognition in the Rust speech helper
+(`rustdive listen --json --follow`): the orb turns with a halo, pulses and
+shows equalizer bars while the microphone is open. The moment a sentence starts,
+the window unfolds around the orb into a glass card and the live transcript
+appears word by word; when the sentence settles (1.4 s without a new partial),
+the card shows the answer and the system voice reads it aloud while the
+microphone is closed. Then the orb listens again.
+
+A sentence is classified the same way the window classifies it:
+
+| What you say | What happens |
+|---|---|
+| "open Calculator", "starte Notizen" | an installed app resolves through the system's app lookup and opens; the intent and the launch go into the journal |
+| "open a new tab", "scroll down" | `run` in the app that is in front: gate, brake, journal like any goal |
+| a question | answered by the chat model, or Apple's on-device model; the system voice reads the answer |
+| "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
+| "stop" | ends the step in flight (`stop --once`), no brake |
+
+Say it or type it: the small keyboard chip beside the orb opens the same card
+with a text field; the panel only becomes active and takes the keyboard while
+that field is open, and hands focus back to the app you came from when the goal
+is sent. Clicking the orb pauses and resumes listening; the square button stops
+the step in flight; the ✕ closes the composer. One composer at a time, enforced
+by the same lock as the window.
+
+The microphone and speech permissions are asked once, when the first sentence
+is spoken, and the bundle carries the two hardened-runtime entitlements
+(audio-input, speech-recognition) without which macOS refuses the microphone
+silently. `rustdive trust` shows both states.
 
 ## A goal from another device
 

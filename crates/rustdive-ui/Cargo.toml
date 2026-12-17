@@ -8,5 +8,6 @@ description = "The window: a WKWebView with a page from the bundle, driven by Ru
 
 [dependencies]
 rustdive.workspace = true
+rustdive-core.workspace = true
 rustdive-mac.workspace = true
 serde_json.workspace = true

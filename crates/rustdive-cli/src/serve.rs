@@ -4053,7 +4053,9 @@ pub fn listen(
     // for the whole file, a microphone needs a bound: a key pressed by accident
     // must not hold the microphone until someone notices.
     let max_s = if file.is_some() { 180 } else { 30 };
-    let req = json!({
+    // Same capability token as every other request: the stream op is not
+    // exempt from the check the service applies to its first line.
+    let req = with_session_token(&json!({
         "op": "listen",
         "file": file.unwrap_or(""),
         "locale": locale,
@@ -4063,7 +4065,7 @@ pub fn listen(
         // segment after every utterance instead of closing the connection.
         "follow": follow,
         "total_s": if follow { 600 } else { max_s }
-    });
+    }));
     let mut text = req.to_string();
     text.push('\n');
     if stream.write_all(text.as_bytes()).is_err() || stream.flush().is_err() {

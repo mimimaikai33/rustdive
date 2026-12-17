@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustDive</title>
+<style>
+  :root {
+    --bg: rgba(13, 17, 26, .93);
+    --fg: #eef2f7;
+    --dim: rgba(238, 242, 247, .55);
+    --rust: #d06645;
+    --rust-hot: #ff9966;
+    --rust-deep: #8f2f17;
+    --line: rgba(255, 255, 255, .1);
+    --ok: #5ec27d;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; background: transparent; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    color: var(--fg); -webkit-font-smoothing: antialiased;
+    user-select: none; cursor: default;
+  }
+  #stage {
+    height: 100%; display: flex; flex-direction: column; align-items: center;
+    padding-top: 8px;
+  }
+
+  /* ---- the orb ---- */
+  #orbwrap {
+    position: relative; width: 56px; height: 56px; flex: none;
+    display: grid; place-items: center;
+  }
+  .halo {
+    position: absolute; inset: -26px; border-radius: 50%;
+    background: radial-gradient(closest-side,
+      rgba(208, 102, 69, .55), rgba(208, 102, 69, .2) 52%, transparent 72%);
+    filter: blur(10px); pointer-events: none;
+    animation: breathe 3.4s ease-in-out infinite;
+  }
+  @keyframes breathe {
+    0%, 100% { opacity: .55; transform: scale(.92); }
+    50% { opacity: 1; transform: scale(1.08); }
+  }
+  .ring {
+    position: absolute; inset: -2px; border-radius: 50%;
+    border: 1.5px solid rgba(255, 150, 105, .55);
+    opacity: 0; pointer-events: none;
+  }
+  @keyframes ripple {
+    0% { transform: scale(1); opacity: .75; }
+    100% { transform: scale(1.9); opacity: 0; }
+  }
+  #orb {
+    position: relative; width: 56px; height: 56px; padding: 0; border: 0;
+    border-radius: 50%; background: transparent; cursor: pointer; outline: none;
+    transition: transform .18s cubic-bezier(.3, 1.4, .5, 1);
+    -webkit-tap-highlight-color: transparent;
+  }
+  #orb:hover { transform: scale(1.07); }
+  #orb:active { transform: scale(.94); }
+  .blob {
+    position: absolute; inset: 0; border-radius: 50%;
+    background: conic-gradient(from 0deg,
+      #ff9558, #e0602f 20%, #9a3214 40%, #cf5326 58%,
+      #ffb27a 76%, #e0602f 90%, #ff9558);
+    animation: spin 9s linear infinite;
+    box-shadow:
+      0 8px 22px rgba(208, 102, 69, .5),
+      0 0 0 1px rgba(255, 214, 190, .18) inset,
+      0 -9px 16px rgba(46, 12, 2, .55) inset,
+      0 5px 10px rgba(255, 214, 190, .3) inset;
+  }
+  .blob.b2 {
+    inset: 4px; border-radius: 46% 54% 52% 48% / 52% 46% 54% 48%;
+    background: conic-gradient(from 140deg,
+      rgba(255, 255, 255, .38), rgba(255, 255, 255, 0) 22%,
+      rgba(30, 6, 0, .38) 48%, rgba(255, 255, 255, .1) 72%,
+      rgba(255, 255, 255, .38));
+    animation: spin 6s linear infinite reverse;
+    box-shadow: none; filter: blur(3px); mix-blend-mode: overlay;
+  }
+  .sheen {
+    position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+    background: radial-gradient(circle at 31% 24%,
+      rgba(255, 255, 255, .42), rgba(255, 255, 255, .06) 30%, transparent 46%);
+  }
+  .mark {
+    position: absolute; inset: 0; margin: auto; width: 26px; height: 26px;
+    filter: drop-shadow(0 1px 2px rgba(60, 20, 5, .45));
+    pointer-events: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---- the pill (collapsed) ---- */
+  #pill {
+    margin-top: 8px; height: 28px; padding: 0 12px 0 10px;
+    display: inline-flex; align-items: center; gap: 7px;
+    border-radius: 999px; background: rgba(15, 19, 27, .84);
+    -webkit-backdrop-filter: blur(18px) saturate(1.4);
+    backdrop-filter: blur(18px) saturate(1.4);
+    border: 1px solid var(--line);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, .4);
+    font-size: 12px; font-weight: 560; letter-spacing: .01em; color: var(--fg);
+    transition: opacity .18s, transform .22s cubic-bezier(.2, 1.2, .3, 1);
+  }
+  .bars { display: inline-flex; align-items: center; gap: 2px; height: 12px; }
+  .bars i {
+    display: block; width: 2px; height: 3px; border-radius: 2px;
+    background: var(--rust-hot); opacity: .9;
+    transform-origin: center;
+  }
+  .bars i:nth-child(2) { height: 6px; }
+  .bars i:nth-child(3) { height: 9px; }
+  .bars i:nth-child(4) { height: 5px; }
+  .idot { display: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+  #stage[data-state="idle"] .bars { display: none; }
+  #stage[data-state="idle"] .idot { display: block; }
+  #stage[data-state="listening"] .bars i { animation: eq .9s ease-in-out infinite; }
+  #stage[data-state="working"] .bars i,
+  #stage[data-state="speaking"] .bars i { animation: eq .5s ease-in-out infinite; }
+  .bars i:nth-child(2) { animation-delay: -.15s !important; }
+  .bars i:nth-child(3) { animation-delay: -.3s !important; }
+  .bars i:nth-child(4) { animation-delay: -.45s !important; }
+  @keyframes eq {
+    0%, 100% { transform: scaleY(.4); }
+    50% { transform: scaleY(1.15); }
+  }
+  #stage[data-state="listening"] #orb { transform: scale(1.08); }
+  #stage[data-state="listening"] .blob { animation-duration: 3.2s; }
+  #stage[data-state="listening"] .blob.b2 { animation-duration: 2.2s; }
+  #stage[data-state="listening"] .halo { animation-duration: 1.1s; }
+  #stage[data-state="listening"] .ring { animation: ripple 2.2s ease-out infinite; }
+  #stage[data-state="listening"] .ring.r2 { animation-delay: 1.1s; }
+  #stage[data-state="working"] .blob { animation-duration: 1.5s; }
+  #stage[data-state="working"] .blob.b2 { animation-duration: .9s; }
+  #stage[data-state="working"] .halo { animation-duration: .55s; }
+  #stage[data-state="working"] #orb { animation: orbpulse 1.1s ease-in-out infinite; }
+  #stage[data-state="speaking"] .blob { animation-duration: 4.5s; }
+  #stage[data-state="speaking"] .halo { animation-duration: .8s; }
+  #stage[data-state="speaking"] .ring { animation: ripple 1.2s ease-out infinite; }
+  @keyframes orbpulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.07); }
+  }
+
+  /* mini controls beside the orb while collapsed and hovered */
+  #mini {
+    margin-top: 8px; display: flex; gap: 6px;
+    opacity: 0; transform: translateY(-4px); pointer-events: none;
+    transition: opacity .16s, transform .2s;
+  }
+  #stage:hover #mini { opacity: 1; transform: none; pointer-events: auto; }
+  #stage[data-open="1"] #mini { display: none; }
+  #stage[data-open="1"] #pill { opacity: 0; transform: scale(.85); }
+
+  button.mini {
+    appearance: none; border: 1px solid var(--line); background: rgba(15, 19, 27, .82);
+    color: var(--dim); width: 26px; height: 26px; border-radius: 50%;
+    display: grid; place-items: center; cursor: pointer; padding: 0;
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    transition: color .15s, background .15s, transform .1s;
+  }
+  button.mini:hover { color: var(--fg); background: rgba(35, 42, 56, .95); }
+  button.mini:active { transform: scale(.92); }
+
+  /* ---- the card (open) ---- */
+  #card {
+    width: 520px; flex: 1; min-height: 0; margin-top: 10px;
+    padding: 11px 14px 9px;
+    display: flex; flex-direction: column; gap: 6px;
+    border-radius: 22px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .06);
+    -webkit-backdrop-filter: blur(24px) saturate(1.3);
+    backdrop-filter: blur(24px) saturate(1.3);
+    opacity: 0; transform: translateY(-10px) scale(.92);
+    transform-origin: 50% 0;
+    pointer-events: none;
+    transition: opacity .24s ease, transform .34s cubic-bezier(.16, 1, .3, 1);
+  }
+  #stage[data-open="1"] #card {
+    opacity: 1; transform: none; pointer-events: auto;
+  }
+  .head { display: flex; align-items: center; gap: 7px; height: 20px; }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 560; color: var(--dim); }
+  .ldot { width: 6px; height: 6px; border-radius: 50%; background: var(--rust-hot); }
+  #stage[data-state="listening"] .ldot,
+  #stage[data-state="working"] .ldot,
+  #stage[data-state="speaking"] .ldot { animation: dotpulse 1s ease-in-out infinite; }
+  @keyframes dotpulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .35; transform: scale(.7); }
+  }
+  .grow { flex: 1; }
+  button.chip {
+    appearance: none; border: 0; background: transparent; color: var(--dim);
+    width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+    cursor: pointer; padding: 0; font-size: 11px;
+    transition: color .15s, background .15s;
+  }
+  button.chip:hover { color: var(--fg); background: rgba(255, 255, 255, .1); }
+  .sq { width: 8px; height: 8px; border-radius: 2px; background: var(--fg); display: block; }
+  .say {
+    flex: 1; min-height: 0; font-size: 15px; line-height: 1.42; color: var(--fg);
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    overflow: hidden; white-space: pre-wrap; word-break: break-word;
+    user-select: text; cursor: text;
+  }
+  .say.hint { color: var(--dim); }
+  .caret {
+    display: none; width: 2px; height: 1.05em; margin-left: 2px; border-radius: 1px;
+    background: var(--rust-hot); vertical-align: -0.16em;
+    animation: blink 1s steps(2, start) infinite;
+  }
+  #stage[data-state="listening"] .caret { display: inline-block; }
+  @keyframes blink { to { visibility: hidden; } }
+  .composer { display: flex; align-items: center; gap: 6px; }
+  #goal {
+    flex: 1; height: 32px; border-radius: 16px; border: 1px solid var(--line);
+    background: rgba(255, 255, 255, .06); color: var(--fg);
+    padding: 0 12px; font-size: 13.5px; outline: none; font-family: inherit;
+    user-select: text; cursor: text;
+  }
+  #goal::placeholder { color: var(--dim); }
+  #goal:focus { border-color: rgba(208, 102, 69, .65); background: rgba(255, 255, 255, .09); }
+  button.go {
+    appearance: none; border: 1px solid var(--rust); background: var(--rust); color: #fff;
+    width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center;
+    cursor: pointer; padding: 0; transition: background .15s, transform .1s;
+  }
+  button.go:hover { background: #dd7350; }
+  button.go:active { transform: scale(.92); }
+  .note {
+    font-size: 11px; color: var(--dim); height: 14px; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis;
+  }
+  .dot-off { display: none; }
+</style>
+</head>
+<body>
+<div id="stage" data-state="idle" data-open="0">
+  <div id="orbwrap">
+    <div class="halo"></div>
+    <div class="ring r1"></div>
+    <div class="ring r2"></div>
+    <button id="orb" title="Talk" aria-label="Talk">
+      <span class="blob"></span>
+      <span class="blob b2"></span>
+      <span class="sheen"></span>
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <path d="M16 3 27.3 9.5v13L16 29 4.7 22.5v-13Z" fill="none" stroke="#fff4ec" stroke-width="1.7" stroke-linejoin="round" opacity=".92"/>
+        <path d="M16 9.2 21.2 12.2v6L16 21.2 10.8 18.2v-6Z" fill="#fff4ec" opacity=".95"/>
+      </svg>
+    </button>
+  </div>
+  <div id="pill">
+    <span class="idot" aria-hidden="true"></span>
+    <span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span id="word">Starting…</span>
+  </div>
+  <div id="mini">
+    <button class="mini" id="typec" title="Type" aria-label="Type">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.5" y="5.5" width="19" height="13" rx="3"/>
+        <path d="M7 10h.01M11 10h.01M15 10h.01M8 14.5h8"/>
+      </svg>
+    </button>
+    <button class="mini" id="quitc" title="Close" aria-label="Close">✕</button>
+  </div>
+  <div id="card">
+    <div class="head">
+      <span class="live"><span class="ldot"></span><span id="liveword">Listening</span></span>
+      <span class="grow"></span>
+      <button class="chip" id="stopc" title="Stop" style="display:none"><span class="sq"></span></button>
+      <button class="chip" id="collapse" title="Collapse">✕</button>
+    </div>
+    <div id="say" class="say hint"><span id="saytext"></span><span id="caret" class="caret"></span></div>
+    <div class="composer">
+      <input id="goal" type="text" autocomplete="off" spellcheck="false" placeholder="Ask a question or say what to do…">
+      <button class="go" id="send" title="Send" aria-label="Send">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 19V5M5.5 11.5 12 5l6.5 6.5"/>
+        </svg>
+      </button>
+    </div>
+    <div class="note" id="note"></div>
+  </div>
+</div>
+<script>
+  const $ = id => document.getElementById(id);
+  const HINT = "Speak or type — nothing is pressed without you.";
+  const WORDS = { idle: "Ready", listening: "Listening", working: "Working", speaking: "Speaking" };
+  const input = $("goal");
+  const saytext = $("saytext");
+  const say = $("say");
+  let S = { mode: "idle", transcript: "", text: "", note: "", reachable: true };
+  let typing = false;
+
+  window.rd = {
+    loading() { $("word").textContent = "Starting…"; },
+    update(s) { S = Object.assign({}, S, s || {}); render(); },
+    focusInput() { input.focus(); }
+  };
+
+  function render() {
+    const mode = S.mode || "idle";
+    const live = (S.transcript || "").trim();
+    const text = (S.text || "").trim();
+    const open = typing || mode === "working" || mode === "speaking"
+      || (mode === "listening" && live.length > 0) || text.length > 0;
+    $("stage").dataset.state = mode;
+    $("stage").dataset.open = open ? "1" : "0";
+    $("word").textContent = WORDS[mode] || "Ready";
+    $("liveword").textContent = WORDS[mode] || "Ready";
+    let shown, hint;
+    if (mode === "listening") { shown = live; hint = true; }
+    else if (text) { shown = text; hint = false; }
+    else if (mode === "working") { shown = live; hint = false; }
+    else { shown = live; hint = true; }
+    saytext.textContent = shown || (open ? HINT : "");
+    say.classList.toggle("hint", !shown || hint);
+    $("note").textContent = S.note || "";
+    const busy = mode === "working" || mode === "speaking" || mode === "listening";
+    $("stopc").style.display = busy ? "" : "none";
+  }
+
+  function sendCmd(obj) { location.hash = "rd-cmd:" + encodeURIComponent(JSON.stringify(obj)); }
+
+  $("orb").addEventListener("click", () => {
+    if ((S.mode || "idle") === "listening") sendCmd({ op: "halt" });
+    else sendCmd({ op: "talk" });
+  });
+  $("typec").addEventListener("click", () => {
+    typing = true;
+    sendCmd({ op: "compose", open: true });
+    render();
+    setTimeout(() => input.focus(), 60);
+  });
+  $("quitc").addEventListener("click", () => sendCmd({ op: "hide" }));
+  $("collapse").addEventListener("click", () => {
+    typing = false;
+    input.value = "";
+    sendCmd({ op: "dismiss" });
+  });
+  $("stopc").addEventListener("click", () => sendCmd({ op: "stop" }));
+  function submit() {
+    const goal = input.value.trim();
+    if (!goal) return;
+    input.value = "";
+    typing = false;
+    sendCmd({ op: "send", goal });
+  }
+  $("send").addEventListener("click", submit);
+  input.addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); submit(); }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      typing = false;
+      sendCmd({ op: "compose", open: false });
+      render();
+    }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && document.activeElement !== input) {
+      if ((S.mode || "idle") === "listening") sendCmd({ op: "halt" });
+      else if ((S.text || "").trim() || typing) {
+        typing = false;
+        sendCmd({ op: "dismiss" });
+      }
+    }
+  });
+  window.rd.loading();
+</script>
+</body>
+</html>

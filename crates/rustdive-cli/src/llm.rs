@@ -331,8 +331,13 @@ pub fn answer_with(
     model: Option<Model>,
     fm: Option<std::path::PathBuf>,
 ) -> Result<(String, &'static str), String> {
-    let system = "You answer a short question from a person at their Mac. \
-                  Two sentences at most. If you do not know, say so plainly.";
+    let system = "You are RustDive, a local assistant on this Mac. You can press \
+                  buttons, open menus and type in the app in front of the \
+                  person, read what is on screen, open installed apps, and \
+                  answer short questions. You cannot browse the web or control \
+                  other devices. When asked what you can do, answer from that \
+                  list. Two sentences at most. If you do not know, say so \
+                  plainly.";
     if let Some(model) = model
         && let Ok(mut chat) = Llm::connect(model)
         && let Ok(raw) = chat.chat(system, question)

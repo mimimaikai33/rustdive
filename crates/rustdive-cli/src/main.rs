@@ -57,6 +57,9 @@ USAGE
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
     rustdive ui                  The window: state, brake, models, journal
+    rustdive hud                 The floating composer: listens at once, answers
+                                 questions, acts on spoken goals in the app in
+                                 front — same brake, gate and journal
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
@@ -905,6 +908,27 @@ fn main() -> ExitCode {
                 Ok(_) => ExitCode::from(1),
                 Err(e) => {
                     eprintln!("The window could not start: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("hud") => {
+            let Ok(own) = std::env::current_exe() else {
+                eprintln!("Own path unknown — start RustDive.app instead.");
+                return ExitCode::from(1);
+            };
+            let ui = own.with_file_name("rustdive-ui");
+            if !ui.exists() {
+                eprintln!("The composer is not next to this command ({}).", ui.display());
+                eprintln!("In the bundle it is Contents/MacOS/rustdive-ui --hud. From source:");
+                eprintln!("    cargo run --release -p rustdive-ui -- --hud");
+                return ExitCode::from(1);
+            }
+            match std::process::Command::new(&ui).arg("--hud").status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::from(1),
+                Err(e) => {
+                    eprintln!("The composer could not start: {e}");
                     ExitCode::from(1)
                 }
             }

@@ -5,6 +5,58 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [Unreleased]
+
+The floating composer, and the speech pipeline it stands on made to work again.
+
+### Added
+
+- **`rustdive hud`** — the floating composer (`rustdive-ui --hud`): an orb at the
+  top centre of the screen in the product's rust hexagon, floating above other
+  windows without taking their focus. It listens from the first second; the
+  moment a sentence starts the window unfolds around the orb into a glass card
+  with the live transcript, then the answer, and the system voice reads it
+  aloud while the microphone is closed. Questions go to the chat model or
+  Apple's on-device model, actions go through `run` (gate, brake, journal),
+  "open Safari" resolves an installed app through NSWorkspace and opens it
+  (journaled), "help" answers without a model, "stop" ends the step in flight.
+  Text input through the same card: the panel activates for typing only while
+  the field is open and hands focus back to the previous app on send. One
+  composer at a time (lock file); single instance.
+- **`packaging/RustDive.entitlements`** — `com.apple.security.device.audio-input`
+  and `com.apple.security.personal-information.speech-recognition`, applied to
+  every binary at signing. Without them the hardened runtime build was denied
+  the microphone silently: `tccd` logged "requires entitlement
+  com.apple.security.device.audio-input but it is missing" and never showed a
+  dialog.
+- **Live microphone recognition in the Rust speech helper**
+  (`rustdive-speaking`): `AVAudioEngine` input tap feeding an
+  `SFSpeechAudioBufferRecognitionRequest`; partial results are emitted while
+  the sentence is spoken, the sentence ends after 1.4 s without a new partial,
+  and `endAudio` collects the final result. The speech permission is requested
+  by the helper itself when the system has not asked yet (`requestAuthorization:`
+  plus polling) instead of failing with "notDetermined".
+
+### Fixed
+
+- **The speech helper never worked in the Rust-only build.** Three separate
+  faults: `NSDefaultRunLoopMode` was declared as a function although it is an
+  exported NSString constant — the run loop jumped into data and died with
+  SIGBUS; the Speech framework was not linked, so `SFSpeechRecognizer` was
+  never registered and every call on the null class answered zero (speech
+  permission read as "notDetermined" forever and no dialog ever appeared);
+  and the hand-built Objective-C blocks lacked `BLOCK_IS_GLOBAL` and the
+  `_NSConcreteGlobalBlock` class object, so `recognitionTaskWithRequest:` died
+  in `objc_retain` at address 0x20. `rustdive speech --file` now returns the
+  transcript.
+- **`rustdive listen` sent its request without the session token**, so a
+  service that enforces the token answered `unauthorized`. The streaming
+  request now carries the same capability token as every other op.
+- **`llm::answer`'s system prompt now tells the model what RustDive is** — a
+  local assistant that can press, type, read the screen, open apps and answer
+  questions — so "what can you do" is not answered with "I have no access to
+  your Mac".
+
 ## [0.0.19] – 2026-12-17
 
 A MacBook without a server is enough, and a small local model that thinks first

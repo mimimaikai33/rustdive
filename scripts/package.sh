@@ -178,6 +178,7 @@ fi
 platzieren "$APP/Contents/MacOS/rustdive-ui" target/release/rustdive-ui \
   target/x86_64-apple-darwin/release/rustdive-ui
 install -m 644 crates/rustdive-ui/ui/index.html "$APP/Contents/Resources/ui.html"
+install -m 644 crates/rustdive-ui/ui/hud.html "$APP/Contents/Resources/hud.html"
 # The name has to be the one the Info.plist carries under CFBundleIconFile,
 # without the extension. The Dock, the Finder, the application menu and the
 # About panel all resolve the icon through that key.
@@ -197,6 +198,9 @@ plutil -lint "$APP/Contents/Info.plist" > /dev/null
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 xattr -cr "$APP" 2>/dev/null || true
 
+# Hardened runtime needs the audio-input and speech entitlements, or macOS
+# denies the microphone silently and never shows the dialog.
+ENTITLEMENTS="packaging/RustDive.entitlements"
 sign_one() {
   local path="$1" out
   # A timestamp comes from Apple and vouches for WHEN something was signed.
@@ -205,19 +209,19 @@ sign_one() {
   # pointless - the timestamp service issues none for an unknown chain, and
   # the request only costs time. Hence only in the developer case.
   if [ "$IDENTITY_KIND" = "local" ]; then
-    codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$path"
+    codesign --force --options runtime --timestamp=none --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$path"
     return 0
   fi
   # The timestamp needs the network. If it is missing the signature stays
   # valid, it only expires later - hence a fallback instead of an abort. Any
   # other error aborts: a silent signing failure otherwise only shows up at
   # the user, as a missing grant.
-  if out=$(codesign --force --options runtime --timestamp --sign "$IDENTITY" "$path" 2>&1); then
+  if out=$(codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$path" 2>&1); then
     return 0
   fi
   if printf '%s' "$out" | grep -qi "timestamp"; then
     echo "  (no timestamp reachable, signing without)"
-    codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$path"
+    codesign --force --options runtime --timestamp=none --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$path"
     return 0
   fi
   printf '%s\n' "$out" >&2
