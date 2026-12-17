@@ -38,6 +38,12 @@ pub enum Step {
     /// Write content the person asked for (a poem, a message, a summary): the
     /// model drafts it and the text is typed into the app in front.
     Draft { prompt: String },
+    /// Read the mailbox on screen and recommend which message to answer first
+    /// and what to say — text on the card, presses nothing.
+    MailCheck,
+    /// Draft a reply to the email on screen and put it on the clipboard: the
+    /// person pastes it into the reply field or reads it on the card.
+    MailReply { instruction: String },
 }
 
 impl Step {
@@ -54,6 +60,8 @@ impl Step {
             Step::Draft { prompt } => {
                 format!("write {}", prompt.chars().take(24).collect::<String>())
             }
+            Step::MailCheck => "check mail".into(),
+            Step::MailReply { .. } => "draft reply".into(),
         }
     }
 }
@@ -1201,6 +1209,106 @@ fn single_step(part: &str) -> Option<Plan> {
     None
 }
 
+/// Does the sentence talk about a mailbox ("Mail", "E-Mail", "Postfach")?
+pub fn has_mail_word(low: &str) -> bool {
+    ["mail", "postfach", "posteingang", "inbox", "postkorb"]
+        .iter()
+        .any(|w| low.contains(w))
+}
+
+/// "prüfe meine E-Mails", "check my mail", "was steht in meinen E-Mails": read
+/// the mailbox and recommend what to answer first.
+pub fn mail_check_request(low: &str) -> bool {
+    if !has_mail_word(low) {
+        return false;
+    }
+    const VERBS: &[&str] = &[
+        "prüf",
+        "pruef",
+        "check",
+        "schau",
+        "guck",
+        "look",
+        "zeig",
+        "show",
+        "überblick",
+        "ueberblick",
+        "triage",
+        "was steht",
+        "was gibt",
+        "was ist neu",
+        "anything new",
+        "any new",
+        "neue mails",
+        "neue e-mails",
+        "neue emails",
+    ];
+    VERBS.iter().any(|v| low.contains(v))
+}
+
+/// "antworte auf die erste E-Mail", "reply to the first email": a reply draft
+/// instead of an open-ended planner goal.
+pub fn mail_reply_request(low: &str) -> Option<String> {
+    if !has_mail_word(low) || low.contains("vorlesen") || low.contains("aloud") {
+        return None;
+    }
+    const PREFIXES: &[&str] = &[
+        "antworte auf",
+        "antworte der",
+        "antworte dem",
+        "beantworte",
+        "antwort schreiben",
+        "antwort verfassen",
+        "schreib eine antwort",
+        "schreibe eine antwort",
+        "reply to",
+        "respond to",
+        "answer the email",
+        "answer the mail",
+        "write a reply",
+        "draft a reply",
+    ];
+    if !PREFIXES.iter().any(|p| low.contains(p)) {
+        return None;
+    }
+    // What the person wants to say beyond the command itself: "… und sag, dass
+    // ich morgen komme" / "… and tell him I will be late".
+    for sep in [" und ", " and ", ", dass ", " sag ", " tell ", " saying "] {
+        if let Some((_, tail)) = low.split_once(sep) {
+            let tail = tail.trim();
+            if tail.chars().count() >= 4 {
+                return Some(tail.to_string());
+            }
+        }
+    }
+    Some(String::new())
+}
+
+/// Shares of the "reply" and "mail" vocabulary, for a Draft step that should
+/// read the visible email instead of inventing from the instruction alone.
+pub fn mail_draft_request(text: &str) -> bool {
+    let low = text.to_lowercase();
+    has_mail_word(&low)
+        && ["antwort", "reply", "antworten", "beantworten"]
+            .iter()
+            .any(|w| low.contains(w))
+}
+
+/// Puts a text on the macOS clipboard through `pbcopy`.
+fn copy_to_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
 /// The whole router: stop/help first, then multi-step, then a single fast
 /// command, then the existing action heuristic, and only then a question.
 pub fn route(text: &str) -> Route {
@@ -1223,6 +1331,18 @@ pub fn route(text: &str) -> Route {
         || low.ends_with(" what can you do")
     {
         return Route::Help;
+    }
+    if mail_check_request(&low) {
+        return Route::Act(Plan {
+            steps: vec![Step::MailCheck],
+            summary: "Mail triage".into(),
+        });
+    }
+    if let Some(instruction) = mail_reply_request(&low) {
+        return Route::Act(Plan {
+            steps: vec![Step::MailReply { instruction }],
+            summary: "Reply draft".into(),
+        });
     }
 
     // A sentence with "und"/"dann": all parts must be commands, otherwise the
@@ -1400,6 +1520,8 @@ pub fn step_key(step: &Step) -> String {
             body.as_deref().unwrap_or("").trim()
         ),
         Step::Draft { prompt } => format!("draft:{}", plain(prompt)),
+        Step::MailCheck => "mail:check".into(),
+        Step::MailReply { instruction } => format!("mail:reply:{}", plain(instruction)),
     }
 }
 
@@ -1567,9 +1689,49 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                 topic,
                 body,
             } => compose_post(platform, topic, body.as_deref()),
+            Step::MailCheck => {
+                let pid = front_pid();
+                let screen = crate::stream::read_once_text(pid).unwrap_or_default();
+                if screen.trim().chars().count() < 20 {
+                    (false, "no mailbox visible".into())
+                } else {
+                    match crate::llm::triage_mail(&screen) {
+                        Ok(line) if !line.trim().is_empty() => (true, line),
+                        Ok(_) => (false, "empty triage".into()),
+                        Err(e) => (false, format!("no triage ({e})")),
+                    }
+                }
+            }
+            Step::MailReply { instruction } => {
+                let pid = front_pid();
+                let screen = crate::stream::read_once_text(pid).unwrap_or_default();
+                if screen.trim().chars().count() < 20 {
+                    (false, "no email visible".into())
+                } else {
+                    match crate::llm::draft_reply(&screen, instruction) {
+                        Ok(draft) if !draft.trim().is_empty() => {
+                            let copied = copy_to_clipboard(&draft);
+                            let note = if copied { "" } else { " (clipboard failed)" };
+                            (true, format!("Reply draft{note}:\n{draft}"))
+                        }
+                        Ok(_) => (false, "empty reply".into()),
+                        Err(e) => (false, format!("no reply ({e})")),
+                    }
+                }
+            }
             Step::Draft { prompt } => {
                 let pid = front_pid();
-                match crate::llm::draft_text(prompt) {
+                let drafted = if mail_draft_request(prompt) {
+                    match crate::stream::read_once_text(pid) {
+                        Some(screen) if screen.trim().chars().count() >= 40 => {
+                            crate::llm::draft_reply(&screen, prompt)
+                        }
+                        _ => crate::llm::draft_text(prompt),
+                    }
+                } else {
+                    crate::llm::draft_text(prompt)
+                };
+                match drafted {
                     Ok(drafted) if !drafted.trim().is_empty() => {
                         let mut ok = pid.is_some();
                         if let Some(pid) = pid {
@@ -1617,8 +1779,16 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let single_launch = steps.len() == 1 && matches!(steps[0], Step::Launch { .. });
+    let single_mail =
+        steps.len() == 1 && matches!(steps[0], Step::MailCheck | Step::MailReply { .. });
     let (text, note) = if all_ok {
-        if single_launch {
+        if single_mail {
+            let detail = trace
+                .last()
+                .map(|d| d.label.clone())
+                .unwrap_or_else(|| summary.to_string());
+            (detail, format!("Done · {ms:.0} ms"))
+        } else if single_launch {
             let shown = trace
                 .last()
                 .map(|d| d.label.trim_start_matches("Opened ").to_string())
@@ -1797,11 +1967,9 @@ mod tests {
     #[test]
     fn natural_imperatives_go_to_the_planner() {
         for phrase in [
-            "prüfe meine E-Mails",
-            "check my mail",
-            "antworte auf die erste E-Mail",
             "lies mir die Nachrichten vor",
-            "reply to the first email",
+            "mach die Seite größer",
+            "prüfe den Bildschirm",
         ] {
             match route(phrase) {
                 Route::Act(p) => assert!(
@@ -1810,6 +1978,37 @@ mod tests {
                 ),
                 other => panic!("{phrase}: expected an action, got {other:?}"),
             }
+        }
+        // Mailbox commands have their own steps: triage on the card, a reply
+        // draft on the clipboard — no open-ended planner goal.
+        for phrase in [
+            "prüfe meine E-Mails",
+            "check my mail",
+            "was steht in meinen E-Mails",
+        ] {
+            match route(phrase) {
+                Route::Act(p) => assert!(
+                    matches!(p.steps[0], Step::MailCheck),
+                    "{phrase}: expected mail triage, got {p:?}"
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        for phrase in ["antworte auf die erste E-Mail", "reply to the first email"] {
+            match route(phrase) {
+                Route::Act(p) => assert!(
+                    matches!(p.steps[0], Step::MailReply { .. }),
+                    "{phrase}: expected a reply draft, got {p:?}"
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        match route("antworte auf die E-Mail und sag dass ich morgen komme") {
+            Route::Act(p) => match &p.steps[0] {
+                Step::MailReply { instruction } => assert!(instruction.contains("morgen")),
+                other => panic!("expected instruction, got {other:?}"),
+            },
+            other => panic!("expected reply, got {other:?}"),
         }
         // "lies das vor" stays a read-back, answered without a planner.
         assert!(matches!(route("Lies das vor"), Route::Answer(_)));
