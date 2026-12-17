@@ -35,6 +35,12 @@ has a paid Developer ID membership.
       setting (default `ctrl+space`, canonical `ctrl/opt/shift/cmd+key`,
       `config set --hotkey`, Settings field) registered by the menu bar through
       Carbon alongside `⌥⌘D`/`⌥⌘R`; takes effect at the next menu bar start.
+- [ ] **B5 — Hold-to-talk key is documented but not registered.** README
+      claimed `⌃⌥Space` push-to-talk, but the only Carbon registrations are the
+      three in `hotkeys.rs` (stop, HUD, activation); the HUD opens the
+      microphone with its button. The false paragraph is removed. *Next:* if
+      hold-to-talk is wanted, an event tap with key-up is needed (Accessibility
+      grant) or leave the always-listening HUD as the voice entry.
 - [ ] **B3 — Keep-focus not configurable.** The composer behaviour is fixed.
       *Next:* a `keep_focus` setting (`auto|always|never`) in settings and UI.
 - [x] **B4 — "Reset memory" in Settings.** Done 2026-12-17: the workspace

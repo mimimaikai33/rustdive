@@ -354,12 +354,10 @@ through Carbon so they need no Accessibility grant:
 | `⌥⌘D` | stops every keystroke and press, or releases the brake |
 | `⌥⌘R` | shows and hides the HUD |
 | `⌃Space` (configurable) | same HUD shortcut as `⌥⌘R`; change with `rustdive config set --hotkey cmd+shift+space` or the Settings field (takes effect at the next menu bar start) |
-| `⌃⌥Space` | push to talk: hold, speak, release; the transcript runs as a goal |
 
-`⌃⌥Space` and not `⌃Space`, because the system uses that one to switch the input
-source — a talk key that also changes the keyboard layout would type the
-transcript into the wrong language. The recognizer ends on silence, so releasing
-is not a second decision.
+If the system already uses `⌃Space` to switch the input source, choose another
+shortcut with `--hotkey`. Voice starts from the microphone button in the HUD; no
+hold-to-talk global key is registered in this tree.
 
 **The overlay.** A borderless, click-through window at status-bar level polls
 `target.json` ten times a second: a blue rounded ring around the element the
