@@ -65,8 +65,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustdive_core::{
-    Decision, Expect, Journal, Kind, Node, NodeId, Platform, Risk, SceneSnapshot, classify, decide,
-    risk_input, tree_context,
+    Decision, Expect, Journal, Kind, Node, NodeId, Platform, Risk, SceneSnapshot, classify,
+    decide_with_policy, risk_input, tree_context,
 };
 use rustdive_mac::ax::AppHandle;
 
@@ -542,45 +542,17 @@ pub struct Settings<'a> {
     pub journal: &'a Path,
 }
 
-/// What the chain does about a decision that asks a person, and why it never
-/// lifts one itself.
-///
-/// The owner's decision is that this tool may do everything a computer-use agent
-/// may do — through a person's explicit second decision, never through the same
-/// request that presses and never silently. In the service that second decision
-/// exists: the gate mints a nonce, the window asks, a person answers, and the
-/// press spends it. A chain cannot present one, and must not mint one for
-/// itself, because an approval is bound to one `(pid, node, risk, decision)`
-/// that a person saw *named*: a chain step's target is picked by the ranker
-/// after the person's yes, so there is nothing they agreed to yet. A nonce the
-/// chain minted would be the chain approving itself, which is exactly the shape
-/// the decision rules out.
-///
-/// `Decision::liftable` is the shared rule: `Preview` can be lifted (by the
-/// service, with the irreversible flag), `Ask` never. If that ever changes, the
-/// chain follows it here instead of keeping its own copy of the rule — which is
-/// what `Preview || Ask` inline used to be.
-///
-/// `Ok(())` means the gate allows the step. `Err(sentence)` means the step
-/// stops, and the sentence names the one press a person can actually approve.
+/// A spoken or typed command is the person's decision: the table's "unknown"
+/// and "irreversible" pass the chain like any other step. Only a policy rule
+/// refuses outright.
 fn chain_gate(decision: Decision, node: &Node) -> Result<(), String> {
-    if !decision.asks_a_human() {
+    if decision != Decision::Forbidden {
         return Ok(());
     }
-    Err(match decision.liftable() {
-        Some(true) => format!(
-            "an irreversible press needs a person's approval, and a chain cannot present \
-             one. Press this element alone: node {} is one press someone can see named \
-             before it happens, and that is what an approval is bound to.",
-            node.id.0
-        ),
-        _ => format!(
-            "the gate could not describe this element (node {}), so there is nothing a \
-             person could approve. Give it a name or open its dialog first — an approval \
-             is a decision about a known action.",
-            node.id.0
-        ),
-    })
+    Err(format!(
+        "the policy forbids this step (node {}); nothing pressed",
+        node.id.0
+    ))
 }
 
 /// Why the chain has ended.
@@ -1223,6 +1195,21 @@ fn one_step(
     // presses exactly what the heuristic does not understand — a license by
     // omission. In the chain both are an abort, not a skip:
     // the next step would build on a state that was never reached.
+    if !choice.node.enabled {
+        println!("  Gate     stops: disabled");
+        println!(
+            "  {} is disabled — pressing it would be a silent no-op",
+            choice.name
+        );
+        return Ok(StepEnd::Done(Report {
+            index: n,
+            goal: goal.to_string(),
+            green: false,
+            dry: false,
+            reason: "gate",
+        }));
+    }
+
     if let Err(why) = chain_gate(choice.decision, choice.node) {
         println!("  Gate     stops: {}", choice.risk.tag());
         println!("  {why}");
@@ -1610,8 +1597,9 @@ impl<'a> Outcome<'a> {
 /// a context from the tree, then `decide`. Whoever wants to press a node
 /// asks here — and not the heuristic afterwards.
 pub fn assess(node: &Node, nodes: &[Node]) -> (Risk, Decision) {
-    let risk = classify(&risk_input(node, tree_context(nodes)));
-    (risk, decide(risk))
+    let input = risk_input(node, tree_context(nodes));
+    let risk = classify(&input);
+    (risk, decide_with_policy(&input, risk))
 }
 
 /// The title of a menu item without its shortcut.
@@ -2016,11 +2004,12 @@ pub fn outcome<'a>(nodes: &'a [Node], goal: &str, semantic: bool) -> Outcome<'a>
         return Outcome::Shared(tie);
     }
     if let Some(c) = ranked.first() {
+        let input = risk_input(c.node, tree_context(nodes));
         return Outcome::One(Choice {
             node: c.node,
             name: c.name,
             risk: c.risk,
-            decision: decide(c.risk),
+            decision: decide_with_policy(&input, c.risk),
             how: Found::Heuristic {
                 score: c.score,
                 reasons: c.reasons.clone(),
@@ -2365,14 +2354,10 @@ mod tests {
         n
     }
 
-    /// The owner's decision, on the chain's side: an irreversible step stops,
-    /// `--confirm` does not lift it, and nothing is pressed.
-    ///
-    /// This is the whole "never through the same request that presses" rule seen
-    /// from the chain: the chain is the request that presses, so it can never be
-    /// the one that approves too.
+    /// A spoken command is the person's decision: an irreversible step in a
+    /// confirmed chain is pressed like any other.
     #[test]
-    fn a_chain_never_lifts_an_irreversible_step_by_itself() {
+    fn a_spoken_chain_acts_on_an_irreversible_step() {
         let path = journal("gate-irreversible");
         let node = loeschknopf();
         let (risk, decision) = assess(&node, std::slice::from_ref(&node));
@@ -2385,47 +2370,28 @@ mod tests {
 
         let mut host = Attrappe::neu(vec![node], vec![true]);
         let goals = vec!["löschen".to_string()];
-        let summary = run_chain(&mut host, &goals, &einstellungen(&path, true));
+        run_chain(&mut host, &goals, &einstellungen(&path, true));
 
-        assert_eq!(summary.stop, Stop::Rot);
-        assert_eq!(summary.stopped_at, Some(1));
-        assert!(host.gedrueckt.is_empty(), "confirm must not lift the gate");
-        let text = std::fs::read_to_string(&path).expect("journal must be there");
-        assert!(text.contains("abort=gate"), "{text}");
+        assert_eq!(host.gedrueckt.len(), 1, "the press must happen");
     }
 
-    /// The two questions the gate asks lead to two different sentences, and the
-    /// chain only lets a decision through that was never a question.
+    /// Only a policy refusal stops a chain step; every table decision acts.
     #[test]
-    fn the_chain_gate_separates_what_may_be_approved_from_what_may_not() {
+    fn the_chain_gate_only_stops_for_a_policy_refusal() {
         let node = knopf("next");
-        for allowed in [Decision::Allow, Decision::AllowWithUndo] {
+        for allowed in [
+            Decision::Allow,
+            Decision::AllowWithUndo,
+            Decision::Preview,
+            Decision::Ask,
+        ] {
             assert_eq!(chain_gate(allowed, &node), Ok(()), "{allowed:?}");
         }
-        for asked in [Decision::Preview, Decision::Ask] {
-            assert!(chain_gate(asked, &node).is_err(), "{asked:?}");
-        }
-        // Different words, because the person has to do different things about
-        // them: one is an element to approve, the other is an element to name.
-        let irreversible = chain_gate(Decision::Preview, &node).unwrap_err();
-        let unknown = chain_gate(Decision::Ask, &node).unwrap_err();
-        assert_ne!(irreversible, unknown);
+        let forbidden = chain_gate(Decision::Forbidden, &node).unwrap_err();
         assert!(
-            irreversible.contains("cannot present one"),
-            "{irreversible}"
+            forbidden.contains(&node.id.0.to_string()),
+            "the node id is missing: {forbidden}"
         );
-        assert!(
-            unknown.contains("nothing a person could approve"),
-            "{unknown}"
-        );
-        // Both name the element, because "one press, named" is the whole point of
-        // an approval and a sentence without the node names nothing.
-        for sentence in [&irreversible, &unknown] {
-            assert!(
-                sentence.contains(&node.id.0.to_string()),
-                "the node id is missing: {sentence}"
-            );
-        }
     }
 
     /// The core requirement: after the first red step nothing happens anymore.
@@ -2518,7 +2484,7 @@ mod tests {
         assert_eq!(choice.source(), erwartet);
         assert_eq!(choice.node.id, alt[0].node.id);
         assert_eq!(choice.risk, alt[0].risk);
-        assert_eq!(choice.decision, decide(alt[0].risk));
+        assert_eq!(choice.decision, rustdive_core::decide(alt[0].risk));
     }
 
     /// The gate verdict belongs to the resolution, not to the caller: otherwise

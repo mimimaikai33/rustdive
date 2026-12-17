@@ -140,6 +140,19 @@ impl Policy {
         risk
     }
 
+    /// Does the policy refuse this element outright? A deny rule, or a policy
+    /// file that could not be read.
+    pub fn forbids(&self, input: &RiskInput<'_>) -> bool {
+        if self.broken.is_some() {
+            return true;
+        }
+        let label = input.label.to_lowercase();
+        let value = input.value.to_lowercase();
+        self.rules
+            .iter()
+            .any(|r| r.effect == Effect::Deny && r.matches(input.role, &label, &value))
+    }
+
     /// Why the process refuses normal decisions, if the policy file is broken.
     pub fn broken(&self) -> Option<&str> {
         self.broken.as_deref()
@@ -339,6 +352,18 @@ mod tests {
             p.adjust(&input("AXTab", "Weiter", ""), Risk::Reversible),
             Risk::Unknown
         );
+    }
+
+    #[test]
+    fn a_deny_rule_or_a_broken_file_forbids_an_element() {
+        let p = Policy::from_json(r#"{"deny":[{"label":"alles löschen"}]}"#).unwrap();
+        assert!(p.forbids(&input("AXButton", "Alles löschen", "")));
+        assert!(!p.forbids(&input("AXButton", "Weiter", "")));
+        let broken = Policy {
+            rules: Vec::new(),
+            broken: Some("bad".into()),
+        };
+        assert!(broken.forbids(&input("AXTab", "Reload", "")));
     }
 
     #[test]

@@ -702,14 +702,21 @@ mod sys {
         Some(now.saturating_sub(then) as f64 / 1e9)
     }
 
-    /// Seconds since the newest input event of any kind, straight from the HID
-    /// event state. `None` when the system hands back a value that is not a
-    /// distance.
+    /// Seconds since the newest deliberate input event — a key, a click, a
+    /// scroll, a modifier — straight from the HID event state. Passive pointer
+    /// movement does not count: a hand resting on the mouse while the person
+    /// speaks must not read as "the person took over".
     pub(super) fn seconds_since_last_event() -> Option<f64> {
-        // SAFETY: one call, no pointers, no state of ours involved.
-        let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(HID_STATE, ANY_INPUT) };
-        if seconds.is_finite() && seconds >= 0.0 {
-            Some(seconds)
+        let mut newest = f64::INFINITY;
+        for kind in DELIBERATE_INPUT {
+            // SAFETY: one call, no pointers, no state of ours involved.
+            let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(HID_STATE, kind) };
+            if seconds.is_finite() && seconds >= 0.0 && seconds < newest {
+                newest = seconds;
+            }
+        }
+        if newest.is_finite() {
+            Some(newest)
         } else {
             None
         }
@@ -727,9 +734,10 @@ mod sys {
     /// carry as well.
     const HID_STATE: i32 = 1;
 
-    /// kCGAnyInputEventType, which is `(CGEventType)(~0)`: keyboard, mouse and
-    /// tablet alike.
-    const ANY_INPUT: u32 = u32::MAX;
+    /// Deliberate input: keyDown(10), flagsChanged(12), leftMouseDown(1),
+    /// rightMouseDown(3), otherMouseDown(25), scrollWheel(22). Mouse-moved (5)
+    /// and dragged (6) are left out on purpose.
+    const DELIBERATE_INPUT: [u32; 6] = [10, 12, 1, 3, 25, 22];
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *mut c_void;

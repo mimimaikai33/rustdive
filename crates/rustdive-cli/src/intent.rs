@@ -38,6 +38,8 @@ pub enum Step {
     /// Write content the person asked for (a poem, a message, a summary): the
     /// model drafts it and the text is typed into the app in front.
     Draft { prompt: String },
+    /// Open a web address in the default browser (a site, or a search query).
+    OpenUrl { url: String },
     /// Read the mailbox on screen and recommend which message to answer first
     /// and what to say — text on the card, presses nothing.
     MailCheck,
@@ -60,6 +62,7 @@ impl Step {
             Step::Draft { prompt } => {
                 format!("write {}", prompt.chars().take(24).collect::<String>())
             }
+            Step::OpenUrl { url } => format!("open {}", web_site(url)),
             Step::MailCheck => "check mail".into(),
             Step::MailReply { .. } => "draft reply".into(),
         }
@@ -385,6 +388,44 @@ fn strip_wake(text: &str) -> &str {
         }
     }
     s
+}
+
+/// Drops trailing conjunctions and separators from a sentence that is still
+/// growing or was cut mid-clause: "Öffne Safari und" is "Öffne Safari", not an
+/// app called "safari und".
+fn trim_dangling(text: &str) -> &str {
+    const TAILS: &[&str] = &[
+        " und",
+        " and",
+        " oder",
+        " or",
+        " dann",
+        " then",
+        " danach",
+        " afterwards",
+        ",",
+        ";",
+        ":",
+    ];
+    let mut current = text.trim();
+    loop {
+        let low = current.to_lowercase();
+        let mut changed = false;
+        for tail in TAILS {
+            if low.ends_with(tail) && low.len() > tail.len() {
+                let cut = current.len() - tail.len();
+                if current.is_char_boundary(cut) {
+                    current = current[..cut].trim_end();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    current
 }
 
 fn is_question(low: &str) -> bool {
@@ -982,7 +1023,7 @@ fn post_cmd(low: &str, original: &str) -> Option<Plan> {
 }
 
 fn single_step(part: &str) -> Option<Plan> {
-    let trimmed = strip_wake(part.trim());
+    let trimmed = trim_dangling(strip_wake(part.trim()));
     if trimmed.is_empty() {
         return None;
     }
@@ -1125,6 +1166,10 @@ fn single_step(part: &str) -> Option<Plan> {
         }
     }
 
+    if let Some(plan) = web_cmd(trimmed, &low) {
+        return Some(plan);
+    }
+
     // Click / act in the front app through `run`.
     const RUN_PREFIXES: &[&str] = &[
         "klick",
@@ -1204,6 +1249,214 @@ fn single_step(part: &str) -> Option<Plan> {
                 goal: trimmed.to_string(),
             }],
             summary: "Action".into(),
+        });
+    }
+    None
+}
+
+/// The host part of a URL, without `www.` — what the card names.
+fn web_site(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest);
+    host.trim_start_matches("www.").to_string()
+}
+
+/// Percent-encodes a search query for a URL (`+` for spaces).
+fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Well-known sites a person names without a dot, lower-case.
+fn known_site(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "google" => "https://www.google.com",
+        "google maps" | "maps" => "https://www.google.com/maps",
+        "youtube" => "https://www.youtube.com",
+        "gmail" => "https://mail.google.com",
+        "wikipedia" => "https://de.wikipedia.org",
+        "amazon" => "https://www.amazon.de",
+        "github" => "https://github.com",
+        "bing" => "https://www.bing.com",
+        "duckduckgo" => "https://duckduckgo.com",
+        "spiegel" | "spiegel online" => "https://www.spiegel.de",
+        "tagesschau" => "https://www.tagesschau.de",
+        "wetter" | "wetter.de" => "https://www.wetter.de",
+        "heise" => "https://www.heise.de",
+        "x" | "twitter" => "https://x.com",
+        "linkedin" => "https://www.linkedin.com",
+        "instagram" => "https://www.instagram.com",
+        "facebook" => "https://www.facebook.com",
+        "reddit" => "https://www.reddit.com",
+        "netflix" => "https://www.netflix.com",
+        "ebay" => "https://www.ebay.de",
+        "kleinanzeigen" => "https://www.kleinanzeigen.de",
+        "chatgpt" => "https://chatgpt.com",
+        _ => return None,
+    })
+}
+
+/// Turns "google", "example.com" or "https://…" into a URL; `None` when it is
+/// not a site or address at all (an app name stays an app name).
+fn site_url(rest: &str) -> Option<String> {
+    let rest = rest.trim().trim_matches(|c: char| matches!(c, '"' | '\''));
+    if rest.is_empty() || rest.contains(' ') {
+        return None;
+    }
+    let low = rest.to_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return Some(rest.to_string());
+    }
+    if let Some(url) = known_site(&low) {
+        return Some(url.to_string());
+    }
+    let host = low.trim_end_matches('/');
+    if host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/'))
+    {
+        return Some(format!("https://{rest}"));
+    }
+    None
+}
+
+fn google_search(query: &str) -> Plan {
+    let mut query = query.trim().trim_matches(|c: char| matches!(c, '"' | '\''));
+    for tail in [
+        " in google",
+        " on google",
+        " bei google",
+        " auf google",
+        " im internet",
+        " on the internet",
+        " im web",
+        " on the web",
+    ] {
+        if let Some(stripped) = query.strip_suffix(tail) {
+            query = stripped.trim();
+        }
+    }
+    query = query
+        .strip_prefix("dem ")
+        .or_else(|| query.strip_prefix("der "))
+        .or_else(|| query.strip_prefix("den "))
+        .or_else(|| query.strip_prefix("die "))
+        .or_else(|| query.strip_prefix("das "))
+        .or_else(|| query.strip_prefix("einem "))
+        .or_else(|| query.strip_prefix("einer "))
+        .or_else(|| query.strip_prefix("the "))
+        .unwrap_or(query);
+    let url = format!(
+        "https://www.google.com/search?q={}",
+        url_encode(query.trim())
+    );
+    Plan {
+        steps: vec![Step::OpenUrl { url }],
+        summary: format!("Search: {}", query.trim()),
+    }
+}
+
+/// Web navigation and web search: "geh auf Google", "go on Google",
+/// "öffne example.com", "suche nach dem Wetter", "google Wetter", "search for
+/// news". `low` is the lower-case normalized sentence, `original` the trimmed
+/// one (only its length matters for cutting prefixes — both share the words).
+fn web_cmd(original: &str, low: &str) -> Option<Plan> {
+    let _ = original;
+    // Search first: the longest, more specific prefixes win.
+    const SEARCH_PREFIXES: &[&str] = &[
+        "suche im internet nach ",
+        "suche im web nach ",
+        "suche bei google nach ",
+        "suche auf google nach ",
+        "suche mit google nach ",
+        "such im internet nach ",
+        "such bei google nach ",
+        "search google for ",
+        "search the web for ",
+        "search on google for ",
+        "search google ",
+        "google nach ",
+        "googel nach ",
+        "google for ",
+        "google ",
+        "googel ",
+        "suche nach ",
+        "such nach ",
+        "search for ",
+        "search ",
+        "recherchiere nach ",
+        "recherchiere zu ",
+        "recherchiere ",
+        "schlag nach ",
+        "look up ",
+    ];
+    for prefix in SEARCH_PREFIXES {
+        if let Some(query) = low.strip_prefix(prefix) {
+            let q = query.trim();
+            if !q.is_empty() {
+                return Some(google_search(q));
+            }
+        }
+    }
+    // Direct navigation: "geh auf Google", "go on google.com", "open X".
+    const NAV_PREFIXES: &[&str] = &[
+        "geh auf ",
+        "gehe auf ",
+        "geh zu ",
+        "gehe zu ",
+        "geh nach ",
+        "gehe nach ",
+        "go on ",
+        "go to ",
+        "navigate to ",
+        "navigiere zu ",
+        "ruf ",
+        "rufe ",
+        "öffne die seite ",
+        "oeffne die seite ",
+        "öffne die website ",
+        "oeffne die website ",
+        "zeig mir ",
+        "zeige mir ",
+        "open the page ",
+        "open the website ",
+        "open site ",
+        "open url ",
+        "open ",
+        "öffne ",
+        "oeffne ",
+    ];
+    for prefix in NAV_PREFIXES {
+        if let Some(rest) = low.strip_prefix(prefix)
+            && let Some(url) = site_url(rest)
+        {
+            return Some(Plan {
+                summary: format!("Open {}", web_site(&url)),
+                steps: vec![Step::OpenUrl { url }],
+            });
+        }
+    }
+    // "mach google auf" / "make google open"?
+    if let Some(rest) = low
+        .strip_prefix("mach ")
+        .and_then(|r| r.strip_suffix(" auf"))
+        && let Some(url) = site_url(rest)
+    {
+        return Some(Plan {
+            steps: vec![Step::OpenUrl { url: url.clone() }],
+            summary: format!("Open {}", web_site(&url)),
         });
     }
     None
@@ -1476,6 +1729,8 @@ fn wants_spoken_answer(low: &str) -> bool {
         "nenne",
         "nenn",
         "rechne",
+        "berechne",
+        "berechnen",
         "übersetze",
         "übersetz",
         "empfiehl",
@@ -1542,6 +1797,7 @@ pub fn step_key(step: &Step) -> String {
             body.as_deref().unwrap_or("").trim()
         ),
         Step::Draft { prompt } => format!("draft:{}", plain(prompt)),
+        Step::OpenUrl { url } => format!("url:{url}"),
         Step::MailCheck => "mail:check".into(),
         Step::MailReply { instruction } => format!("mail:reply:{}", plain(instruction)),
     }
@@ -1711,6 +1967,14 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                 topic,
                 body,
             } => compose_post(platform, topic, body.as_deref()),
+            Step::OpenUrl { url } => {
+                let opened = std::process::Command::new("/usr/bin/open")
+                    .arg(url)
+                    .status()
+                    .map(|st| st.success())
+                    .unwrap_or(false);
+                (opened, format!("Opened {}", web_site(url)))
+            }
             Step::MailCheck => {
                 let pid = front_pid();
                 let screen = crate::stream::read_once_text(pid).unwrap_or_default();
@@ -1964,6 +2228,61 @@ mod tests {
         );
         // A draft needs a model round trip: never an early plan.
         assert!(early_plan("schreib ein Gedicht über Paris").is_none());
+    }
+
+    #[test]
+    fn web_words_open_sites_and_search() {
+        let url_of = |text: &str| match route(text) {
+            Route::Act(p) if p.steps.len() == 1 => match &p.steps[0] {
+                Step::OpenUrl { url } => Some(url.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(
+            url_of("Geh auf Google").as_deref(),
+            Some("https://www.google.com")
+        );
+        assert_eq!(
+            url_of("go on google").as_deref(),
+            Some("https://www.google.com")
+        );
+        assert_eq!(
+            url_of("Öffne example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            url_of("Suche bei Google nach dem Wetter").as_deref(),
+            Some("https://www.google.com/search?q=wetter")
+        );
+        assert_eq!(
+            url_of("google nachrichten heute").as_deref(),
+            Some("https://www.google.com/search?q=nachrichten+heute")
+        );
+        assert_eq!(
+            url_of("Look up the nice news in Google").as_deref(),
+            Some("https://www.google.com/search?q=nice+news")
+        );
+        // An app stays an app: Notizen is no site and no domain.
+        assert!(matches!(
+            route("Öffne Notizen"),
+            Route::Act(p) if matches!(p.steps.as_slice(), [Step::Launch { .. }])
+        ));
+        // A partial sentence ending in a conjunction is the launch, not an app
+        // called "safari und".
+        assert!(matches!(
+            route("Öffne Safari und"),
+            Route::Act(p) if matches!(p.steps.as_slice(), [Step::Launch { app, .. }] if app == "safari")
+        ));
+        // Launch then search, in one spoken sentence.
+        match route("Öffne Safari und suche nach Wetter") {
+            Route::Act(p) => {
+                assert_eq!(p.steps.len(), 2, "{:?}", p.steps);
+                assert!(matches!(p.steps[0], Step::Launch { .. }));
+                assert!(matches!(p.steps[1], Step::OpenUrl { .. }));
+            }
+            other => panic!("expected a two-step plan, got {other:?}"),
+        }
     }
 
     #[test]

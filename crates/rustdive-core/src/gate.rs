@@ -58,6 +58,10 @@ pub enum Decision {
     /// `Preview` means "this is dangerous", `Ask` means "I did not understand
     /// this". Both stop the action; only `Preview` can be resolved by agreeing.
     Ask,
+    /// A policy rule (or a policy file that cannot be read) refuses this
+    /// action. Not a question: nothing a person says on the spot lifts it,
+    /// only changing the policy file does.
+    Forbidden,
 }
 
 impl Decision {
@@ -67,6 +71,7 @@ impl Decision {
             Decision::AllowWithUndo => "allow+undo",
             Decision::Preview => "preview",
             Decision::Ask => "ask",
+            Decision::Forbidden => "forbidden",
         }
     }
 
@@ -101,7 +106,7 @@ impl Decision {
         match self {
             Decision::Preview => Some(true),
             Decision::Allow | Decision::AllowWithUndo => Some(false),
-            Decision::Ask => None,
+            Decision::Ask | Decision::Forbidden => None,
         }
     }
 }
@@ -551,6 +556,16 @@ pub fn decide(risk: Risk) -> Decision {
         Risk::Compensable => Decision::AllowWithUndo,
         Risk::Irreversible => Decision::Preview,
         Risk::Unknown => Decision::Ask,
+    }
+}
+
+/// The decision for one concrete element: the table's verdict, unless the
+/// policy refuses that element, which always wins.
+pub fn decide_with_policy(input: &RiskInput<'_>, risk: Risk) -> Decision {
+    if crate::policy::Policy::active().forbids(input) {
+        Decision::Forbidden
+    } else {
+        decide(risk)
     }
 }
 

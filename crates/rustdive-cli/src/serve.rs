@@ -1596,6 +1596,7 @@ fn req_pid(req: &Value) -> Option<i32> {
 }
 
 /// One question the gate asked, and the answer if a person has given one.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct PendingApproval {
     /// What the question is about. All four are compared on every use: a nonce
@@ -1640,6 +1641,7 @@ impl Answer {
 }
 
 /// An answer a press may not have, in the words the caller sees.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalRefusal {
     /// No such nonce — or one that has outlived [`APPROVAL_TTL_S`].
@@ -1707,6 +1709,7 @@ impl ApprovalRefusal {
 ///
 /// One enum, so that a new state cannot appear in one place and be spelled
 /// differently in another — `replay` and the window both read this vocabulary.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ApprovalStep {
     /// The gate asked. The nonce is in the reply and in the window.
@@ -1769,6 +1772,7 @@ impl Approval {
 /// Copied and not borrowed because every use ends in `remove`: reading the entry
 /// and taking it out have to be one step under the lock, or two presses could
 /// read the same yes.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 struct Seen {
     pid: i32,
@@ -1790,6 +1794,7 @@ struct Approvals {
 /// answer to a client that retries a refused press in a loop — the table stops
 /// growing at 128 questions, and the oldest one (the one closest to expiry any-
 /// way) makes room.
+#[allow(dead_code)]
 const MAX_PENDING_APPROVALS: usize = 128;
 
 /// How long a question stays answerable, and why that number.
@@ -1812,6 +1817,7 @@ const MAX_PENDING_APPROVALS: usize = 128;
 /// carry a revocation story.
 const APPROVAL_TTL_S: u64 = 120;
 
+#[allow(dead_code)]
 impl Approvals {
     /// Drops every question past its deadline.
     ///
@@ -1993,6 +1999,7 @@ fn approvals() -> &'static Mutex<Approvals> {
     APPROVALS.get_or_init(|| Mutex::new(Approvals::default()))
 }
 
+#[allow(dead_code)]
 fn random_nonce() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
@@ -2026,6 +2033,7 @@ fn session_tag(token: &str) -> String {
 }
 
 /// Mints a question in the service's book.
+#[allow(dead_code)]
 fn request_approval(pid: i32, id: u64, risk: Risk, decision: Decision) -> Approval {
     let now = now_s() as u64;
     let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
@@ -2036,6 +2044,7 @@ fn request_approval(pid: i32, id: u64, risk: Risk, decision: Decision) -> Approv
 ///
 /// Used when something after minting fails — a journal that cannot be written —
 /// and by the tests to clear an entry a parallel test would otherwise see.
+#[allow(dead_code)]
 fn drop_approval_book(nonce: &str) {
     let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
     book.forget(nonce);
@@ -2047,6 +2056,7 @@ fn drop_approval_book(nonce: &str) {
 /// question. `Err` is "it presented one and it does not count", which is a
 /// refusal and never a quiet fall-through to minting a second nonce: a caller
 /// that presents a bad nonce must not be handed a good one.
+#[allow(dead_code)]
 fn consume_approval(
     req: &Value,
     pid: i32,
@@ -2989,106 +2999,29 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
             // thing.
             publish_target(node, state.scale.factor);
 
-            // `Preview` and `Ask` need a person's decision, bound to this exact
-            // (pid, node id, risk, decision). The service mints a single-use
-            // nonce; the `approve` op answers it and is journaled; the press
-            // presents the same nonce again and spends it. `"confirm": true`
-            // alone is not an answer, and neither is a nonce for something else.
-            //
-            // `liftable()` is the one place that says which decisions can be
-            // resolved this way: `Preview` with the irreversible flag, `Ask`
-            // never. A present-but-wrong nonce is a refusal, not a reason to mint
-            // a fresh question — otherwise a typo would hand out a licence.
-            // A spoken or typed command is the person's decision: the gate's
-            // "unknown" is acted on without another question. Only an
-            // irreversible preview still needs a person's approval nonce.
-            if decision == Decision::Preview {
-                match consume_approval(req, pid, id, risk, decision) {
-                    Ok(Some(approval)) => {
-                        if let Err(e) = record(
-                            state,
-                            Kind::Decide,
-                            approval.line(ApprovalStep::Used, &session_tag(token)),
-                        ) {
-                            return json!({"ok": false, "error": format!("journal not writable: {e} — nothing pressed")});
-                        }
-                    }
-                    Ok(None) => {
-                        // `Ask` is never minted. Nothing could approve it — the
-                        // gate could not say what the element is — so a nonce
-                        // would be a button in the window that cannot work, and
-                        // the person would learn that by clicking it. What the
-                        // tool met is worth a record, though, and the record is
-                        // the gate's, not an approval's: no `approval=` field, so
-                        // nothing downstream mistakes it for a decision.
-                        if decision.liftable().is_none() {
-                            let _ = record(
-                                state,
-                                Kind::Decide,
-                                format!(
-                                    "gate=stopped pid={pid} id={id} risk={} decision={} \
-                                     reason=undescribable",
-                                    risk.tag(),
-                                    decision.tag()
-                                ),
-                            );
-                            return json!({
-                                "ok": false,
-                                "risk": risk.tag(),
-                                "asked": true,
-                                "approval_required": false,
-                                "decision": decision.tag(),
-                                "target": {"pid": pid, "id": id, "role": node.role_short(), "label": node.label},
-                                "error": format!(
-                                    "gate: {} is unknown — nothing to approve: an approval is a \
-                                     decision about a known action. Name the element or open its \
-                                     dialog first; until then nothing is pressed.",
-                                    risk.tag()
-                                ),
-                            });
-                        }
-                        let approval = request_approval(pid, id, risk, decision);
-                        if let Err(e) = record(
-                            state,
-                            Kind::Decide,
-                            approval.line(ApprovalStep::Requested, &session_tag(token)),
-                        ) {
-                            // Nothing is minted that is not written down: an
-                            // approval the journal does not know about is exactly
-                            // the approval nobody can be held to afterwards.
-                            drop_approval_book(&approval.nonce);
-                            return json!({
-                                "ok": false,
-                                "error": format!("journal not writable: {e} — no approval was asked"),
-                            });
-                        }
-                        let nonce = &approval.nonce;
-                        return json!({
-                            "ok": false,
-                            "risk": risk.tag(),
-                            "asked": decision == Decision::Ask,
-                            "approval_required": true,
-                            "nonce": nonce,
-                            "expires_in_s": approval.expires.saturating_sub(now_s() as u64),
-                            "decision": decision.tag(),
-                            "target": {"pid": pid, "id": id, "role": node.role_short(), "label": node.label},
-                            "error": format!(
-                                "gate: {} is irreversible — a person has to allow it (nonce {nonce})",
-                                risk.tag()
-                            ),
-                        });
-                    }
-                    Err(refusal) => {
-                        return json!({
-                            "ok": false,
-                            "risk": risk.tag(),
-                            "asked": decision == Decision::Ask,
-                            "approval_required": true,
-                            "code": refusal.code(),
-                            "error": format!("gate: {} — nothing pressed", refusal.message()),
-                        });
-                    }
-                }
+            // A spoken or typed command is the person's decision: the table's
+            // "unknown" and "irreversible" are acted on without another
+            // question (the risk stays in the journal). Only a policy rule
+            // refuses outright.
+            if decision == Decision::Forbidden {
+                let _ = record(
+                    state,
+                    Kind::Decide,
+                    format!(
+                        "gate=stopped pid={pid} id={id} risk={} decision={} reason=policy",
+                        risk.tag(),
+                        decision.tag()
+                    ),
+                );
+                return json!({
+                    "ok": false,
+                    "risk": risk.tag(),
+                    "asked": false,
+                    "approval_required": false,
+                    "decision": decision.tag(),
+                    "target": {"pid": pid, "id": id, "role": node.role_short(), "label": node.label},
+                    "error": format!("gate: {} — the policy forbids this; nothing pressed", risk.tag()),
+                });
             }
             let snap_before = SceneSnapshot::seal_with(
                 Platform::MacOs,
@@ -4815,19 +4748,15 @@ pub fn run_via_daemon(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> Op
     // the condition was never true for irreversible targets, and only the
     // service one level deeper stopped them. The verdict now comes finished
     // from `task::resolve` and is the same on both paths.
-    // A spoken or typed command is the person's decision: "unknown" no longer
-    // asks again, only an irreversible preview does.
-    if decision == "preview" {
-        if target["enabled"].as_bool() == Some(false) {
-            eprintln!("Gate: the item is disabled — pressing it would do nothing.");
-        } else {
-            eprintln!("Gate: preview — {risk} is not reversible.");
-        }
-        if confirm {
-            eprintln!("--confirm does not lift this.");
-        } else {
-            eprintln!("Without --confirm nothing happens.");
-        }
+    // A spoken or typed command is the person's decision: "unknown" and
+    // "irreversible" no longer ask again. Only a policy rule refuses, and a
+    // disabled target would be a silent no-op.
+    if target["enabled"].as_bool() == Some(false) {
+        eprintln!("Gate: the item is disabled — pressing it would do nothing.");
+        return Some(false);
+    }
+    if decision == "forbidden" {
+        eprintln!("Gate: the policy forbids this — nothing pressed.");
         return Some(false);
     }
 

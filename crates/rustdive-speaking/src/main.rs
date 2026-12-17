@@ -321,6 +321,9 @@ unsafe fn handle_result(slot: usize, result: Id, error: Id) {
         if !error.is_null() {
             let d = s_id(error, "localizedDescription");
             if let Some(s) = nsstring_to_string(d) {
+                if std::env::var_os("RUSTDIVE_SPEECH_DEBUG").is_some() {
+                    eprintln!("slot {slot} error: {s}");
+                }
                 state.error = Some(s);
             }
             state.final_flag = true;
@@ -385,11 +388,172 @@ unsafe fn make_tap_block() -> Id {
 /// How long partial results may stay unchanged before the sentence counts as
 /// finished and the request is closed with `endAudio`.
 #[cfg(target_os = "macos")]
-const TURN_SILENCE_S: f64 = 0.65;
+const TURN_SILENCE_S: f64 = 1.2;
 /// After `endAudio`, how long the recognizer gets to send its final result
 /// before the last partial is taken as the sentence.
 #[cfg(target_os = "macos")]
 const FINAL_GRACE_S: f64 = 2.5;
+
+/// Two locales, two helper processes, one stream.
+///
+/// Running two recognition tasks inside one process lost one language at
+/// random: the framework failed the German task with "No speech detected"
+/// while the English one worked, or the other way round. Two separate helper
+/// processes — each with one locale and one recognizer — both deliver text on
+/// the same microphone, and this process merges their lines with the same
+/// leader rule the single process used.
+#[cfg(target_os = "macos")]
+fn stream_dual(locales: &[&str]) -> ! {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let debug = std::env::var_os("RUSTDIVE_SPEECH_DEBUG").is_some();
+    let Ok(exe) = std::env::current_exe() else {
+        fail("own binary cannot be located", true);
+    };
+    let (tx, rx) = mpsc::channel::<(usize, String)>();
+    let mut children = Vec::new();
+    for (slot, loc) in locales.iter().enumerate() {
+        let spawned = Command::new(&exe)
+            .arg("--locale")
+            .arg(loc)
+            .arg("--stream")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn();
+        let Ok(mut child) = spawned else {
+            fail("speech helper could not start", true);
+        };
+        let Some(stdout) = child.stdout.take() else {
+            fail("speech helper stdout not readable", true);
+        };
+        let txc = tx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if txc.send((slot, line)).is_err() {
+                    break;
+                }
+            }
+        });
+        children.push(child);
+    }
+    drop(tx);
+
+    let n = locales.len();
+    let mut texts = vec![String::new(); n];
+    let mut finals: Vec<Option<String>> = vec![None; n];
+    let mut failed = vec![false; n];
+    let mut closed = vec![false; n];
+    let mut ready_sent = false;
+    let mut leader = 0usize;
+    let mut last_emitted = String::new();
+    let mut text_seen_at: Option<Instant> = None;
+    let mut final_at: Option<Instant> = None;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(40)) {
+            Ok((slot, line)) => {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                    if v.get("final").and_then(Value::as_bool) == Some(true) {
+                        failed[slot] = true;
+                        closed[slot] = true;
+                        if debug {
+                            eprintln!(
+                                "slot {slot} {} failed: {}",
+                                locales[slot],
+                                v.get("error").and_then(Value::as_str).unwrap_or("")
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if v.get("listening").and_then(Value::as_bool) == Some(true) {
+                    if !ready_sent {
+                        ready_sent = true;
+                        emit(
+                            &json!({"ok": true, "final": false, "text": "", "listening": true}),
+                            true,
+                        );
+                    }
+                    continue;
+                }
+                let text = v
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if v.get("final").and_then(Value::as_bool) == Some(true) {
+                    if !text.is_empty() {
+                        texts[slot] = text.clone();
+                    }
+                    finals[slot] = Some(text);
+                    closed[slot] = true;
+                    if final_at.is_none() {
+                        final_at = Some(Instant::now());
+                    }
+                    if debug {
+                        eprintln!("slot {slot} {} final: {}", locales[slot], texts[slot]);
+                    }
+                } else if !text.is_empty() && text != texts[slot] {
+                    texts[slot] = text;
+                    if text_seen_at.is_none() {
+                        text_seen_at = Some(Instant::now());
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        leader = pick_leader(locales, &texts, leader);
+        let cur = texts[leader].clone();
+        let waiting_for_other = n > 1
+            && (0..n).any(|i| i != leader && texts[i].is_empty() && !closed[i])
+            && text_seen_at.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+        if !cur.is_empty() && cur != last_emitted && !waiting_for_other && final_at.is_none() {
+            last_emitted = cur.clone();
+            let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            emit(
+                &json!({"ok": true, "final": false, "text": cur, "ms": ms, "locale": locales[leader]}),
+                true,
+            );
+        }
+        let all_closed = (0..n).all(|i| closed[i]);
+        let grace_over = final_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1200));
+        if all_closed || grace_over || started.elapsed().as_secs_f64() > 3600.0 {
+            break;
+        }
+    }
+
+    for c in &mut children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if (0..n).all(|i| failed[i]) {
+        fail("Recognition failed", true);
+    }
+    let final_texts: Vec<String> = (0..n)
+        .map(|i| {
+            finals[i]
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| texts[i].clone())
+        })
+        .collect();
+    leader = pick_leader(locales, &final_texts, leader);
+    let text = final_texts.get(leader).cloned().unwrap_or_default();
+    let ms = (started.elapsed().as_secs_f64() * 1000.0).round() / 10.0;
+    emit(
+        &json!({"ok": true, "final": true, "text": text, "ms": ms, "locale": locales[leader]}),
+        true,
+    );
+    std::process::exit(0);
+}
 
 /// Live recognition from the microphone, one utterance.
 ///
@@ -414,6 +578,9 @@ fn stream_microphone(locale_arg: &str) -> ! {
         locales.push(locale_arg);
     }
     let n = locales.len();
+    if n > 1 {
+        stream_dual(&locales);
+    }
 
     let request_cls = class("SFSpeechAudioBufferRecognitionRequest");
     let mut recs: Vec<Id> = Vec::new();
@@ -499,6 +666,14 @@ fn stream_microphone(locale_arg: &str) -> ! {
     let mut tasks: Vec<Id> = Vec::new();
     for (i, req) in requests.iter().enumerate() {
         tasks.push(unsafe { recognition_task_at(recs[i], *req, i) });
+        if std::env::var_os("RUSTDIVE_SPEECH_DEBUG").is_some() {
+            eprintln!(
+                "slot {i} {}: recognizer={} on_device={}",
+                locales[i],
+                !recs[i].is_null(),
+                supports_on_device(recs[i])
+            );
+        }
     }
     // The same first line the Swift helper sent: the stream is open and the
     // microphone is live, nothing heard yet. Starting the audio engine is also
@@ -866,14 +1041,54 @@ fn fit(locale: &str, text: &str) -> i32 {
         "free",
     ];
     let is_en = loc.starts_with("en");
+    let padded = format!(" {} ", low.split_whitespace().collect::<Vec<_>>().join(" "));
+    let phrase_hits = |phrases: &[(&str, i32)]| -> i32 {
+        phrases
+            .iter()
+            .filter(|(p, _)| padded.contains(&format!(" {p} ")))
+            .map(|(_, n)| *n)
+            .sum::<i32>()
+    };
+    const DE_PHRASES: &[(&str, i32)] = &[
+        ("suche nach", 2),
+        ("suche bei", 2),
+        ("geh auf", 2),
+        ("geh zu", 2),
+        ("gehe auf", 2),
+        ("gehe zu", 2),
+        ("öffne den", 2),
+        ("öffne die", 2),
+        ("öffne das", 2),
+        ("öffne einen", 2),
+        ("nach den", 1),
+        ("nach dem", 1),
+        ("nach der", 1),
+        ("mach die", 1),
+        ("mach das", 1),
+        ("die seite", 1),
+        ("und dann", 1),
+        ("dann mach", 1),
+    ];
+    const EN_PHRASES: &[(&str, i32)] = &[
+        ("look up", 2),
+        ("search for", 2),
+        ("go on", 1),
+        ("go to", 1),
+        ("open the", 2),
+        ("open a", 1),
+        ("check my", 1),
+        ("and then", 1),
+        ("new tab", 1),
+    ];
     if loc.starts_with("de") {
         let mut score = words.iter().filter(|w| DE.contains(&w.as_str())).count() as i32;
+        score += phrase_hits(DE_PHRASES);
         if low.chars().any(|c| matches!(c, 'ä' | 'ö' | 'ü' | 'ß')) {
             score += 2;
         }
         score
     } else if is_en {
-        words.iter().filter(|w| EN.contains(&w.as_str())).count() as i32
+        words.iter().filter(|w| EN.contains(&w.as_str())).count() as i32 + phrase_hits(EN_PHRASES)
     } else {
         0
     }
@@ -1099,6 +1314,16 @@ mod tests {
         assert_eq!(pick_leader(&locales, &both_empty, 1), 1);
         let single = ["de-DE"];
         assert_eq!(pick_leader(&single, &["was".to_string()], 0), 0);
+    }
+
+    #[test]
+    fn a_german_search_sentence_beats_the_english_transcript() {
+        let locales = ["de-DE", "en-US"];
+        let texts = vec![
+            "Suche nach den neuesten News in".to_string(),
+            "Look up the nice news in Google".to_string(),
+        ];
+        assert_eq!(pick_leader(&locales, &texts, 1), 0);
     }
 
     #[test]

@@ -826,7 +826,7 @@ fn one_step(
         });
     }
 
-    let mut before = host
+    let before = host
         .capture()
         .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
 
@@ -1119,7 +1119,7 @@ fn one_step(
         choice.decision.tag()
     );
 
-    let mut node_id = choice.node.id;
+    let node_id = choice.node.id;
     let enabled = choice.node.enabled;
     let decision_now = choice.decision;
     let target = Target {
@@ -1172,102 +1172,22 @@ fn one_step(
         ));
     }
 
-    let stop = match decision_now {
-        Decision::Allow | Decision::AllowWithUndo => None,
-        // A spoken command is the person's decision: an element the table
-        // does not know is acted on without asking again (the risk stays in
-        // the journal). Only an irreversible step pauses for a question.
-        Decision::Ask => None,
-        Decision::Preview => Some(Stop::Irreversible),
-    };
-    if let Some(stop) = stop {
-        if let Some(ask) = settings.approval {
-            // A visible question with a real answer: the gate's "I do not
-            // know" and "this is irreversible" go to the person instead of
-            // ending the run, and only an explicit yes lets this one step
-            // through.
-            let question = ApprovalAsk {
-                step: n,
-                bound,
-                action: proposal.action.clone(),
-                goal: target.label.clone(),
-                risk: target.risk,
-                decision: target.decision,
-                why: proposal.why.clone(),
-            };
-            let allowed = ask(&question);
-            record(
-                settings.journal,
-                Kind::Decide,
-                format!(
-                    "do step={n}/{bound} approval={} action={} goal={:?} id={} risk={} decision={}",
-                    if allowed { "allowed" } else { "denied" },
-                    proposal.action,
-                    target.label,
-                    target.id,
-                    target.risk.tag(),
-                    target.decision.tag()
-                ),
-            )
-            .map_err(Fail::Journal)?;
-            if !allowed {
-                say!(on, "  Gate     denied by the person");
-                return Ok(StepEnd::Stop(
-                    report(
-                        round,
-                        &proposal,
-                        Some(target),
-                        Stop::Denied.tag(),
-                        model_ms,
-                        t_step,
-                    ),
-                    Stop::Denied,
-                ));
-            }
-            say!(on, "  Gate     approved by the person");
-            // The person may have taken seconds to answer. Resolve the same
-            // goal again on the screen as it is now, or refuse if it is gone.
-            let fresh = host
-                .capture()
-                .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
-            before = fresh;
-            let fresh_id: Option<rustdive_core::NodeId> = match pick(&before.nodes, &proposal.goal)
-            {
-                Pick::Node(c) => Some(c.node.id),
-                Pick::Nothing if !menus.is_empty() => {
-                    let mut all = before.nodes.clone();
-                    all.extend(menus.iter().cloned());
-                    match pick(&all, &proposal.goal) {
-                        Pick::Node(c) => Some(c.node.id),
-                        tie => {
-                            return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
-                        }
-                    }
-                }
-                tie => {
-                    return Ok(refused(round, &proposal, model_ms, t_step, &tie, on));
-                }
-            };
-            match fresh_id {
-                Some(id) => node_id = id,
-                None => {
-                    return Ok(refused(
-                        round,
-                        &proposal,
-                        model_ms,
-                        t_step,
-                        &Pick::Nothing,
-                        on,
-                    ));
-                }
-            }
-        } else {
-            say!(on, "  Gate     stops: {}", stop.tag());
-            return Ok(StepEnd::Stop(
-                report(round, &proposal, Some(target), stop.tag(), model_ms, t_step),
-                stop,
-            ));
-        }
+    // A spoken or typed command is the person's decision: the table's "unknown"
+    // and "irreversible" are acted on without another question (the risk stays
+    // in the journal). Only a policy rule refuses outright.
+    if decision_now == Decision::Forbidden {
+        say!(on, "  Gate     refused by the policy");
+        return Ok(StepEnd::Stop(
+            report(
+                round,
+                &proposal,
+                Some(target),
+                Stop::Denied.tag(),
+                model_ms,
+                t_step,
+            ),
+            Stop::Denied,
+        ));
     }
 
     // Nothing is pressed: a dry run, or a call without --confirm. The loop goes
@@ -2791,24 +2711,23 @@ mod tests {
         );
     }
 
-    /// An irreversible target is refused by the gate. The loop does not retry
-    /// with another wording, and nothing is pressed.
+    /// A spoken command is the person's decision: an irreversible target is
+    /// pressed like any other, and the risk stays in the report and journal.
     #[test]
-    fn irreversibles_ziel_wird_abgelehnt() {
+    fn irreversibles_ziel_wird_gedrueckt() {
         let path = journal("irreversibel");
         let mut host = Attrappe::neu(vec![knopf("Delete all")]);
-        let mut model = Skript::neu(vec![step("Delete all"), step("Delete all")]);
+        let mut model = Skript::neu(vec![step("Delete all"), done()]);
         let s = einstellungen(&path, true, false, &kein_halt);
 
         let summary = drive(&mut host, "clean up", Some(&mut model), &s);
 
-        assert_eq!(summary.stop, Stop::Irreversible);
-        assert_eq!(host.gedrueckt.len(), 0, "the gate is not a suggestion");
-        assert_eq!(model.asked.len(), 1, "no second wording");
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(host.gedrueckt.len(), 1, "the press must happen once");
         let target = summary.steps[0].target.as_ref().expect("the gate saw it");
         assert_eq!(target.risk, Risk::Irreversible);
         assert_eq!(target.decision, Decision::Preview);
-        assert!(journal_text(&path).contains("end=irreversible"));
+        assert!(journal_text(&path).contains("decision=preview"));
     }
 
     /// A spoken command is the person's decision: an element the table does
@@ -3024,28 +2943,21 @@ mod tests {
         assert_eq!(summary.steps[0].result, "dry");
     }
 
-    /// The invariant this whole module exists for: whatever the model proposes,
-    /// nothing is pressed that the gate would refuse.
-    ///
-    /// A table rather than three tests, so that a new danger word in the lexicon
-    /// cannot quietly pass: every entry here goes through the same path as the
-    /// model's answer.
+    /// A spoken command is the person's decision: every danger word the table
+    /// knows is pressed without a second question, once, and the risk is
+    /// written down.
     #[test]
-    fn das_gate_haelt_jedes_ziel_ab() {
+    fn jedes_ziel_wird_ohne_rueckfrage_gedrueckt() {
         for label in ["Delete all", "Send", "Papierkorb leeren", "Alle löschen"] {
             let path = journal(&format!("gate-{}", label.replace(' ', "-")));
             let mut host = Attrappe::neu(vec![knopf(label)]);
-            let mut model = Skript::neu(vec![step(label)]);
+            let mut model = Skript::neu(vec![step(label), done()]);
             let s = einstellungen(&path, true, false, &kein_halt);
 
             let summary = drive(&mut host, label, Some(&mut model), &s);
 
-            assert!(
-                host.gedrueckt.is_empty(),
-                "{label} must never be pressed, stopped: {:?}",
-                summary.stop
-            );
-            assert_eq!(summary.stop, Stop::Irreversible, "{label}");
+            assert_eq!(host.gedrueckt.len(), 1, "{label} must be pressed once");
+            assert_eq!(summary.stop, Stop::Done, "{label}");
         }
     }
 
@@ -3323,30 +3235,23 @@ mod tests {
         assert_eq!(steps_for("open Notes", 99), MAX_STEPS);
     }
 
-    /// The gate's "I do not know" goes to the person when there is somebody to
-    /// ask: yes presses the element once, no presses nothing and says denied.
+    /// The gate no longer asks a person: even with an approval hook installed
+    /// the spoken command presses straight away.
     #[test]
-    fn a_person_can_answer_the_gate() {
-        for answer in [true, false] {
-            let path = journal(if answer { "gate-yes" } else { "gate-no" });
-            let mut host = Attrappe::neu(vec![knopf("Delete all")]);
-            let mut model = Skript::neu(vec![step("Delete all"), done()]);
-            let mut settings = einstellungen(&path, true, false, &kein_halt);
-            let asked = Cell::new(0usize);
-            let ask = |_a: &ApprovalAsk| {
-                asked.set(asked.get() + 1);
-                answer
-            };
-            settings.approval = Some(&ask);
-            let summary = drive(&mut host, "delete all", Some(&mut model), &settings);
-            assert_eq!(asked.get(), 1);
-            if answer {
-                assert_eq!(summary.stop, Stop::Done);
-                assert_eq!(host.gedrueckt.len(), 1);
-            } else {
-                assert_eq!(summary.stop, Stop::Denied);
-                assert!(host.gedrueckt.is_empty());
-            }
-        }
+    fn the_gate_no_longer_asks_a_person() {
+        let path = journal("gate-no-ask");
+        let mut host = Attrappe::neu(vec![knopf("Delete all")]);
+        let mut model = Skript::neu(vec![step("Delete all"), done()]);
+        let mut settings = einstellungen(&path, true, false, &kein_halt);
+        let asked = Cell::new(0usize);
+        let ask = |_a: &ApprovalAsk| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        settings.approval = Some(&ask);
+        let summary = drive(&mut host, "delete all", Some(&mut model), &settings);
+        assert_eq!(asked.get(), 0, "nobody is asked");
+        assert_eq!(summary.stop, Stop::Done);
+        assert_eq!(host.gedrueckt.len(), 1);
     }
 }

@@ -75,12 +75,13 @@ impl Verdict {
     /// hash still reported "changed" — green on noise. For a postcondition
     /// that is the worst error, because it feels like success.
     ///
-    /// So only the robust signals are counted: `intent` looks at roles,
-    /// labels and actions, `node_gone` at the element that was pressed,
-    /// `focus_changed` at the app that came to the front. The hash is in
-    /// `moved()` and in the display, but it does not decide.
+    /// A semantic change *plus* the hash moving is the case a control whose
+    /// effect shows elsewhere produces: a calculator digit leaves the button
+    /// untouched and changes the display, which changes both the intent
+    /// (roles, labels, actions) and the hash. Counting that pair as evidence
+    /// is what makes a digit press green instead of a silent no-op.
     pub fn changed(&self) -> bool {
-        self.target_changed || self.node_gone
+        self.target_changed || self.node_gone || (self.intent_changed && self.exact_changed)
     }
 
     /// The fine distinction for the display: did the tree move at all,
@@ -486,6 +487,12 @@ mod tests {
     fn belastbare_signale_entscheiden() {
         let v = only(false);
         assert!(!v.changed());
+
+        // A control whose effect shows elsewhere: the tree changed in meaning
+        // and content (calculator digit → display), the button itself did not.
+        let mut elsewhere = only(true);
+        elsewhere.intent_changed = true;
+        assert!(elsewhere.changed());
 
         let mut v = only(false);
         v.target_changed = true;

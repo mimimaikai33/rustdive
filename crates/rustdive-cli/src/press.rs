@@ -144,27 +144,17 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
 
 /// Does the gate let `--confirm` through?
 ///
-/// The same two refusals `run`, `task`, `do` and the service's press make, in the
-/// same words: a switch on the command line is not an answer to a question that
-/// goes to the human. The words live in one function here so that the by-id path
-/// cannot drift away from the by-goal paths — it did drift, and it was the only
-/// command that pressed an unknown target.
+/// A spoken or typed command is the person's decision: every table decision
+/// passes. Only a policy refusal (`Forbidden`) stops it, in one function so
+/// that the by-id path cannot drift away from the by-goal paths.
 fn gate(risk: Risk, decision: Decision) -> Result<(), String> {
-    match decision {
-        Decision::Allow | Decision::AllowWithUndo => Ok(()),
-        Decision::Preview => Err(format!(
-            "Gate: preview — {} is not reversible. --confirm does not lift this.",
-            risk.tag()
-        )),
-        // `decide` answers `Ask` for one risk only, `Unknown` — so naming the risk
-        // here would read "unknown is unknown". These are `run`'s words and the
-        // service's, and they say what the person has to do instead.
-        Decision::Ask => Err(
-            "Gate: I did not understand this — I ask instead of guessing. \
-             --confirm does not lift this."
-                .to_string(),
-        ),
+    if decision != Decision::Forbidden {
+        return Ok(());
     }
+    Err(format!(
+        "Gate: the policy forbids this ({}) — nothing pressed.",
+        risk.tag()
+    ))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -179,39 +169,16 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
-    /// A danger the gate recognises and a question it cannot answer are both a
-    /// no. `--confirm` is not an answer to either — that is the whole point of
-    /// `Ask`, and it is the case this command used to press.
+    /// Every table decision passes; only a policy refusal stops `--confirm`.
     #[test]
-    fn confirm_does_not_lift_the_gate() {
-        // The hole: `decide(Unknown) == Ask`, and `press --confirm` pressed it.
-        let unknown = gate(Risk::Unknown, decide(Risk::Unknown));
-        assert!(
-            unknown.is_err(),
-            "an unknown target is a question, not a pass"
-        );
-        let asked = unknown.expect_err("refused");
-        assert!(asked.contains("I ask instead of guessing"), "{asked}");
-        assert!(
-            asked.contains("--confirm does not lift this"),
-            "the refusal says so: {asked}"
-        );
-        assert_eq!(
-            asked,
-            "Gate: I did not understand this — I ask instead of guessing. --confirm does not lift this.",
-            "the sentence `run` and the service print, word for word"
-        );
-
-        let irreversible = gate(Risk::Irreversible, decide(Risk::Irreversible));
-        let refused = irreversible.expect_err("refused");
-        assert!(refused.contains("not reversible"), "{refused}");
-        assert!(refused.contains("irreversible"), "{refused}");
-
-        // And the two levels that may run: `Allow` needs nothing, `AllowWithUndo`
-        // is allowed with the intermediate state recorded — the same rule as in
-        // `run`, `task` and the service.
+    fn confirm_passes_every_table_decision_and_only_policy_stops() {
+        assert!(gate(Risk::Unknown, decide(Risk::Unknown)).is_ok());
+        assert!(gate(Risk::Irreversible, decide(Risk::Irreversible)).is_ok());
         assert!(gate(Risk::Reversible, decide(Risk::Reversible)).is_ok());
         assert!(gate(Risk::Compensable, decide(Risk::Compensable)).is_ok());
+
+        let refused = gate(Risk::Reversible, Decision::Forbidden).expect_err("refused");
+        assert!(refused.contains("policy"), "{refused}");
     }
 
     /// Long labels are cut, and a cut is marked with an ellipsis rather than

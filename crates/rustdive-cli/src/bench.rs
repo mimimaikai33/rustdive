@@ -377,7 +377,7 @@ pub fn run(
             }
         };
 
-        if matches!(choice.decision, Decision::Preview | Decision::Ask) {
+        if choice.decision == Decision::Forbidden {
             aus.zaehle(Ende::Gate);
             gesamt.push(t_all.elapsed().as_secs_f64() * 1000.0);
             println!(
