@@ -5,7 +5,6 @@
 demo-*.mp4
 /dist
 
-# Lokale Dokumente: Planung und Architekturentscheidungen bleiben auf dem
-# Rechner. Im oeffentlichen Repo steht, was man zum Benutzen braucht.
-.DS_Store
+# Local design records: planning and architecture decisions stay on the
+# machine. The public repo carries what a person needs to use the program.
 docs/adr/

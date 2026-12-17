@@ -207,7 +207,7 @@ rustdive replay               verify the journal: chain, head, entries
 in one. `dump --all` reads every window an app has, and both report "N of M
 windows" so the difference is visible.
 
-Not built yet: a policy compiler, and a pixel fallback for what has no tree.
+Not built yet: a policy compiler.
 
 ## Use another model
 

@@ -108,7 +108,7 @@ MODELS
     RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND.
 
 NOT BUILT YET
-    menubar, policy compiler
+    policy compiler
 ";
 
 fn main() -> ExitCode {
@@ -809,8 +809,10 @@ fn main() -> ExitCode {
                     bar.display()
                 );
                 eprintln!("In the bundle it is Contents/MacOS/rustdive-bar. From source:");
+                eprintln!("    cargo build --release -p rustdive-menubar");
+                eprintln!("    cp target/release/rustdive-menubar target/release/rustdive-bar");
                 eprintln!(
-                    "    swiftc -O -parse-as-library -o /tmp/rustdive-bar packaging/menubar/RustDiveBar.swift"
+                    "    ./scripts/package.sh  # builds the bundle with rustdive-bar beside this command"
                 );
                 return ExitCode::from(1);
             }

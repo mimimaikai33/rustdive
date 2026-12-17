@@ -6,7 +6,7 @@ pixels (2.00x). The binaries are the debug build from `cargo build -p rustdive`,
 so the absolute numbers are pessimistic — the relation between them is not.
 Model service on the machine: Ollama 0.40.22 on 127.0.0.1:11434.
 
-The reference window for the numbers below is one Vibe.app window:
+The reference window for the numbers below is one Electron app window:
 1512x949 points at 0,33, captured as **3024x1898 pixels**, ratio **2.00**. That
 window no longer exists, so section 6 measures the second look on the windows that
 do: a 920x436 pt Finder window (1840x872 px) and a 656x422 pt TextEdit document

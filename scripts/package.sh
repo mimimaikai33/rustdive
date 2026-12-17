@@ -298,10 +298,15 @@ fi
 # bundles are two identities, two permission grants and two services - the
 # window refuses a second instance of itself, but nothing inside an app can see
 # its twin. So the build removes it, and says which one it removed.
-if [ "$INSTALL_DIR" = "$HOME/Applications" ]; then OTHER="/Applications"; else OTHER="$HOME/Applications"; fi
-if [ -d "$OTHER/RustDive.app" ]; then
-  rm -rf "$OTHER/RustDive.app"
-  echo "  removed the other copy: $OTHER/RustDive.app"
+# Only when installing into one of the two conventional places. A staging
+# directory (release.sh builds into a temporary one) is not an installation,
+# and a release must never delete the copy the person is using.
+if [ "$INSTALL_DIR" = "$HOME/Applications" ] || [ "$INSTALL_DIR" = "/Applications" ]; then
+  if [ "$INSTALL_DIR" = "$HOME/Applications" ]; then OTHER="/Applications"; else OTHER="$HOME/Applications"; fi
+  if [ -d "$OTHER/RustDive.app" ]; then
+    rm -rf "$OTHER/RustDive.app"
+    echo "  removed the other copy: $OTHER/RustDive.app"
+  fi
 fi
 
 # Builds in a scratch directory are not installations; they are leftovers from

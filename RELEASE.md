@@ -20,7 +20,7 @@ A list you work top to bottom. No marketing.
       expired", and `scripts/release.sh` correctly declines to notarize.
 - [x] `LICENSE` is present (Apache-2.0, full text). `Cargo.toml` and `NOTICE`
       name the same license.
-- [ ] Tools: Xcode with `swiftc`, plus `hdiutil`, `ditto`, `shasum`.
+- [ ] Tools: a Rust toolchain (no Swift needed), plus `hdiutil`, `ditto`, `shasum`.
 
 ## Before cutting
 

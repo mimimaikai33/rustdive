@@ -33,7 +33,7 @@ Five findings that shaped the code, each from a real window:
 | Finder, search mode | The opened search field is an `AXTextField`, subrole `AXSearchField`, `label ""`, `value ""`, `identifier "_NS:122"`. **No `AXPlaceholderValue`** — the prompt is not in the tree at all (probe below), so the subrole is the only word it says about itself. |
 | Safari, find bar | Same shape and the same gap: `AXTextField`, subrole `AXSearchField`, identifier `FindBannerSearchField`, and `AXPlaceholderValue` is absent. |
 | Safari, a web page | A `<input placeholder>` and a `<textarea placeholder>` **do** carry `AXPlaceholderValue`; that is where the prompt source becomes real (see "The prompt"). |
-| Vibe.app (Electron, pid 89983) | Two text nodes for the whole window: `AXWindow` and `AXGroup`, both named. No DOM: a Chromium app does not expose its content to this reader. |
+| Electron app (pid 89983) | Two text nodes for the whole window: `AXWindow` and `AXGroup`, both named. No DOM: a Chromium app does not expose its content to this reader. |
 
 ### The five attributes of the two search fields, read one by one
 
@@ -58,7 +58,7 @@ read. What it does publish is its subrole, and that is what names it now (see
 
 ## Reading the frontmost app
 
-`./target/debug/rustdive text` with Vibe.app in front. Window „KI-Video
+`./target/debug/rustdive text` with an Electron app in front. Window „KI-Video
 Verbesserungen", **2 text items**, one window read of one:
 
 ```
@@ -74,7 +74,7 @@ Time     32.54 ms
 
 Two things are worth naming. 13.0 of the 32.5 ms are the frontmost lookup —
 `text` without `--pid` asks the window list which app is in front, and that is
-not free. And a run taken while Vibe was still coming to the front read Finder
+not free. And a run taken while the Electron app was still coming to the front read Finder
 instead: "the frontmost app" is a race by nature, which is why `--pid` exists
 and why the summary always names the app it read.
 
@@ -90,7 +90,7 @@ n=5   170.41 · 155.10 · 156.52 · 157.81 · 155.56 ms    min 155.10 · median 
 
 This is the number to carry away: 721 pieces of text out of a WebKit page cost
 about 156 ms, and 10 to 12 ms of that is finding out which app is in front. The
-Vibe case above is cheap because a Chromium app hands out two nodes, not because
+Electron case above is cheap because a Chromium app hands out two nodes, not because
 reads are cheap.
 
 ## Reading one window of an app that has seven
@@ -250,7 +250,7 @@ the one lie this command must never tell.
 
 ## The app is not in front
 
-With Vibe.app in front, `type --pid 679 --text Q --verify`:
+With an Electron app in front, `type --pid 679 --text Q --verify`:
 
 ```
 The service could not type: The app in front is pid 89983, not 679 — nothing typed.
