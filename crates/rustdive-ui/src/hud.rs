@@ -511,7 +511,7 @@ fn planner_fallback(
             "--confirm",
             "--json",
             "--max-steps",
-            "8",
+            "0",
             "--settle",
             "2500",
             goal,

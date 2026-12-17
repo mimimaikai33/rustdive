@@ -770,7 +770,7 @@ fn clean_app_name(raw: &str) -> String {
 
 /// German display names to the canonical names LaunchServices answers to.
 /// `open -Ra "Notizen"` fails on this system; `open -Ra "Notes"` works.
-fn app_alias(name: &str) -> Option<&'static str> {
+pub(crate) fn app_alias(name: &str) -> Option<&'static str> {
     let low = name.to_lowercase();
     let alias = match low.as_str() {
         "notizen" => "Notes",
@@ -811,7 +811,7 @@ fn app_alias(name: &str) -> Option<&'static str> {
 /// Resolves a spoken app name to the argument `open -a` accepts. Pure name
 /// lookup first, then a bundle scan so third-party apps and localized folder
 /// names work too.
-fn resolve_app(name: &str) -> Option<String> {
+pub(crate) fn resolve_app(name: &str) -> Option<String> {
     let cleaned = clean_app_name(name);
     if cleaned.is_empty() {
         return None;

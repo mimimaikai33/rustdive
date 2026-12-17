@@ -246,7 +246,7 @@ fn main() -> ExitCode {
                 .unwrap_or(180);
             let max_steps = flag_value(&args, "--max-steps")
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(rustdive::planner::DEFAULT_STEPS);
+                .unwrap_or(0);
             // One goal, glued together: `do` breaks it down itself, so the
             // words belong to the same sentence.
             let goal = positional(&args, &["--pid", "--settle", "--max-steps"])
@@ -271,7 +271,7 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
-                         [--max-steps 6] [--settle 180]"
+                         [--max-steps 0=auto] [--settle 180]"
                     );
                     ExitCode::from(64)
                 }

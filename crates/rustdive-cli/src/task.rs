@@ -438,15 +438,77 @@ impl Host for MacHost {
         {
             return Err("invalid app name".into());
         }
+        let target = crate::intent::resolve_app(app).unwrap_or_else(|| app.to_string());
         let status = std::process::Command::new("/usr/bin/open")
             .arg("-a")
-            .arg(app)
+            .arg(&target)
             .status()
             .map_err(|e| format!("open failed: {e}"))?;
+        if !status.success() {
+            return Ok(Press {
+                action: format!("launch {app}"),
+                performed: false,
+            });
+        }
+        // Follow the app that just came forward: a plan that opens Mail and
+        // then reads its window has to look at Mail, not at the app the run
+        // started in. The next step reads the new tree over a fresh handle.
+        if let Some(pid) = self.wait_for_launch(&target)
+            && let Ok(handle) = AppHandle::attach(pid, self.scale)
+        {
+            self.pid = pid;
+            self.handle = handle;
+            self.tree = None;
+            self.menus.clear();
+        }
         Ok(Press {
             action: format!("launch {app}"),
-            performed: status.success(),
+            performed: true,
         })
+    }
+}
+
+/// Does a window owner name denote the app the model asked for?
+fn same_app(wanted: &str, listed: &str) -> bool {
+    let a = wanted.trim().to_lowercase();
+    let b = listed.trim().to_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let alias_is = |spoken: &str, display: &str| {
+        crate::intent::app_alias(spoken).is_some_and(|c| c.to_lowercase() == display)
+    };
+    a == b || a.contains(&b) || b.contains(&a) || alias_is(&a, &b) || alias_is(&b, &a)
+}
+
+impl MacHost {
+    /// Waits for a launched app to hold the front window, and returns its pid.
+    ///
+    /// Bounded: `open -a` returns before the new process has a window, and a
+    /// plan must not race the app's first frame. When no name matches in time
+    /// the frontmost app that is not the old target is taken — `open` has just
+    /// activated it — and failing that the host stays where it was.
+    fn wait_for_launch(&self, target: &str) -> Option<i32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        let mut candidate = None;
+        while std::time::Instant::now() < deadline {
+            let front = rustdive_mac::ax::frontmost_pid();
+            if let Some(pid) = front
+                && pid != self.pid
+            {
+                let listed = rustdive_mac::ax::apps()
+                    .into_iter()
+                    .find(|(p, _)| *p == pid)
+                    .map(|(_, name)| name)
+                    .unwrap_or_default();
+                if same_app(target, &listed) {
+                    return Some(pid);
+                }
+                candidate = Some(pid);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        candidate
     }
 }
 
@@ -3273,5 +3335,16 @@ mod tests {
             Stop::Kein,
             "None means not measurable, not zero"
         );
+    }
+
+    /// A spoken or canonical app name matches the window owner's name.
+    #[test]
+    fn app_names_match_across_spellings() {
+        assert!(same_app("Notes", "Notizen"));
+        assert!(same_app("notes", "Notizen"));
+        assert!(same_app("TextEdit", "TextEdit"));
+        assert!(same_app("Safari", "Safari"));
+        assert!(!same_app("Notes", "Finder"));
+        assert!(!same_app("", "Finder"));
     }
 }
