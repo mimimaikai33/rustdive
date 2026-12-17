@@ -471,6 +471,9 @@ struct Show {
 }
 
 fn push(fenster: &crate::objc::Fenster, s: &Show) {
+    // A working card sits over the window being acted on; let the posted
+    // clicks pass through to it instead of landing on the composer.
+    fenster.durchlaessig(s.mode == "working");
     let v = json!({
         "mode": s.mode,
         "transcript": s.transcript,
@@ -708,7 +711,19 @@ fn spawn_work(
             // the local model: is it an instruction (even unusually worded or
             // with recognition errors), a question, or plain talk? An Action
             // is still only a goal for `run`/the planner, never a picked element.
-            let route = match intent::route(&goal) {
+            let routed = intent::route(&goal);
+            // An explicit single-target click that found nothing is reported,
+            // not handed to the planner: the small planner invents unrelated
+            // controls ("Share", "Hide sidebar") when the named target is
+            // absent, and those clicks land in the person's app.
+            let mut allow_planner = true;
+            if let Route::Act(plan) = &routed
+                && plan.steps.len() == 1
+                && matches!(plan.steps.first(), Some(intent::Step::Run { .. }))
+            {
+                allow_planner = false;
+            }
+            let route = match routed {
                 Route::Unknown(q) => match rustdive::llm::classify_intent(&q) {
                     Some(rustdive::llm::IntentGuess::Action) => Route::Act(Plan {
                         steps: vec![intent::Step::Run { goal: q }],
@@ -786,6 +801,7 @@ fn spawn_work(
                     note = outcome.note;
                     speak = outcome.ok && intent::speaks_actions(mode);
                     if !outcome.ok
+                        && allow_planner
                         && let Some((ptext, pnote, ptrace)) = planner_fallback(&goal, &tx, &trace)
                     {
                         text = ptext;
@@ -843,6 +859,12 @@ pub fn run() -> std::process::ExitCode {
     // Load the local natural voices now, while the orb is idle: the first
     // answer then speaks without paying the model load.
     rustdive::voice::prewarm();
+    // The same for OCR: the first Vision request in a fresh composer process
+    // was measured at 27 s, every later one at ~150 ms. Pay that while idle,
+    // never during the first spoken command. The text is read and dropped.
+    std::thread::spawn(|| {
+        let _ = rustdive::stream::read_once_text(None);
+    });
 
     let (tx, rx) = mpsc::channel::<Msg>();
     spawn_pinger(tx.clone());

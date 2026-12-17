@@ -662,6 +662,21 @@ impl Fenster {
         );
     }
 
+    /// Lets mouse events fall through to whatever lies under the panel.
+    ///
+    /// While the composer works it sits over the middle of the screen and
+    /// catches the very click an action posts at the element underneath.
+    /// A working card is read, not clicked, so the panel is click-through
+    /// until a result is shown again.
+    pub fn durchlaessig(&self, yes: bool) {
+        send!(
+            unsafe extern "C" fn(Id, Sel, i8),
+            self.window,
+            "setIgnoresMouseEvents:",
+            yes as i8
+        );
+    }
+
     /// The page's current address, which carries the goal the person submitted.
     pub fn adresse(&self) -> Option<String> {
         let url = s_id(self.web, "URL");

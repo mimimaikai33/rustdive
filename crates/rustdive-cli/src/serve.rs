@@ -3322,10 +3322,19 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 ),
             ));
             let head = state.journal.head();
+            // A control without a usable AX action was still pressed — by the
+            // mouse click above — so the reply must not deny the act that just
+            // turned green.
+            let performed = outcome.performed || clicked.is_some();
+            let action_name = if outcome.action.is_empty() && clicked.is_some() {
+                "click".to_string()
+            } else {
+                outcome.action.clone()
+            };
             json!({
-                "ok": outcome.performed && changed,
-                "performed": outcome.performed,
-                "action": outcome.action,
+                "ok": performed && changed,
+                "performed": performed,
+                "action": action_name,
                 "act_ms": act_ms,
                 // The stages of one press, in the order they were paid, and the
                 // ceiling they were paid under. "red" alone does not say whether

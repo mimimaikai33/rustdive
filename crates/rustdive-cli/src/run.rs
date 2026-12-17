@@ -86,6 +86,37 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     run_with(pid, goal, confirm, settle_ms, false)
 }
 
+/// A real mouse click at the centre of a tree node — the fallback for a control
+/// whose AX action is missing or was a silent no-op (web controls, canvases).
+fn click_node_centre(
+    pid: i32,
+    node: &rustdive_core::Node,
+    scale: rustdive_core::Scale,
+) -> Option<(String, bool)> {
+    if !node.enabled || !node.bounds.area().is_finite() || node.bounds.area() <= 0.0 {
+        return None;
+    }
+    if !in_front(rustdive_mac::ax::frontmost_pid(), pid) {
+        return None;
+    }
+    let factor = if scale.factor > 0.0 {
+        scale.factor
+    } else {
+        1.0
+    };
+    let c = node.bounds.center();
+    let (x, y) = (c.x / factor, c.y / factor);
+    let sent = rustdive_mac::input::click_at(x, y);
+    let _ = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Act,
+        format!(
+            "pid={pid} id={} action=click at={x:.0},{y:.0} posted={sent}",
+            node.id.0
+        ),
+    );
+    Some((format!("click {x:.0},{y:.0} pt"), sent))
+}
+
 /// One goal in one pass, with `--pixels` deciding whether the screen may stand in
 /// for the tree.
 pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: bool) -> bool {
@@ -142,57 +173,71 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
     // than on every run.
     let (nodes, menus_read) = task::candidates(&handle, &before.nodes, goal);
-    let resolved = task::resolve_expanded_deep(&nodes, goal, true);
-    let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
-
     // The tree's answer, or — with `--pixels` — the screen's. Both arrive as a
     // `Pick`, so the gate, the brake and the postcondition below run over one
     // shape and cannot drift apart by which path found the node.
-    let pick = match resolved.verdict() {
-        task::Outcome::One(c) => Pick {
-            node: c.node.clone(),
-            name: c.name.to_string(),
-            risk: c.risk,
-            decision: c.decision,
-            source: c.source(),
-            pixels: None,
-        },
-        // Several elements scored the same, so the words do not name one of them.
-        // Two doubtful answers do not make one good one, so `--pixels` does not
-        // step in here either: the screen would rank the same file list again.
-        task::Outcome::Shared(tie) => return shared(&tie, pixels),
-        task::Outcome::Missed(miss) if !pixels => {
-            println!("Goal not found: {goal:?}");
-            if let Some(note) = miss_note(&miss) {
-                println!("{note}");
-            }
-            return false;
-        }
-        // The tree had candidates and the ranker refused to choose between
-        // them. A second channel's guess does not lift that: two doubtful
-        // answers do not make one good one.
-        task::Outcome::Missed(miss) if !after_miss(&miss) => {
-            println!("Goal not found: {goal:?}");
-            if let Some(note) = miss_note(&miss) {
-                println!("{note}");
-            }
-            eprintln!(
-                "--pixels not used: the tree did offer candidates, and it refused to pick \
-                 one. Nothing on the screen was ranked."
-            );
-            return false;
-        }
-        task::Outcome::Missed(miss) => match by_pixels(pid, goal) {
-            Ok(p) => p,
-            Err(why) => {
+    //
+    // A robot check on the screen is a page widget, not a tree node: the browser's
+    // tab title can carry the same word ("rd_captcha.html") and win the tree rank
+    // while the checkbox itself stays invisible to Accessibility. The screen is
+    // asked first for such a goal, so "click the captcha away" reaches the
+    // checkbox and not the tab — and without paying an expansion round trip for
+    // a goal the tree was never going to match.
+    let captcha = if pixels && captcha_goal(goal) {
+        captcha_pick(pid, goal)
+    } else {
+        None
+    };
+    let resolved = if captcha.is_none() {
+        Some(task::resolve_expanded_deep(&nodes, goal, true))
+    } else {
+        None
+    };
+    let rank_us = t_rank.elapsed().as_secs_f64() * 1_000_000.0;
+
+    let pick = if let Some(p) = captcha {
+        p
+    } else {
+        let outcome = resolved
+            .as_ref()
+            .map(|r| r.verdict())
+            .unwrap_or(task::Outcome::Missed(Miss::NotAsked));
+        match outcome {
+            task::Outcome::One(c) => Pick {
+                node: c.node.clone(),
+                name: c.name.to_string(),
+                risk: c.risk,
+                decision: c.decision,
+                source: c.source(),
+                pixels: None,
+            },
+            // Several elements scored the same, so the words do not name one of them.
+            // Two doubtful answers do not make one good one, so `--pixels` does not
+            // step in here either: the screen would rank the same file list again.
+            task::Outcome::Shared(tie) => return shared(&tie, pixels),
+            task::Outcome::Missed(miss) if !pixels => {
                 println!("Goal not found: {goal:?}");
                 if let Some(note) = miss_note(&miss) {
                     println!("{note}");
                 }
-                eprintln!("{why}");
                 return false;
             }
-        },
+            // The tree had no confident answer — including the case where its
+            // weak candidates were too close to call. The pixel stages carry their
+            // own confidence gate, so the screen is asked as well: a canvas, a
+            // CAPTCHA or a web surface can be the one place the target exists.
+            task::Outcome::Missed(miss) => match by_pixels(pid, goal) {
+                Ok(p) => p,
+                Err(why) => {
+                    println!("Goal not found: {goal:?}");
+                    if let Some(note) = miss_note(&miss) {
+                        println!("{note}");
+                    }
+                    eprintln!("{why}");
+                    return false;
+                }
+            },
+        }
     };
 
     let node = &pick.node;
@@ -273,20 +318,47 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     // a pixel node has a rectangle and nothing else, so the action is a click at
     // its centre — what a person does there, and the only thing a screen offers.
     let t_act = std::time::Instant::now();
+    let mut used_mouse = pick.pixels.is_some();
     let (action, performed) = match &pick.pixels {
         None => {
-            // The handle comes from the walk in which the node was found. A
-            // second one would be the search a second time — measured 85 ms at
-            // 124 nodes, for the same element.
-            let Some(element) = handle.element(node.id) else {
-                eprintln!("Element no longer in the tree — nothing pressed.");
-                return false;
+            // A visible window element is clicked like a hand would: the
+            // pointer glides there and the button goes down. Controls with no
+            // frame (menu items) and windows that are not in front keep the AX
+            // action, which needs neither coordinates nor the front.
+            let clickable = node.bounds.area().is_finite() && node.bounds.area() > 0.0;
+            let clicked = if clickable {
+                click_node_centre(pid, node, scale)
+            } else {
+                None
             };
-            match handle.press_resolved(&nodes, node, &element) {
-                Ok(o) => (o.action, o.performed),
-                Err(e) => {
-                    eprintln!("Action failed: {e}");
-                    return false;
+            if let Some((click, sent)) = clicked
+                && sent
+            {
+                used_mouse = true;
+                (click, true)
+            } else {
+                // The handle comes from the walk in which the node was found. A
+                // second one would be the search a second time — measured 85 ms at
+                // 124 nodes, for the same element.
+                let outcome = match handle.element(node.id) {
+                    Some(element) => match handle.press_resolved(&nodes, node, &element) {
+                        Ok(o) => Some((o.action, o.performed)),
+                        Err(e) => {
+                            if std::env::var_os("RUSTDIVE_AX_DEBUG").is_some() {
+                                eprintln!("Action failed: {e}");
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                match outcome {
+                    Some((act, ok)) if ok && !act.is_empty() => (act, ok),
+                    Some((act, _)) => (act, false),
+                    None => {
+                        eprintln!("Element no longer in the tree — nothing pressed.");
+                        return false;
+                    }
                 }
             }
         }
@@ -353,10 +425,13 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     // is meant. So what "worked" means is decided by the signals.
     let text = match &pick.pixels {
         None => None,
-        Some(before) => second_look(pid, before),
+        Some(before) => second_look(pid, before, settle_ms),
     };
 
-    let tree = if snap_before.nodes.is_empty() {
+    // The pixel verdict is the window's words; the tree is context only and
+    // is not worth waiting the whole settle budget for.
+    let tree_budget = if pick.pixels.is_some() { 80 } else { settle_ms };
+    let mut tree = if snap_before.nodes.is_empty() {
         println!(
             "Check    no Accessibility node in this app · the click left nothing there to \
              read"
@@ -368,11 +443,11 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
             &snap_before,
             node.id,
             front_before,
-            settle_ms,
+            tree_budget,
             None,
         ) {
             Ok(v) => {
-                print_tree_check(&v, settle_ms);
+                print_tree_check(&v, tree_budget);
                 Some(v)
             }
             Err(e) => {
@@ -381,6 +456,41 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
             }
         }
     };
+
+    // A press that reported success and moved nothing gets the other way once:
+    // the mouse after an AX press, the AX action after a click that landed
+    // without effect.
+    if !pick.pixels.is_some() && !tree.as_ref().is_some_and(|v| v.ok()) {
+        let mut retried = false;
+        if used_mouse {
+            if let Some(element) = handle.element(node.id)
+                && let Ok(o) = handle.press_resolved(&nodes, node, &element)
+                && o.performed
+            {
+                println!("Retry    {} after a click without effect", o.action);
+                retried = true;
+            }
+        } else if let Some((click, sent)) = click_node_centre(pid, node, scale)
+            && sent
+        {
+            println!("Retry    {click} after an AX press without effect");
+            retried = true;
+        }
+        if retried
+            && !snap_before.nodes.is_empty()
+            && let Ok(again) = crate::postcondition::check(
+                &handle,
+                &snap_before,
+                node.id,
+                front_before,
+                settle_ms,
+                None,
+            )
+        {
+            print_tree_check(&again, settle_ms);
+            tree = Some(again);
+        }
+    }
 
     if let Some((ms, change, _)) = text.as_ref() {
         println!("Text     {ms:.0} ms · {}", change.summary());
@@ -464,30 +574,45 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
 /// Returns the timing, the difference, and — only when the two sets are the same
 /// window and comparable — the sets as text, for a person who wants to see what
 /// was compared.
-fn second_look(pid: i32, before: &PixelBefore) -> Option<(f64, crate::see::Change, String)> {
+fn second_look(
+    pid: i32,
+    before: &PixelBefore,
+    budget_ms: u64,
+) -> Option<(f64, crate::see::Change, String)> {
+    // A web view paints a click result a frame or two later; one immediate OCR
+    // pass read the old words and reported a solved CAPTCHA as unverified.
+    // Poll within the settle budget until the words move.
     let t = std::time::Instant::now();
-    let Ok(second) = crate::see::look_again(pid, None) else {
-        eprintln!("Second look failed — the window could not be read again.");
-        return None;
-    };
-    let ms = t.elapsed().as_secs_f64() * 1000.0;
-    // The window the click was aimed at, not merely the process: a click that
-    // opens a document hands back a different window, whose words would differ
-    // from the first set by definition and would win a green for nothing.
-    let change = crate::see::compare_in(&before.text, &before.capture.window, &second);
-    let mut shown = String::new();
-    if matches!(
-        change.signal(),
-        crate::see::Signal::Unchanged | crate::see::Signal::NoSignal
-    ) {
-        // What it saw, so a person can judge it. The sets are printed on both
-        // sides and capped: a window with 400 lines would otherwise bury the
-        // verdict it belongs to. Not printed for a different window — those two
-        // sets are not comparable, and side by side they would read as if they
-        // were.
-        shown = text_sets(&before.text, &second.text, 12);
+    let budget = std::time::Duration::from_millis(budget_ms.clamp(120, 2000));
+    loop {
+        let Ok(second) = crate::see::look_again(pid, None) else {
+            eprintln!("Second look failed — the window could not be read again.");
+            return None;
+        };
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        // The window the click was aimed at, not merely the process: a click that
+        // opens a document hands back a different window, whose words would differ
+        // from the first set by definition and would win a green for nothing.
+        let change = crate::see::compare_in(&before.text, &before.capture.window, &second);
+        let still_there = matches!(
+            change.signal(),
+            crate::see::Signal::Unchanged | crate::see::Signal::NoSignal
+        );
+        if !still_there || t.elapsed() >= budget {
+            let mut shown = String::new();
+            if still_there {
+                // What it saw, so a person can judge it. The sets are printed on both
+                // sides and capped: a window with 400 lines would otherwise bury the
+                // verdict it belongs to. Not printed for a different window — those two
+                // sets are not comparable, and side by side they would read as if they
+                // were.
+                shown = text_sets(&before.text, &second.text, 12);
+            }
+            return Some((ms, change, shown));
+        }
+        let left = budget.saturating_sub(t.elapsed());
+        std::thread::sleep(left.min(std::time::Duration::from_millis(110)));
     }
-    Some((ms, change, shown))
 }
 
 /// The two sets, side by side and capped.
@@ -572,15 +697,6 @@ fn took_effect(pixel_press: bool, tree: Option<bool>, text: Option<crate::see::S
     text.and_then(crate::see::Signal::decides) == Some(true)
 }
 
-/// Should `--pixels` run after this miss?
-///
-/// Only when the tree had no candidate at all. `Insecure` means it did have
-/// candidates and the ranker refused to choose — the one case where a second
-/// look would override a decision instead of informing one.
-fn after_miss(miss: &Miss) -> bool {
-    !matches!(miss, Miss::Insecure { .. })
-}
-
 /// The tie, in the three lines `run` prints — and the answer: nothing is pressed.
 ///
 /// A function and not a branch, because it is the one place in `run` that ends
@@ -608,11 +724,44 @@ fn shared(tie: &task::Tie, pixels: bool) -> bool {
 /// pixel press that silently does nothing is worse than a message.
 fn by_pixels(pid: i32, goal: &str) -> Result<Pick, String> {
     let (role, _) = crate::see::configured();
-    let look = crate::see::look(pid, Some(goal), role.is_some())?;
+    // OCR first: 230 ms, no model. The vision role is asked only when the text
+    // on the window did not already name the goal — a caption round trip is
+    // seconds, and a CAPTCHA's words are exactly what OCR reads.
+    let first = crate::see::look(pid, Some(goal), false)?;
+    let first_ocr_found = first.ocr_found;
+    match pick_from_look(first, goal, role.as_ref(), first_ocr_found) {
+        Ok(pick) => Ok(pick),
+        Err(without_vision) => {
+            let Some(_) = role.as_ref() else {
+                return Err(without_vision);
+            };
+            // A caption round trip on a full Retina window was measured at 24
+            // to 52 s on this Mac — never a live step. A window OCR already
+            // read text from is not a pure icon surface, so the slow model is
+            // asked only when OCR read nothing at all.
+            if first_ocr_found > 0 {
+                return Err(without_vision);
+            }
+            let second = crate::see::look(pid, Some(goal), true)?;
+            let ocr_found = second.ocr_found;
+            pick_from_look(second, goal, role.as_ref(), ocr_found)
+                .map_err(|with_vision| format!("{with_vision}\nOCR alone: {without_vision}"))
+        }
+    }
+}
 
+/// Ranks what one look produced. Split from [`by_pixels`] so the OCR-only look
+/// and the look with the vision role go through the same ranking, gate and
+/// confidence checks.
+fn pick_from_look(
+    look: crate::see::Look,
+    goal: &str,
+    role: Option<&crate::config::Model>,
+    ocr_found: usize,
+) -> Result<Pick, String> {
     println!(
         "Pixels   {}x{} px · {} of {} text line(s) became elements in {:.0} ms",
-        look.frame.pixels.0, look.frame.pixels.1, look.ocr_found, look.lines, look.ocr_ms
+        look.frame.pixels.0, look.frame.pixels.1, ocr_found, look.lines, look.ocr_ms
     );
     if let Some(asked) = &look.asked {
         println!("Vision   {asked}");
@@ -621,7 +770,7 @@ fn by_pixels(pid: i32, goal: &str) -> Result<Pick, String> {
         eprintln!("Note     {note}");
     }
 
-    if crate::see::stage(look.ocr_found, role.as_ref()) == Stage::None {
+    if crate::see::stage(ocr_found, role) == Stage::None {
         return Err(format!(
             "No pixel path: no text could be read on this window and no vision role is \
              configured.\nSet one with: {}",
@@ -672,34 +821,201 @@ fn by_pixels(pid: i32, goal: &str) -> Result<Pick, String> {
     // The tree's ranker and gate, over pixel nodes. It is the same function that
     // ranked the tree, so a label that would have matched an AXButton matches an
     // OCR line the same way.
-    let nodes = look.nodes;
-    let ranked = nodes.len();
-    match task::outcome(&nodes, goal, true) {
-        task::Outcome::One(c) => Ok(Pick {
-            node: c.node.clone(),
-            name: c.name.to_string(),
-            risk: c.risk,
-            decision: c.decision,
-            source: format!("pixels · {}", c.source()),
-            pixels: Some(PixelBefore {
-                frame: look.frame,
-                capture: look.capture,
-                text: look.text,
-            }),
-        }),
+    let ranked = look.nodes.len();
+    let outcome = task::outcome(&look.nodes, goal, true);
+    let (node, source) = match outcome {
+        task::Outcome::One(c) => (c.node.clone(), format!("pixels · {}", c.source())),
         // One score on several lines: the screen does not separate them either,
-        // and a click at the centre of a guess is worse than no click.
-        task::Outcome::Shared(tie) => Err(format!(
-            "No pixel candidate for {goal:?}: {} · {}\n\
-             {ranked} text line(s) on the window were ranked.",
-            tie.headline(),
-            tie.advice()
-        )),
-        task::Outcome::Missed(miss) => Err(format!(
-            "No pixel candidate for {goal:?}: {miss}\n\
-             {ranked} text line(s) on the window were ranked."
-        )),
+        // and a click at the centre of a guess is worse than no click — unless
+        // the words the person said appear in exactly one line.
+        task::Outcome::Shared(tie) => match ocr_text_hit(&look.nodes, goal) {
+            Some(n) => (n.clone(), format!("pixels · text hit for {goal:?}")),
+            None => {
+                return Err(format!(
+                    "No pixel candidate for {goal:?}: {} · {}\n\
+                     {ranked} text line(s) on the window were ranked.",
+                    tie.headline(),
+                    tie.advice()
+                ));
+            }
+        },
+        task::Outcome::Missed(miss) => match ocr_text_hit(&look.nodes, goal) {
+            Some(n) => (n.clone(), format!("pixels · text hit for {goal:?}")),
+            None => {
+                return Err(format!(
+                    "No pixel candidate for {goal:?}: {miss}\n\
+                     {ranked} text line(s) on the window were ranked."
+                ));
+            }
+        },
+    };
+    let (risk, decision) = task::assess(&node, &look.nodes);
+    Ok(Pick {
+        name: node.label.clone(),
+        node,
+        risk,
+        decision,
+        source,
+        pixels: Some(PixelBefore {
+            frame: look.frame,
+            capture: look.capture,
+            text: look.text,
+        }),
+    })
+}
+
+/// Whether the goal asks for the robot check on screen.
+///
+/// "Captcha" is a loanword speech recognizers rarely know: German mouths it as
+/// "Picture", "Fleck", "Frage" or "Kaptscha". A dismissive click towards
+/// something picture- or spot-like counts too, because the only visible robot
+/// check on a page is what a person clicks away.
+fn captcha_goal(goal: &str) -> bool {
+    const SOFT: &[&str] = &[
+        "picture", "pictures", "bild", "bilder", "image", "images", "photo", "photos", "foto",
+        "fotos", "fleck", "flecken", "rätsel", "raetsel", "puzzle",
+    ];
+    const CLICKY: &[&str] = &[
+        "klick", "klicke", "klicken", "click", "clicke", "clicken", "tap", "tippe", "tippen",
+        "drück", "drueck", "drücke", "druecke", "press", "lös", "loes", "solve", "check",
+    ];
+    const DISMISS: &[&str] = &[
+        "weg", "away", "dismiss", "close", "schliess", "schließ", "entfern", "remove", "kill",
+    ];
+    let words: Vec<String> = goal
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let strong = words.iter().any(|w| {
+        w.contains("captcha")
+            || w.contains("capcha")
+            || w.contains("roboter")
+            || w.contains("robot")
+            || w.contains("verif")
+    });
+    let soft = words.iter().any(|w| SOFT.contains(&w.as_str()));
+    let clicky = words
+        .iter()
+        .any(|w| CLICKY.iter().any(|p| w == p || w.starts_with(p)));
+    let dismiss = words
+        .iter()
+        .any(|w| DISMISS.iter().any(|p| w == p || w.starts_with(p)));
+    strong || (clicky && (soft || dismiss))
+}
+
+/// A file name or a web address, not the label of a control: a browser's tab
+/// title or sidebar entry can carry "captcha" in its name while the checkbox
+/// the person means is elsewhere on the page.
+fn looks_like_address(label: &str) -> bool {
+    let low = label.to_lowercase();
+    low.contains(".html")
+        || low.contains(".htm")
+        || low.contains("://")
+        || low.contains("www.")
+        || low.contains(".com")
+        || low.contains(".org")
+        || low.contains(".net")
+}
+
+/// One line on the window that is the robot check, and not one already solved.
+fn is_captcha_line(label: &str) -> bool {
+    const SOLVED: &[&str] = &[
+        "gelöst",
+        "geloest",
+        "erfolgreich",
+        "solved",
+        "verified",
+        "bestätigt",
+        "bestaetigt",
+        "success",
+    ];
+    let low = label.to_lowercase();
+    if SOLVED.iter().any(|s| low.contains(s)) {
+        return false;
     }
+    low.contains("captcha")
+        || low.contains("capcha")
+        || low.contains("roboter")
+        || low.contains("robot")
+        || low.contains("verify you are human")
+        || low.contains("are you human")
+        || low.contains("human verification")
+}
+
+/// The robot check as a pixel pick: OCR only (230 ms, no model), one line.
+///
+/// More than one line is not a coin flip: a captcha shows its checkbox text and
+/// a status line, and only the first is the control. Both are captured when the
+/// goal is not unambiguous, so the pick falls back to the tree rather than
+/// guessing between them.
+fn captcha_pick(pid: i32, goal: &str) -> Option<Pick> {
+    let look = crate::see::look(pid, Some(goal), false).ok()?;
+    println!(
+        "Pixels   {}x{} px · {} of {} text line(s) became elements in {:.0} ms",
+        look.frame.pixels.0, look.frame.pixels.1, look.ocr_found, look.lines, look.ocr_ms
+    );
+    let mut hits: Vec<&Node> = look
+        .nodes
+        .iter()
+        .filter(|n| is_captcha_line(&n.label) && !looks_like_address(&n.label))
+        .collect();
+    if hits.len() != 1 {
+        return None;
+    }
+    let node = hits.pop()?.clone();
+    let (risk, decision) = task::assess(&node, &look.nodes);
+    Some(Pick {
+        name: node.label.clone(),
+        node,
+        risk,
+        decision,
+        source: format!("pixels · robot check for {goal:?}"),
+        pixels: Some(PixelBefore {
+            frame: look.frame,
+            capture: look.capture,
+            text: look.text,
+        }),
+    })
+}
+
+/// A direct OCR text hit: the words the person said appear in exactly one line
+/// on the window. Bridges speech noise and inflection ("robot" vs "Roboter"),
+/// and maps the everyday word "captcha" to the words a CAPTCHA actually shows.
+fn ocr_text_hit<'a>(nodes: &'a [Node], goal: &str) -> Option<&'a Node> {
+    const NOISE: &[&str] = &[
+        "klick", "clicke", "click", "drück", "drueck", "press", "auf", "den", "die", "das", "der",
+        "the", "a", "an", "to", "on", "bitte", "please", "mal", "button", "knopf", "da",
+    ];
+    let tokens: Vec<String> = goal
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !NOISE.contains(w))
+        .map(str::to_string)
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut needles = tokens.clone();
+    if tokens
+        .iter()
+        .any(|t| t.starts_with("captcha") || t.starts_with("robot"))
+    {
+        needles.extend(
+            ["robot", "roboter", "captcha", "verif", "verify"]
+                .iter()
+                .map(|s| s.to_string()),
+        );
+    }
+    let mut hits = Vec::new();
+    for node in nodes {
+        let label = node.label.to_lowercase();
+        if needles.iter().any(|n| label.contains(n.as_str())) && !hits.contains(&node) {
+            hits.push(node);
+        }
+    }
+    (hits.len() == 1).then(|| hits[0])
 }
 
 /// The reason no node was chosen — in the wording that
@@ -734,22 +1050,6 @@ fn miss_note(miss: &Miss) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pixels_only_step_in_when_the_tree_had_nothing() {
-        // No candidate at all: the screen is the only evidence left.
-        assert!(after_miss(&Miss::NotAsked));
-        assert!(after_miss(&Miss::Nothing));
-        assert!(after_miss(&Miss::Unavailable("no model".into())));
-        // The tree offered candidates and refused to pick one. Overriding that
-        // is how the wrong thing gets pressed twice.
-        assert!(!after_miss(&Miss::Insecure {
-            best: "RustDive parity gap roadmap".into(),
-            score: 0.346,
-            margin: 0.346,
-            hits: vec![("RustDive parity gap roadmap".into(), 0.346)],
-        }));
-    }
 
     /// A tie ends `run` before the gate, before the brake and before any press.
     ///
@@ -900,5 +1200,38 @@ mod tests {
         // Unknown is not in front: a check that cannot be made is a reason not
         // to press, not a reason to hope.
         assert!(!in_front(None, 679));
+    }
+
+    #[test]
+    fn a_robot_check_goal_finds_the_checkbox_and_not_a_tab() {
+        // What the recognizer makes of "Captcha": the picture-like word plus a
+        // dismissive verb still names the robot check.
+        assert!(captcha_goal("Klick den Picture weg"));
+        assert!(captcha_goal("Klick den Fleck schon weg"));
+        assert!(captcha_goal("Click the picture away"));
+        assert!(captcha_goal("Klick den Captcha weg"));
+        assert!(captcha_goal("Click the robot"));
+        assert!(captcha_goal("Klicke das Bild weg"));
+        assert!(captcha_goal("solve the captcha"));
+        // Not every picture sentence is a captcha.
+        assert!(!captcha_goal("Öffne das Bild"));
+        assert!(!captcha_goal("Move the picture"));
+        assert!(!captcha_goal("Klick auf Speichern"));
+        assert!(!captcha_goal("Schließe das Fenster"));
+    }
+
+    #[test]
+    fn a_solved_check_is_not_clicked_again() {
+        assert!(is_captcha_line("Ich bin kein Roboter"));
+        assert!(is_captcha_line("I'm not a robot"));
+        assert!(is_captcha_line("Verify you are human"));
+        assert!(!is_captcha_line("Captcha geloest"));
+        assert!(!is_captcha_line("Status: erfolgreich"));
+        assert!(!is_captcha_line("Status: ausstehend"));
+        assert!(!is_captcha_line("Speichern"));
+        // A tab title is not the checkbox.
+        assert!(looks_like_address("@ rd_captcha.html"));
+        assert!(looks_like_address("https://example.com/captcha"));
+        assert!(!looks_like_address("Ich bin kein Roboter"));
     }
 }

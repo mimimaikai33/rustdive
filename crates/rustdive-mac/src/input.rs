@@ -70,12 +70,44 @@ fn click_dwell() -> std::time::Duration {
     })
 }
 
+/// How long the pointer glides to its target. A person does not teleport: the
+/// cursor travels in a short curve, so hover menus and gestures that track a
+/// real pointer see it arrive. Fast stays snappy, normal is barely noticeable.
+fn move_duration(distance: f64) -> std::time::Duration {
+    let ms = match pace() {
+        Pace::Slow => (distance * 0.25).clamp(90.0, 450.0),
+        Pace::Normal => (distance * 0.10).clamp(45.0, 180.0),
+        Pace::Fast => (distance * 0.04).clamp(15.0, 70.0),
+    };
+    std::time::Duration::from_millis(ms.round() as u64)
+}
+
+/// A short settle at the target before the button goes down, so hover state
+/// (menus, CAPTCHA checkboxes) has been drawn before the click lands.
+fn hover_dwell() -> std::time::Duration {
+    std::time::Duration::from_millis(match pace() {
+        Pace::Slow => 50,
+        Pace::Normal => 16,
+        Pace::Fast => 4,
+    })
+}
+
 /// How long a drag waits between its move events.
 fn drag_step() -> std::time::Duration {
     std::time::Duration::from_millis(match pace() {
         Pace::Slow => 24,
         Pace::Normal => 12,
         Pace::Fast => 4,
+    })
+}
+
+/// How long a key stays down between press and release. A zero-length press is
+/// shorter than a keyboard samples; a few milliseconds is both human and fast.
+fn key_dwell() -> std::time::Duration {
+    std::time::Duration::from_millis(match pace() {
+        Pace::Slow => 28,
+        Pace::Normal => 10,
+        Pace::Fast => 3,
     })
 }
 
@@ -397,6 +429,39 @@ pub fn click_at(x: f64, y: f64) -> bool {
             return false;
         }
         sys::click(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// A double click at a point: the pointer glides there once, then both pairs
+/// carry the system's click count so a list row or file opens as it does by hand.
+pub fn double_click_at(x: f64, y: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if !x.is_finite() || !y.is_finite() || !sys::allowed() {
+            return false;
+        }
+        sys::double_click(x, y)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// Moves the pointer to a point the way a hand does, without pressing.
+pub fn move_to(x: f64, y: f64) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if !x.is_finite() || !y.is_finite() || !sys::allowed() {
+            return false;
+        }
+        sys::move_to(x, y)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -756,6 +821,9 @@ mod sys {
         /// and no content.
         fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
         fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        /// The current pointer event, and its location — the start of a glide.
+        fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+        fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         fn CGEventCreateScrollWheelEvent2(
             source: CGEventSourceRef,
             units: u32,
@@ -814,29 +882,98 @@ mod sys {
         fn CFRelease(cf: *const c_void);
     }
 
-    /// Moves the pointer, then presses and releases the left button.
-    pub(super) fn click(x: f64, y: f64) -> bool {
-        if !allowed() {
+    /// kCGEventMouseMoved and kCGMouseEventClickState.
+    const MOVED: u32 = 5;
+    const CLICK_STATE: u32 = 1;
+
+    fn pointer_now() -> Option<CGPoint> {
+        // SAFETY: a null source creates a current-state event; the location is
+        // read before the event is released.
+        unsafe {
+            let event = CGEventCreate(std::ptr::null_mut());
+            if event.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(event);
+            CFRelease(event as *const c_void);
+            if p.x.is_finite() && p.y.is_finite() {
+                Some(p)
+            } else {
+                None
+            }
+        }
+    }
+
+    unsafe fn post_mouse(source: CGEventSourceRef, kind: u32, at: CGPoint) -> bool {
+        let event = unsafe { CGEventCreateMouseEvent(source, kind, at, LEFT_BUTTON) };
+        if event.is_null() {
             return false;
         }
-        let point = CGPoint { x, y };
-        // SAFETY: two events created and released exactly once; the source is
-        // released after them. Posting copies the event into the system.
-        unsafe {
-            let _ = CGWarpMouseCursorPosition(point);
-            let source = CGEventSourceCreate(HID_STATE);
-            if source.is_null() {
-                return false;
+        tag(event);
+        unsafe { CGEventPost(HID_TAP, event) };
+        unsafe { CFRelease(event as *const c_void) };
+        true
+    }
+
+    /// Glides the pointer from where it is to `to` in a gentle curve: paused
+    /// ease, a bend that keeps it off the straight rail, and a final event at
+    /// the exact point so hover targets are certain where it stopped.
+    unsafe fn glide(source: CGEventSourceRef, to: CGPoint) {
+        let Some(from) = pointer_now() else {
+            // No reading of the current pointer: warp once so the click still
+            // lands, then carry on as a zero-length glide.
+            unsafe { CGWarpMouseCursorPosition(to) };
+            return;
+        };
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let duration = super::move_duration(dist);
+        let steps = ((duration.as_millis() / 8).clamp(4, 26)) as usize;
+        if dist >= 2.0 && duration.as_millis() > 0 {
+            let sign = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| if d.subsec_nanos() % 2 == 0 { 1.0 } else { -1.0 })
+                .unwrap_or(1.0);
+            let bend = (dist * 0.07).clamp(3.0, 18.0) * sign;
+            let nx = -dy / dist;
+            let ny = dx / dist;
+            let cx = (from.x + to.x) / 2.0 + nx * bend;
+            let cy = (from.y + to.y) / 2.0 + ny * bend;
+            let per = duration / steps as u32;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let e = t * t * (3.0 - 2.0 * t);
+                // Quadratic Bézier at the eased parameter.
+                let u = 1.0 - e;
+                let px = u * u * from.x + 2.0 * u * e * cx + e * e * to.x;
+                let py = u * u * from.y + 2.0 * u * e * cy + e * e * to.y;
+                unsafe { post_mouse(source, MOVED, CGPoint { x: px, y: py }) };
+                if !per.is_zero() {
+                    std::thread::sleep(per);
+                }
             }
-            let down = CGEventCreateMouseEvent(source, LEFT_DOWN, point, LEFT_BUTTON);
-            let up = CGEventCreateMouseEvent(source, LEFT_UP, point, LEFT_BUTTON);
+        }
+        unsafe { post_mouse(source, MOVED, to) };
+    }
+
+    unsafe fn click_pair(source: CGEventSourceRef, at: CGPoint, count: i64) -> bool {
+        // SAFETY: two events created and released exactly once; the source is
+        // released by the caller. Posting copies the event into the system.
+        unsafe {
+            let down = CGEventCreateMouseEvent(source, LEFT_DOWN, at, LEFT_BUTTON);
+            let up = CGEventCreateMouseEvent(source, LEFT_UP, at, LEFT_BUTTON);
             let mut ok = false;
             if !down.is_null() && !up.is_null() {
+                if count > 1 {
+                    CGEventSetIntegerValueField(down, CLICK_STATE, count);
+                    CGEventSetIntegerValueField(up, CLICK_STATE, count);
+                }
                 tag(down);
                 tag(up);
                 CGEventPost(HID_TAP, down);
-                // A click with no dwell is a click in the same millisecond as the
-                // move, and some apps rate-limit that into nothing.
+                // A click with no dwell is a click in the same millisecond as
+                // the move, and some apps rate-limit that into nothing.
                 std::thread::sleep(super::click_dwell());
                 CGEventPost(HID_TAP, up);
                 ok = true;
@@ -847,11 +984,82 @@ mod sys {
             if !up.is_null() {
                 CFRelease(up as *const c_void);
             }
+            ok
+        }
+    }
+
+    /// Glides to the point, settles, then presses and releases the left button.
+    pub(super) fn click(x: f64, y: f64) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let point = CGPoint { x, y };
+        // SAFETY: source created and released once; every event is released in
+        // its helper. Posting copies the event into the system.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            glide(source, point);
+            let hover = super::hover_dwell();
+            if !hover.is_zero() {
+                std::thread::sleep(hover);
+            }
+            let ok = click_pair(source, point, 1);
             CFRelease(source as *const c_void);
             if ok {
                 note_own_post();
             }
             ok
+        }
+    }
+
+    /// One glide, two pairs: the second pair marks click state 2 the way the
+    /// system reports a double click.
+    pub(super) fn double_click(x: f64, y: f64) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let point = CGPoint { x, y };
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            glide(source, point);
+            let hover = super::hover_dwell();
+            if !hover.is_zero() {
+                std::thread::sleep(hover);
+            }
+            let first = click_pair(source, point, 1);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let second = click_pair(source, point, 2);
+            CFRelease(source as *const c_void);
+            if first && second {
+                note_own_post();
+            }
+            first && second
+        }
+    }
+
+    pub(super) fn move_to(x: f64, y: f64) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let point = CGPoint { x, y };
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            glide(source, point);
+            CFRelease(source as *const c_void);
+            note_own_post();
+            true
         }
     }
 
@@ -863,11 +1071,12 @@ mod sys {
         let point = CGPoint { x, y };
         // SAFETY: event created/released once; source released once.
         unsafe {
-            let _ = CGWarpMouseCursorPosition(point);
             let source = CGEventSourceCreate(HID_STATE);
             if source.is_null() {
                 return false;
             }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            glide(source, point);
             let event = CGEventCreateScrollWheelEvent2(source, SCROLL_UNIT_LINE, 2, dy, dx, 0);
             let mut ok = false;
             if !event.is_null() {
@@ -899,8 +1108,12 @@ mod sys {
             if source.is_null() {
                 return false;
             }
-            let down =
-                CGEventCreateMouseEvent(source, LEFT_DOWN, CGPoint { x: x1, y: y1 }, LEFT_BUTTON);
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            let from = CGPoint { x: x1, y: y1 };
+            let to = CGPoint { x: x2, y: y2 };
+            glide(source, from);
+            std::thread::sleep(super::hover_dwell());
+            let down = CGEventCreateMouseEvent(source, LEFT_DOWN, from, LEFT_BUTTON);
             if down.is_null() {
                 CFRelease(source as *const c_void);
                 return false;
@@ -908,11 +1121,19 @@ mod sys {
             tag(down);
             CGEventPost(HID_TAP, down);
             CFRelease(down as *const c_void);
-            let steps = 8;
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let steps = ((dist / 28.0).round() as usize).clamp(10, 26);
+            // A drag rarely runs ruler-straight: bend the path a little.
+            let cx = (x1 + x2) / 2.0 - dy * 0.06;
+            let cy = (y1 + y2) / 2.0 + dx * 0.06;
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
-                let px = x1 + (x2 - x1) * t;
-                let py = y1 + (y2 - y1) * t;
+                let e = t * t * (3.0 - 2.0 * t);
+                let u = 1.0 - e;
+                let px = u * u * x1 + 2.0 * u * e * cx + e * e * x2;
+                let py = u * u * y1 + 2.0 * u * e * cy + e * e * y2;
                 let ev =
                     CGEventCreateMouseEvent(source, DRAGGED, CGPoint { x: px, y: py }, LEFT_BUTTON);
                 if !ev.is_null() {
@@ -922,8 +1143,7 @@ mod sys {
                 }
                 std::thread::sleep(super::drag_step());
             }
-            let up =
-                CGEventCreateMouseEvent(source, LEFT_UP, CGPoint { x: x2, y: y2 }, LEFT_BUTTON);
+            let up = CGEventCreateMouseEvent(source, LEFT_UP, to, LEFT_BUTTON);
             if !up.is_null() {
                 tag(up);
                 CGEventPost(HID_TAP, up);
@@ -964,6 +1184,7 @@ mod sys {
             tag(down);
             tag(up);
             CGEventPost(HID_TAP, down);
+            std::thread::sleep(super::key_dwell());
             CGEventPost(HID_TAP, up);
             CFRelease(down as *const c_void);
             CFRelease(up as *const c_void);
@@ -1001,6 +1222,7 @@ mod sys {
                 tag(down);
                 tag(up);
                 CGEventPost(HID_TAP, down);
+                std::thread::sleep(super::key_dwell());
                 CGEventPost(HID_TAP, up);
                 note_own_post();
             }

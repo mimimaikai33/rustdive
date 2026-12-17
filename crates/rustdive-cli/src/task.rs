@@ -143,6 +143,11 @@ pub trait Host {
         Err("this host cannot click".into())
     }
 
+    /// Double-click the centre of a resolved node's frame.
+    fn double_click(&mut self, _id: NodeId) -> Result<Press, String> {
+        Err("this host cannot double click".into())
+    }
+
     /// Scroll at the centre of a resolved node's frame.
     fn scroll(&mut self, _id: NodeId, _dx: i32, _dy: i32) -> Result<Press, String> {
         Err("this host cannot scroll".into())
@@ -326,31 +331,19 @@ impl Host for MacHost {
     }
 
     fn click(&mut self, id: NodeId) -> Result<Press, String> {
-        if crate::serve::brake_is_set() {
-            return Err("stopped — clear it with `rustdive stop --clear`".into());
-        }
-        let node = self
-            .tree
-            .as_ref()
-            .and_then(|t| t.nodes.iter().find(|n| n.id == id))
-            .or_else(|| self.menus.iter().find(|n| n.id == id))
-            .ok_or_else(|| "node not in the tree of this step — nothing clicked".to_string())?
-            .clone();
-        if !node.bounds.area().is_finite() || node.bounds.area() <= 0.0 {
-            return Err("node has no clickable frame".into());
-        }
-        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
-            return Err("target app is not frontmost — nothing clicked".into());
-        }
-        let factor = if self.scale.factor > 0.0 {
-            self.scale.factor
-        } else {
-            1.0
-        };
-        let c = node.bounds.center();
-        let ok = rustdive_mac::input::click_at(c.x / factor, c.y / factor);
+        let (x, y) = self.clickable_point(id)?;
+        let ok = rustdive_mac::input::click_at(x, y);
         Ok(Press {
-            action: format!("click {:.0},{:.0} pt", c.x / factor, c.y / factor),
+            action: format!("click {x:.0},{y:.0} pt"),
+            performed: ok,
+        })
+    }
+
+    fn double_click(&mut self, id: NodeId) -> Result<Press, String> {
+        let (x, y) = self.clickable_point(id)?;
+        let ok = rustdive_mac::input::double_click_at(x, y);
+        Ok(Press {
+            action: format!("double click {x:.0},{y:.0} pt"),
             performed: ok,
         })
     }
@@ -509,6 +502,32 @@ impl MacHost {
             std::thread::sleep(std::time::Duration::from_millis(80));
         }
         candidate
+    }
+
+    /// The window point at the centre of a node this host may click right now.
+    fn clickable_point(&self, id: NodeId) -> Result<(f64, f64), String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let node = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.nodes.iter().find(|n| n.id == id))
+            .or_else(|| self.menus.iter().find(|n| n.id == id))
+            .ok_or_else(|| "node not in the tree of this step — nothing clicked".to_string())?;
+        if !node.bounds.area().is_finite() || node.bounds.area() <= 0.0 {
+            return Err("node has no clickable frame".into());
+        }
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — nothing clicked".into());
+        }
+        let factor = if self.scale.factor > 0.0 {
+            self.scale.factor
+        } else {
+            1.0
+        };
+        let c = node.bounds.center();
+        Ok((c.x / factor, c.y / factor))
     }
 }
 

@@ -1047,71 +1047,84 @@ mod imp {
                 return Err(SourceError::Os("image handler refused the image".into()));
             }
 
-            let Some(request) = new_object("VNRecognizeTextRequest") else {
-                m_release(handler, "release");
-                return Err(SourceError::Unsupported("Vision has no text request"));
-            };
-            m_void_i64(request, "setRecognitionLevel:", ACCURATE);
-            // Language correction repairs words against a dictionary. On a
-            // screen full of file names that is a small win and on prose it is a
-            // large one; measured, it costs nothing noticeable.
-            m_void_bool(request, "setUsesLanguageCorrection:", true);
-            // Restrict recognition to the session locale instead of guessing
-            // across every installed language. Environment override wins.
-            if let Some(locale) = ocr_locale()
-                && let Ok(c) = CString::new(locale)
-            {
-                let ns = class("NSString");
-                if !ns.is_null() {
-                    let lang = m_class_str(ns, "stringWithUTF8String:", c.as_ptr());
-                    if !lang.is_null()
-                        && let Some(arr) = array_of(lang)
-                    {
-                        m_void_id(request, "setRecognitionLanguages:", arr);
+            // TextRecognition occasionally refuses a request it answers a
+            // moment later (CRImageReaderError 1, seen intermittently on a full
+            // Retina window). A fresh request is the whole fix and it costs
+            // nothing on the path that succeeds first.
+            for attempt in 0..3 {
+                let Some(request) = new_object("VNRecognizeTextRequest") else {
+                    m_release(handler, "release");
+                    return Err(SourceError::Unsupported("Vision has no text request"));
+                };
+                m_void_i64(request, "setRecognitionLevel:", ACCURATE);
+                // Language correction repairs words against a dictionary. On a
+                // screen full of file names that is a small win and on prose it is
+                // a large one; measured, it costs nothing noticeable.
+                m_void_bool(request, "setUsesLanguageCorrection:", true);
+                // Restrict recognition to the session locale instead of guessing
+                // across every installed language. Environment override wins.
+                if let Some(locale) = ocr_locale()
+                    && let Ok(c) = CString::new(locale)
+                {
+                    let ns = class("NSString");
+                    if !ns.is_null() {
+                        let lang = m_class_str(ns, "stringWithUTF8String:", c.as_ptr());
+                        if !lang.is_null()
+                            && let Some(arr) = array_of(lang)
+                        {
+                            m_void_id(request, "setRecognitionLanguages:", arr);
+                        }
                     }
                 }
-            }
 
-            // One request in an array. `arrayWithObject:` and not
-            // `initWithObjects:`: the latter is variadic and needs a nil
-            // terminator, which a fixed `objc_msgSend` signature cannot supply.
-            let Some(array) = array_of(request) else {
+                // One request in an array. `arrayWithObject:` and not
+                // `initWithObjects:`: the latter is variadic and needs a nil
+                // terminator, which a fixed `objc_msgSend` signature cannot supply.
+                let Some(array) = array_of(request) else {
+                    m_release(request, "release");
+                    m_release(handler, "release");
+                    return Err(SourceError::Os("no array for the request".into()));
+                };
+
+                let mut err: Id = std::ptr::null();
+                let ok = m_bool_err(handler, "performRequests:error:", array, &mut err);
+                if ok == 0 {
+                    m_release(request, "release");
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        continue;
+                    }
+                    m_release(handler, "release");
+                    return Err(SourceError::Os(match error_text(err) {
+                        Some(text) => format!("Vision refused: {text}"),
+                        None => "Vision refused the request".into(),
+                    }));
+                }
+
+                // The observations live in the request; they are read before it is
+                // released.
+                let results = m_no_args(request, "results");
+                let mut out: Vec<TextLine> = Vec::new();
+                if !results.is_null() {
+                    let n = CFArrayGetCount(results as CFArrayRef);
+                    out.reserve(n.max(0) as usize);
+                    for i in 0..n {
+                        let obs = CFArrayGetValueAtIndex(results as CFArrayRef, i);
+                        if obs.is_null() {
+                            continue;
+                        }
+                        let Some(line) = line_of(obs, pixels) else {
+                            continue;
+                        };
+                        out.push(line);
+                    }
+                }
                 m_release(request, "release");
                 m_release(handler, "release");
-                return Err(SourceError::Os("no array for the request".into()));
-            };
-
-            let mut err: Id = std::ptr::null();
-            let ok = m_bool_err(handler, "performRequests:error:", array, &mut err);
+                return Ok(out);
+            }
             m_release(handler, "release");
-            if ok == 0 {
-                m_release(request, "release");
-                return Err(SourceError::Os(match error_text(err) {
-                    Some(text) => format!("Vision refused: {text}"),
-                    None => "Vision refused the request".into(),
-                }));
-            }
-
-            // The observations live in the request; they are read before it is
-            // released.
-            let results = m_no_args(request, "results");
-            let mut out: Vec<TextLine> = Vec::new();
-            if !results.is_null() {
-                let n = CFArrayGetCount(results as CFArrayRef);
-                out.reserve(n.max(0) as usize);
-                for i in 0..n {
-                    let obs = CFArrayGetValueAtIndex(results as CFArrayRef, i);
-                    if obs.is_null() {
-                        continue;
-                    }
-                    let Some(line) = line_of(obs, pixels) else {
-                        continue;
-                    };
-                    out.push(line);
-                }
-            }
-            m_release(request, "release");
-            Ok(out)
+            Err(SourceError::Os("Vision refused the request".into()))
         }
     }
 

@@ -909,6 +909,22 @@ fn one_step(
         quote(&proposal.why)
     );
 
+    // A model that keeps proposing the same press/click on a target that
+    // already went through is looping, not asking for a second click: a second
+    // click on "Send" or "Delete" is never what the person meant.
+    if matches!(proposal.action.as_str(), "press" | "click" | "double_click")
+        && round.history.iter().any(|last| {
+            let goal_now = press_goal_key(&proposal.goal);
+            let goal_was = press_goal_key(&last.goal);
+            !goal_now.is_empty() && goal_now == goal_was && matches!(last.result, "sent" | "green")
+        })
+    {
+        let mut r = report(round, &proposal, None, Stop::Repeat.tag(), model_ms, t_step);
+        r.note = "the same step again — not clicked twice".to_string();
+        say!(on, "  {}", r.note);
+        return Ok(StepEnd::Stop(r, Stop::Repeat));
+    }
+
     // Non-target typed actions: read, wait, type, key, launch, switch_app.
     if matches!(
         proposal.action.as_str(),
@@ -918,10 +934,7 @@ fn one_step(
         // not recognise its own result. Sending the same text, key or launch
         // twice is never what the person asked for; the history is right there.
         let launch = matches!(proposal.action.as_str(), "launch" | "switch_app");
-        let same_as_last = matches!(
-            proposal.action.as_str(),
-            "type" | "key" | "launch" | "switch_app"
-        ) && round.history.iter().any(|last| {
+        let same_as_last = round.history.iter().any(|last| {
             let goal_now = proposal.goal.trim().to_lowercase();
             let goal_was = last.goal.trim().to_lowercase();
             let same_goal = if launch {
@@ -1281,8 +1294,20 @@ fn one_step(
         ),
     )
     .map_err(Fail::Journal)?;
-    let pressed = match proposal.action.as_str() {
+    let mut mouse_clicked = proposal.action == "click";
+    let mut pressed = match proposal.action.as_str() {
+        // A visible window element is clicked like a hand would: the pointer
+        // glides there and the button goes down. Only when the element has no
+        // frame (a menu item) or the click is refused does AXPress take over.
+        "press" => match host.click(node_id) {
+            Ok(p) if p.performed => {
+                mouse_clicked = true;
+                Ok(p)
+            }
+            other => host.press(node_id).or(other),
+        },
         "click" => host.click(node_id),
+        "double_click" => host.double_click(node_id),
         "scroll" => {
             let amount = proposal.amount.unwrap_or(3).clamp(1, 2000) as i32;
             let (dx, dy) = match proposal.direction.as_deref() {
@@ -1315,6 +1340,28 @@ fn one_step(
         _ => host.press(node_id),
     }
     .map_err(|e| Fail::Tree(format!("Action failed: {e}")))?;
+
+    // A control with no usable AX action (web rows, canvases) answers an
+    // AXPress with nothing. A real mouse click at its centre is what a hand
+    // does there.
+    if !pressed.performed
+        && matches!(proposal.action.as_str(), "press" | "click")
+        && let Ok(clicked) = host.click(node_id)
+        && clicked.performed
+    {
+        mouse_clicked = true;
+        pressed = clicked;
+        record(
+            settings.journal,
+            Kind::Act,
+            format!(
+                "do step={n}/{bound} plan={:?} id={} action={} sent=true retry=mouse",
+                proposal.goal, node_id.0, pressed.action
+            ),
+        )
+        .map_err(Fail::Journal)?;
+        say!(on, "  Retry    {} (no AX action)", pressed.action);
+    }
     record(
         settings.journal,
         Kind::Act,
@@ -1344,7 +1391,7 @@ fn one_step(
             Stop::Sent,
         ));
     }
-    if !matches!(proposal.action.as_str(), "press" | "click") {
+    if !matches!(proposal.action.as_str(), "press" | "click" | "double_click") {
         // Scroll/drag have no target-node postcondition; report sent (not
         // green) so the next observation decides what changed.
         return Ok(StepEnd::Next(report(
@@ -1365,7 +1412,7 @@ fn one_step(
     // the model round trip in which the loop looks at nothing, and an interrupt
     // that only landed after the whole budget would arrive when it is worth
     // nothing.
-    let verdict = match task::settle_in_pieces(
+    let mut verdict = match task::settle_in_pieces(
         host,
         &before,
         node_id,
@@ -1384,6 +1431,67 @@ fn one_step(
             });
         }
     };
+
+    // A press that moved nothing gets the other way once — the mouse if AX
+    // reported success, AX if the mouse click landed without effect.
+    let retry = if !verdict.ok() && proposal.action == "press" {
+        if mouse_clicked {
+            host.press(node_id)
+        } else {
+            host.click(node_id)
+        }
+    } else {
+        Err(String::new())
+    };
+    if let Ok(clicked) = retry
+        && clicked.performed
+    {
+        record(
+            settings.journal,
+            Kind::Act,
+            format!(
+                "do step={n}/{bound} plan={:?} id={} action={} sent=true retry={}",
+                proposal.goal,
+                node_id.0,
+                clicked.action,
+                if mouse_clicked {
+                    "ax-after-mouse"
+                } else {
+                    "mouse-after-ax"
+                }
+            ),
+        )
+        .map_err(Fail::Journal)?;
+        say!(
+            on,
+            "  Retry    {} after {} without effect",
+            clicked.action,
+            if mouse_clicked {
+                "a click"
+            } else {
+                "an AX press"
+            }
+        );
+        match task::settle_in_pieces(
+            host,
+            &before,
+            node_id,
+            front_before,
+            settings.budget_ms,
+            None,
+            &mut check,
+        )
+        .map_err(|e| Fail::Tree(format!("Postcondition not measurable: {e}")))?
+        {
+            task::Settled::Verdict(v) => verdict = v,
+            task::Settled::Interrupted(why) => {
+                return Ok(StepEnd::Interrupted {
+                    why,
+                    model_ms: Some(model_ms),
+                });
+            }
+        }
+    }
 
     record(
         settings.journal,
@@ -1548,6 +1656,7 @@ Answer with ONE JSON object and nothing else.
 
 press:      {"action":"press","goal":"<element name>","why":"..."}
 click:      {"action":"click","goal":"<element name>","why":"..."}
+double_click: {"action":"double_click","goal":"<element name>","why":"..."}
 type:       {"action":"type","text":"<exact characters>","why":"..."}
 key:        {"action":"key","key":"return|tab|escape|backspace|left|right|up|down","why":"..."}
 scroll:     {"action":"scroll","goal":"<element>","direction":"down","amount":300,"why":"..."}
@@ -1738,6 +1847,7 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         "type",
         "key",
         "click",
+        "double_click",
         "scroll",
         "drag",
         "wait",
@@ -1880,6 +1990,31 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
 }
 
 /// Canonical app names so "Rechner" and "Calculator" are the same launch.
+/// Comparable key for a press/click goal: lower case, quotes and a leading
+/// role word stripped, so `7`, `"7"` and `Button "7"` name the same target.
+fn press_goal_key(goal: &str) -> String {
+    let mut key = goal.trim().to_lowercase();
+    for role in [
+        "button ",
+        "radio button ",
+        "checkbox ",
+        "check box ",
+        "link ",
+        "menu item ",
+        "tab ",
+        "text field ",
+        "static text ",
+        "image ",
+        "window ",
+    ] {
+        if let Some(rest) = key.strip_prefix(role) {
+            key = rest.trim().to_string();
+            break;
+        }
+    }
+    key.trim_matches(['"', '\'']).trim().to_string()
+}
+
 fn same_app_name(a: &str, b: &str) -> bool {
     let canon = |s: &str| {
         crate::intent::app_alias(s)
@@ -2512,8 +2647,8 @@ mod tests {
     #[test]
     fn budget_erschoepft() {
         let path = journal("budget");
-        let mut host = Attrappe::neu(vec![knopf("Next")]);
-        let mut model = Skript::neu(vec![step("Next"), step("Next"), step("Next")]);
+        let mut host = Attrappe::neu(vec![knopf("One"), knopf("Two"), knopf("Three")]);
+        let mut model = Skript::neu(vec![step("One"), step("Two"), step("Three")]);
         let mut s = einstellungen(&path, true, false, &kein_halt);
         s.max_steps = 2;
 
@@ -3201,6 +3336,25 @@ mod tests {
         let summary = drive(&mut host, "type banana", Some(&mut model), &s);
         assert_eq!(summary.stop, Stop::Repeat);
         assert_eq!(host.tipped, vec!["banana".to_string()]);
+        assert_eq!(summary.steps.len(), 2);
+        assert_eq!(summary.steps[1].result, "repeat");
+    }
+
+    /// A model that keeps proposing the same press (here under two spellings
+    /// of the name) does not click the control twice: the second proposal ends
+    /// the plan as a repeat.
+    #[test]
+    fn a_press_is_not_clicked_twice() {
+        let path = journal("press-einmal");
+        let mut host = Attrappe::neu(vec![knopf("7")]);
+        let mut model = Skript::neu(vec![
+            step("7"),
+            r#"{"action":"press","goal":"Button \"7\"","why":"again"}"#.to_string(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "press 7", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Repeat);
+        assert_eq!(host.gedrueckt.len(), 1);
         assert_eq!(summary.steps.len(), 2);
         assert_eq!(summary.steps[1].result, "repeat");
     }

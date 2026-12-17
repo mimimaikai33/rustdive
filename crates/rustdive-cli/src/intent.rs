@@ -1847,7 +1847,7 @@ fn launch_step(app: &str, goal: &str, wait: bool) -> (bool, String, Option<Strin
         // front ("open a new tab" is caught by the table above, this is the
         // long tail).
         if let Some(pid) = previous {
-            let ok = crate::run::run(pid, goal, true, 180);
+            let ok = crate::run::run_with(pid, goal, true, 180, true);
             let shown = crate::chat::keywords(goal).join(" ");
             return (ok, shown, None);
         }
@@ -1956,8 +1956,11 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
             }
             Step::Run { goal } => {
                 let pid = front_pid();
+                // The screen is the second chance: when the tree has no
+                // candidate (a canvas, a CAPTCHA, a web surface that reports
+                // nothing), OCR and the vision role may still name the target.
                 let ok = match pid {
-                    Some(pid) => crate::run::run(pid, goal, true, 180),
+                    Some(pid) => crate::run::run_with(pid, goal, true, 180, true),
                     None => false,
                 };
                 (ok, format!("Action {goal}"))
