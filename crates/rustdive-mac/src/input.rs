@@ -206,6 +206,131 @@ pub fn press_key(key: Key) -> bool {
     }
 }
 
+/// The modifier masks of a posted key combination (`CGEventFlags`).
+const FLAG_SHIFT: u64 = 1 << 17;
+const FLAG_CONTROL: u64 = 1 << 18;
+const FLAG_ALTERNATE: u64 = 1 << 19;
+const FLAG_COMMAND: u64 = 1 << 20;
+
+/// A key combination such as `cmd+t`, `cmd+shift+z`, `ctrl+cmd+f`.
+///
+/// Pure: no machine, no permission. The key part may be a single character, a
+/// `Key` name (`return`, `tab`, `left`, …) or a common punctuation name.
+pub fn chord(spec: &str) -> Option<(u64, u16)> {
+    let parts: Vec<&str> = spec
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut flags = 0u64;
+    for m in &parts[..parts.len() - 1] {
+        let word = m.to_ascii_lowercase();
+        flags |= match word.as_str() {
+            "cmd" | "command" | "meta" | "super" => FLAG_COMMAND,
+            "ctrl" | "control" => FLAG_CONTROL,
+            "alt" | "opt" | "option" => FLAG_ALTERNATE,
+            "shift" => FLAG_SHIFT,
+            _ => return None,
+        };
+    }
+    if flags == 0 {
+        return None;
+    }
+    let key = chord_key(parts[parts.len() - 1])?;
+    Some((flags, key))
+}
+
+/// Virtual keycode of the non-modifier half of a chord.
+pub fn chord_key(name: &str) -> Option<u16> {
+    if let Some(k) = Key::from_name(name) {
+        return Some(k.code());
+    }
+    let low = name.trim().to_ascii_lowercase();
+    let code = match low.as_str() {
+        "space" | "leertaste" => 0x31,
+        "del" | "forwarddelete" => 0x75,
+        "home" | "pos1" => 0x73,
+        "end" | "ende" => 0x77,
+        "pageup" | "page_up" | "prior" => 0x74,
+        "pagedown" | "page_down" | "next" => 0x79,
+        "minus" | "-" => 0x1B,
+        "plus" | "=" => 0x18,
+        "comma" | "," => 0x2B,
+        "period" | "." => 0x2F,
+        "slash" | "/" => 0x2C,
+        "[" | "bracketleft" => 0x21,
+        "]" | "bracketright" => 0x1E,
+        _ => single_keycode(&low)?,
+    };
+    Some(code)
+}
+
+fn single_keycode(low: &str) -> Option<u16> {
+    let mut chars = low.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(match ch {
+        'a' => 0x00,
+        's' => 0x01,
+        'd' => 0x02,
+        'f' => 0x03,
+        'h' => 0x04,
+        'g' => 0x05,
+        'z' => 0x06,
+        'x' => 0x07,
+        'c' => 0x08,
+        'v' => 0x09,
+        'b' => 0x0B,
+        'q' => 0x0C,
+        'w' => 0x0D,
+        'e' => 0x0E,
+        'r' => 0x0F,
+        'y' => 0x10,
+        't' => 0x11,
+        '1' => 0x12,
+        '2' => 0x13,
+        '3' => 0x14,
+        '4' => 0x15,
+        '6' => 0x16,
+        '5' => 0x17,
+        '9' => 0x19,
+        '7' => 0x1A,
+        '8' => 0x1C,
+        '0' => 0x1D,
+        'o' => 0x1F,
+        'u' => 0x20,
+        'i' => 0x22,
+        'p' => 0x23,
+        'l' => 0x25,
+        'j' => 0x26,
+        'k' => 0x28,
+        'n' => 0x2D,
+        'm' => 0x2E,
+        _ => return None,
+    })
+}
+
+/// Posts either half of a shortcut down and up with the modifier flags held.
+pub fn press_chord(spec: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match chord(spec) {
+            Some((flags, keycode)) => sys::press_chord(flags, keycode),
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = spec;
+        false
+    }
+}
+
 /// Clicks once at a point, in points from the top-left of the main screen.
 ///
 /// The fallback for everything `AXPress` cannot do. Measured on a WebKit
@@ -565,6 +690,7 @@ mod sys {
         fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, key: u16, down: bool)
         -> CGEventRef;
         fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: usize, units: *const u16);
+        fn CGEventSetFlags(event: CGEventRef, flags: u64);
         fn CGEventPost(tap: u32, event: CGEventRef);
         fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
@@ -796,6 +922,40 @@ mod sys {
     /// The permission without which every event lands in nowhere.
     pub(super) fn allowed() -> bool {
         crate::tcc_status().accessibility
+    }
+
+    /// Posts a shortcut: key down and up with modifier flags on both events.
+    pub(super) fn press_chord(flags: u64, key: u16) -> bool {
+        if !allowed() {
+            return false;
+        }
+        // SAFETY: both events created and released once; source released once.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return false;
+            }
+            let down = CGEventCreateKeyboardEvent(source, key, true);
+            let up = CGEventCreateKeyboardEvent(source, key, false);
+            let ok = !down.is_null() && !up.is_null();
+            if ok {
+                CGEventSetFlags(down, flags);
+                CGEventSetFlags(up, flags);
+                tag(down);
+                tag(up);
+                CGEventPost(HID_TAP, down);
+                CGEventPost(HID_TAP, up);
+                note_own_post();
+            }
+            if !down.is_null() {
+                CFRelease(down as *const c_void);
+            }
+            if !up.is_null() {
+                CFRelease(up as *const c_void);
+            }
+            CFRelease(source as *const c_void);
+            ok
+        }
     }
 
     pub fn press(key: u16) -> bool {
@@ -1179,5 +1339,27 @@ mod tests {
         for r in all {
             assert!(!r.message().is_empty(), "{r:?}");
         }
+    }
+
+    #[test]
+    fn shortcuts_parse_to_flags_and_the_right_keycode() {
+        assert_eq!(super::chord("cmd+t"), Some((super::FLAG_COMMAND, 0x11)));
+        assert_eq!(
+            super::chord("command+shift+z"),
+            Some((super::FLAG_COMMAND | super::FLAG_SHIFT, 0x06))
+        );
+        assert_eq!(
+            super::chord("ctrl+cmd+f"),
+            Some((super::FLAG_CONTROL | super::FLAG_COMMAND, 0x03))
+        );
+        assert_eq!(
+            super::chord("cmd+return"),
+            Some((super::FLAG_COMMAND, 0x24))
+        );
+        assert_eq!(super::chord("cmd+["), Some((super::FLAG_COMMAND, 0x21)));
+        assert_eq!(super::chord("cmd+space"), Some((super::FLAG_COMMAND, 0x31)));
+        assert_eq!(super::chord("t"), None, "a bare key is no chord");
+        assert_eq!(super::chord("cmd+"), None);
+        assert_eq!(super::chord("hyper+t"), None);
     }
 }

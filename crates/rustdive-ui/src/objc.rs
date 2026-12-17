@@ -68,7 +68,12 @@ unsafe extern "C" {
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
     fn object_getClass(obj: Id) -> Id;
-    fn class_replaceMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> *const c_void;
+    fn class_replaceMethod(
+        cls: Id,
+        name: Sel,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> *const c_void;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -591,9 +596,12 @@ impl Fenster {
         // macOS 14 prefers `activate`; the old selector is kept as well for
         // older systems and is checked first so it can never be an unknown one.
         let name = sel("activate");
-        let responds =
-            send!(unsafe extern "C" fn(Id, Sel, Sel) -> i8, self.app, "respondsToSelector:", name)
-                != 0;
+        let responds = send!(
+            unsafe extern "C" fn(Id, Sel, Sel) -> i8,
+            self.app,
+            "respondsToSelector:",
+            name
+        ) != 0;
         if responds {
             send!(unsafe extern "C" fn(Id, Sel), self.app, "activate");
         }
@@ -633,7 +641,6 @@ pub fn app_aktivieren(pid: i32) {
 }
 
 impl Fenster {
-
     /// Resizes the panel to `w` × `h` points, keeping its top edge and its
     /// horizontal centre where they are. The composer calls this every tick
     /// while it opens around the orb, so the window unfolds instead of

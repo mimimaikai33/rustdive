@@ -11,6 +11,43 @@ The floating composer, and the speech pipeline it stands on made to work again.
 
 ### Added
 
+- **Spoken commands act first, answer only when asked.** A new router
+  (`rustdive::intent`) maps German and English sentences to steps in
+  microseconds: app launches with localized names ("Starte Notizen" →
+  `Notes`), macOS shortcuts (`cmd+t`, `cmd+w`, `cmd+z`, `cmd+q`, `cmd+s`,
+  `ctrl+cmd+f`, `cmd+[`/`cmd+]`, arrow/navigation keys), wheel scroll, typing,
+  single keys, `run`'s ranker and gate for everything else, and chains split on
+  "und"/"dann" ("Öffne Safari und mach einen neuen Tab"). Unrecognised
+  imperative sentences go to `run`, never to the chat model's prose. The
+  composer's stop/help/action results show a step trace on the card.
+- **Service ops for spoken depth:** `scroll` (same brake/frontmost/window
+  refusals and journaling as the CLI) and modifier chords in the `type` key op
+  (`cmd+w`, `cmd+shift+z`, `ctrl+cmd+f`); `rustdive-mac/src/input.rs` gained
+  `chord()`/`press_chord()` with a keycode table and unit tests.
+- **Live visual stream:** `rustdive stream` (`crates/rustdive-cli/src/stream.rs`)
+  captures the front window, OCRs it, hashes text + dimensions and emits one
+  JSON line per change (`--once`, `--seconds`, `--hz`, `--json`). No frame goes
+  to a model, nothing leaves the machine. The composer reads one snapshot as
+  screen context for questions about what is on screen.
+- **Proactive suggestion chips** in the composer, chosen by the app in front
+  (browser, notes, mail, text editors, calendar, generic) and refreshed twice a
+  second; a tap sends the same phrase a spoken sentence takes. The card stays
+  with the answer and its chips for a few seconds after the voice ends, then
+  folds back to the orb.
+- **`ready` event end to end:** the speech helper's "microphone attached" line
+  becomes `{"event":"ready"}` on `listen --json`; the composer shows
+  "Starting…" until it arrives and "Listening" only once the recognizer is
+  recording, so early words are not lost to a cold recognizer.
+- **Voice selection:** `say::command` picks the most natural installed voice
+  for the language of the text (premium/enhanced/Siri, then curated names:
+  Anna for German, Samantha for English here; `RUSTDIVE_VOICE` overrides) and
+  `say::run` retries without `-v` if the chosen voice is refused.
+- **Composer UI rewritten:** layered orb (three gradients, per-state motion for
+  starting/listening/working/speaking/idle, reduced-motion support), service
+  offline indicator, springy glass card, scrollable answers, suggestion chips,
+  trace lines, and the page reports its needed height (`{op:"fit", h}`) so the
+  panel grows and shrinks with the content (188–460 px) instead of clipping.
+
 - **`rustdive hud`** — the floating composer (`rustdive-ui --hud`): an orb at the
   top centre of the screen in the product's rust hexagon, floating above other
   windows without taking their focus. It listens from the first second; the
@@ -39,6 +76,19 @@ The floating composer, and the speech pipeline it stands on made to work again.
 
 ### Fixed
 
+- **Spoken sentences did nothing because they were answered as prose.** Natural
+  commands ("Mach das Fenster zu", "Starte Notizen" truncated to "Starte",
+  "Was für dich mach einfach weiter") hit `wants_action`'s narrow verb list or
+  failed app lookup, fell through to the chat model and were "confirmed" by an
+  answer while nothing was pressed. The router above now names steps locally;
+  a failed app launch falls back to `run`; only real questions reach the model.
+- **The composer hung in "Working" for half a minute on a stalled chat
+  endpoint.** `llm::answer_with` now connects and reads with a 6 s timeout
+  before falling through to Apple's on-device model (`/usr/bin/fm`, ~1.3 s), so
+  a busy or asleep endpoint costs a pause, not 30 s.
+- **Stale events of a replaced listener could reach the card.** Partial/ready
+  events are now filtered by listener serial like finals; a new sentence clears
+  the old answer and trace before it runs.
 - **The speech helper never worked in the Rust-only build.** Three separate
   faults: `NSDefaultRunLoopMode` was declared as a function although it is an
   exported NSString constant — the run loop jumped into data and died with

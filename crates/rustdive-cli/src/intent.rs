@@ -1,0 +1,1210 @@
+//! Words into steps: the router the composer uses to turn one sentence into
+//! something this Mac can do — fast, and with the same gate underneath.
+//!
+//! The split is deliberate. A small set of phrases is recognised locally in
+//! microseconds ("new tab", "close the window", "open Safari", "scroll down",
+//! "type …", "press return", "open X and new tab"); everything else that looks
+//! like an instruction goes through `run`'s ranking and gate unchanged, and a
+//! real question goes to the chat model. No model decides anything here: the
+//! router only names the keys, `run` and the service still press through the
+//! gate, the brake and the journal.
+
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Open (or bring to front) an installed app. `goal` is the sentence the
+    /// person said, used as a fallback when the app name does not resolve to an
+    /// installed application ("open a new tab" -> `run`).
+    Launch { app: String, goal: String },
+    /// A key or key combination, e.g. `cmd+t`, `return`.
+    Key { combo: String },
+    /// Type text into whatever has the focus.
+    Type { text: String },
+    /// A wheel event: positive `dy` scrolls up, negative scrolls down.
+    Scroll { dx: i32, dy: i32 },
+    /// One goal through `run` in the app in front: rank, gate, press, verify.
+    Run { goal: String },
+}
+
+impl Step {
+    pub fn label(&self) -> String {
+        match self {
+            Step::Launch { app, .. } => format!("open {app}"),
+            Step::Key { combo } => combo.clone(),
+            Step::Type { text } => format!("type {}", text.chars().take(24).collect::<String>()),
+            Step::Scroll { dy, .. } if *dy < 0 => "scroll down".into(),
+            Step::Scroll { dy, .. } if *dy > 0 => "scroll up".into(),
+            Step::Scroll { .. } => "scroll".into(),
+            Step::Run { goal } => goal.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    pub steps: Vec<Step>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Route {
+    Stop,
+    Help,
+    Empty,
+    Answer(String),
+    Act(Plan),
+}
+
+/// A step that ran and whether it was accepted.
+#[derive(Clone, Debug)]
+pub struct Done {
+    pub label: String,
+    pub ok: bool,
+}
+
+/// What the composer shows and speaks after a plan ran.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    pub ok: bool,
+    pub text: String,
+    pub note: String,
+    pub trace: Vec<Done>,
+    pub ms: f64,
+}
+
+const STOP_WORDS: &[&str] = &[
+    "stop",
+    "stop it",
+    "stop that",
+    "halt",
+    "cancel",
+    "cancel that",
+    "abort",
+    "quiet",
+    "stopp",
+    "stoppe",
+    "anhalten",
+    "halt an",
+    "halt stopp",
+    "abbrechen",
+    "abbruch",
+    "ruhe",
+];
+
+const HELP_WORDS: &[&str] = &[
+    "help",
+    "what can you do",
+    "what can i say",
+    "what do you do",
+    "hilfe",
+    "was kannst du",
+    "was kann ich sagen",
+    "wie funktioniert das",
+];
+
+const QUESTION_WORDS: &[&str] = &[
+    "wie", "was", "warum", "wann", "wo", "wer", "wieso", "weshalb", "welche", "welcher", "welches",
+    "how", "what", "why", "when", "where", "who", "which",
+];
+
+const WAKE: &[&str] = &[
+    "hey",
+    "hallo",
+    "hi",
+    "ok",
+    "okay",
+    "bitte",
+    "kannst du",
+    "könntest du",
+    "würdest du",
+    "für mich",
+    "für dich",
+    "mal",
+    "einfach",
+    "doch",
+    "schnell",
+];
+
+/// Lowercase, trimmed, final punctuation dropped, inner spaces collapsed.
+fn plain(text: &str) -> String {
+    let low = text.trim().to_lowercase();
+    let trimmed = low.trim_end_matches(['.', '!', '?', '…', ',', ';', ':']);
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Removes greeting/filler words from the ends. Leading fillers are the wake
+/// words; trailing ones only "bitte"/"mal"/"doch" — a trailing "hallo" is
+/// content ("schreib hallo"), not a greeting.
+fn strip_wake(text: &str) -> &str {
+    const TAIL: &[&str] = &["bitte", "mal", "doch"];
+    let mut s = text.trim();
+    s = s.trim_end_matches(['.', '!', '?', '…', ',', ';']);
+    loop {
+        let low = s.to_lowercase();
+        let mut changed = false;
+        for w in WAKE {
+            let pattern = format!("{w} ");
+            if low.starts_with(&pattern) {
+                let cut = w.len() + 1;
+                if s.is_char_boundary(cut) {
+                    s = s[cut..].trim_start();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            for w in TAIL {
+                let tail = format!(" {w}");
+                if low.ends_with(&tail) && low.len() > tail.len() {
+                    let cut = low.len() - tail.len();
+                    if s.is_char_boundary(cut) {
+                        s = s[..cut].trim_end();
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
+}
+
+fn is_question(low: &str) -> bool {
+    if low.ends_with('?') {
+        return true;
+    }
+    low.split_whitespace()
+        .next()
+        .is_some_and(|w| QUESTION_WORDS.contains(&w))
+}
+
+/// Broader than `chat::wants_action`: an instruction with an imperative verb
+/// that the fast table did not name still goes to `run`, never to the chat
+/// model's prose.
+fn looks_like_command(low: &str) -> bool {
+    const IMPERATIVES: &[&str] = &[
+        "mach",
+        "tue",
+        "geh",
+        "schreib",
+        "schreibe",
+        "tippe",
+        "drück",
+        "druecke",
+        "klick",
+        "wähle",
+        "waehle",
+        "scroll",
+        "scrolle",
+        "ziehe",
+        "kopiere",
+        "füge",
+        "fuege",
+        "speichere",
+        "lösche",
+        "loesche",
+        "beende",
+        "schließe",
+        "schliesse",
+        "starte",
+        "wechsle",
+        "minimiere",
+        "aktiviere",
+        "nimm",
+        "setz",
+        "schalte",
+        "hol",
+        "ruf",
+        "ändere",
+        "aendere",
+        "bewege",
+        "markiere",
+        "ausschneiden",
+        "einfügen",
+        "kopieren",
+        "speichern",
+        "suchen",
+        "finde",
+        "click",
+        "type",
+        "press",
+        "scroll",
+        "open",
+        "close",
+        "save",
+        "copy",
+        "paste",
+        "delete",
+        "select",
+        "switch",
+        "launch",
+        "quit",
+        "move",
+        "drag",
+        "fill",
+        "goto",
+        "go",
+    ];
+    if crate::chat::wants_action(low) {
+        return true;
+    }
+    let first = low.split_whitespace().next().unwrap_or("");
+    IMPERATIVES.contains(&first)
+}
+
+/// Splits a sentence at "und dann", "dann", "und", "and then", "and".
+/// Only used when every part is a recognised command.
+fn split_parts(text: &str) -> Option<Vec<String>> {
+    const SEPS: &[&str] = &[
+        " und dann ",
+        " dann ",
+        " danach ",
+        " and then ",
+        " und ",
+        " and ",
+        "; ",
+    ];
+    let low = text.to_lowercase();
+    for sep in SEPS {
+        if let Some(i) = low.find(sep) {
+            let a = text[..i].trim();
+            let b = text[i + sep.len()..].trim();
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            // Recursively allow three steps ("a, b und c").
+            let mut parts = vec![a.to_string()];
+            match split_parts(b) {
+                Some(rest) => parts.extend(rest),
+                None => parts.push(b.to_string()),
+            }
+            return Some(parts);
+        }
+    }
+    None
+}
+
+/// The language the app itself speaks does not matter for a label table: both
+/// spellings are listed, and the first that matches wins.
+fn shortcut(low: &str) -> Option<(&'static str, &'static str)> {
+    // (phrase, combo, human summary)
+    const TABLE: &[(&str, &str, &str)] = &[
+        ("neuer tab", "cmd+t", "New tab"),
+        ("neuen tab", "cmd+t", "New tab"),
+        ("neuen tab öffnen", "cmd+t", "New tab"),
+        ("öffne einen neuen tab", "cmd+t", "New tab"),
+        ("öffne neuen tab", "cmd+t", "New tab"),
+        ("mach einen neuen tab", "cmd+t", "New tab"),
+        ("mach einen neuen tab auf", "cmd+t", "New tab"),
+        ("mach einen tab auf", "cmd+t", "New tab"),
+        ("tab öffnen", "cmd+t", "New tab"),
+        ("neue registerkarte", "cmd+t", "New tab"),
+        ("new tab", "cmd+t", "New tab"),
+        ("open a new tab", "cmd+t", "New tab"),
+        ("open new tab", "cmd+t", "New tab"),
+        ("schließe tab", "cmd+w", "Tab closed"),
+        ("tab schließen", "cmd+w", "Tab closed"),
+        ("close tab", "cmd+w", "Tab closed"),
+        ("neues fenster", "cmd+n", "New window"),
+        ("neues fenster öffnen", "cmd+n", "New window"),
+        ("öffne ein neues fenster", "cmd+n", "New window"),
+        ("new window", "cmd+n", "New window"),
+        ("open a new window", "cmd+n", "New window"),
+        ("fenster schließen", "cmd+w", "Window closed"),
+        ("schließ das fenster", "cmd+w", "Window closed"),
+        ("schließe das fenster", "cmd+w", "Window closed"),
+        ("schliesse das fenster", "cmd+w", "Window closed"),
+        ("mach das fenster zu", "cmd+w", "Window closed"),
+        ("mach fenster zu", "cmd+w", "Window closed"),
+        ("fenster zumachen", "cmd+w", "Window closed"),
+        ("schließ fenster", "cmd+w", "Window closed"),
+        ("close the window", "cmd+w", "Window closed"),
+        ("close window", "cmd+w", "Window closed"),
+        ("minimiere", "cmd+m", "Window minimized"),
+        ("minimiere das fenster", "cmd+m", "Window minimized"),
+        ("fenster minimieren", "cmd+m", "Window minimized"),
+        ("minimize", "cmd+m", "Window minimized"),
+        ("minimize window", "cmd+m", "Window minimized"),
+        ("vollbild", "ctrl+cmd+f", "Fullscreen"),
+        ("vollbild an", "ctrl+cmd+f", "Fullscreen"),
+        ("vollbild aus", "ctrl+cmd+f", "Fullscreen"),
+        ("fullscreen", "ctrl+cmd+f", "Fullscreen"),
+        ("full screen", "ctrl+cmd+f", "Fullscreen"),
+        ("neu laden", "cmd+r", "Reloaded"),
+        ("seite neu laden", "cmd+r", "Reloaded"),
+        ("seite aktualisieren", "cmd+r", "Reloaded"),
+        ("aktualisieren", "cmd+r", "Reloaded"),
+        ("reload", "cmd+r", "Reloaded"),
+        ("refresh", "cmd+r", "Reloaded"),
+        ("zurück", "cmd+[", "Back"),
+        ("geh zurück", "cmd+[", "Back"),
+        ("gehe zurück", "cmd+[", "Back"),
+        ("zurück gehen", "cmd+[", "Back"),
+        ("seite zurück", "cmd+[", "Back"),
+        ("go back", "cmd+[", "Back"),
+        ("back", "cmd+[", "Back"),
+        ("vorwärts", "cmd+]", "Forward"),
+        ("geh vorwärts", "cmd+]", "Forward"),
+        ("vorwärts gehen", "cmd+]", "Forward"),
+        ("go forward", "cmd+]", "Forward"),
+        ("forward", "cmd+]", "Forward"),
+        ("speichern", "cmd+s", "Saved"),
+        ("speichere", "cmd+s", "Saved"),
+        ("save", "cmd+s", "Saved"),
+        ("speichern unter", "cmd+shift+s", "Save as"),
+        ("save as", "cmd+shift+s", "Save as"),
+        ("rückgängig", "cmd+z", "Undo"),
+        ("mach das rückgängig", "cmd+z", "Undo"),
+        ("undo", "cmd+z", "Undo"),
+        ("wiederholen", "cmd+shift+z", "Redo"),
+        ("redo", "cmd+shift+z", "Redo"),
+        ("kopieren", "cmd+c", "Copied"),
+        ("kopiere", "cmd+c", "Copied"),
+        ("copy", "cmd+c", "Copied"),
+        ("einfügen", "cmd+v", "Pasted"),
+        ("füge ein", "cmd+v", "Pasted"),
+        ("paste", "cmd+v", "Pasted"),
+        ("ausschneiden", "cmd+x", "Cut"),
+        ("schneide aus", "cmd+x", "Cut"),
+        ("cut", "cmd+x", "Cut"),
+        ("alles markieren", "cmd+a", "Selected all"),
+        ("markiere alles", "cmd+a", "Selected all"),
+        ("select all", "cmd+a", "Selected all"),
+        ("suchen", "cmd+f", "Find"),
+        ("suche", "cmd+f", "Find"),
+        ("finden", "cmd+f", "Find"),
+        ("finde", "cmd+f", "Find"),
+        ("find", "cmd+f", "Find"),
+        ("drucken", "cmd+p", "Print"),
+        ("drucke", "cmd+p", "Print"),
+        ("print", "cmd+p", "Print"),
+        ("ganz nach oben", "cmd+up", "Top of page"),
+        ("nach oben", "cmd+up", "Top of page"),
+        ("ganz nach unten", "cmd+down", "End of page"),
+        ("nach unten", "cmd+down", "End of page"),
+    ];
+    for (phrase, combo, summary) in TABLE {
+        if low == *phrase {
+            return Some((combo, summary));
+        }
+    }
+    // "schließ das fenster" with "bitte" is handled by strip_wake already.
+    None
+}
+
+fn scroll_cmd(low: &str) -> Option<(i32, i32, &'static str)> {
+    const DOWN: &[&str] = &[
+        "scroll runter",
+        "scrolle runter",
+        "scroll nach unten",
+        "nach unten scrollen",
+        "runter scrollen",
+        "scroll down",
+        "page down",
+        "seite runter",
+        "blätter runter",
+        "blättere runter",
+    ];
+    const UP: &[&str] = &[
+        "scroll hoch",
+        "scroll rauf",
+        "scrolle hoch",
+        "scrolle rauf",
+        "scroll nach oben",
+        "nach oben scrollen",
+        "hoch scrollen",
+        "rauf scrollen",
+        "scroll up",
+        "page up",
+        "seite hoch",
+        "seite rauf",
+        "blätter hoch",
+        "blättere hoch",
+    ];
+    const LEFT: &[&str] = &[
+        "scroll links",
+        "scrolle links",
+        "nach links scrollen",
+        "scroll left",
+    ];
+    const RIGHT: &[&str] = &[
+        "scroll rechts",
+        "scrolle rechts",
+        "nach rechts scrollen",
+        "scroll right",
+    ];
+    if DOWN.contains(&low) {
+        return Some((0, -6, "Scrolled down"));
+    }
+    if UP.contains(&low) {
+        return Some((0, 6, "Scrolled up"));
+    }
+    if LEFT.contains(&low) {
+        return Some((-6, 0, "Scrolled left"));
+    }
+    if RIGHT.contains(&low) {
+        return Some((6, 0, "Scrolled right"));
+    }
+    None
+}
+
+fn key_name(word: &str) -> Option<&'static str> {
+    match word.trim() {
+        "enter" | "return" | "eingabe" => Some("return"),
+        "escape" | "esc" => Some("escape"),
+        "tab" => Some("tab"),
+        "backspace" | "delete" | "löschen" | "loeschen" | "rücktaste" => Some("backspace"),
+        "up" | "hoch" | "pfeil hoch" | "pfeil oben" | "arrow up" => Some("up"),
+        "down" | "runter" | "pfeil runter" | "pfeil unten" | "arrow down" => Some("down"),
+        "left" | "links" | "pfeil links" | "arrow left" => Some("left"),
+        "right" | "rechts" | "pfeil rechts" | "arrow right" => Some("right"),
+        "space" | "leertaste" => Some("space"),
+        _ => None,
+    }
+}
+
+fn clean_app_name(raw: &str) -> String {
+    let mut words: Vec<&str> = raw.split_whitespace().collect();
+    while let Some(first) = words.first() {
+        let low = first.to_lowercase();
+        if [
+            "der", "die", "das", "den", "dem", "des", "einen", "eine", "einem", "einer", "ein",
+        ]
+        .contains(&low.as_str())
+        {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    while let Some(last) = words.last() {
+        let low = last.to_lowercase();
+        if ["app", "applikation", "programm", "application", "anwendung"].contains(&low.as_str()) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
+/// German display names to the canonical names LaunchServices answers to.
+/// `open -Ra "Notizen"` fails on this system; `open -Ra "Notes"` works.
+fn app_alias(name: &str) -> Option<&'static str> {
+    let low = name.to_lowercase();
+    let alias = match low.as_str() {
+        "notizen" => "Notes",
+        "taschenrechner" | "rechner" => "Calculator",
+        "kalender" => "Calendar",
+        "erinnerungen" => "Reminders",
+        "nachrichten" | "imessage" => "Messages",
+        "karten" => "Maps",
+        "fotos" => "Photos",
+        "musik" => "Music",
+        "uhr" => "Clock",
+        "wetter" => "Weather",
+        "kontakte" => "Contacts",
+        "systemeinstellungen" | "einstellungen" => "System Settings",
+        "vorschau" => "Preview",
+        "aktivitätsanzeige" | "aktivitaetsanzeige" => "Activity Monitor",
+        "festplattendienstprogramm" => "Disk Utility",
+        "terminal" => "Terminal",
+        "textedit" => "TextEdit",
+        "safari" => "Safari",
+        "mail" => "Mail",
+        "facetime" => "FaceTime",
+        "finder" => "Finder",
+        "podcasts" => "Podcasts",
+        "home" => "Home",
+        "bücher" | "buecher" => "Books",
+        "fernsehen" => "TV",
+        "app store" | "appstore" => "App Store",
+        "schlüsselbundverwaltung" | "schluesselbundverwaltung" => "Keychain Access",
+        "schriftartenverwaltung" => "Font Book",
+        "farbmesser" => "Digital Color Meter",
+        "screenshot" | "bildschirmfoto" => "Screenshot",
+        _ => return None,
+    };
+    Some(alias)
+}
+
+/// Resolves a spoken app name to the argument `open -a` accepts. Pure name
+/// lookup first, then a bundle scan so third-party apps and localized folder
+/// names work too.
+fn resolve_app(name: &str) -> Option<String> {
+    let cleaned = clean_app_name(name);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let canonical = app_alias(&cleaned).map(str::to_string);
+    let mut candidates = vec![canonical.clone().unwrap_or_else(|| cleaned.clone())];
+    if candidates[0] != cleaned {
+        candidates.push(cleaned.clone());
+    }
+    for c in &candidates {
+        let out = std::process::Command::new("/usr/bin/open")
+            .arg("-Ra")
+            .arg(c)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if out.is_ok_and(|s| s.success()) {
+            return Some(c.clone());
+        }
+    }
+    // Bundle scan: exact stem, then spaced/case-insensitive.
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let wanted = norm(&candidates[0]);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut dirs: Vec<std::path::PathBuf> = vec![
+        "/Applications".into(),
+        "/System/Applications".into(),
+        "/System/Applications/Utilities".into(),
+    ];
+    if let Some(h) = home {
+        dirs.push(h.join("Applications"));
+    }
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let Some(stem) = fname.strip_suffix(".app") else {
+                continue;
+            };
+            if norm(stem) == wanted {
+                return Some(entry.path().to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn single_step(part: &str) -> Option<Plan> {
+    let trimmed = strip_wake(part.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = plain(trimmed);
+    if low.is_empty() || STOP_WORDS.contains(&low.as_str()) || HELP_WORDS.contains(&low.as_str()) {
+        return None;
+    }
+
+    if let Some((combo, summary)) = shortcut(&low) {
+        return Some(Plan {
+            steps: vec![Step::Key {
+                combo: combo.to_string(),
+            }],
+            summary: summary.to_string(),
+        });
+    }
+    if let Some((dx, dy, summary)) = scroll_cmd(&low) {
+        return Some(Plan {
+            steps: vec![Step::Scroll { dx, dy }],
+            summary: summary.to_string(),
+        });
+    }
+
+    // "drück enter", "press return", "klicke enter"
+    for prefix in ["drück ", "drücke ", "druecke ", "press ", "klicke "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if let Some(key) = key_name(rest) {
+                if key == "space" {
+                    return Some(Plan {
+                        steps: vec![Step::Type { text: " ".into() }],
+                        summary: "Space".into(),
+                    });
+                }
+                return Some(Plan {
+                    steps: vec![Step::Key {
+                        combo: key.to_string(),
+                    }],
+                    summary: format!("Key {key}"),
+                });
+            }
+            if rustdive_mac::input::chord(rest).is_some() {
+                return Some(Plan {
+                    steps: vec![Step::Key {
+                        combo: rest.to_string(),
+                    }],
+                    summary: format!("Key {rest}"),
+                });
+            }
+        }
+    }
+
+    // Quit an app: "beende Notizen" -> bring to front, then cmd+q.
+    if let Some(app) = low
+        .strip_prefix("beende ")
+        .or_else(|| low.strip_prefix("quit "))
+    {
+        let name = clean_app_name(app);
+        if !name.is_empty() {
+            return Some(Plan {
+                steps: vec![
+                    Step::Launch {
+                        app: name.clone(),
+                        goal: trimmed.to_string(),
+                    },
+                    Step::Key {
+                        combo: "cmd+q".into(),
+                    },
+                ],
+                summary: format!("Quit {name}"),
+            });
+        }
+    }
+    if let Some(app) = low
+        .strip_suffix(" beenden")
+        .or_else(|| low.strip_suffix(" schließen"))
+    {
+        let name = clean_app_name(app);
+        if !name.is_empty() && !["fenster", "tab", "seite"].contains(&name.to_lowercase().as_str())
+        {
+            return Some(Plan {
+                steps: vec![
+                    Step::Launch {
+                        app: name.clone(),
+                        goal: trimmed.to_string(),
+                    },
+                    Step::Key {
+                        combo: "cmd+q".into(),
+                    },
+                ],
+                summary: format!("Quit {name}"),
+            });
+        }
+    }
+
+    // Typing: "schreib hallo", "type hello into …". A trailing "und …" is
+    // split before this function is called; a "in das feld X" tail names the
+    // target and is not typed.
+    let type_prefixes = ["schreib ", "schreibe ", "type ", "tippe ", "write "];
+    for prefix in type_prefixes {
+        if low.starts_with(prefix) {
+            // "tippe auf Speichern" is a click, handled below.
+            if prefix == "tippe " && low.starts_with("tippe auf ") {
+                break;
+            }
+            let cut = prefix.len();
+            let mut body = trimmed[cut..].trim().to_string();
+            if let Some(low_body) = body
+                .to_lowercase()
+                .find(" in das feld ")
+                .or_else(|| body.to_lowercase().find(" in das suchfeld "))
+            {
+                body = body[..low_body].trim().to_string();
+            }
+            body = body.trim_matches('"').to_string();
+            if !body.is_empty() {
+                return Some(Plan {
+                    steps: vec![Step::Type { text: body }],
+                    summary: "Typed".into(),
+                });
+            }
+        }
+    }
+
+    // Click / act in the front app through `run`.
+    const RUN_PREFIXES: &[&str] = &[
+        "klick",
+        "click",
+        "tippe auf",
+        "drück auf",
+        "druecke auf",
+        "press ",
+        "wähle ",
+        "waehle ",
+    ];
+    if RUN_PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return Some(Plan {
+            steps: vec![Step::Run {
+                goal: trimmed.to_string(),
+            }],
+            summary: "Action".into(),
+        });
+    }
+
+    // Launch an installed app.
+    for prefix in ["öffne ", "oeffne ", "open ", "launch ", "starte ", "start "] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            if [
+                "das fenster",
+                "neuen tab",
+                "einen neuen tab",
+                "ein neues fenster",
+            ]
+            .contains(&rest)
+            {
+                break;
+            }
+            return Some(Plan {
+                steps: vec![Step::Launch {
+                    app: rest.to_string(),
+                    goal: trimmed.to_string(),
+                }],
+                summary: format!("Open {}", clean_app_name(rest)),
+            });
+        }
+    }
+    if let Some(rest) = low
+        .strip_prefix("mach ")
+        .and_then(|r| r.strip_suffix(" auf"))
+    {
+        let name = clean_app_name(rest);
+        if !name.is_empty() {
+            return Some(Plan {
+                steps: vec![Step::Launch {
+                    app: name.clone(),
+                    goal: trimmed.to_string(),
+                }],
+                summary: format!("Open {name}"),
+            });
+        }
+    }
+    if let Some(app) = low
+        .strip_suffix(" öffnen")
+        .or_else(|| low.strip_suffix(" starten"))
+    {
+        let name = clean_app_name(app);
+        if !name.is_empty() {
+            return Some(Plan {
+                steps: vec![Step::Launch {
+                    app: name.clone(),
+                    goal: trimmed.to_string(),
+                }],
+                summary: format!("Open {name}"),
+            });
+        }
+    }
+
+    if crate::chat::wants_action(trimmed) || looks_like_command(&low) {
+        return Some(Plan {
+            steps: vec![Step::Run {
+                goal: trimmed.to_string(),
+            }],
+            summary: "Action".into(),
+        });
+    }
+    None
+}
+
+/// The whole router: stop/help first, then multi-step, then a single fast
+/// command, then the existing action heuristic, and only then a question.
+pub fn route(text: &str) -> Route {
+    let trimmed = text.trim();
+    let low = plain(trimmed);
+    if low.is_empty() {
+        return Route::Empty;
+    }
+    if STOP_WORDS.contains(&low.as_str()) {
+        return Route::Stop;
+    }
+    if HELP_WORDS.contains(&low.as_str())
+        || low.starts_with("was kannst du")
+        || low.starts_with("what can you do")
+        || low.ends_with(" what can you do")
+    {
+        return Route::Help;
+    }
+
+    // A sentence with "und"/"dann": all parts must be commands, otherwise the
+    // whole thing goes down the single path (a question containing "und").
+    if let Some(parts) = split_parts(strip_wake(trimmed)) {
+        let mut steps = Vec::new();
+        let mut summaries = Vec::new();
+        let mut all = true;
+        for p in &parts {
+            match single_step(p) {
+                Some(plan) if !plan.steps.is_empty() => {
+                    steps.extend(plan.steps);
+                    summaries.push(plan.summary);
+                }
+                _ => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all && !steps.is_empty() {
+            return Route::Act(Plan {
+                steps,
+                summary: summaries.join(" · "),
+            });
+        }
+    }
+
+    if let Some(plan) = single_step(trimmed) {
+        return Route::Act(plan);
+    }
+    if is_question(&low) || low.ends_with('?') {
+        return Route::Answer(trimmed.to_string());
+    }
+    if looks_like_command(&low) {
+        return Route::Act(Plan {
+            steps: vec![Step::Run {
+                goal: trimmed.to_string(),
+            }],
+            summary: "Action".into(),
+        });
+    }
+    Route::Answer(trimmed.to_string())
+}
+
+// ---------------------------------------------------------------- execution
+
+fn front_pid() -> Option<i32> {
+    rustdive_mac::ax::frontmost_pid()
+}
+
+fn wait_for_front(previous: Option<i32>, want_name: &str) {
+    let started = Instant::now();
+    let want = clean_app_name(want_name).to_lowercase();
+    while started.elapsed() < Duration::from_millis(1600) {
+        let now = front_pid();
+        if now != previous && now.is_some() {
+            // Avoid racing the app's first window: give it a beat.
+            std::thread::sleep(Duration::from_millis(160));
+            return;
+        }
+        if let Some(p) = now
+            && let Some((_, name)) = rustdive_mac::ax::apps().into_iter().find(|(q, _)| *q == p)
+            && name.to_lowercase().contains(&want)
+        {
+            std::thread::sleep(Duration::from_millis(120));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn launch_step(app: &str, goal: &str) -> (bool, String, Option<String>) {
+    let previous = front_pid();
+    let Some(resolved) = resolve_app(app) else {
+        // Not an installed app: the same goal may still live in the app in
+        // front ("open a new tab" is caught by the table above, this is the
+        // long tail).
+        if let Some(pid) = previous {
+            let ok = crate::run::run(pid, goal, true, 180);
+            let shown = crate::chat::keywords(goal).join(" ");
+            return (ok, shown, None);
+        }
+        return (false, format!("no app named {app}"), None);
+    };
+    let shown = std::path::Path::new(&resolved)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| resolved.clone());
+    let _ = crate::serve::journal_direct(
+        rustdive_core::journal::Kind::Decide,
+        format!("intent action=launch app={shown}"),
+    );
+    let opened = std::process::Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(&resolved)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if opened {
+        let _ = crate::serve::journal_direct(
+            rustdive_core::journal::Kind::Act,
+            format!("action=launch app={shown}"),
+        );
+        wait_for_front(previous, &shown);
+    }
+    (opened, shown, Some(resolved))
+}
+
+fn service_ok(v: Option<Value>) -> bool {
+    v.map(|v| v.get("ok").and_then(Value::as_bool) == Some(true))
+        .unwrap_or(false)
+}
+
+/// Runs one plan step by step and reports what happened in a sentence a
+/// person can hear.
+pub fn execute(plan: &Plan) -> Outcome {
+    let started = Instant::now();
+    let mut trace: Vec<Done> = Vec::new();
+    let mut failure: Option<String> = None;
+    let mut all_ok = true;
+
+    for step in &plan.steps {
+        let (ok, detail) = match step {
+            Step::Launch { app, goal } => {
+                let (ok, shown, _resolved) = launch_step(app, goal);
+                if ok {
+                    (true, format!("Opened {shown}"))
+                } else {
+                    (false, format!("opening {shown}"))
+                }
+            }
+            Step::Key { combo } => {
+                let pid = front_pid();
+                let ok = match pid {
+                    Some(pid) => match crate::serve::press_key(combo, pid) {
+                        Ok(v) => service_ok(v),
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                (ok, format!("Key {combo}"))
+            }
+            Step::Type { text } => {
+                let pid = front_pid();
+                let ok = match pid {
+                    Some(pid) => match crate::serve::type_text(text, pid) {
+                        Ok(v) => service_ok(v),
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                (ok, format!("Typed {} chars", text.chars().count()))
+            }
+            Step::Scroll { dx, dy } => {
+                let pid = front_pid();
+                let ok = match pid {
+                    Some(pid) => service_ok(crate::serve::request(&json!({
+                        "op": "scroll",
+                        "pid": pid,
+                        "dx": dx,
+                        "dy": dy,
+                        "confirm": true,
+                    }))),
+                    None => false,
+                };
+                (ok, format!("Scrolled {dx},{dy}"))
+            }
+            Step::Run { goal } => {
+                let pid = front_pid();
+                let ok = match pid {
+                    Some(pid) => crate::run::run(pid, goal, true, 180),
+                    None => false,
+                };
+                (ok, format!("Action {goal}"))
+            }
+        };
+        trace.push(Done {
+            label: detail.clone(),
+            ok,
+        });
+        if !ok {
+            all_ok = false;
+            failure = Some(detail);
+            break;
+        }
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    let single_launch = plan.steps.len() == 1 && matches!(plan.steps[0], Step::Launch { .. });
+    let (text, note) = if all_ok {
+        if single_launch {
+            let shown = trace
+                .first()
+                .map(|d| d.label.trim_start_matches("Opened ").to_string())
+                .unwrap_or_default();
+            (format!("Opened {shown}."), format!("Done · {ms:.0} ms"))
+        } else {
+            (
+                format!("Done — {}.", plan.summary),
+                format!("Done · {} step(s) · {ms:.0} ms", plan.steps.len()),
+            )
+        }
+    } else {
+        let why = failure.unwrap_or_else(|| "a step was not accepted".into());
+        (
+            format!("That did not work at {why} — nothing more was pressed."),
+            format!("Not done · {ms:.0} ms"),
+        )
+    };
+    Outcome {
+        ok: all_ok,
+        text,
+        note,
+        trace,
+        ms,
+    }
+}
+
+/// The built-in capability answer, no model involved.
+pub fn help_answer() -> String {
+    "I open apps, press buttons, type, scroll, send shortcuts like new tab or \
+     close window, and answer questions about your screen. Say what you want, \
+     for example \"open Safari and new tab\" or \"scroll down\", or ask anything. \
+     I stop when you say stop, and anything risky asks first."
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn steps(text: &str) -> Vec<Step> {
+        match route(text) {
+            Route::Act(p) => p.steps,
+            other => panic!("expected an action for {text:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_and_help_are_recognised() {
+        assert_eq!(route("stop"), Route::Stop);
+        assert_eq!(route("Anhalten."), Route::Stop);
+        assert_eq!(route("help"), Route::Help);
+        assert_eq!(route("Was kannst du eigentlich machen"), Route::Help);
+        assert_eq!(route("   "), Route::Empty);
+    }
+
+    #[test]
+    fn questions_are_questions() {
+        assert_eq!(
+            route("Wie ist das Wetter?"),
+            Route::Answer("Wie ist das Wetter?".into())
+        );
+        assert_eq!(
+            route("what is the capital of France"),
+            Route::Answer("what is the capital of France".into())
+        );
+    }
+
+    #[test]
+    fn natural_window_commands_become_shortcuts() {
+        assert_eq!(
+            steps("Mach das Fenster zu"),
+            vec![Step::Key {
+                combo: "cmd+w".into()
+            }]
+        );
+        assert_eq!(
+            steps("neuer Tab"),
+            vec![Step::Key {
+                combo: "cmd+t".into()
+            }]
+        );
+        assert_eq!(
+            steps("open a new tab"),
+            vec![Step::Key {
+                combo: "cmd+t".into()
+            }]
+        );
+        assert_eq!(
+            steps("vollbild"),
+            vec![Step::Key {
+                combo: "ctrl+cmd+f".into()
+            }]
+        );
+        assert_eq!(
+            steps("rückgängig"),
+            vec![Step::Key {
+                combo: "cmd+z".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn apps_launch_with_articles_stripped() {
+        assert_eq!(
+            steps("öffne Safari"),
+            vec![Step::Launch {
+                app: "safari".into(),
+                goal: "öffne Safari".into()
+            }]
+        );
+        assert_eq!(
+            steps("Starte Notizen"),
+            vec![Step::Launch {
+                app: "notizen".into(),
+                goal: "Starte Notizen".into()
+            }]
+        );
+        assert_eq!(clean_app_name("die Notizen App"), "Notizen");
+        assert_eq!(clean_app_name("den Taschenrechner"), "Taschenrechner");
+    }
+
+    #[test]
+    fn typing_scrolling_and_keys() {
+        assert_eq!(
+            steps("schreib Hallo"),
+            vec![Step::Type {
+                text: "Hallo".into()
+            }]
+        );
+        assert_eq!(
+            steps("schreib Hallo in das Feld Suche"),
+            vec![Step::Type {
+                text: "Hallo".into()
+            }]
+        );
+        assert_eq!(steps("scroll runter"), vec![Step::Scroll { dx: 0, dy: -6 }]);
+        assert_eq!(
+            steps("drück Enter"),
+            vec![Step::Key {
+                combo: "return".into()
+            }]
+        );
+        assert_eq!(
+            steps("click Speichern"),
+            vec![Step::Run {
+                goal: "click Speichern".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn sentences_chain_into_steps() {
+        assert_eq!(
+            steps("schreib Hallo und drück Enter"),
+            vec![
+                Step::Type {
+                    text: "Hallo".into()
+                },
+                Step::Key {
+                    combo: "return".into()
+                }
+            ]
+        );
+        assert_eq!(
+            steps("Öffne Safari und mach einen neuen Tab"),
+            vec![
+                Step::Launch {
+                    app: "safari".into(),
+                    goal: "Öffne Safari".into()
+                },
+                Step::Key {
+                    combo: "cmd+t".into()
+                }
+            ]
+        );
+        assert_eq!(
+            steps("beende Notizen"),
+            vec![
+                Step::Launch {
+                    app: "notizen".into(),
+                    goal: "beende Notizen".into()
+                },
+                Step::Key {
+                    combo: "cmd+q".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn german_app_names_map_to_installed_names() {
+        assert_eq!(app_alias("Notizen"), Some("Notes"));
+        assert_eq!(app_alias("Taschenrechner"), Some("Calculator"));
+        assert_eq!(app_alias("Safari"), Some("Safari"));
+        assert_eq!(app_alias("etwas ganz anderes"), None);
+    }
+}

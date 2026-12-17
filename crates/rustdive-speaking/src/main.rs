@@ -457,7 +457,10 @@ fn stream_microphone(locale: &str) -> ! {
     let mut failure: Option<String> = None;
     let mut finished = false;
 
-    while started.elapsed().as_secs_f64() < 120.0 {
+    // The service bounds a session; the helper itself only carries a very
+    // generous safety net. A silent microphone must not end the stream after
+    // two minutes and drop the first word of the sentence that follows.
+    while started.elapsed().as_secs_f64() < 3600.0 {
         run_loop(0.02);
         let (text, err, ended) = take_result();
         if let Some(e) = err {
@@ -504,7 +507,7 @@ fn stream_microphone(locale: &str) -> ! {
         fail(&format!("Recognition failed: {e}"), true);
     }
     if !finished {
-        fail("No result within 120 s", true);
+        fail("No result within 3600 s", true);
     }
     let ms = (started.elapsed().as_secs_f64() * 1000.0).round() / 10.0;
     emit(

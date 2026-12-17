@@ -155,6 +155,9 @@ rustdive dump [--pid P]       accessibility tree as JSONL
 rustdive watch [--pid P]      continuous run over one connection, with percentiles
 rustdive live --pid P          the tree as a stream: one JSON line per change, with
                               capture percentiles (--seconds S, --hz N)
+rustdive stream [--pid P]     the screen as a live stream: capture the front window,
+                              OCR, hash, one JSON line per text change (--once,
+                              --seconds S, --hz N, --json); pixels stay local
 rustdive text [--pid P]       what the window says, one line per readable thing;
                               --focus names the element that takes the next keystroke
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
@@ -403,15 +406,38 @@ appears word by word; when the sentence settles (1.4 s without a new partial),
 the card shows the answer and the system voice reads it aloud while the
 microphone is closed. Then the orb listens again.
 
-A sentence is classified the same way the window classifies it:
+A sentence is routed to an action first, and to a question only when it is one.
+The fast router works in microseconds; everything it names still runs through the
+service, the gate, the brake and the journal. It speaks German and English:
 
 | What you say | What happens |
 |---|---|
-| "open Calculator", "starte Notizen" | an installed app resolves through the system's app lookup and opens; the intent and the launch go into the journal |
-| "open a new tab", "scroll down" | `run` in the app that is in front: gate, brake, journal like any goal |
-| a question | answered by the chat model, or Apple's on-device model; the system voice reads the answer |
+| "open Calculator", "starte Notizen", "Taschenrechner öffnen" | an installed app resolves (localized names too) and opens; the intent and the launch go into the journal |
+| "Mach das Fenster zu", "neuer Tab", "rückgängig", "Vollbild", "speichern", "geh zurück" | the matching macOS shortcut (`cmd+w`, `cmd+t`, `cmd+z`, `ctrl+cmd+f`, `cmd+s`, `cmd+[`) posted through the service |
+| "scroll runter", "nach oben", "seite runter" | a wheel event in the front window through the service |
+| "schreib Hallo", "drück Enter", "click Speichern" | typing, one key, or `run`'s ranker and gate in the app in front |
+| "Öffne Safari und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled |
+| a question | answered by the chat model (6 s timeout), or Apple's on-device model; the visible screen text is included when it can be read; the system voice reads the answer |
 | "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
 | "stop" | ends the step in flight (`stop --once`), no brake |
+
+While the card is open it suggests what makes sense in the app in front ("New
+tab", "Save", "Undo" …); a tap sends the same phrase a spoken sentence takes.
+The panel shows "Starting…" until the recognizer reports the microphone
+attached and "Listening" only once it is recording. After an answer the card
+stays with its suggestion chips for a few seconds while the microphone re-opens,
+then folds back to the orb. The chat model gets six seconds for a spoken
+question before the answer falls through to Apple's on-device model — a busy or
+asleep endpoint costs a pause, not half a minute.
+
+The voice is chosen per language from the installed system voices
+(`RUSTDIVE_VOICE` overrides it): Anna for German, Samantha for English on a
+stock Mac.
+
+`rustdive stream` is the live visual stream: capture the front window, read its
+text with the system OCR, hash it, and emit one JSON line per change — pixels
+stay on the machine and no model is called per frame. `--once` gives one
+snapshot; the composer uses it for questions about the screen.
 
 Say it or type it: the small keyboard chip beside the orb opens the same card
 with a text field; the panel only becomes active and takes the keyboard while

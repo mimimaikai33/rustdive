@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use rustdive::intent::{self, Route};
 use serde_json::{Value, json};
 
 /// Panel size while only the orb and its pill are visible.
@@ -32,6 +33,9 @@ const OPEN_H: f64 = 252.0;
 /// One line from `rustdive listen --json`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// The microphone is attached and recording. Before this line the helper's
+    /// recognizer is still starting and early words would be lost.
+    Ready,
     Partial(String),
     Final(String),
     Error(String),
@@ -42,6 +46,7 @@ pub enum Event {
 pub fn parse_event(line: &str) -> Option<Event> {
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     match v.get("event")?.as_str()? {
+        "ready" => Some(Event::Ready),
         "partial" => Some(Event::Partial(
             v.get("text")
                 .and_then(Value::as_str)
@@ -64,78 +69,6 @@ pub fn parse_event(line: &str) -> Option<Event> {
     }
 }
 
-/// What a finished sentence asks for.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Intent {
-    Stop,
-    Help,
-    Question(String),
-    Action(String),
-    Empty,
-}
-
-const STOP_WORDS: &[&str] = &[
-    "stop", "stop it", "stop that", "halt", "cancel", "cancel that", "abort", "quiet",
-    "stopp", "stoppe", "anhalten", "halt an", "halt stopp", "abbrechen", "abbruch", "ruhe",
-];
-
-const HELP_WORDS: &[&str] = &[
-    "help",
-    "what can you do",
-    "what can you do?",
-    "what can i say",
-    "what do you do",
-    "hilfe",
-    "was kannst du",
-    "was kannst du?",
-    "was kann ich sagen",
-    "wie funktioniert das",
-];
-
-/// Lowercase, trimmed, punctuation at the ends dropped — enough to compare a
-/// spoken sentence with a fixed phrase without a parser.
-fn plain(text: &str) -> String {
-    let low = text.trim().to_lowercase();
-    let trimmed = low.trim_end_matches(['.', '!', '?', '…', ',', ';', ':']);
-    trimmed.trim().to_string()
-}
-
-/// Classifies a sentence. The action/question split is `chat::wants_action`,
-/// the same classifier the window uses; everything else here is the small
-/// vocabulary the composer itself answers.
-pub fn classify(text: &str) -> Intent {
-    let t = plain(text);
-    if t.is_empty() {
-        return Intent::Empty;
-    }
-    if STOP_WORDS.contains(&t.as_str()) {
-        return Intent::Stop;
-    }
-    // "what can you do" with filler words around it: "hey, what can you do",
-    // "was kannst du eigentlich machen"
-    if HELP_WORDS.contains(&t.as_str())
-        || t.starts_with("was kannst du")
-        || t.starts_with("what can you do")
-        || t.ends_with(" what can you do")
-    {
-        return Intent::Help;
-    }
-    if rustdive::chat::wants_action(text) {
-        Intent::Action(text.trim().to_string())
-    } else {
-        Intent::Question(text.trim().to_string())
-    }
-}
-
-/// The answer to "help" — no model, so it works on any Mac on the first run.
-pub fn help_answer() -> String {
-    "I can press buttons, open menus and type in the app that is in front of you, \
-     and I can answer questions. Say what you want, like \"open a new tab\" or \
-     \"scroll down\", or ask anything. I stop when you say stop, and anything \
-     risky asks first."
-    .into()
-}
-
 /// The note under the composer while idle: names the app in front and gives
 /// one thing to try, so the panel is never just an empty field.
 pub fn suggestion(front: Option<&str>) -> String {
@@ -143,6 +76,55 @@ pub fn suggestion(front: Option<&str>) -> String {
         Some(name) => format!("In {name} — say what to do, or ask a question."),
         None => "No app in front — ask a question, or switch to an app and say what to do.".into(),
     }
+}
+
+/// Proactive chips for what is in front: one tap sends the goal through the
+/// same router a spoken sentence takes. Kept short — three chips at most.
+pub fn suggestions_for(front: Option<&str>) -> Vec<(String, String)> {
+    let Some(name) = front else {
+        return vec![];
+    };
+    let low = name.to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
+    let mut out: Vec<(String, String)> = Vec::new();
+    if has(&[
+        "safari", "chrome", "firefox", "arc", "edge", "browser", "opera",
+    ]) {
+        out.push(("New tab".into(), "neuer Tab".into()));
+        out.push(("Reload".into(), "Seite neu laden".into()));
+        out.push(("Find".into(), "suchen".into()));
+    } else if has(&["notes", "notizen"]) {
+        out.push(("New note".into(), "neues Fenster".into()));
+        out.push(("Save".into(), "speichern".into()));
+        out.push(("Find".into(), "suchen".into()));
+    } else if has(&["finder"]) {
+        out.push(("New window".into(), "neues Fenster".into()));
+        out.push(("Close window".into(), "Fenster schließen".into()));
+    } else if has(&["mail"]) {
+        out.push(("New mail".into(), "neues Fenster".into()));
+        out.push(("Find".into(), "suchen".into()));
+        out.push(("Undo".into(), "rückgängig".into()));
+    } else if has(&["messages", "nachrichten"]) {
+        out.push(("New message".into(), "neues Fenster".into()));
+        out.push(("Find".into(), "suchen".into()));
+    } else if has(&[
+        "textedit", "pages", "word", "numbers", "keynote", "docs", "notion",
+    ]) {
+        out.push(("New".into(), "neues Fenster".into()));
+        out.push(("Save".into(), "speichern".into()));
+        out.push(("Undo".into(), "rückgängig".into()));
+    } else if has(&["music", "musik", "spotify"]) {
+        out.push(("Reload".into(), "Seite neu laden".into()));
+        out.push(("Fullscreen".into(), "vollbild".into()));
+    } else if has(&["calendar", "kalender", "reminders", "erinnerungen"]) {
+        out.push(("New".into(), "neues Fenster".into()));
+        out.push(("Find".into(), "suchen".into()));
+    } else {
+        out.push(("Minimize".into(), "minimiere".into()));
+        out.push(("Fullscreen".into(), "vollbild".into()));
+        out.push(("Close window".into(), "Fenster schließen".into()));
+    }
+    out
 }
 
 /// Should the card be open for this state? The orb alone is the resting
@@ -192,15 +174,18 @@ enum Msg {
     /// stderr of the listener, or its end.
     SpeechNote(u64, String),
     SpeechEnded(u64),
-    /// What the worker produced: the sentence to show, the note under it, and
-    /// whether the system voice should read it out.
+    /// What the worker produced: the sentence to show, the note under it,
+    /// whether the system voice should read it out, and the step trace.
     Work {
         text: String,
         note: String,
         speak: bool,
+        trace: Vec<String>,
     },
     /// The voice has finished; the microphone may open again.
     Spoke,
+    /// The answer card has been visible long enough; fold back to the orb.
+    Expire(u64),
     Reachable(bool),
 }
 
@@ -266,6 +251,8 @@ struct Show {
     text: String,
     note: String,
     reachable: bool,
+    suggestions: Vec<(String, String)>,
+    trace: Vec<String>,
 }
 
 fn push(fenster: &crate::objc::Fenster, s: &Show) {
@@ -275,6 +262,8 @@ fn push(fenster: &crate::objc::Fenster, s: &Show) {
         "text": s.text,
         "note": s.note,
         "reachable": s.reachable,
+        "suggestions": s.suggestions.iter().map(|(label, goal)| json!({"label": label, "goal": goal})).collect::<Vec<_>>(),
+        "trace": s.trace,
     });
     fenster.js(&format!("window.rd && window.rd.update({v})"));
 }
@@ -292,44 +281,6 @@ fn front_name() -> Option<String> {
         .into_iter()
         .find(|(p, _)| *p == pid)
         .map(|(_, name)| name)
-}
-
-/// The app name after a launch verb: "open Safari" → "Safari", "starte
-/// Notizen" → "Notizen". Pure text, so a test can hold it.
-fn launch_words(goal: &str) -> Option<String> {
-    let trimmed = goal.trim().trim_end_matches(['.', '!', '?', ',']);
-    let mut words = trimmed.split_whitespace();
-    let verb = words.next()?.to_lowercase();
-    if !["open", "launch", "start", "starte", "öffne", "oeffne"].contains(&verb.as_str()) {
-        return None;
-    }
-    let name = words.collect::<Vec<_>>().join(" ");
-    if name.is_empty() || name.chars().count() > 40 {
-        return None;
-    }
-    Some(name)
-}
-
-/// "open Safari": the name resolves to an installed application, through the
-/// system's own app lookup. Launching is not a click and not a keystroke, so
-/// the gate has nothing to gate — and the decision and the launch still go
-/// into the journal like every other action. `None` when the words after the
-/// verb are not an installed app: "open a new tab" stays an action in the app
-/// in front.
-fn launch_target(goal: &str) -> Option<std::path::PathBuf> {
-    let name = launch_words(goal)?;
-    let ws = crate::objc::s_id(crate::objc::klasse("NSWorkspace"), "sharedWorkspace");
-    if ws.is_null() {
-        return None;
-    }
-    let nsname = crate::objc::text(&name);
-    if nsname.id().is_null() {
-        return None;
-    }
-    let path = crate::objc::s_id_id(ws, "fullPathForApplication:", nsname.id());
-    let path = crate::objc::s_string(path)?;
-    let path = path.trim().to_string();
-    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
 /// One composer, ever — the same exclusive lock the window uses. A second
@@ -362,12 +313,15 @@ pub fn run() -> std::process::ExitCode {
         }
     };
 
+    let front0 = front_name();
     let state = Mutex::new(Show {
         mode: "idle",
         transcript: String::new(),
         text: String::new(),
         note: String::new(),
         reachable: false,
+        suggestions: suggestions_for(front0.as_deref()),
+        trace: Vec::new(),
     });
 
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -381,9 +335,11 @@ pub fn run() -> std::process::ExitCode {
     let mut typing = false;
     let mut prev_front: Option<i32> = None;
     let mut serial: u64 = 0;
+    let mut fit_h: f64 = OPEN_H;
+    let mut last_front: Option<String> = front0.clone();
 
     patch(&fenster, &state, |s| {
-        s.note = suggestion(front_name().as_deref());
+        s.note = suggestion(front0.as_deref());
     });
 
     let mut start_listen = |listener: &mut Option<Listener>, tx: &mpsc::Sender<Msg>| -> bool {
@@ -401,10 +357,12 @@ pub fn run() -> std::process::ExitCode {
     };
 
     // The panel opens with the microphone on: the first thing a person does is
-    // talk.
+    // talk. The state says "starting" until the helper reports the microphone
+    // attached, so the orb never says "Listening" while the recognizer is
+    // still cold and the first words would be lost.
     if start_listen(&mut listener, &tx) {
-        mode = "listening";
-        patch(&fenster, &state, |s| s.mode = "listening");
+        mode = "starting";
+        patch(&fenster, &state, |s| s.mode = "starting");
     } else {
         patch(&fenster, &state, |s| {
             s.note = "No speech helper — type below.".into();
@@ -442,97 +400,67 @@ pub fn run() -> std::process::ExitCode {
                 let text: String;
                 let note: String;
                 let speak: bool;
-                match classify(&goal) {
-                    Intent::Empty => {
+                let mut trace: Vec<String> = Vec::new();
+                match intent::route(&goal) {
+                    Route::Empty => {
                         text = String::new();
                         note = String::new();
                         speak = false;
                     }
-                    Intent::Help => {
-                        text = help_answer();
+                    Route::Help => {
+                        text = intent::help_answer();
                         note = "Help · no model".into();
                         speak = true;
                     }
-                    Intent::Question(q) => match rustdive::llm::answer(&q) {
-                        Ok((a, source)) => {
-                            text = a;
-                            note = format!("Answered · {source}");
-                            speak = true;
-                        }
-                        Err(e) => {
-                            text = format!("No answer: {e}");
-                            note = "No chat model and no on-device answer".into();
-                            speak = false;
-                        }
-                    },
-                    Intent::Action(a) => {
-                        if let Some(app) = launch_target(&a) {
-                            let shown = app
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| app.display().to_string());
-                            let _ = rustdive::serve::journal_direct(
-                                rustdive_core::journal::Kind::Decide,
-                                format!("intent action=launch app={shown}"),
-                            );
-                            let opened = std::process::Command::new("/usr/bin/open")
-                                .arg("-a")
-                                .arg(&app)
-                                .status()
-                                .map(|s| s.success())
-                                .unwrap_or(false);
-                            if opened {
-                                let _ = rustdive::serve::journal_direct(
-                                    rustdive_core::journal::Kind::Act,
-                                    format!("action=launch app={shown}"),
-                                );
+                    Route::Answer(q) => {
+                        // On-device screen text gives a question about "what
+                        // is on screen" something to look at. Best effort: a
+                        // missing permission costs one failed capture, nothing
+                        // else.
+                        let screen = rustdive::stream::read_once_text(None);
+                        let lined = match screen {
+                            Some(ctx) if !ctx.is_empty() => {
+                                format!("Visible text on screen right now: {ctx}\n\nQuestion: {q}")
                             }
-                            text = if opened {
-                                format!("Opened {shown}.")
-                            } else {
-                                format!("{shown} did not open — nothing else was done.")
-                            };
-                            note = if opened {
-                                format!("Launched · {shown}")
-                            } else {
-                                format!("Not launched · {shown}")
-                            };
-                            speak = opened;
-                        } else {
-                            let pid = rustdive_mac::ax::frontmost_pid();
-                            match pid {
-                                None => {
-                                    text =
-                                        "No app is in front — open the app you mean and say it again."
-                                            .into();
-                                    note = "No target".into();
-                                    speak = true;
-                                }
-                                Some(pid) => {
-                                    let ok = rustdive::run::run(pid, &a, true, 180);
-                                    text = if ok {
-                                        "Done.".into()
-                                    } else {
-                                        "That did not work — nothing more was pressed.".into()
-                                    };
-                                    note = if ok {
-                                        format!("Done · {a}")
-                                    } else {
-                                        format!("Not done · {a}")
-                                    };
-                                    speak = true;
-                                }
+                            _ => q,
+                        };
+                        match rustdive::llm::answer(&lined) {
+                            Ok((a, source)) => {
+                                text = a;
+                                note = format!("Answered · {source}");
+                                speak = true;
+                            }
+                            Err(e) => {
+                                text = format!("No answer: {e}");
+                                note = "No chat model and no on-device answer".into();
+                                speak = false;
                             }
                         }
                     }
-                    Intent::Stop => {
+                    Route::Act(plan) => {
+                        let outcome = intent::execute(&plan);
+                        trace = outcome
+                            .trace
+                            .iter()
+                            .map(|d| format!("{} {}", if d.ok { "✓" } else { "✗" }, d.label))
+                            .collect();
+                        text = outcome.text;
+                        note = outcome.note;
+                        speak = outcome.ok;
+                    }
+                    Route::Stop => {
                         let _ = rustdive::serve::stop_once();
                         text = "Stopped.".into();
                         note = String::new();
                         speak = false;
                     }
                 }
-                let _ = tx.send(Msg::Work { text, note, speak });
+                let _ = tx.send(Msg::Work {
+                    text,
+                    note,
+                    speak,
+                    trace,
+                });
             });
         };
 
@@ -549,7 +477,7 @@ pub fn run() -> std::process::ExitCode {
                     }
                 }
                 Msg::SpeechEnded(g) if Some(g) == current => {
-                    if mode == "listening" {
+                    if mode == "listening" || mode == "starting" {
                         let lived = listener
                             .take()
                             .map(|l| l.started.elapsed())
@@ -574,15 +502,25 @@ pub fn run() -> std::process::ExitCode {
                         }
                     }
                 }
-                Msg::Speech(_, Event::Partial(t)) if current.is_some() => {
-                    if mode == "listening" {
+                Msg::Speech(g, Event::Ready) if Some(g) == current => {
+                    if mode == "starting" {
+                        mode = "listening";
+                        patch(&fenster, &state, |s| s.mode = "listening");
+                    }
+                }
+                Msg::Speech(g, Event::Partial(t)) if Some(g) == current => {
+                    if mode == "listening" || mode == "starting" {
+                        if mode == "starting" {
+                            mode = "listening";
+                            patch(&fenster, &state, |s| s.mode = "listening");
+                        }
                         let shown = t.trim().to_string();
                         patch(&fenster, &state, |s| {
                             s.transcript = shown.clone();
                         });
                     }
                 }
-                Msg::Speech(_, Event::Error(e)) if current.is_some() => {
+                Msg::Speech(g, Event::Error(e)) if Some(g) == current => {
                     let hint = if e.to_lowercase().contains("not allowed")
                         || e.to_lowercase().contains("notdetermined")
                         || e.to_lowercase().contains("permission")
@@ -600,11 +538,13 @@ pub fn run() -> std::process::ExitCode {
                     }
                     patch(&fenster, &state, |s| {
                         s.transcript = t.clone();
+                        s.text.clear();
+                        s.trace.clear();
                     });
                     // Words heard while already working: only "stop" is acted
                     // on, everything else waits (the mic is normally shut then).
                     if mode == "working" || mode == "speaking" {
-                        if classify(&t) == Intent::Stop {
+                        if intent::route(&t) == Route::Stop {
                             let _ = rustdive::serve::stop_once();
                             patch(&fenster, &state, |s| s.note = "Stopped.".into());
                         }
@@ -614,13 +554,21 @@ pub fn run() -> std::process::ExitCode {
                     patch(&fenster, &state, |s| {
                         s.mode = "working";
                         s.note = "Working…".into();
+                        s.text.clear();
+                        s.trace.clear();
                     });
                 }
-                Msg::Work { text, note, speak } => {
+                Msg::Work {
+                    text,
+                    note,
+                    speak,
+                    trace,
+                } => {
                     patch(&fenster, &state, |s| {
                         s.mode = if speak { "speaking" } else { "idle" };
                         s.text = text.clone();
                         s.note = note.clone();
+                        s.trace = trace.clone();
                         s.transcript.clear();
                     });
                     mode = if speak { "speaking" } else { "idle" };
@@ -630,154 +578,202 @@ pub fn run() -> std::process::ExitCode {
                         // microphone stays shut until `Spoke` comes back.
                         let tx = tx.clone();
                         std::thread::spawn(move || {
-                            let short: String = text.chars().take(240).collect();
+                            let short: String = text.chars().take(600).collect();
                             let _ = rustdive::say::run(&short);
                             let _ = tx.send(Msg::Spoke);
                         });
                     } else if live && start_listen(&mut listener, &tx) {
-                        mode = "listening";
-                        patch(&fenster, &state, |s| s.mode = "listening");
+                        // Nothing to speak: the answer stays on the card and
+                        // the microphone opens again at once.
+                        mode = "starting";
+                        patch(&fenster, &state, |s| s.mode = "starting");
                     } else {
                         mode = "idle";
+                        patch(&fenster, &state, |s| s.mode = "idle");
                     }
                 }
-                Msg::Spoke => {
-                    if mode == "speaking" {
-                        if live && start_listen(&mut listener, &tx) {
-                            mode = "listening";
-                            patch(&fenster, &state, |s| s.mode = "listening");
-                        } else {
-                            mode = "idle";
-                            patch(&fenster, &state, |s| s.mode = "idle");
-                        }
+                Msg::Spoke if mode == "speaking" => {
+                    if live && start_listen(&mut listener, &tx) {
+                        mode = "starting";
+                        let front = front_name();
+                        patch(&fenster, &state, |s| {
+                            s.mode = "starting";
+                            // The answer stays on the card with its suggestion
+                            // chips for a few seconds while the microphone
+                            // re-opens; Expire folds the card back to the orb.
+                            s.suggestions = suggestions_for(front.as_deref());
+                            s.note = suggestion(front.as_deref());
+                        });
+                        let g = listener.as_ref().map(|l| l.serial).unwrap_or(0);
+                        let tx2 = tx.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(5500));
+                            let _ = tx2.send(Msg::Expire(g));
+                        });
+                    } else {
+                        mode = "idle";
+                        patch(&fenster, &state, |s| s.mode = "idle");
                     }
+                }
+                Msg::Expire(g) if current == Some(g) && mode == "listening" => {
+                    patch(&fenster, &state, |s| {
+                        if s.transcript.trim().is_empty() {
+                            s.text.clear();
+                            s.trace.clear();
+                        }
+                    });
                 }
                 // Events of a listener that has already been replaced.
                 _ => {}
             }
         }
 
-        if let Some(url) = fenster.adresse() {
-            if let Some(cmd) = cmd(&url) {
-                fenster.js("history.replaceState(null, '', location.pathname)");
-                match cmd {
-                    Cmd::Talk => {
-                        if mode != "working" && mode != "speaking" {
-                            typing = false;
-                            live = true;
-                            if start_listen(&mut listener, &tx) {
-                                mode = "listening";
-                                patch(&fenster, &state, |s| {
-                                    s.mode = "listening";
-                                    s.text.clear();
-                                    s.transcript.clear();
-                                    s.note = suggestion(front_name().as_deref());
-                                });
-                            } else {
-                                patch(&fenster, &state, |s| {
-                                    s.note = "Speech helper is not next to the composer.".into()
-                                });
-                            }
-                        }
-                    }
-                    Cmd::Halt => {
-                        if mode == "listening" {
-                            live = false;
-                            if let Some(mut l) = listener.take() {
-                                l.stop();
-                            }
-                            mode = "idle";
+        if let Some(url) = fenster.adresse()
+            && let Some(cmd) = cmd(&url)
+        {
+            fenster.js("history.replaceState(null, '', location.pathname)");
+            match cmd {
+                Cmd::Fit(h) => {
+                    fit_h = h.clamp(150.0, 460.0);
+                }
+                Cmd::Talk => {
+                    if mode != "working" && mode != "speaking" {
+                        typing = false;
+                        live = true;
+                        let front = front_name();
+                        if start_listen(&mut listener, &tx) {
+                            mode = "starting";
                             patch(&fenster, &state, |s| {
-                                s.mode = "idle";
-                                s.note = "Paused — click the orb or type.".into();
-                            });
-                        }
-                    }
-                    Cmd::Send(goal) => {
-                        if mode != "working" && mode != "speaking" {
-                            typing = false;
-                            live = true;
-                            // Hand the keyboard back before acting: a typed
-                            // "click Save" acts on the app the person was in,
-                            // not on this panel.
-                            if let Some(p) = prev_front.take() {
-                                crate::objc::app_aktivieren(p);
-                                std::thread::sleep(Duration::from_millis(150));
-                            }
-                            patch(&fenster, &state, |s| s.transcript = goal.clone());
-                            handle_goal(goal, &mut listener, &tx, &mut mode);
-                            patch(&fenster, &state, |s| {
-                                s.mode = "working";
+                                s.mode = "starting";
                                 s.text.clear();
-                                s.note = "Working…".into();
-                            });
-                        }
-                    }
-                    Cmd::Stop => {
-                        if mode == "listening" {
-                            live = false;
-                            if let Some(mut l) = listener.take() {
-                                l.stop();
-                            }
-                            mode = "idle";
-                            patch(&fenster, &state, |s| {
-                                s.mode = "idle";
-                                s.note = "Paused — click the orb or type.".into();
+                                s.transcript.clear();
+                                s.trace.clear();
+                                s.suggestions = suggestions_for(front.as_deref());
+                                s.note = suggestion(front.as_deref());
                             });
                         } else {
-                            let _ = rustdive::serve::stop_once();
-                            patch(&fenster, &state, |s| s.note = "Stopped.".into());
+                            patch(&fenster, &state, |s| {
+                                s.note = "Speech helper is not next to the composer.".into()
+                            });
                         }
                     }
-                    Cmd::Compose(open) => {
-                        typing = open;
-                        if open {
-                            // Typing needs keystrokes, and only the active
-                            // app has a key window: the composer takes the
-                            // keyboard for as long as the field is open and
-                            // remembers whom to hand it back to.
-                            let own = std::process::id() as i32;
-                            if let Some(p) = rustdive_mac::ax::frontmost_pid()
-                                && p != own
-                            {
-                                prev_front = Some(p);
-                            }
-                            fenster.aktivieren();
-                            // Give the front switch a moment before the page
-                            // focuses the field, so a typed goal acts after
-                            // the keyboard really arrived here.
-                            std::thread::sleep(Duration::from_millis(120));
-                            fenster.fokus_eingabe();
-                        } else if let Some(p) = prev_front.take() {
-                            crate::objc::app_aktivieren(p);
-                        }
-                    }
-                    Cmd::Dismiss => {
-                        typing = false;
-                        if let Some(p) = prev_front.take() {
-                            crate::objc::app_aktivieren(p);
-                        }
-                        if mode == "listening" {
-                            live = false;
-                            if let Some(mut l) = listener.take() {
-                                l.stop();
-                            }
-                            mode = "idle";
-                        }
-                        patch(&fenster, &state, |s| {
-                            s.mode = "idle";
-                            s.text.clear();
-                            s.transcript.clear();
-                            s.note = suggestion(front_name().as_deref());
-                        });
-                    }
-                    Cmd::Hide => {
+                }
+                Cmd::Halt => {
+                    if mode == "listening" || mode == "starting" {
+                        live = false;
                         if let Some(mut l) = listener.take() {
                             l.stop();
                         }
-                        return std::process::ExitCode::SUCCESS;
+                        mode = "idle";
+                        patch(&fenster, &state, |s| {
+                            s.mode = "idle";
+                            s.note = "Paused — click the orb or type.".into();
+                        });
                     }
                 }
+                Cmd::Send(goal) => {
+                    if mode != "working" && mode != "speaking" {
+                        typing = false;
+                        live = true;
+                        // Hand the keyboard back before acting: a typed
+                        // "click Save" acts on the app the person was in,
+                        // not on this panel.
+                        if let Some(p) = prev_front.take() {
+                            crate::objc::app_aktivieren(p);
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        patch(&fenster, &state, |s| s.transcript = goal.clone());
+                        handle_goal(goal, &mut listener, &tx, &mut mode);
+                        patch(&fenster, &state, |s| {
+                            s.mode = "working";
+                            s.text.clear();
+                            s.trace.clear();
+                            s.note = "Working…".into();
+                        });
+                    }
+                }
+                Cmd::Stop => {
+                    if mode == "listening" || mode == "starting" {
+                        live = false;
+                        if let Some(mut l) = listener.take() {
+                            l.stop();
+                        }
+                        mode = "idle";
+                        patch(&fenster, &state, |s| {
+                            s.mode = "idle";
+                            s.note = "Paused — click the orb or type.".into();
+                        });
+                    } else {
+                        let _ = rustdive::serve::stop_once();
+                        patch(&fenster, &state, |s| s.note = "Stopped.".into());
+                    }
+                }
+                Cmd::Compose(open) => {
+                    typing = open;
+                    if open {
+                        // Typing needs keystrokes, and only the active
+                        // app has a key window: the composer takes the
+                        // keyboard for as long as the field is open and
+                        // remembers whom to hand it back to.
+                        let own = std::process::id() as i32;
+                        if let Some(p) = rustdive_mac::ax::frontmost_pid()
+                            && p != own
+                        {
+                            prev_front = Some(p);
+                        }
+                        fenster.aktivieren();
+                        // Give the front switch a moment before the page
+                        // focuses the field, so a typed goal acts after
+                        // the keyboard really arrived here.
+                        std::thread::sleep(Duration::from_millis(120));
+                        fenster.fokus_eingabe();
+                    } else if let Some(p) = prev_front.take() {
+                        crate::objc::app_aktivieren(p);
+                    }
+                }
+                Cmd::Dismiss => {
+                    typing = false;
+                    if let Some(p) = prev_front.take() {
+                        crate::objc::app_aktivieren(p);
+                    }
+                    if mode == "listening" || mode == "starting" {
+                        live = false;
+                        if let Some(mut l) = listener.take() {
+                            l.stop();
+                        }
+                        mode = "idle";
+                    }
+                    let front = front_name();
+                    patch(&fenster, &state, |s| {
+                        s.mode = "idle";
+                        s.text.clear();
+                        s.transcript.clear();
+                        s.trace.clear();
+                        s.suggestions = suggestions_for(front.as_deref());
+                        s.note = suggestion(front.as_deref());
+                    });
+                }
+                Cmd::Hide => {
+                    if let Some(mut l) = listener.take() {
+                        l.stop();
+                    }
+                    return std::process::ExitCode::SUCCESS;
+                }
+            }
+        }
+
+        // The app in front changes what is worth suggesting. Checked twice a
+        // second is cheap (one pid and a list) and keeps the chips honest.
+        if ticks.is_multiple_of(90) {
+            let f = front_name();
+            if f != last_front {
+                last_front = f.clone();
+                patch(&fenster, &state, |s| {
+                    s.suggestions = suggestions_for(f.as_deref());
+                    if s.mode == "idle" || s.mode == "listening" || s.mode == "starting" {
+                        s.note = suggestion(f.as_deref());
+                    }
+                });
             }
         }
 
@@ -787,7 +783,7 @@ pub fn run() -> std::process::ExitCode {
             wants_card(s.mode, &s.transcript, &s.text, typing)
         };
         let (tw, th) = if open {
-            (OPEN_W, OPEN_H)
+            (OPEN_W, fit_h.max(188.0))
         } else {
             (COL_W, COL_H)
         };
@@ -824,6 +820,7 @@ enum Cmd {
     Compose(bool),
     Dismiss,
     Hide,
+    Fit(f64),
 }
 
 fn cmd(url: &str) -> Option<Cmd> {
@@ -836,6 +833,9 @@ fn cmd(url: &str) -> Option<Cmd> {
         "stop" => Some(Cmd::Stop),
         "hide" => Some(Cmd::Hide),
         "dismiss" => Some(Cmd::Dismiss),
+        "fit" => Some(Cmd::Fit(
+            v.get("h").and_then(Value::as_f64).unwrap_or(252.0),
+        )),
         "compose" => Some(Cmd::Compose(
             v.get("open").and_then(Value::as_bool).unwrap_or(true),
         )),
@@ -885,35 +885,49 @@ mod tests {
             parse_event(r#"{"event":"error","error":"microphone denied"}"#),
             Some(Event::Error("microphone denied".into()))
         );
+        assert_eq!(parse_event(r#"{"event":"ready"}"#), Some(Event::Ready));
         assert_eq!(parse_event("Listening …"), None);
         assert_eq!(parse_event(r#"{"event":"other"}"#), None);
     }
 
     #[test]
-    fn sentences_are_classified() {
-        assert_eq!(classify("stop"), Intent::Stop);
-        assert_eq!(classify("Stop!"), Intent::Stop);
-        assert_eq!(classify("Anhalten."), Intent::Stop);
-        assert_eq!(classify("  "), Intent::Empty);
-        assert_eq!(classify("help"), Intent::Help);
-        assert_eq!(classify("what can you do?"), Intent::Help);
-        assert_eq!(classify("was kannst du eigentlich machen"), Intent::Help);
-        assert_eq!(
-            classify("what is the capital of France?"),
-            Intent::Question("what is the capital of France?".into())
-        );
-        assert_eq!(
-            classify("open a new tab"),
-            Intent::Action("open a new tab".into())
-        );
+    fn spoken_sentences_route_to_actions_not_prose() {
+        use rustdive::intent::{Route, Step, route};
+        assert_eq!(route("stop"), Route::Stop);
+        assert_eq!(route("help"), Route::Help);
+        assert_eq!(route("  "), Route::Empty);
+        assert!(matches!(route("Wie ist das Wetter?"), Route::Answer(_)));
+        match route("Mach das Fenster zu") {
+            Route::Act(p) => assert_eq!(
+                p.steps,
+                vec![Step::Key {
+                    combo: "cmd+w".into()
+                }]
+            ),
+            other => panic!("window close must be an action, got {other:?}"),
+        }
+        match route("open a new tab") {
+            Route::Act(p) => assert_eq!(
+                p.steps,
+                vec![Step::Key {
+                    combo: "cmd+t".into()
+                }]
+            ),
+            other => panic!("new tab must be an action, got {other:?}"),
+        }
+        match route("Starte Notizen") {
+            Route::Act(p) => assert!(matches!(p.steps[0], Step::Launch { .. })),
+            other => panic!("app launch must be an action, got {other:?}"),
+        }
     }
 
     #[test]
-    fn a_launch_verb_names_the_app() {
-        assert_eq!(launch_words("open Safari"), Some("Safari".into()));
-        assert_eq!(launch_words("Starte Notizen."), Some("Notizen".into()));
-        assert_eq!(launch_words("scroll down"), None);
-        assert_eq!(launch_words("open"), None);
+    fn suggestions_follow_the_app_in_front() {
+        let browser = suggestions_for(Some("Safari"));
+        assert!(browser.iter().any(|(_, goal)| goal == "neuer Tab"));
+        let notes = suggestions_for(Some("Notes"));
+        assert!(notes.iter().any(|(_, goal)| goal == "speichern"));
+        assert!(suggestions_for(None).is_empty());
     }
 
     #[test]
@@ -929,7 +943,8 @@ mod tests {
 
     #[test]
     fn options_are_read_from_the_fragment() {
-        let send = "file:///x#rd-cmd:%7B%22op%22%3A%22send%22%2C%22goal%22%3A%22open%20a%20tab%22%7D";
+        let send =
+            "file:///x#rd-cmd:%7B%22op%22%3A%22send%22%2C%22goal%22%3A%22open%20a%20tab%22%7D";
         assert_eq!(cmd(send), Some(Cmd::Send("open a tab".into())));
         assert_eq!(
             cmd("file:///x#rd-cmd:%7B%22op%22%3A%22talk%22%7D"),
@@ -954,6 +969,10 @@ mod tests {
         assert_eq!(
             cmd("file:///x#rd-cmd:%7B%22op%22%3A%22compose%22%2C%22open%22%3Atrue%7D"),
             Some(Cmd::Compose(true))
+        );
+        assert_eq!(
+            cmd("file:///x#rd-cmd:%7B%22op%22%3A%22fit%22%2C%22h%22%3A260%7D"),
+            Some(Cmd::Fit(260.0))
         );
         assert_eq!(
             cmd("file:///x#rd-cmd:%7B%22op%22%3A%22send%22%2C%22goal%22%3A%22%20%22%7D"),

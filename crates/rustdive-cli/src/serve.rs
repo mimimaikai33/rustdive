@@ -150,8 +150,8 @@ const WARM_TTL: Duration = Duration::from_millis(500);
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
-    "approve", "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "speech",
-    "stop", "stopped", "trust", "type",
+    "approve", "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "scroll",
+    "speech", "stop", "stopped", "trust", "type",
 ];
 
 /// Where the socket lives.
@@ -2350,8 +2350,16 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 });
             }
             if let Some(name) = req.get("key").and_then(|v| v.as_str()) {
-                let Some(key) = rustdive_mac::input::Key::from_name(name) else {
-                    return json!({"ok": false, "error": format!("unknown key: {name}")});
+                let is_chord = rustdive_mac::input::chord(name).is_some();
+                let single = if is_chord {
+                    None
+                } else {
+                    match rustdive_mac::input::Key::from_name(name) {
+                        Some(k) => Some(k),
+                        None => {
+                            return json!({"ok": false, "error": format!("unknown key: {name}")});
+                        }
+                    }
                 };
                 if stopped_now(Some(state)) {
                     return json!({"ok": false, "stopped": true, "error": "stopped — no key pressed"});
@@ -2364,7 +2372,10 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                     return json!({"ok": false, "error": format!("journal not writable: {e} — nothing pressed")});
                 }
                 let t0 = std::time::Instant::now();
-                let ok = rustdive_mac::input::press_key(key);
+                let ok = match single {
+                    Some(key) => rustdive_mac::input::press_key(key),
+                    None => rustdive_mac::input::press_chord(name),
+                };
                 let _ = record(
                     state,
                     Kind::Act,
@@ -2377,6 +2388,95 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 });
             }
             json!({"ok": false, "error": "neither text nor key"})
+        }
+
+        // A wheel event, aimed like every other blind post: brake, frontmost
+        // app, readable window, then the post itself in the service's own
+        // permission.
+        "scroll" => {
+            if stopped_now(Some(state)) {
+                return json!({"ok": false, "stopped": true, "error": "stopped — nothing scrolled"});
+            }
+            let Some(pid) = req_pid(req) else {
+                return json!({"ok": false, "error": "pid missing"});
+            };
+            if req.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return json!({"ok": false, "error": "scroll needs \"confirm\": true"});
+            }
+            let dx = req
+                .get("dx")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-5000, 5000) as i32;
+            let dy = req
+                .get("dy")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(-5000, 5000) as i32;
+            let front = rustdive_mac::ax::frontmost_pid();
+            if front != Some(pid) {
+                return json!({
+                    "ok": false,
+                    "error": format!("The app in front is not {pid} — nothing scrolled."),
+                    "front": front,
+                });
+            }
+            let window = rustdive_mac::screen::focused_window(pid)
+                .ok()
+                .map(|f| rustdive_core::Rect::new(f.origin.x, f.origin.y, f.size.0, f.size.1));
+            let reach = rustdive_mac::input::Reach {
+                pid,
+                frontmost: front,
+                braked: crate::serve::brake_is_set(),
+                window,
+            };
+            let (x, y) = match crate::pointer::aim(window, None) {
+                Ok(p) => p,
+                Err(r) => {
+                    let _ = record(
+                        state,
+                        Kind::Act,
+                        format!("pid={pid} event=scroll refused={}", r.tag()),
+                    );
+                    return json!({"ok": false, "error": crate::pointer::why(r)});
+                }
+            };
+            if let Err(e) = record(
+                state,
+                Kind::Decide,
+                format!("intent action=scroll pid={pid} dx={dx} dy={dy}"),
+            ) {
+                return json!({"ok": false, "error": format!("journal not writable: {e} — nothing scrolled")});
+            }
+            let t0 = std::time::Instant::now();
+            match rustdive_mac::input::scroll_at(reach, x, y, dx, dy) {
+                Ok(()) => {
+                    let _ = record(
+                        state,
+                        Kind::Act,
+                        format!(
+                            "pid={pid} event=scroll at={x:.0},{y:.0} dx={dx} dy={dy} sent=true"
+                        ),
+                    );
+                    json!({
+                        "ok": true,
+                        "dx": dx,
+                        "dy": dy,
+                        "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                    })
+                }
+                Err(r) => {
+                    let _ = record(
+                        state,
+                        Kind::Act,
+                        format!(
+                            "pid={pid} event=scroll at={x:.0},{y:.0} dx={dx} dy={dy} sent=false refused={}",
+                            r.tag()
+                        ),
+                    );
+                    json!({"ok": false, "error": crate::pointer::why(r)})
+                }
+            }
         }
 
         // The brake. It latches: nothing clears it but a human, because a brake
@@ -4052,7 +4152,16 @@ pub fn listen(
     // The service enforces the deadline; the caller names it. A file needs room
     // for the whole file, a microphone needs a bound: a key pressed by accident
     // must not hold the microphone until someone notices.
-    let max_s = if file.is_some() { 180 } else { 30 };
+    // A live session is bounded by `total_s`, not by a short per-utterance
+    // deadline: a person who waits 25 s before speaking must not lose the
+    // sentence to a helper restart at second 30.
+    let max_s = if file.is_some() {
+        180
+    } else if follow {
+        300
+    } else {
+        30
+    };
     // Same capability token as every other request: the stream op is not
     // exempt from the check the service applies to its first line.
     let req = with_session_token(&json!({
@@ -4189,6 +4298,18 @@ pub fn listen(
                 continue;
             }
             break;
+        }
+
+        // The helper says when the microphone is truly attached. A page that
+        // showed "Listening" before this line invites the person to speak into
+        // a microphone that is not recording yet — the first words are lost.
+        if v.get("listening").and_then(Value::as_bool) == Some(true) {
+            if json {
+                println!("{}", json!({"event": "ready"}));
+            } else if partials == 0 {
+                println!("Listening …");
+            }
+            continue;
         }
 
         partials += 1;

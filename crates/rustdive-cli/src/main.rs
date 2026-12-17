@@ -1,8 +1,8 @@
 use std::process::ExitCode;
 
 use rustdive::{
-    bench, config, doctor, dump, latency, live, models, plan, press, replay, run, see, serve, task,
-    watch,
+    bench, config, doctor, dump, latency, live, models, plan, press, replay, run, see, serve,
+    stream, task, watch,
 };
 
 /// Exit codes, so a caller can tell three states apart that all used to be 1.
@@ -30,6 +30,9 @@ USAGE
     rustdive live --pid P        The stream, not the step: one connection, the
                                  tree read continuously, one JSON line per change
                                  (--seconds S, --hz N)
+    rustdive stream [--pid P]    The screen as a live stream: capture the front
+                                 window, OCR, one JSON line per text change
+                                 (--once, --seconds S, --hz N, --json)
     rustdive serve               Service: keeps connections and the cache warm
     rustdive status              Is the service running, and what does it know
     rustdive trust [--ask]       What the service may do; --ask asks the system
@@ -919,7 +922,10 @@ fn main() -> ExitCode {
             };
             let ui = own.with_file_name("rustdive-ui");
             if !ui.exists() {
-                eprintln!("The composer is not next to this command ({}).", ui.display());
+                eprintln!(
+                    "The composer is not next to this command ({}).",
+                    ui.display()
+                );
                 eprintln!("In the bundle it is Contents/MacOS/rustdive-ui --hud. From source:");
                 eprintln!("    cargo run --release -p rustdive-ui -- --hud");
                 return ExitCode::from(1);
@@ -958,6 +964,13 @@ fn main() -> ExitCode {
                 return ExitCode::from(64);
             }
             if serve::mark(p, &label, seconds) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some("stream") => {
+            if stream::cmd(&args) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)

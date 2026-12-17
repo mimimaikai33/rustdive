@@ -29,9 +29,16 @@ pub struct Llm {
 
 impl Llm {
     pub fn connect(model: Model) -> Result<Llm, String> {
+        Llm::connect_timeout(model, Duration::from_secs(30))
+    }
+
+    /// The same connection with a caller-chosen timeout. A short spoken
+    /// question must not wait half a minute behind a chat server that is busy
+    /// or asleep: the answer falls through to Apple's on-device model instead.
+    pub fn connect_timeout(model: Model, timeout: Duration) -> Result<Llm, String> {
         model.check()?;
         let (host, port) = model.host_port();
-        let mut conn = Conn::connect(&host, port, Duration::from_secs(30))?;
+        let mut conn = Conn::connect(&host, port, timeout)?;
         if let Some(key) = &model.api_key {
             conn.authorize(key);
         }
@@ -339,7 +346,7 @@ pub fn answer_with(
                   list. Two sentences at most. If you do not know, say so \
                   plainly.";
     if let Some(model) = model
-        && let Ok(mut chat) = Llm::connect(model)
+        && let Ok(mut chat) = Llm::connect_timeout(model, Duration::from_secs(6))
         && let Ok(raw) = chat.chat(system, question)
     {
         let text = clean_answer(&raw);
