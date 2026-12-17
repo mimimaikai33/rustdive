@@ -270,7 +270,7 @@
     padding: 11px 14px 9px;
     display: flex; flex-direction: column; gap: 7px;
     border-radius: 22px;
-    background: linear-gradient(180deg, rgba(18, 24, 37, .94), rgba(10, 14, 22, .95));
+    background: var(--card-bg, linear-gradient(180deg, rgba(18, 24, 37, .94), rgba(10, 14, 22, .95)));
     border: 1px solid var(--line);
     box-shadow:
       0 24px 60px rgba(0, 0, 0, .55),
@@ -620,8 +620,18 @@
     traceEl.scrollTop = traceEl.scrollHeight;
   }
 
+  /* ---- theme: colours chosen by the person ("mach den Hintergrund blau") ---- */
+  function applyTheme() {
+    const root = document.documentElement;
+    if (typeof S.bg === "string" && S.bg.trim()) root.style.setProperty("--card-bg", S.bg.trim());
+    else root.style.removeProperty("--card-bg");
+    if (typeof S.fg === "string" && S.fg.trim()) root.style.setProperty("--fg", S.fg.trim());
+    else root.style.removeProperty("--fg");
+  }
+
   /* ---- render ---- */
   function render() {
+    applyTheme();
     const mode = WORDS[S.mode] ? S.mode : "idle";
     const live = typeof S.transcript === "string" ? S.transcript.trim() : "";
     const text = typeof S.text === "string" ? S.text.trim() : "";

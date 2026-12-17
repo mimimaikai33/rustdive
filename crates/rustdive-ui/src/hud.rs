@@ -387,6 +387,10 @@ enum Msg {
         note: String,
         speak: bool,
         trace: Vec<String>,
+        /// A card colour change asked for in words, applied to the page.
+        theme: Option<intent::ThemeRequest>,
+        /// Clear the session's remembered context after this result.
+        reset: bool,
     },
     /// The voice has finished this sentence (serial); a spoken-over sentence
     /// arrives with an older serial and is ignored.
@@ -468,6 +472,10 @@ struct Show {
     reachable: bool,
     suggestions: Vec<(String, String)>,
     trace: Vec<String>,
+    /// Card background colour chosen by the person, CSS colour.
+    bg: Option<String>,
+    /// Card text colour chosen by the person.
+    fg: Option<String>,
 }
 
 fn push(fenster: &crate::objc::Fenster, s: &Show) {
@@ -482,6 +490,8 @@ fn push(fenster: &crate::objc::Fenster, s: &Show) {
         "reachable": s.reachable,
         "suggestions": s.suggestions.iter().map(|(label, goal)| json!({"label": label, "goal": goal})).collect::<Vec<_>>(),
         "trace": s.trace,
+        "bg": s.bg,
+        "fg": s.fg,
     });
     fenster.js(&format!("window.rd && window.rd.update({v})"));
 }
@@ -692,6 +702,8 @@ fn spawn_work(
         let mut note: String;
         let mut speak: bool;
         let mut trace: Vec<String> = Vec::new();
+        let theme: Option<intent::ThemeRequest> = None;
+        let mut reset = false;
         if let Some((plan, prefix)) = pre {
             let outcome = intent::execute_steps(&plan.steps, &plan.summary, prefix);
             trace = trace_lines(&outcome.trace);
@@ -706,6 +718,30 @@ fn spawn_work(
                 trace.extend(ptrace);
                 speak = intent::speaks_actions(mode);
             }
+        } else if let Some(change) = intent::theme_request(&goal) {
+            // A colour request is for the card itself: the composer applies it
+            // without a model or the planner.
+            let (text, note) = if change.reset {
+                ("Back to the default colors.".to_string(), "Colors reset")
+            } else {
+                let mut parts = Vec::new();
+                if let Some(bg) = &change.background {
+                    parts.push(format!("background {bg}"));
+                }
+                if let Some(fg) = &change.foreground {
+                    parts.push(format!("text {fg}"));
+                }
+                (format!("Card colors: {}.", parts.join(", ")), "Theme")
+            };
+            let _ = tx.send(Msg::Work {
+                text,
+                note: note.into(),
+                speak: false,
+                trace: Vec::new(),
+                theme: Some(change),
+                reset,
+            });
+            return;
         } else {
             // A full sentence the rules could not place gets one question to
             // the local model: is it an instruction (even unusually worded or
@@ -759,7 +795,8 @@ fn spawn_work(
                         // is on screen" something to look at. Best effort: a
                         // missing permission costs one failed capture, nothing
                         // else.
-                        let screen = rustdive::stream::read_once_text(None);
+                        let screen = rustdive::stream::desktop_context()
+                            .or_else(|| rustdive::stream::read_once_text(None));
                         let lined = match screen {
                             Some(ctx) if !ctx.is_empty() => {
                                 let fenced = rustdive::safety::wrap_untrusted("screen", &ctx);
@@ -816,6 +853,12 @@ fn spawn_work(
                     note = String::new();
                     speak = false;
                 }
+                Route::Reset => {
+                    text = "Memory cleared — new session.".into();
+                    note = "Session reset".into();
+                    speak = false;
+                    reset = true;
+                }
             }
         }
         // Before anything is shown or spoken: secrets masked, and a harmful
@@ -826,6 +869,8 @@ fn spawn_work(
             note,
             speak,
             trace,
+            theme,
+            reset,
         });
     });
 }
@@ -854,6 +899,8 @@ pub fn run() -> std::process::ExitCode {
         reachable: false,
         suggestions: suggestions_for(front0.as_deref()),
         trace: Vec::new(),
+        bg: None,
+        fg: None,
     });
 
     // Load the local natural voices now, while the orb is idle: the first
@@ -1166,6 +1213,8 @@ pub fn run() -> std::process::ExitCode {
                                 speak: early_outcome.ok
                                     && intent::speaks_actions(intent::voice_mode()),
                                 trace: trace_lines(&early_outcome.trace),
+                                theme: None,
+                                reset: false,
                             });
                             continue;
                         }
@@ -1202,8 +1251,25 @@ pub fn run() -> std::process::ExitCode {
                     note,
                     speak,
                     trace,
+                    theme,
+                    reset,
                 } => {
                     approval_question = None;
+                    if let Some(change) = theme {
+                        patch(&fenster, &state, |s| {
+                            if change.reset {
+                                s.bg = None;
+                                s.fg = None;
+                            } else {
+                                if change.background.is_some() {
+                                    s.bg = change.background.clone();
+                                }
+                                if change.foreground.is_some() {
+                                    s.fg = change.foreground.clone();
+                                }
+                            }
+                        });
+                    }
                     if let Some(next) = pending.pop_front() {
                         // The work in flight was steered by a newer sentence;
                         // that sentence runs now and its result is the one shown.
@@ -1229,7 +1295,11 @@ pub fn run() -> std::process::ExitCode {
                         continue;
                     }
                     debug(&format!("work speak={speak}: {text}"));
-                    last_result = Some(text.clone());
+                    if reset {
+                        last_result = None;
+                    } else {
+                        last_result = Some(text.clone());
+                    }
                     last_task += 1;
                     last_work_at = Instant::now();
                     patch(&fenster, &state, |s| {

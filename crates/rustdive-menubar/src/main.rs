@@ -13,6 +13,8 @@
 mod hotkeys;
 #[cfg(target_os = "macos")]
 mod objc;
+#[cfg(target_os = "macos")]
+mod overlay;
 mod status;
 
 use std::process::ExitCode;
@@ -26,8 +28,12 @@ use serde_json::Value;
 const GEDULD: Duration = Duration::from_secs(3);
 
 /// Tick of the event loop in seconds. This is a wait, not compute time:
-/// `takt` blocks until an event arrives or the deadline ends.
-const TAKT: f64 = 0.5;
+/// `takt` blocks until an event arrives or the deadline ends. 0.1 s so the
+/// overlay can draw a ring before a fast press lands; the service is asked
+/// only every fifth tick.
+const TAKT: f64 = 0.1;
+/// How often the service is asked for its state.
+const ABFRAGE: Duration = Duration::from_millis(500);
 
 /// Asks the service for everything the menu bar shows.
 ///
@@ -92,8 +98,19 @@ fn main() -> ExitCode {
     zeichne(&mut bar, &blick);
     #[cfg(target_os = "macos")]
     let _ = hotkeys::install();
+    // The click-through overlay that draws the target ring and marks. It reads
+    // target.json beside the brake; without it nothing is drawn on screen.
+    #[cfg(target_os = "macos")]
+    let mut ring = unsafe { overlay::Overlay::neu() };
+    #[cfg(target_os = "macos")]
+    let ring_path = rustdive::serve::journal_path().with_file_name("target.json");
+    let mut naechste_abfrage = Instant::now();
 
     loop {
+        #[cfg(target_os = "macos")]
+        if let Some(r) = ring.as_mut() {
+            r.tick(&ring_path);
+        }
         // Global keys: the stop key toggles the brake, the show/hide key
         // toggles the composer. Flags are set by the Carbon/tap handlers.
         #[cfg(target_os = "macos")]
@@ -135,7 +152,11 @@ fn main() -> ExitCode {
             zeichne(&mut bar, &blick);
         }
 
-        if !blick.angehalten && !unterwegs.load(Ordering::Acquire) {
+        if !blick.angehalten
+            && !unterwegs.load(Ordering::Acquire)
+            && Instant::now() >= naechste_abfrage
+        {
+            naechste_abfrage = Instant::now() + ABFRAGE;
             unterwegs.store(true, Ordering::Release);
             let tx = tx.clone();
             let ort = ort.clone();

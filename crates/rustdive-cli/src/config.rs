@@ -56,6 +56,45 @@ pub struct Config {
     pub embed: Option<Model>,
     pub llm: Option<Model>,
     pub vision: Option<Model>,
+    /// Standing preferences the user wrote down ("custom instructions"), added
+    /// to the prompts that shape text and plans.
+    pub instructions: Option<String>,
+    /// Top-level settings kept verbatim (`speak`, `proactive`, `pace`, `mode`, …)
+    /// so a model-role save never drops a key it does not interpret.
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Longest standing instruction block added to a prompt. Anything past this is
+/// an essay, not a preference, and would crowd out the actual task.
+pub const MAX_INSTRUCTIONS: usize = 600;
+
+/// A one-line setting value from config.json, when it is a string.
+pub fn setting(key: &str) -> Option<String> {
+    let (cfg, _) = Config::load();
+    cfg.extra
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// The standing instructions, trimmed and bounded, or `None` when empty.
+pub fn instructions() -> Option<String> {
+    let (cfg, _) = Config::load();
+    cfg.instructions
+        .map(|s| s.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
+/// The suffix appended to a system prompt: the user's own preferences, which
+/// are trusted text (written by the user), unlike screen data.
+pub fn instruction_suffix() -> String {
+    match instructions() {
+        Some(s) => {
+            format!("\n\nStanding instructions from the user (follow them when they apply): {s}")
+        }
+        None => String::new(),
+    }
 }
 
 /// Where the file lives. Same directory as the journal and the brake, which is
@@ -111,15 +150,36 @@ impl Config {
     }
 
     pub fn from_json(v: &Value) -> Config {
+        let mut extra = serde_json::Map::new();
+        if let Some(obj) = v.as_object() {
+            for (key, value) in obj {
+                if !matches!(
+                    key.as_str(),
+                    "version" | "embed" | "llm" | "vision" | "instructions"
+                ) {
+                    extra.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        let instructions = v
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().chars().take(MAX_INSTRUCTIONS).collect::<String>())
+            .filter(|s| !s.is_empty());
         Config {
             embed: v.get("embed").and_then(Model::from_json),
             llm: v.get("llm").and_then(Model::from_json),
             vision: v.get("vision").and_then(Model::from_json),
+            instructions,
+            extra,
         }
     }
 
     pub fn to_json(&self) -> Value {
         let mut out = json!({ "version": 1 });
+        for (key, value) in &self.extra {
+            out[key] = value.clone();
+        }
         if let Some(m) = &self.embed {
             out["embed"] = m.to_json();
         }
@@ -128,6 +188,9 @@ impl Config {
         }
         if let Some(m) = &self.vision {
             out["vision"] = m.to_json();
+        }
+        if let Some(text) = &self.instructions {
+            out["instructions"] = json!(text);
         }
         out
     }
@@ -409,7 +472,12 @@ pub fn cmd(args: &[String]) -> bool {
                 "    rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
                  [--key K] [--kind caption|embed]"
             );
-            eprintln!("    rustdive config unset --role embed|llm|vision");
+            eprintln!(
+                "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
+                 --mode fast|balanced|accurate | --speak never|asked|always | \
+                 --proactive off|card|voice"
+            );
+            eprintln!("    rustdive config unset --role embed|llm|vision|--instructions|--pace …");
             false
         }
     }
@@ -467,6 +535,15 @@ fn show() -> bool {
             println!("          {}", crate::see::CONFIG_LINE);
         }
     }
+    if !cfg.extra.is_empty() || cfg.instructions.is_some() {
+        println!();
+        if let Some(text) = &cfg.instructions {
+            println!("instructions  {text}");
+        }
+        for (key, value) in &cfg.extra {
+            println!("{key:<12}  {value}");
+        }
+    }
     println!();
     println!("All three roles are optional. Path 1 needs no model at all, and the");
     println!("OCR stage of the pixel path needs none either.");
@@ -474,7 +551,78 @@ fn show() -> bool {
     true
 }
 
+/// Settings that are not model roles: standing instructions and the composer's
+/// pace, speed mode and voice behaviour. Stored in the same config.json, valid
+/// values only, environment variables still win at run time.
+fn set_settings(args: &[String]) -> bool {
+    let (mut cfg, _) = Config::load();
+    let mut changed: Vec<String> = Vec::new();
+    if let Some(text) = flag(args, "--instructions") {
+        let trimmed = text.trim();
+        if trimmed == "-" || trimmed.is_empty() {
+            cfg.instructions = None;
+            changed.push("instructions cleared".into());
+        } else if trimmed
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            eprintln!("Not accepted: instructions contain control characters.");
+            return false;
+        } else {
+            let bounded: String = trimmed.chars().take(MAX_INSTRUCTIONS).collect();
+            cfg.instructions = Some(bounded);
+            changed.push("instructions set".into());
+        }
+    }
+    for (flag_name, key, allowed) in [
+        ("--pace", "pace", &["slow", "normal", "fast"][..]),
+        ("--mode", "mode", &["fast", "balanced", "accurate"][..]),
+        ("--speak", "speak", &["never", "asked", "always"][..]),
+        ("--proactive", "proactive", &["off", "card", "voice"][..]),
+    ] {
+        let Some(value) = flag(args, flag_name) else {
+            continue;
+        };
+        let low = value.trim().to_lowercase();
+        if !allowed.contains(&low.as_str()) {
+            eprintln!(
+                "Not accepted: {flag_name} must be one of {}.",
+                allowed.join("|")
+            );
+            return false;
+        }
+        cfg.extra.insert(key.to_string(), json!(low));
+        changed.push(format!("{key} = {low}"));
+    }
+    if changed.is_empty() {
+        eprintln!("Nothing to set. Give --instructions, --pace, --mode, --speak or --proactive.");
+        return false;
+    }
+    match cfg.save() {
+        Ok(path) => {
+            println!("{}", changed.join(" · "));
+            println!("Saved in {}", path.display());
+            println!("Environment variables still win.");
+            true
+        }
+        Err(e) => {
+            eprintln!("Could not save: {e}");
+            false
+        }
+    }
+}
+
 fn set(args: &[String]) -> bool {
+    let setting_flags = [
+        "--instructions",
+        "--pace",
+        "--mode",
+        "--speak",
+        "--proactive",
+    ];
+    if role(args).is_none() && setting_flags.iter().any(|f| args.iter().any(|a| a == f)) {
+        return set_settings(args);
+    }
     let Some(role) = role(args) else {
         eprintln!(
             "Which role? --role embed (ranks the tree), --role llm (chat model) or \
@@ -556,6 +704,46 @@ fn set(args: &[String]) -> bool {
 }
 
 fn unset(args: &[String]) -> bool {
+    // Settings that are not roles: clear them without touching the models.
+    if role(args).is_none() {
+        let keys = [
+            ("--instructions", "instructions"),
+            ("--pace", "pace"),
+            ("--mode", "mode"),
+            ("--speak", "speak"),
+            ("--proactive", "proactive"),
+        ];
+        let asked: Vec<(&str, &str)> = keys
+            .iter()
+            .copied()
+            .filter(|(f, _)| args.iter().any(|a| a == f))
+            .collect();
+        if asked.is_empty() {
+            eprintln!("Which role? --role embed, --role llm or --role vision.");
+            return false;
+        }
+        let (mut cfg, _) = Config::load();
+        for (_, key) in &asked {
+            if *key == "instructions" {
+                cfg.instructions = None;
+            } else {
+                cfg.extra.remove(*key);
+            }
+        }
+        return match cfg.save() {
+            Ok(_) => {
+                println!(
+                    "Cleared: {}",
+                    asked.iter().map(|(_, k)| *k).collect::<Vec<_>>().join(", ")
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!("Could not save: {e}");
+                false
+            }
+        };
+    }
     let Some(role) = role(args) else {
         eprintln!("Which role? --role embed, --role llm or --role vision.");
         return false;
@@ -668,8 +856,7 @@ mod tests {
                 model: "embeddinggemma:300m".into(),
                 ..Model::default()
             }),
-            llm: None,
-            vision: None,
+            ..Config::default()
         };
         let v = cfg.to_json();
         assert_eq!(v["version"], json!(1));
@@ -705,5 +892,39 @@ mod tests {
         assert_eq!(role(&args("llm")), Some("llm"));
         assert_eq!(role(&args("vision")), Some("vision"));
         assert_eq!(role(&args("llmm")), None);
+    }
+
+    #[test]
+    fn settings_and_instructions_survive_a_model_save() {
+        let raw = json!({
+            "version": 1,
+            "speak": "asked",
+            "pace": "slow",
+            "mode": "fast",
+            "instructions": "answer in German, keep it short",
+            "llm": {"url": "127.0.0.1:11434", "model": "qwen3:1.7b"}
+        });
+        let cfg = Config::from_json(&raw);
+        assert_eq!(
+            cfg.instructions.as_deref(),
+            Some("answer in German, keep it short")
+        );
+        let back = cfg.to_json();
+        assert_eq!(back["speak"], json!("asked"));
+        assert_eq!(back["pace"], json!("slow"));
+        assert_eq!(back["mode"], json!("fast"));
+        assert_eq!(
+            back["instructions"],
+            json!("answer in German, keep it short")
+        );
+        assert_eq!(back["llm"]["model"], json!("qwen3:1.7b"));
+    }
+
+    #[test]
+    fn an_empty_instruction_block_is_no_instruction() {
+        let cfg = Config::from_json(&json!({"instructions": "   "}));
+        assert!(cfg.instructions.is_none());
+        let v = cfg.to_json();
+        assert!(v.get("instructions").is_none());
     }
 }

@@ -46,6 +46,8 @@ pub enum Step {
     /// Draft a reply to the email on screen and put it on the clipboard: the
     /// person pastes it into the reply field or reads it on the card.
     MailReply { instruction: String },
+    /// Highlight where an element is on screen: points, presses nothing.
+    Show { goal: String },
 }
 
 impl Step {
@@ -65,6 +67,7 @@ impl Step {
             Step::OpenUrl { url } => format!("open {}", web_site(url)),
             Step::MailCheck => "check mail".into(),
             Step::MailReply { .. } => "draft reply".into(),
+            Step::Show { goal } => format!("show {}", goal.chars().take(24).collect::<String>()),
         }
     }
 }
@@ -79,6 +82,8 @@ pub struct Plan {
 pub enum Route {
     Stop,
     Help,
+    /// Clear the composer's session memory (last result/context).
+    Reset,
     Empty,
     /// A full sentence the rules could not place: neither fast command, nor
     /// imperative, nor question, nor acknowledgement. The caller may ask a
@@ -1581,7 +1586,249 @@ pub fn parse_mode(raw: &str) -> Mode {
 }
 
 pub fn mode() -> Mode {
-    parse_mode(&std::env::var("RUSTDIVE_MODE").unwrap_or_default())
+    if let Ok(env) = std::env::var("RUSTDIVE_MODE")
+        && !env.trim().is_empty()
+    {
+        return parse_mode(&env);
+    }
+    let cfg = option_from_config("mode").unwrap_or_default();
+    parse_mode(&cfg)
+}
+
+/// "vergiss alles", "neue Sitzung", "reset memory": clear what the composer
+/// remembers from the last task and start a fresh session. The journal is the
+/// proof of what happened and is never touched; this clears the conversation
+/// context only.
+pub fn reset_request(text: &str) -> bool {
+    let low = plain(text);
+    const PHRASES: &[&str] = &[
+        "vergiss alles",
+        "vergiss das",
+        "vergiss meine angaben",
+        "neue sitzung",
+        "neuer chat",
+        "neues gespräch",
+        "neues gespraech",
+        "neu anfangen",
+        "frisch starten",
+        "reset memory",
+        "forget everything",
+        "forget that",
+        "forget all that",
+        "reset session",
+        "new session",
+        "new conversation",
+        "clear memory",
+        "clear context",
+        "start fresh",
+    ];
+    PHRASES.iter().any(|p| {
+        low == *p || low.starts_with(&format!("{p} ")) || low.starts_with(&format!("{p},"))
+    })
+}
+
+/// A change of the composer's colours, asked for in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeRequest {
+    /// CSS colour for the card background, when asked for.
+    pub background: Option<String>,
+    /// CSS colour for the text, when asked for.
+    pub foreground: Option<String>,
+    /// Back to the default palette.
+    pub reset: bool,
+}
+
+/// Maps a colour word in German or English to a dark-friendly hex colour.
+fn named_color(word: &str) -> Option<&'static str> {
+    match word.trim().to_lowercase().as_str() {
+        "schwarz" | "black" => Some("#111318"),
+        "weiß" | "weiss" | "white" => Some("#f5f7fa"),
+        "blau" | "blue" => Some("#173a7a"),
+        "grün" | "gruen" | "green" => Some("#14532d"),
+        "rot" | "red" => Some("#7f1d1d"),
+        "gelb" | "yellow" => Some("#713f12"),
+        "orange" => Some("#7c2d12"),
+        "lila" | "violett" | "purple" => Some("#4c1d95"),
+        "pink" | "rosa" => Some("#831843"),
+        "grau" | "gray" | "grey" => Some("#374151"),
+        "türkis" | "tuerkis" | "teal" | "cyan" => Some("#134e4a"),
+        "braun" | "brown" => Some("#44301c"),
+        _ => None,
+    }
+}
+
+/// Extracts colours from a sentence in order: `#rrggbb` values or colour words.
+fn colors_in(low: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in low.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | '?' | '!'))
+    {
+        let token = token.trim();
+        if token.len() == 7
+            && token.starts_with('#')
+            && token[1..].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            out.push(token.to_string());
+        } else if let Some(hex) = named_color(token) {
+            out.push(hex.to_string());
+        }
+    }
+    out
+}
+
+/// "mach den Hintergrund blau", "ändere die Textfarbe auf weiß", "reset the
+/// card colors": a theme request the composer applies to its card. None when
+/// the sentence is not about colours.
+pub fn theme_request(text: &str) -> Option<ThemeRequest> {
+    let low = plain(text);
+    let bg_word = [
+        "hintergrund",
+        "background",
+        "karte",
+        "card",
+        "kartenfarbe",
+        "card color",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    let fg_word = [
+        "textfarbe",
+        "schriftfarbe",
+        "text color",
+        "text colour",
+        "font color",
+        "schrift",
+        "text",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    let farbe = [
+        "farbe",
+        "color",
+        "colour",
+        "färb",
+        "faerb",
+        "einfärben",
+        "theme",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    if !(bg_word || fg_word || farbe) {
+        return None;
+    }
+    let colors = colors_in(&low);
+    if colors.is_empty() {
+        let reset_word = [
+            "standard",
+            "zurück",
+            "zurueck",
+            "reset",
+            "default",
+            "normal",
+            "ursprünglich",
+            "urspruenglich",
+        ]
+        .iter()
+        .any(|w| low.contains(w));
+        if reset_word && (bg_word || fg_word || farbe) {
+            return Some(ThemeRequest {
+                background: None,
+                foreground: None,
+                reset: true,
+            });
+        }
+        return None;
+    }
+    let first_bg = ["hintergrund", "background", "karte", "card"]
+        .iter()
+        .filter_map(|w| low.find(w))
+        .min();
+    let first_fg = [
+        "textfarbe",
+        "schriftfarbe",
+        "text color",
+        "text colour",
+        "font color",
+        "schrift",
+        "text",
+    ]
+    .iter()
+    .filter_map(|w| low.find(w))
+    .min();
+    let mut theme = ThemeRequest {
+        background: None,
+        foreground: None,
+        reset: false,
+    };
+    if bg_word && fg_word {
+        let bg_first = match (first_bg, first_fg) {
+            (Some(a), Some(b)) => a <= b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if colors.len() >= 2 {
+            if bg_first {
+                theme.background = Some(colors[0].clone());
+                theme.foreground = Some(colors[1].clone());
+            } else {
+                theme.foreground = Some(colors[0].clone());
+                theme.background = Some(colors[1].clone());
+            }
+        } else if bg_first {
+            theme.background = Some(colors[0].clone());
+        } else {
+            theme.foreground = Some(colors[0].clone());
+        }
+    } else if fg_word {
+        theme.foreground = Some(colors[0].clone());
+    } else {
+        theme.background = Some(colors[0].clone());
+    }
+    Some(theme)
+}
+
+/// "zeig mir wo der Speichern-Knopf ist", "umkreise Senden", "show me where
+/// Save is": highlight an element without pressing it.
+pub fn show_request(text: &str) -> Option<String> {
+    let low = text.trim().to_lowercase();
+    let prefixes: &[(&str, &str)] = &[
+        ("zeig mir bitte wo ", ""),
+        ("zeig mir wo ", ""),
+        ("zeig mir, wo ", ""),
+        ("umkreise ", ""),
+        ("markiere ", ""),
+        ("highlighte ", ""),
+        ("highlight ", ""),
+        ("show me where ", " is"),
+        ("point to ", ""),
+        ("circle ", ""),
+    ];
+    for (prefix, _) in prefixes {
+        if low.starts_with(prefix) {
+            let start = prefix.len();
+            // Use byte index from the lowercased prefix (same length for these ASCII prefixes).
+            if !text.is_char_boundary(start) {
+                return None;
+            }
+            let mut goal = text[start..]
+                .trim()
+                .trim_end_matches(['?', '!', '.'])
+                .trim();
+            for tail in [" ist", " is", " sind", " are", " liegt", " sits"] {
+                if goal.to_lowercase().ends_with(tail) {
+                    goal = goal[..goal.len() - tail.len()].trim();
+                }
+            }
+            if goal.is_empty() {
+                return None;
+            }
+            // "zeig mir die E-Mails" is a mailbox question, not a mark.
+            if has_mail_word(&goal.to_lowercase()) {
+                return None;
+            }
+            return Some(goal.to_string());
+        }
+    }
+    None
 }
 
 /// The whole router: stop/help first, then multi-step, then a single fast
@@ -1607,6 +1854,9 @@ pub fn route(text: &str) -> Route {
     {
         return Route::Help;
     }
+    if reset_request(&low) {
+        return Route::Reset;
+    }
     if mail_check_request(&low) {
         return Route::Act(Plan {
             steps: vec![Step::MailCheck],
@@ -1617,6 +1867,12 @@ pub fn route(text: &str) -> Route {
         return Route::Act(Plan {
             steps: vec![Step::MailReply { instruction }],
             summary: "Reply draft".into(),
+        });
+    }
+    if let Some(goal) = show_request(trimmed) {
+        return Route::Act(Plan {
+            steps: vec![Step::Show { goal }],
+            summary: "Highlight".into(),
         });
     }
 
@@ -1800,6 +2056,7 @@ pub fn step_key(step: &Step) -> String {
         Step::OpenUrl { url } => format!("url:{url}"),
         Step::MailCheck => "mail:check".into(),
         Step::MailReply { instruction } => format!("mail:reply:{}", plain(instruction)),
+        Step::Show { goal } => format!("show:{}", plain(goal)),
     }
 }
 
@@ -2007,6 +2264,14 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                         Err(e) => (false, format!("no reply ({e})")),
                     }
                 }
+            }
+            Step::Show { goal } => {
+                let pid = front_pid();
+                let ok = match pid {
+                    Some(pid) => crate::serve::mark_goal(pid, goal, goal, 5.0, "rect", ""),
+                    None => false,
+                };
+                (ok, format!("Show {goal}"))
             }
             Step::Draft { prompt } => {
                 let pid = front_pid();
@@ -2615,5 +2880,77 @@ mod tests {
         assert_eq!(parse_mode("quality"), Mode::Accurate);
         assert_eq!(parse_mode(""), Mode::Balanced);
         assert_eq!(parse_mode("whatever"), Mode::Balanced);
+    }
+
+    #[test]
+    fn reset_phrases_clear_the_session() {
+        for phrase in [
+            "vergiss alles",
+            "Vergiss das.",
+            "neue Sitzung",
+            "reset memory",
+            "forget everything",
+            "clear context",
+        ] {
+            assert_eq!(route(phrase), Route::Reset, "{phrase}");
+            assert!(reset_request(phrase), "{phrase}");
+        }
+        assert!(!reset_request("vergiss den Mülleimer nicht"));
+        assert!(!reset_request("öffne Safari"));
+    }
+
+    #[test]
+    fn colour_requests_name_background_or_text() {
+        let bg = theme_request("Mach den Hintergrund blau").expect("background");
+        assert_eq!(bg.background.as_deref(), Some("#173a7a"));
+        assert!(bg.foreground.is_none());
+        assert!(!bg.reset);
+
+        let fg = theme_request("change the text color to white").expect("text");
+        assert_eq!(fg.foreground.as_deref(), Some("#f5f7fa"));
+        assert!(fg.background.is_none());
+
+        let hex = theme_request("background #112233").expect("hex");
+        assert_eq!(hex.background.as_deref(), Some("#112233"));
+
+        let both = theme_request("Hintergrund blau und Text weiß").expect("both");
+        assert_eq!(both.background.as_deref(), Some("#173a7a"));
+        assert_eq!(both.foreground.as_deref(), Some("#f5f7fa"));
+
+        let reset = theme_request("Setz die Farben zurück").expect("reset");
+        assert!(reset.reset);
+        assert!(reset.background.is_none());
+
+        assert!(theme_request("Wie ist das Wetter?").is_none());
+        assert!(theme_request("Erzähl mir etwas über Farben").is_none());
+    }
+
+    #[test]
+    fn show_requests_highlight_without_pressing() {
+        assert_eq!(
+            show_request("zeig mir wo der Speichern Knopf ist").as_deref(),
+            Some("der Speichern Knopf")
+        );
+        assert_eq!(
+            show_request("Zeig mir, wo Senden ist?").as_deref(),
+            Some("Senden")
+        );
+        assert_eq!(show_request("umkreise Senden").as_deref(), Some("Senden"));
+        assert_eq!(show_request("highlight Save").as_deref(), Some("Save"));
+        assert_eq!(
+            show_request("show me where Save is").as_deref(),
+            Some("Save")
+        );
+        assert!(show_request("zeig mir die E-Mails").is_none());
+        match route("umkreise den Senden Knopf") {
+            Route::Act(p) => assert!(
+                matches!(p.steps.as_slice(), [Step::Show { goal }] if goal == "den Senden Knopf")
+            ),
+            other => panic!("expected a show plan, got {other:?}"),
+        }
+        match route("zeig mir wo der Speichern Knopf ist") {
+            Route::Act(p) => assert!(matches!(p.steps.as_slice(), [Step::Show { .. }])),
+            other => panic!("expected a show plan, got {other:?}"),
+        }
     }
 }

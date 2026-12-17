@@ -8,3 +8,4 @@ description = "macOS backend: display, TCC status and, later, capture and inject
 
 [dependencies]
 rustdive-core.workspace = true
+serde_json.workspace = true

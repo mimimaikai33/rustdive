@@ -251,6 +251,22 @@ pub fn capture(pid: i32) -> Result<Capture, SourceError> {
     }
 }
 
+/// Captures the whole desktop of the main display as one image — every window
+/// on screen, not only the front one. The picture is what a person sees, which
+/// is the whole-screen perception the live stream uses with `--desktop`.
+pub fn capture_desktop() -> Result<Capture, SourceError> {
+    #[cfg(target_os = "macos")]
+    {
+        imp::capture_desktop()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(SourceError::Unsupported(
+            "desktop capture exists only on macOS",
+        ))
+    }
+}
+
 // --------------------------------------------------------------- ownership
 
 #[cfg(target_os = "macos")]
@@ -411,6 +427,8 @@ mod imp {
         fn CGImageGetHeight(image: CGImageRef) -> usize;
         fn CGImageCreateWithImageInRect(image: CGImageRef, rect: CGRect) -> CGImageRef;
         fn CGPreflightScreenCaptureAccess() -> u8;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGBitmapContextCreate(
             data: *mut std::ffi::c_void,
             width: usize,
@@ -765,6 +783,59 @@ mod imp {
                 window.id
             )));
         }
+        Ok(Capture {
+            window,
+            pixels: (w as u32, h as u32),
+            image,
+        })
+    }
+
+    pub fn capture_desktop() -> Result<Capture, SourceError> {
+        if !screen_recording() {
+            return Err(SourceError::PermissionDenied("Screen Recording"));
+        }
+        // SAFETY: a pure geometry query for the main display.
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let points = (bounds.size.width, bounds.size.height);
+        if points.0 <= 0.0 || points.1 <= 0.0 {
+            return Err(SourceError::Os("main display has no bounds".into()));
+        }
+        // kCGWindowListOptionOnScreenOnly with the null window composites every
+        // window on screen inside the display rectangle: the desktop as seen.
+        let image = unsafe {
+            Image::new(CGWindowListCreateImage(
+                CGRect {
+                    origin: CGPoint {
+                        x: bounds.origin.x,
+                        y: bounds.origin.y,
+                    },
+                    size: CGSize {
+                        width: points.0,
+                        height: points.1,
+                    },
+                },
+                LIST_ON_SCREEN,
+                0,
+                0,
+            ))
+        };
+        let Some(image) = image else {
+            return Err(SourceError::Os(
+                "the desktop yielded no image (CGWindowListCreateImage answered null)".into(),
+            ));
+        };
+        // SAFETY: `image` holds a valid CGImage.
+        let (w, h) = unsafe { (CGImageGetWidth(image.0), CGImageGetHeight(image.0)) };
+        if w == 0 || h == 0 || (w as u64) * (h as u64) > MAX_PIXELS {
+            return Err(SourceError::Os(format!("desktop image is {w}x{h}")));
+        }
+        let window = WindowRef {
+            pid: 0,
+            id: 0,
+            title: "Desktop".into(),
+            origin: Point::new(bounds.origin.x, bounds.origin.y),
+            size: points,
+        };
         Ok(Capture {
             window,
             pixels: (w as u32, h as u32),

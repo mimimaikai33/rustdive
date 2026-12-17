@@ -655,6 +655,8 @@ pub fn publish_target(node: &rustdive_core::Node, scale: f64) {
         node.bounds,
         scale,
         0.0,
+        "rect",
+        "",
     );
     let _ = std::fs::write(target_path(), body.to_string());
 }
@@ -671,8 +673,98 @@ pub fn publish_target(node: &rustdive_core::Node, scale: f64) {
 /// stay until the next action repainted it, and both are worse than a duration
 /// somebody chose.
 pub fn publish_mark(label: &str, rect: rustdive_core::Rect, scale: f64, hold: f64) {
-    let body = target_json(TARGET_MARK, label, "", rect, scale, hold.max(0.0));
+    publish_mark_styled(label, rect, scale, hold, "rect", "");
+}
+
+/// A mark with a shape ("rect" or "circle") and an optional CSS colour. Both
+/// are additions to target.json; an overlay that does not know them draws the
+/// yellow rectangle it always drew.
+pub fn publish_mark_styled(
+    label: &str,
+    rect: rustdive_core::Rect,
+    scale: f64,
+    hold: f64,
+    shape: &str,
+    color: &str,
+) {
+    let body = target_json(
+        TARGET_MARK,
+        label,
+        "",
+        rect,
+        scale,
+        hold.max(0.0),
+        shape,
+        color,
+    );
     let _ = std::fs::write(target_path(), body.to_string());
+}
+
+/// `rustdive mark --goal TARGET`: highlight where an element is, without
+/// pressing it. The ranker picks the node exactly as `run` would, but no gate,
+/// no press, no journal entry follows — a mark only points.
+pub fn mark_goal(
+    pid: i32,
+    goal: &str,
+    label: &str,
+    seconds: f64,
+    shape: &str,
+    color: &str,
+) -> bool {
+    let goal = goal.trim();
+    if goal.is_empty() {
+        eprintln!("A goal mark needs a target.");
+        return false;
+    }
+    let label = if label.trim().is_empty() {
+        goal
+    } else {
+        label.trim()
+    };
+    let display = rustdive_mac::display_info();
+    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let handle = match rustdive_mac::ax::AppHandle::attach(pid, scale) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("Connection to app {pid} failed: {e}");
+            return false;
+        }
+    };
+    let tree = match handle.capture() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("The window of {pid} could not be read: {e}");
+            return false;
+        }
+    };
+    // Only nodes with a frame can be drawn around; a menu item has none until
+    // its menu is open.
+    let nodes: Vec<rustdive_core::Node> = tree
+        .nodes
+        .iter()
+        .filter(|n| n.bounds.w > 0.0 && n.bounds.h > 0.0)
+        .cloned()
+        .collect();
+    let choice = match crate::task::resolve(&nodes, goal, true) {
+        Ok(c) => c,
+        Err(miss) => {
+            eprintln!("Nothing to mark for {goal:?}: {miss}");
+            return false;
+        }
+    };
+    let rect = choice.node.bounds;
+    let hold = if seconds.is_finite() {
+        seconds.clamp(0.2, 60.0)
+    } else {
+        MARK_HOLD
+    };
+    publish_mark_styled(label, rect, scale.factor, hold, shape, color);
+    println!(
+        "Marked   {label:?} at {:.0},{:.0} {:.0}x{:.0} px · shown for {hold:.1} s",
+        rect.x, rect.y, rect.w, rect.h
+    );
+    println!("Nothing pressed. A mark is a pointer for a person; the overlay fades it out.");
+    true
 }
 
 /// `rustdive mark --pid P --label "…" [--seconds S]` — a highlight, no press.
@@ -690,6 +782,11 @@ pub fn publish_mark(label: &str, rect: rustdive_core::Rect, scale: f64, hold: f6
 /// is not pressing it — and no `Kind::Act` entry is written, because nothing
 /// happened.
 pub fn mark(pid: i32, label: &str, seconds: f64) -> bool {
+    mark_styled(pid, label, seconds, "rect", "")
+}
+
+/// `mark` with a shape and colour, for the overlay.
+pub fn mark_styled(pid: i32, label: &str, seconds: f64, shape: &str, color: &str) -> bool {
     let label = label.trim();
     if label.is_empty() {
         eprintln!("A mark needs a label: the highlight says nothing without one.");
@@ -743,7 +840,7 @@ pub fn mark(pid: i32, label: &str, seconds: f64) -> bool {
         MARK_HOLD
     };
     let where_ = if focused.is_some() { "focus" } else { "window" };
-    publish_mark(label, rect, scale.factor, hold);
+    publish_mark_styled(label, rect, scale.factor, hold, shape, color);
     println!(
         "Marked   {label:?} on {where_} · {:.0},{:.0} {:.0}x{:.0} px · shown for {hold:.1} s",
         rect.x, rect.y, rect.w, rect.h
@@ -782,6 +879,7 @@ fn target_path() -> PathBuf {
 /// pixels and the overlay in points; a scale of zero (a display that could not be
 /// read) is replaced by one, so that the file carries a rectangle instead of an
 /// infinity the overlay would refuse to draw.
+#[allow(clippy::too_many_arguments)]
 fn target_json(
     kind: &str,
     label: &str,
@@ -789,6 +887,8 @@ fn target_json(
     rect: rustdive_core::Rect,
     scale: f64,
     hold: f64,
+    shape: &str,
+    color: &str,
 ) -> Value {
     let s = if scale.is_finite() && scale > 0.0 {
         scale
@@ -804,6 +904,8 @@ fn target_json(
         "w": rect.w / s,
         "h": rect.h / s,
         "hold": hold,
+        "shape": shape,
+        "color": color,
         "at": now_s(),
     })
 }
@@ -5450,6 +5552,8 @@ mod tests {
             node.bounds,
             2.0,
             0.0,
+            "rect",
+            "",
         );
 
         // What an overlay from before this round reads, unchanged in meaning.
@@ -5472,7 +5576,18 @@ mod tests {
     #[test]
     fn a_mark_says_what_it_is_and_how_long_it_stays() {
         let rect = rustdive_core::Rect::new(20.0, 40.0, 400.0, 200.0);
-        let body = target_json(TARGET_MARK, "look here", "", rect, 2.0, 3.0);
+        let body = target_json(
+            TARGET_MARK,
+            "look here",
+            "",
+            rect,
+            2.0,
+            3.0,
+            "circle",
+            "#ff0000",
+        );
+        assert_eq!(body["shape"].as_str(), Some("circle"));
+        assert_eq!(body["color"].as_str(), Some("#ff0000"));
         assert_eq!(body["kind"].as_str(), Some(TARGET_MARK));
         assert_eq!(body["hold"].as_f64(), Some(3.0));
         assert_eq!(body["label"].as_str(), Some("look here"));
@@ -5487,7 +5602,7 @@ mod tests {
     fn a_broken_scale_leaves_a_drawable_rectangle() {
         let rect = rustdive_core::Rect::new(10.0, 20.0, 30.0, 40.0);
         for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let body = target_json(TARGET_MARK, "x", "", rect, scale, 1.0);
+            let body = target_json(TARGET_MARK, "x", "", rect, scale, 1.0, "rect", "");
             assert_eq!(body["x"].as_f64(), Some(10.0), "scale {scale}");
             assert_eq!(body["h"].as_f64(), Some(40.0), "scale {scale}");
         }

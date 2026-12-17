@@ -57,8 +57,26 @@ pub fn parse_pace(raw: &str) -> Pace {
 }
 
 /// The pace the user configured, read once per call (a setting, not a hot path).
+/// Environment first, then `"pace"` in config.json, else Normal.
 pub fn pace() -> Pace {
-    parse_pace(&std::env::var("RUSTDIVE_PACE").unwrap_or_default())
+    if let Ok(env) = std::env::var("RUSTDIVE_PACE")
+        && !env.trim().is_empty()
+    {
+        return parse_pace(&env);
+    }
+    parse_pace(&config_setting("pace").unwrap_or_default())
+}
+
+/// A string setting from the shared config.json. The mac crate has no access to
+/// the CLI's config module, so the one file is read here directly — the same
+/// path both processes agree on.
+fn config_setting(key: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let path =
+        std::path::PathBuf::from(home).join("Library/Application Support/rustdive/config.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
 }
 
 /// How long a click holds between down and up.

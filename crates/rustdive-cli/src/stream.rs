@@ -45,7 +45,8 @@ const MIN_CONFIDENCE: f64 = 0.5;
 pub const VISUAL_DIFF_MIN: f64 = 1.2;
 
 /// Usage line printed on bad input.
-const USAGE: &str = "Usage: rustdive stream [--pid P] [--seconds S] [--hz N] [--json] [--once]";
+const USAGE: &str =
+    "Usage: rustdive stream [--pid P | --desktop] [--seconds S] [--hz N] [--json] [--once]";
 
 // ------------------------------------------------------------------ signatures
 
@@ -222,7 +223,20 @@ pub fn snapshot(pid: i32) -> Result<Snapshot, String> {
     let t_cap = Instant::now();
     let cap = screen::capture(pid).map_err(|e| crate::see::describe_capture(&e))?;
     let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+    read_snapshot(cap, pid, capture_ms)
+}
 
+/// One look at the whole desktop: capture the main display, OCR every visible
+/// window, hash the text and keep the 16x16 grid — the same pipeline as one
+/// window, over the screen a person sees.
+pub fn snapshot_desktop() -> Result<Snapshot, String> {
+    let t_cap = Instant::now();
+    let cap = screen::capture_desktop().map_err(|e| crate::see::describe_capture(&e))?;
+    let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+    read_snapshot(cap, 0, capture_ms)
+}
+
+fn read_snapshot(cap: screen::Capture, pid: i32, capture_ms: f64) -> Result<Snapshot, String> {
     let t_ocr = Instant::now();
     let raw = cap.text().map_err(|e| format!("OCR: {e}"))?;
     let ocr_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
@@ -295,6 +309,14 @@ pub fn read_once_text(pid: Option<i32>) -> Option<String> {
         None => rustdive_mac::ax::frontmost_pid()?,
     };
     context(pid)
+}
+
+/// One compact string of what the whole desktop shows, front window included.
+/// The wider context for questions, the way a person sees the screen.
+pub fn desktop_context() -> Option<String> {
+    let snap = snapshot_desktop().ok()?;
+    let text = context_of(&snap.lines);
+    if text.is_empty() { None } else { Some(text) }
 }
 
 // ---------------------------------------------------------------------- stream
@@ -372,20 +394,25 @@ fn emit_event(
 /// line on stdout in `json` mode (nothing for unchanged frames, at most a
 /// heartbeat every 5 s); human mode prints one compact line per change. Errors
 /// go to stderr and end the run with `false`.
-pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> bool {
+pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desktop: bool) -> bool {
     if once {
-        let target = match pid {
-            Some(p) => p,
-            None => match rustdive_mac::ax::frontmost_pid() {
-                Some(p) => p,
-                None => {
-                    eprintln!("No app is in front.");
-                    return false;
-                }
-            },
-        };
         let started = Instant::now();
-        let snap = match snapshot(target) {
+        let snap = if desktop {
+            snapshot_desktop()
+        } else {
+            let target = match pid {
+                Some(p) => p,
+                None => match rustdive_mac::ax::frontmost_pid() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("No app is in front.");
+                        return false;
+                    }
+                },
+            };
+            snapshot(target)
+        };
+        let snap = match snap {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{e}");
@@ -413,9 +440,13 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
     if !json {
         eprintln!(
             "Stream   {} · up to {hz:.1} Hz · {seconds:.0} s · OCR + hash, pixels stay local",
-            match pid {
-                Some(p) => format!("pid {p}"),
-                None => "frontmost app".to_string(),
+            if desktop {
+                "whole desktop".to_string()
+            } else {
+                match pid {
+                    Some(p) => format!("pid {p}"),
+                    None => "frontmost app".to_string(),
+                }
             }
         );
     }
@@ -430,18 +461,22 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
 
     while Instant::now() < deadline {
         let t0 = Instant::now();
-        let target = match pid {
-            Some(p) => p,
-            None => match rustdive_mac::ax::frontmost_pid() {
+        let target = if desktop {
+            0
+        } else {
+            match pid {
                 Some(p) => p,
-                None => {
-                    eprintln!("No app is in front.");
-                    return false;
-                }
-            },
+                None => match rustdive_mac::ax::frontmost_pid() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("No app is in front.");
+                        return false;
+                    }
+                },
+            }
         };
         let from = prev_pid;
-        let switched = matches!(from, Some(old) if old != target);
+        let switched = !desktop && matches!(from, Some(old) if old != target);
         if from != Some(target) {
             prev_sig.clear();
             prev_lines.clear();
@@ -449,7 +484,11 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool) -> b
         }
         prev_pid = Some(target);
 
-        let snap = match snapshot(target) {
+        let snap = match if desktop {
+            snapshot_desktop()
+        } else {
+            snapshot(target)
+        } {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{e}");
@@ -519,6 +558,7 @@ pub struct Options {
     pub hz: f64,
     pub json: bool,
     pub once: bool,
+    pub desktop: bool,
 }
 
 impl Default for Options {
@@ -529,6 +569,7 @@ impl Default for Options {
             hz: 1.0,
             json: false,
             once: false,
+            desktop: false,
         }
     }
 }
@@ -604,6 +645,12 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 }
                 opts.once = true;
             }
+            "--desktop" => {
+                if inline.is_some() {
+                    return Err("--desktop takes no value".to_string());
+                }
+                opts.desktop = true;
+            }
             other if other.starts_with("--") => {
                 return Err(format!("unknown option: {other}"));
             }
@@ -615,7 +662,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(opts)
 }
 
-/// `rustdive stream [--pid P] [--seconds S] [--hz N] [--json] [--once]`
+/// `rustdive stream [--pid P | --desktop] [--seconds S] [--hz N] [--json] [--once]`
 pub fn cmd(args: &[String]) -> bool {
     let opts = match parse_args(args) {
         Ok(o) => o,
@@ -625,7 +672,19 @@ pub fn cmd(args: &[String]) -> bool {
             return false;
         }
     };
-    run(opts.pid, opts.seconds, opts.hz, opts.json, opts.once)
+    if opts.desktop && opts.pid.is_some() {
+        eprintln!("--desktop and --pid are alternatives: the whole desktop has no pid.");
+        eprintln!("{USAGE}");
+        return false;
+    }
+    run(
+        opts.pid,
+        opts.seconds,
+        opts.hz,
+        opts.json,
+        opts.once,
+        opts.desktop,
+    )
 }
 
 // ----------------------------------------------------------------------- tests
@@ -834,5 +893,15 @@ mod tests {
     #[test]
     fn cmd_returns_false_on_bad_input_without_touching_the_screen() {
         assert!(!cmd(&strings(&["stream", "--bogus"])));
+    }
+
+    #[test]
+    fn desktop_flag_selects_the_whole_screen() {
+        let o = parse_args(&strings(&["stream", "--desktop", "--once"])).expect("parsed");
+        assert!(o.desktop);
+        assert!(o.once);
+        assert!(o.pid.is_none());
+        assert!(!Options::default().desktop);
+        assert!(parse_args(&strings(&["stream", "--desktop=1"])).is_err());
     }
 }

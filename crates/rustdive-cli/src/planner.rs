@@ -851,8 +851,9 @@ fn one_step(
     );
 
     let t_model = Instant::now();
+    let system_prompt = format!("{}{}", system(), crate::config::instruction_suffix());
     let raw = model
-        .ask(system(), &prompt.text)
+        .ask(&system_prompt, &prompt.text)
         .map_err(|e| Fail::Model(format!("Chat model: {e}")))?;
     let model_ms = ms_since(t_model);
     if std::env::var_os("RUSTDIVE_PLANNER_DEBUG").is_some() {

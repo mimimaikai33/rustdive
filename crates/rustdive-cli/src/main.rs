@@ -55,7 +55,9 @@ USAGE
     rustdive stop [--clear]      The brake: nothing is pressed until --clear.
                                  --once ends the step in flight and nothing else
     rustdive mark --pid P        A highlight on the screen: --label what to look
-                                 at, --seconds how long. Presses nothing
+                                 at, --goal NAME to mark where an element is,
+                                 --shape rect|circle, --color NAME|#hex,
+                                 --seconds how long. Presses nothing
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
     rustdive models              Which models are there, and how fast
@@ -953,21 +955,58 @@ fn main() -> ExitCode {
             // is the only thing that can act on it.
             let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
             let label = flag_value(&args, "--label").unwrap_or_default();
+            let goal = flag_value(&args, "--goal").unwrap_or_default();
+            let shape = flag_value(&args, "--shape").unwrap_or_else(|| "rect".to_string());
+            let color = flag_value(&args, "--color").unwrap_or_default();
+            let shape = match shape.trim().to_lowercase().as_str() {
+                "rect" | "box" | "rectangle" => "rect",
+                "circle" | "oval" | "ellipse" => "circle",
+                other => {
+                    eprintln!("--shape is rect or circle, not {other:?}.");
+                    return ExitCode::from(64);
+                }
+            };
+            let color = color.trim();
+            let color = if color.is_empty()
+                || (color.starts_with('#')
+                    && color.len() == 7
+                    && color[1..].chars().all(|c| c.is_ascii_hexdigit()))
+                || color.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                color.to_string()
+            } else {
+                eprintln!("--color is a name (blue, yellow, …) or #rrggbb.");
+                return ExitCode::from(64);
+            };
             let seconds = flag_value(&args, "--seconds")
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(serve::MARK_HOLD);
             let Some(p) = pid else {
-                eprintln!("Usage: rustdive mark --pid N --label \"what to look at\" [--seconds 3]");
+                eprintln!(
+                    "Usage: rustdive mark --pid N (--label \"what to look at\" | --goal NAME) \
+                     [--shape rect|circle] [--color blue] [--seconds 3]"
+                );
                 return ExitCode::from(64);
             };
-            if label.trim().is_empty() {
-                eprintln!("Usage: rustdive mark --pid N --label \"what to look at\" [--seconds 3]");
-                return ExitCode::from(64);
-            }
-            if serve::mark(p, &label, seconds) {
-                ExitCode::SUCCESS
+            if !goal.trim().is_empty() {
+                if serve::mark_goal(p, &goal, &label, seconds, shape, &color) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
             } else {
-                ExitCode::from(1)
+                if label.trim().is_empty() {
+                    eprintln!(
+                        "Usage: rustdive mark --pid N (--label \"what to look at\" | --goal NAME) \
+                         [--shape rect|circle] [--color blue] [--seconds 3]"
+                    );
+                    return ExitCode::from(64);
+                }
+                if serve::mark_styled(p, &label, seconds, shape, &color) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                }
             }
         }
         Some("stream") => {
