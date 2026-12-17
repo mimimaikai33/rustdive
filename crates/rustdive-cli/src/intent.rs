@@ -1309,6 +1309,28 @@ fn copy_to_clipboard(text: &str) -> bool {
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
 
+/// How much time and model the assistant spends: fast (short waits, short
+/// plans), balanced (default), accurate (longer model waits, larger step budget).
+/// `RUSTDIVE_MODE=fast|balanced|accurate` (also schnell / genau).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Fast,
+    Balanced,
+    Accurate,
+}
+
+pub fn parse_mode(raw: &str) -> Mode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fast" | "schnell" => Mode::Fast,
+        "accurate" | "genau" | "quality" => Mode::Accurate,
+        _ => Mode::Balanced,
+    }
+}
+
+pub fn mode() -> Mode {
+    parse_mode(&std::env::var("RUSTDIVE_MODE").unwrap_or_default())
+}
+
 /// The whole router: stop/help first, then multi-step, then a single fast
 /// command, then the existing action heuristic, and only then a question.
 pub fn route(text: &str) -> Route {
@@ -2262,5 +2284,14 @@ mod tests {
             "Subject: Hello\nFrom: Alex\nTo: me\nReply"
         ));
         assert!(!looks_like_email("Safari Startseite Favoriten Verlauf"));
+    }
+
+    #[test]
+    fn modes_parse_and_default_to_balanced() {
+        assert_eq!(parse_mode("fast"), Mode::Fast);
+        assert_eq!(parse_mode(" Genau "), Mode::Accurate);
+        assert_eq!(parse_mode("quality"), Mode::Accurate);
+        assert_eq!(parse_mode(""), Mode::Balanced);
+        assert_eq!(parse_mode("whatever"), Mode::Balanced);
     }
 }

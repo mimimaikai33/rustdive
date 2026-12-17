@@ -10,6 +10,7 @@ pub mod expect;
 pub mod gate;
 pub mod journal;
 pub mod kill;
+pub mod policy;
 pub mod rect;
 pub mod scene;
 pub mod seam;
@@ -22,6 +23,7 @@ pub use gate::{
 };
 pub use journal::{Broken, Entry, Journal, Kind};
 pub use kill::{ESCAPE_WINDOW, EVENT_TAG, InputArbiter, KillSwitch, Origin, StopReason};
+pub use policy::Policy;
 pub use rect::{Point, Rect, Scale};
 pub use scene::{DisplayInfo, Node, NodeId, SCHEMA_VERSION, SceneSnapshot};
 pub use seam::{Action, ActionReceipt, InputSink, SnapshotSource, SourceError};

@@ -469,6 +469,12 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 /// context, then compensable, then labeled-pressable, then harmless, otherwise
 /// unknown.
 pub fn classify(input: &RiskInput) -> Risk {
+    let base = classify_table(input);
+    crate::policy::Policy::active().adjust(input, base)
+}
+
+/// The table itself, before any policy file adjusts it.
+fn classify_table(input: &RiskInput) -> Risk {
     let hay = input.haystack();
 
     // 1. An unambiguous word/phrase beats everything else. Matching is by

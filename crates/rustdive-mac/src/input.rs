@@ -39,6 +39,55 @@
 //! human's. That error goes in the safe direction — the chain stops early — and it
 //! is named in the measurements document rather than papered over.
 
+/// How fast posted input moves. `RUSTDIVE_PACE=slow|normal|fast`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Slow,
+    Normal,
+    Fast,
+}
+
+/// Parses a pace name; anything else is Normal.
+pub fn parse_pace(raw: &str) -> Pace {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "slow" | "langsam" => Pace::Slow,
+        "fast" | "schnell" => Pace::Fast,
+        _ => Pace::Normal,
+    }
+}
+
+/// The pace the user configured, read once per call (a setting, not a hot path).
+pub fn pace() -> Pace {
+    parse_pace(&std::env::var("RUSTDIVE_PACE").unwrap_or_default())
+}
+
+/// How long a click holds between down and up.
+fn click_dwell() -> std::time::Duration {
+    std::time::Duration::from_millis(match pace() {
+        Pace::Slow => 60,
+        Pace::Normal => 30,
+        Pace::Fast => 8,
+    })
+}
+
+/// How long a drag waits between its move events.
+fn drag_step() -> std::time::Duration {
+    std::time::Duration::from_millis(match pace() {
+        Pace::Slow => 24,
+        Pace::Normal => 12,
+        Pace::Fast => 4,
+    })
+}
+
+/// How long typing waits between Unicode chunks (0 means none).
+fn type_gap() -> std::time::Duration {
+    std::time::Duration::from_millis(match pace() {
+        Pace::Slow => 20,
+        Pace::Normal => 0,
+        Pace::Fast => 0,
+    })
+}
+
 /// A single key, not text.
 ///
 /// The difference is not cosmetic: in the core `Action::Key` carries a string
@@ -780,7 +829,7 @@ mod sys {
                 CGEventPost(HID_TAP, down);
                 // A click with no dwell is a click in the same millisecond as the
                 // move, and some apps rate-limit that into nothing.
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(super::click_dwell());
                 CGEventPost(HID_TAP, up);
                 ok = true;
             }
@@ -863,7 +912,7 @@ mod sys {
                     CGEventPost(HID_TAP, ev);
                     CFRelease(ev as *const c_void);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                std::thread::sleep(super::drag_step());
             }
             let up =
                 CGEventCreateMouseEvent(source, LEFT_UP, CGPoint { x: x2, y: y2 }, LEFT_BUTTON);
@@ -994,7 +1043,11 @@ mod sys {
             if !source.is_null() {
                 CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
             }
-            for piece in chunks(text, MAX_UNITS) {
+            let gap = super::type_gap();
+            for (i, piece) in chunks(text, MAX_UNITS).into_iter().enumerate() {
+                if i > 0 && !gap.is_zero() {
+                    std::thread::sleep(gap);
+                }
                 let units: Vec<u16> = piece.encode_utf16().collect();
                 if !post_pair(source, 0, Some(&units)) {
                     ok = false;
@@ -1361,5 +1414,15 @@ mod tests {
         assert_eq!(super::chord("t"), None, "a bare key is no chord");
         assert_eq!(super::chord("cmd+"), None);
         assert_eq!(super::chord("hyper+t"), None);
+    }
+
+    #[test]
+    fn pace_names_parse_and_anything_else_is_normal() {
+        assert_eq!(parse_pace("slow"), Pace::Slow);
+        assert_eq!(parse_pace(" Langsam "), Pace::Slow);
+        assert_eq!(parse_pace("fast"), Pace::Fast);
+        assert_eq!(parse_pace("schnell"), Pace::Fast);
+        assert_eq!(parse_pace("warp"), Pace::Normal);
+        assert_eq!(parse_pace(""), Pace::Normal);
     }
 }

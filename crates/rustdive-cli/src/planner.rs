@@ -180,7 +180,12 @@ pub fn steps_for(goal: &str, requested: usize) -> usize {
             )
         })
         .count();
-    (3 + 3 * (1 + clauses)).clamp(DEFAULT_STEPS, MAX_STEPS)
+    let base = (3 + 3 * (1 + clauses)).clamp(DEFAULT_STEPS, MAX_STEPS);
+    match crate::intent::mode() {
+        crate::intent::Mode::Fast => base.min(DEFAULT_STEPS),
+        crate::intent::Mode::Accurate => base.clamp(8, MAX_STEPS),
+        crate::intent::Mode::Balanced => base,
+    }
 }
 
 /// How long a proposed goal may be.

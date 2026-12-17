@@ -31,6 +31,7 @@ pub mod rate;
 pub mod relay;
 pub mod replay;
 pub mod run;
+pub mod safety;
 pub mod say;
 pub mod see;
 pub mod serve;
