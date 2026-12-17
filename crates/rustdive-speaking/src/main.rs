@@ -526,6 +526,7 @@ fn stream_microphone(locale_arg: &str) -> ! {
     let mut end_sent: Option<Instant> = None;
     let mut last_emitted = String::new();
     let mut change_at = Instant::now();
+    let mut text_seen_at: Option<Instant> = None;
     let mut leader = 0usize;
     let mut failure: Option<String> = None;
     let mut finished = false;
@@ -544,6 +545,9 @@ fn stream_microphone(locale_arg: &str) -> ! {
                 failure = Some(e);
             }
             if !text.is_empty() && text != run.text {
+                if std::env::var_os("RUSTDIVE_SPEECH_DEBUG").is_some() {
+                    eprintln!("slot {i} {}: {text}", locales[i]);
+                }
                 run.text = text;
                 run.heard = true;
                 changed = true;
@@ -554,6 +558,9 @@ fn stream_microphone(locale_arg: &str) -> ! {
         }
         if changed {
             change_at = Instant::now();
+            if text_seen_at.is_none() {
+                text_seen_at = Some(Instant::now());
+            }
         }
         if runs.iter().all(|r| r.failed) {
             break;
@@ -561,7 +568,14 @@ fn stream_microphone(locale_arg: &str) -> ! {
         let texts: Vec<String> = runs.iter().map(|r| r.text.clone()).collect();
         leader = pick_leader(&locales, &texts, leader);
         let cur = texts[leader].clone();
-        if !cur.is_empty() && cur != last_emitted {
+        // With two recognizers the first words often come from the wrong
+        // locale ("prüfe" heard as "Play…"). Wait up to 250 ms for the other
+        // slot to answer before the first partial goes out; after that the
+        // recognizer that heard nothing simply has no opinion.
+        let waiting_for_other = n > 1
+            && runs.iter().filter(|r| !r.failed).any(|r| r.text.is_empty())
+            && text_seen_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+        if !cur.is_empty() && cur != last_emitted && !waiting_for_other {
             last_emitted = cur.clone();
             change_at = Instant::now();
             let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -648,6 +662,10 @@ fn fit(locale: &str, text: &str) -> i32 {
         "bitte",
         "mach",
         "mache",
+        "prüfe",
+        "pruefe",
+        "prüf",
+        "pruef",
         "öffne",
         "oeffne",
         "schließe",
@@ -668,6 +686,8 @@ fn fit(locale: &str, text: &str) -> i32 {
         "wer",
         "welche",
         "welcher",
+        "welches",
+        "welchen",
         "den",
         "dem",
         "der",
@@ -677,6 +697,13 @@ fn fit(locale: &str, text: &str) -> i32 {
         "eine",
         "einen",
         "einem",
+        "mein",
+        "meine",
+        "meinen",
+        "meinem",
+        "dein",
+        "deine",
+        "deinen",
         "nicht",
         "und",
         "oder",
@@ -708,6 +735,10 @@ fn fit(locale: &str, text: &str) -> i32 {
         "rechner",
         "mail",
         "mails",
+        "e-mails",
+        "emails",
+        "email",
+        "nachrichten",
         "klick",
         "drücke",
         "druecke",
@@ -729,15 +760,110 @@ fn fit(locale: &str, text: &str) -> i32 {
         "neues",
         "dann",
         "danach",
+        "mir",
+        "mich",
+        "dir",
+        "dich",
+        "zu",
+        "schau",
+        "guck",
+        "überblick",
+        "ueberblick",
+        "antwort",
+        "schicken",
+        "geh",
+        "google",
     ];
     const EN: &[&str] = &[
-        "i", "you", "please", "open", "close", "show", "tell", "read", "write", "draft", "send",
-        "reply", "answer", "the", "a", "an", "to", "of", "in", "on", "for", "with", "and", "or",
-        "not", "is", "are", "was", "how", "what", "where", "when", "why", "who", "which", "can",
-        "could", "would", "do", "does", "make", "click", "press", "type", "search", "find", "set",
-        "quit", "start", "launch", "create", "new", "note", "notes", "mail", "email", "emails",
-        "window", "page", "sidebar", "this", "that", "it", "my", "me", "yes", "no", "okay", "ok",
-        "thanks", "thank", "then", "after", "again", "down", "up", "left", "right", "side",
+        "i",
+        "you",
+        "please",
+        "open",
+        "close",
+        "show",
+        "tell",
+        "read",
+        "write",
+        "draft",
+        "send",
+        "reply",
+        "answer",
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "with",
+        "and",
+        "or",
+        "not",
+        "is",
+        "are",
+        "was",
+        "how",
+        "what",
+        "where",
+        "when",
+        "why",
+        "who",
+        "which",
+        "can",
+        "could",
+        "would",
+        "do",
+        "does",
+        "make",
+        "click",
+        "press",
+        "type",
+        "search",
+        "find",
+        "set",
+        "quit",
+        "start",
+        "launch",
+        "create",
+        "new",
+        "note",
+        "notes",
+        "mail",
+        "mails",
+        "email",
+        "emails",
+        "window",
+        "page",
+        "sidebar",
+        "this",
+        "that",
+        "it",
+        "my",
+        "me",
+        "yes",
+        "no",
+        "okay",
+        "ok",
+        "thanks",
+        "thank",
+        "then",
+        "after",
+        "again",
+        "down",
+        "up",
+        "left",
+        "right",
+        "side",
+        "play",
+        "check",
+        "safari",
+        "calculator",
+        "lunch",
+        "tomorrow",
+        "am",
+        "at",
+        "free",
     ];
     let is_en = loc.starts_with("en");
     if loc.starts_with("de") {

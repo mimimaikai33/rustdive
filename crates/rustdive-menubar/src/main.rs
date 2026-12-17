@@ -10,6 +10,8 @@
 //! a channel, and while none has arrived the last picture stays.
 
 #[cfg(target_os = "macos")]
+mod hotkeys;
+#[cfg(target_os = "macos")]
 mod objc;
 mod status;
 
@@ -88,8 +90,22 @@ fn main() -> ExitCode {
     // SAFETY: first call, main thread, no events yet.
     let mut bar = unsafe { objc::Menubar::neu() };
     zeichne(&mut bar, &blick);
+    #[cfg(target_os = "macos")]
+    let _ = hotkeys::install();
 
     loop {
+        // Global keys: the stop key toggles the brake, the show/hide key
+        // toggles the composer. Flags are set by the Carbon/tap handlers.
+        #[cfg(target_os = "macos")]
+        {
+            if hotkeys::took_stop() {
+                let was_set = rustdive::serve::brake_is_set();
+                let _ = rustdive::serve::stop_lockfree(was_set, "hotkey");
+            }
+            if hotkeys::took_hud() {
+                toggle_hud();
+            }
+        }
         // A click in the menu only sets a flag; the tick does the work.
         if objc::nimm_stop() {
             blick.angehalten = !blick.angehalten;
@@ -142,6 +158,47 @@ fn main() -> ExitCode {
 
         // SAFETY: main thread. Blocks for up to TAKT seconds.
         unsafe { bar.takt(TAKT) };
+    }
+}
+
+/// Shows or hides the floating composer: the HUD process is started when it
+/// is not running and asked to end when it is. The single-instance lock keeps
+/// a second composer from stacking on the first.
+#[cfg(target_os = "macos")]
+fn toggle_hud() {
+    let out = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-f", "rustdive-ui --hud"])
+        .output();
+    let pids: Vec<String> = out
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !pids.is_empty() {
+        for pid in pids {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .status();
+        }
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let hud = dir.join("rustdive-ui");
+        if hud.exists() {
+            let _ = std::process::Command::new(&hud)
+                .arg("--hud")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 }
 
