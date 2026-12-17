@@ -86,6 +86,18 @@ pub fn run(pid: i32, goal: &str, confirm: bool, settle_ms: u64) -> bool {
     run_with(pid, goal, confirm, settle_ms, false)
 }
 
+/// The tree's choice in the shape the rest of `run` works with.
+fn tree_pick(c: &task::Choice<'_>) -> Pick {
+    Pick {
+        node: c.node.clone(),
+        name: c.name.to_string(),
+        risk: c.risk,
+        decision: c.decision,
+        source: c.source(),
+        pixels: None,
+    }
+}
+
 /// A real mouse click at the centre of a tree node — the fallback for a control
 /// whose AX action is missing or was a silent no-op (web controls, canvases).
 fn click_node_centre(
@@ -162,17 +174,6 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     // the chain and the service use. What stays here is the measurement
     // and the output: the numbers under "See" and "Rank" are what the
     // user compares, and they arise at the call site.
-    let t_rank = std::time::Instant::now();
-    // Tree first, the menu bar only when the tree has no answer — and the bar
-    // before the model. An exact menu title is stronger evidence than a cosine
-    // score: asked for "Neues Fenster" in a TextEdit whose only window was a
-    // document called "fd.txt", path 2 offered that window with 0.613 and a
-    // margin of 0.247, which is a confident wrong answer. Only the gate stopped
-    // it. So the embedding stage runs after the bar has been read, never before.
-    //
-    // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
-    // than on every run.
-    let (nodes, menus_read) = task::candidates(&handle, &before.nodes, goal);
     // The tree's answer, or — with `--pixels` — the screen's. Both arrive as a
     // `Pick`, so the gate, the brake and the postcondition below run over one
     // shape and cannot drift apart by which path found the node.
@@ -188,7 +189,39 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     } else {
         None
     };
-    let resolved = if captcha.is_none() {
+    let t_rank = std::time::Instant::now();
+    // Tree first, the menu bar only when the tree has no answer — and the bar
+    // before the model. An exact menu title is stronger evidence than a cosine
+    // score: asked for "Neues Fenster" in a TextEdit whose only window was a
+    // document called "fd.txt", path 2 offered that window with 0.613 and a
+    // margin of 0.247, which is a confident wrong answer. Only the gate stopped
+    // it. So the embedding stage runs after the bar has been read, never before.
+    //
+    // Reading the bar costs 7 to 10 ms warm, so it is read on a miss rather
+    // than on every run.
+    let (nodes, menus_read) = if captcha.is_some() {
+        (before.nodes.clone(), 0)
+    } else {
+        task::candidates(&handle, &before.nodes, goal)
+    };
+    // With the screen as backup, the tree is asked without the expansion round
+    // trip first: a canvas or CAPTCHA goal the tree cannot name must not pay a
+    // chat-model call before the 150 ms OCR. The expansion only runs when the
+    // screen answers nothing either.
+    let quick = if captcha.is_none() && pixels {
+        Some(task::resolve_deep_with(
+            &nodes,
+            goal,
+            true,
+            Vec::new(),
+            None,
+            None,
+            None,
+        ))
+    } else {
+        None
+    };
+    let resolved = if captcha.is_none() && !pixels {
         Some(task::resolve_expanded_deep(&nodes, goal, true))
     } else {
         None
@@ -197,31 +230,13 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
 
     let pick = if let Some(p) = captcha {
         p
-    } else {
-        let outcome = resolved
-            .as_ref()
-            .map(|r| r.verdict())
-            .unwrap_or(task::Outcome::Missed(Miss::NotAsked));
-        match outcome {
-            task::Outcome::One(c) => Pick {
-                node: c.node.clone(),
-                name: c.name.to_string(),
-                risk: c.risk,
-                decision: c.decision,
-                source: c.source(),
-                pixels: None,
-            },
+    } else if let Some(q) = &quick {
+        match q.verdict() {
+            task::Outcome::One(c) => tree_pick(&c),
             // Several elements scored the same, so the words do not name one of them.
             // Two doubtful answers do not make one good one, so `--pixels` does not
             // step in here either: the screen would rank the same file list again.
             task::Outcome::Shared(tie) => return shared(&tie, pixels),
-            task::Outcome::Missed(miss) if !pixels => {
-                println!("Goal not found: {goal:?}");
-                if let Some(note) = miss_note(&miss) {
-                    println!("{note}");
-                }
-                return false;
-            }
             // The tree had no confident answer — including the case where its
             // weak candidates were too close to call. The pixel stages carry their
             // own confidence gate, so the screen is asked as well: a canvas, a
@@ -229,15 +244,39 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
             task::Outcome::Missed(miss) => match by_pixels(pid, goal) {
                 Ok(p) => p,
                 Err(why) => {
-                    println!("Goal not found: {goal:?}");
-                    if let Some(note) = miss_note(&miss) {
-                        println!("{note}");
+                    // The screen did not help either. Now the phrasing expansion
+                    // gets its turn on the tree, the way it always had before a
+                    // miss was final.
+                    let deep = task::resolve_expanded_deep(&nodes, goal, true);
+                    match deep.verdict() {
+                        task::Outcome::One(c) => tree_pick(&c),
+                        task::Outcome::Shared(tie) => return shared(&tie, pixels),
+                        task::Outcome::Missed(_) => {
+                            println!("Goal not found: {goal:?}");
+                            if let Some(note) = miss_note(&miss) {
+                                println!("{note}");
+                            }
+                            eprintln!("{why}");
+                            return false;
+                        }
                     }
-                    eprintln!("{why}");
-                    return false;
                 }
             },
         }
+    } else if let Some(r) = &resolved {
+        match r.verdict() {
+            task::Outcome::One(c) => tree_pick(&c),
+            task::Outcome::Shared(tie) => return shared(&tie, pixels),
+            task::Outcome::Missed(miss) => {
+                println!("Goal not found: {goal:?}");
+                if let Some(note) = miss_note(&miss) {
+                    println!("{note}");
+                }
+                return false;
+            }
+        }
+    } else {
+        unreachable!("a pick came from the screen, a captcha, or the tree above")
     };
 
     let node = &pick.node;
@@ -882,6 +921,37 @@ fn captcha_goal(goal: &str) -> bool {
     const DISMISS: &[&str] = &[
         "weg", "away", "dismiss", "close", "schliess", "schließ", "entfern", "remove", "kill",
     ];
+    // A window, a tab, a button: a dismissive click on one of those is not the
+    // robot check, even when the sentence contains both "click" and "away".
+    const UI_NOUNS: &[&str] = &[
+        "fenster",
+        "window",
+        "tab",
+        "tabs",
+        "reiter",
+        "knopf",
+        "button",
+        "menü",
+        "menu",
+        "menue",
+        "datei",
+        "file",
+        "ordner",
+        "folder",
+        "app",
+        "programm",
+        "program",
+        "seite",
+        "page",
+        "dialog",
+        "popup",
+        "hinweis",
+        "banner",
+        "leiste",
+        "toolbar",
+        "sidebar",
+        "seitenleiste",
+    ];
     let words: Vec<String> = goal
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -902,7 +972,8 @@ fn captcha_goal(goal: &str) -> bool {
     let dismiss = words
         .iter()
         .any(|w| DISMISS.iter().any(|p| w == p || w.starts_with(p)));
-    strong || (clicky && (soft || dismiss))
+    let ui = words.iter().any(|w| UI_NOUNS.contains(&w.as_str()));
+    strong || (clicky && (soft || (dismiss && !ui)))
 }
 
 /// A file name or a web address, not the label of a control: a browser's tab
@@ -1218,6 +1289,8 @@ mod tests {
         assert!(!captcha_goal("Move the picture"));
         assert!(!captcha_goal("Klick auf Speichern"));
         assert!(!captcha_goal("Schließe das Fenster"));
+        assert!(!captcha_goal("Klick das Fenster weg"));
+        assert!(!captcha_goal("Click the tab away"));
     }
 
     #[test]
