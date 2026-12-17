@@ -347,18 +347,11 @@ sure they are not flaky; before the fix the refusal test failed 5 times in 11 ru
 
 ### 7.4 What that does not fix
 
-The installed bundle is still the old writer. It forked the repaired file three
-times during this work, with nothing else writing (the three later aside files
-above), so "green" lasts only until its next append: the final repair left the
-live journal intact — 4 entries, `Chain intact`, head `4c67ea2a…` as this was
-written — and the next `press` or `stop` through the installed service will break
-it again. Rebuilding the bundle is not part of this change.
-
-The lock also raised the minimum toolchain: `File::try_lock` is stable since
-1.89, while the workspace still declares `rust-version = "1.85"` (already untrue
-before this change — let chains in `serve.rs`, `run.rs` and `see.rs` need 1.88).
-The one line to fix is `rust-version = "1.89"` in the workspace `Cargo.toml`, a
-file this change does not own.
+Update 2026-12-17 (0.0.23): this paragraph described the state before the
+bundle was rebuilt. The installed bundle now carries the locked writer, and
+`rustdive replay` against the live journal reports `Chain intact` (978 entries,
+head `ec4e2d02…`). The workspace `rust-version` is `1.89`; the 1.85 note below
+is kept for the record only.
 
 ### 7.5 The cost
 

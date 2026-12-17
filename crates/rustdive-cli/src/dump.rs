@@ -147,7 +147,8 @@ pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize, al
     };
 
     for node in printed {
-        match serde_json::to_string(node) {
+        let shown = node.redacted();
+        match serde_json::to_string(&shown) {
             Ok(line) => println!("{line}"),
             Err(e) => {
                 eprintln!("Serialisierung fehlgeschlagen: {e}");

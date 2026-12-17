@@ -438,7 +438,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
     // Connected before the first tree is read: a loop that reads the screen and
     // only then notices that nobody can plan has spent an access on nothing —
     // and the person learns about it after one access instead of before it.
-    let (configured, source) = llm::configured();
+    let (configured, source, _) = crate::config::resolve_planner();
     let mut chat = match configured {
         Some(model) => match llm::Llm::connect(model.clone()) {
             Ok(l) => Some(l),
@@ -1605,7 +1605,7 @@ fn done_verified(goal: &str, nodes: &[Node], menus: &[Node], history: &[Report])
         hay.push(' ');
         hay.push_str(&n.label.to_lowercase());
         hay.push(' ');
-        hay.push_str(&n.value.to_lowercase());
+        hay.push_str(&n.public_value().to_lowercase());
     }
     let words: Vec<String> = hay
         .split(|c: char| !c.is_alphanumeric())
@@ -1859,12 +1859,24 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    let done = match value.get("done") {
-        Some(Value::Bool(b)) => *b,
-        // Some servers stringify it; "true" is what the model meant.
-        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes"),
-        _ => false,
-    };
+    let action_raw = value
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    // A model sometimes writes the end of the plan as an action instead of a
+    // flag: {"action":"done"}. It means the same thing as {"done":true}.
+    let action_done = action_raw == "done";
+    let done = action_done
+        || match value.get("done") {
+            Some(Value::Bool(b)) => *b,
+            // Some servers stringify it; "true" is what the model meant.
+            Some(Value::String(s)) => {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "yes")
+            }
+            _ => false,
+        };
     let why = value
         .get("why")
         .or_else(|| value.get("reason"))
@@ -1872,12 +1884,6 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    let action_raw = value
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("press")
-        .trim()
-        .to_ascii_lowercase();
     let action = if action_raw.is_empty() {
         "press".to_string()
     } else {
@@ -1896,7 +1902,7 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         "launch",
         "switch_app",
     ];
-    if !ACTIONS.contains(&action.as_str()) {
+    if !action_done && !ACTIONS.contains(&action.as_str()) {
         return Err(format!("unknown action: {action}"));
     }
     let string_field = |name: &str| -> Option<String> {
@@ -2131,7 +2137,7 @@ fn on_screen(node: &Node) -> Option<String> {
     if !label.is_empty() {
         return Some(label.to_string());
     }
-    let value = node.value.trim();
+    let value = node.public_value().trim();
     if !value.is_empty() {
         return Some(value.to_string());
     }
@@ -2228,8 +2234,8 @@ fn record(path: &Path, kind: Kind, payload: String) -> Result<(), String> {
 /// The two lines that set a chat model up, for the refusal without one.
 pub fn no_model_lines() -> [&'static str; 2] {
     [
-        "rustdive config set --role llm --url HOST:PORT --model NAME",
-        "or: RUSTDIVE_LLM_URL=HOST:PORT RUSTDIVE_LLM_MODEL=NAME",
+        "rustdive config set --role planner --url HOST:PORT --model NAME (or --role llm)",
+        "or: RUSTDIVE_PLANNER_URL=HOST:PORT RUSTDIVE_PLANNER_MODEL=NAME",
     ]
 }
 
@@ -2721,11 +2727,11 @@ mod tests {
         let lines = no_model_lines();
         assert_eq!(lines.len(), 2);
         assert!(
-            lines[0].contains("config set --role llm") && lines[0].contains("--model"),
+            lines[0].contains("config set --role planner") && lines[0].contains("--model"),
             "{:?}",
             lines[0]
         );
-        assert!(lines[1].contains("RUSTDIVE_LLM_URL"), "{:?}", lines[1]);
+        assert!(lines[1].contains("RUSTDIVE_PLANNER_URL"), "{:?}", lines[1]);
     }
 
     /// A brake set before the loop stops it before the first access.
@@ -3205,6 +3211,12 @@ mod tests {
     fn ein_zweites_objekt_stoert_nicht() {
         let raw = r#"{"goal": "Save", "done": false} and if that fails {"goal": "Close"}"#;
         let p = parse_step(raw).expect("parsed");
+        assert_eq!(p.goal, "Save");
+        // A model that spells the end as an action means the same thing.
+        let p = parse_step(r#"{"action": "done", "why": "finished"}"#).expect("done action");
+        assert!(p.done);
+        let p = parse_step(r#"{"action": "press", "goal": "Save"}"#).expect("press");
+        assert!(!p.done);
         assert_eq!(p.goal, "Save");
     }
 

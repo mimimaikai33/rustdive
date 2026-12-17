@@ -54,9 +54,13 @@ USAGE
                                  flight instead of naming a goal
     rustdive stop [--clear]      The brake: nothing is pressed until --clear.
                                  --once ends the step in flight and nothing else
+    rustdive pending [--json]    Open approval questions from the service, with
+                                 the nonce a person answers by
+    rustdive approve NONCE       Answer one from a terminal: allow (default) or
+                                 --deny, with --irreversible for that class
     rustdive mark --pid P        A highlight on the screen: --label what to look
                                  at, --goal NAME to mark where an element is,
-                                 --shape rect|circle, --color NAME|#hex,
+                                 --shape rect|circle|arrow|line, --color NAME|#hex,
                                  --seconds how long. Presses nothing
     rustdive ask --pid P GOAL    Like plan, but over the service
     rustdive replay              Check the journal: chain, head, last entries
@@ -68,9 +72,9 @@ USAGE
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
-    rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
-                                 [--key K] [--kind caption|embed]
-    rustdive config unset --role embed|llm|vision
+    rustdive config set --role embed|llm|planner|vision --url HOST:PORT --model NAME \
+                                 [--key K] [--kind caption|embed|ground]
+    rustdive config unset --role embed|llm|planner|vision
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -114,16 +118,20 @@ LANGUAGE
     or --locale overrides it, and without either the fallback is en-US.
 
 MODELS
-    Three roles, all configurable: `embed` ranks the tree (default: local Ollama
-    with embeddinggemma), `llm` is a large chat model that names other phrasings
-    for a goal (default: none), `vision` reads the screen for the pixel path
-    (default: none, and no default endpoint on purpose). Order: environment, then
+    Four roles, all configurable: `embed` ranks the tree (default: local Ollama
+    with embeddinggemma), `llm` is a chat model for wording, questions and
+    one-word checks (default: none), `planner` plans `do` steps (falls back to
+    `llm`), `vision` reads the screen for the pixel path (default: none, and no
+    default endpoint on purpose). Order: environment, then
     ~/Library/Application Support/rustdive/config.json, then local.
-    RUSTDIVE_EMBED_URL / _MODEL / _KEY, RUSTDIVE_LLM_URL / _MODEL / _KEY and
+    RUSTDIVE_EMBED_URL / _MODEL / _KEY, RUSTDIVE_LLM_URL / _MODEL / _KEY,
+    RUSTDIVE_PLANNER_URL / _MODEL / _KEY and
     RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND.
 
-NOT BUILT YET
-    policy compiler
+POLICY
+    A policy file tightens the gate: ~/Library/Application Support/rustdive/policy.json
+    or RUSTDIVE_POLICY, with allow/ask/deny rules; it can only make the gate
+    stricter, and an unreadable policy fails closed.
 ";
 
 fn main() -> ExitCode {
@@ -963,8 +971,10 @@ fn main() -> ExitCode {
             let shape = match shape.trim().to_lowercase().as_str() {
                 "rect" | "box" | "rectangle" => "rect",
                 "circle" | "oval" | "ellipse" => "circle",
+                "arrow" | "pfeil" => "arrow",
+                "line" | "linie" => "line",
                 other => {
-                    eprintln!("--shape is rect or circle, not {other:?}.");
+                    eprintln!("--shape is rect, circle, arrow or line, not {other:?}.");
                     return ExitCode::from(64);
                 }
             };
@@ -986,7 +996,7 @@ fn main() -> ExitCode {
             let Some(p) = pid else {
                 eprintln!(
                     "Usage: rustdive mark --pid N (--label \"what to look at\" | --goal NAME) \
-                     [--shape rect|circle] [--color blue] [--seconds 3]"
+                     [--shape rect|circle|arrow|line] [--color blue] [--seconds 3]"
                 );
                 return ExitCode::from(64);
             };
@@ -1000,7 +1010,7 @@ fn main() -> ExitCode {
                 if label.trim().is_empty() {
                     eprintln!(
                         "Usage: rustdive mark --pid N (--label \"what to look at\" | --goal NAME) \
-                         [--shape rect|circle] [--color blue] [--seconds 3]"
+                         [--shape rect|circle|arrow|line] [--color blue] [--seconds 3]"
                     );
                     return ExitCode::from(64);
                 }
@@ -1055,6 +1065,111 @@ fn main() -> ExitCode {
                     );
                     ExitCode::from(64)
                 }
+            }
+        }
+        Some("pending") => {
+            let json_out = args.iter().any(|a| a == "--json");
+            let Some(reply) = serve::request(&serde_json::json!({"op": "pending"})) else {
+                eprintln!("No service is running — no approval questions to list.");
+                return ExitCode::from(1);
+            };
+            if json_out {
+                println!("{reply}");
+                return ExitCode::SUCCESS;
+            }
+            if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                eprintln!(
+                    "{}",
+                    reply
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending failed")
+                );
+                return ExitCode::from(1);
+            }
+            let rows = reply
+                .get("pending")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if rows.is_empty() {
+                println!("No pending approvals.");
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "Pending approvals ({}) — answer with `rustdive approve NONCE [--deny] [--irreversible]`:",
+                rows.len()
+            );
+            for row in rows {
+                let s = |k: &str| {
+                    row.get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let n = |k: &str| row.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+                let answered = row
+                    .get("answered")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let allow = row.get("allow").and_then(|v| v.as_bool());
+                let state = match (answered, allow) {
+                    (false, _) => "open",
+                    (true, Some(true)) => "allowed",
+                    (true, _) => "denied",
+                };
+                println!(
+                    "  {}  pid {} id {}  risk {}  decision {}  {}  expires in {} s",
+                    s("nonce"),
+                    n("pid"),
+                    n("id"),
+                    s("risk"),
+                    s("decision"),
+                    state,
+                    n("expires_in_s")
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Some("approve") => {
+            let allow = !args.iter().any(|a| a == "--deny");
+            let irreversible = args.iter().any(|a| a == "--irreversible");
+            let Some(nonce) = positional(&args, &[]).next().cloned() else {
+                eprintln!("Usage: rustdive approve NONCE [--deny] [--irreversible]");
+                return ExitCode::from(64);
+            };
+            let Some(reply) = serve::request(&serde_json::json!({
+                "op": "approve",
+                "nonce": nonce,
+                "allow": allow,
+                "confirm_irreversible": irreversible
+            })) else {
+                eprintln!("No service is running — nothing to approve.");
+                return ExitCode::from(1);
+            };
+            if reply.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                println!(
+                    "{} · pid {} id {} risk {} decision {} — send the same press again with this nonce",
+                    if reply.get("approved").and_then(|v| v.as_bool()) == Some(true) {
+                        "Approved"
+                    } else {
+                        "Denied"
+                    },
+                    reply.get("pid").and_then(|v| v.as_i64()).unwrap_or(0),
+                    reply.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    reply.get("risk").and_then(|v| v.as_str()).unwrap_or(""),
+                    reply.get("decision").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "Not approved: {}",
+                    reply
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown refusal")
+                );
+                ExitCode::from(1)
             }
         }
         Some("models") => {

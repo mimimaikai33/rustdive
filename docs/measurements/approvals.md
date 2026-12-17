@@ -337,11 +337,14 @@ Two paths refuse by design, and both say so in their own words:
   which is what an inline `Preview || Ask` was.
 
 So today the only road to an irreversible press is: a press request through the
-service, the window's pending list, a person's answer with the flag, and the same
-press again with the nonce. That is narrower than the owner's "full rights" in one
-respect worth stating plainly: **a person at a terminal has no way to answer an
-approval.** The window is the only client that can. That is a gap in reachability,
-not in the rule, and it is called out here rather than papered over.
+service, the pending list, a person's answer with the flag, and the same press
+again with the nonce. Update 2026-12-17: **a terminal is a client that can answer
+too.** The service has a token-checked `pending` op listing every open question
+(soonest to expire first: nonce, pid, id, risk, decision, answered, time left);
+`rustdive pending [--json]` prints it, `rustdive approve NONCE` allows,
+`--deny` refuses and `--irreversible` sets the second flag. The window's pending
+list and the terminal read the same book, so a question answered in one is
+answered for both; the token and one-decision rules are unchanged.
 
 ## 11. Not measured, and why
 

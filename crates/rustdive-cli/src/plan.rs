@@ -71,7 +71,7 @@ impl Source {
     fn text(self, node: &Node) -> &str {
         let raw = match self {
             Source::Label => &node.label,
-            Source::Value => &node.value,
+            Source::Value => node.public_value(),
             Source::Identifier => &node.identifier,
             Source::Subrole => &node.subrole,
         };
@@ -123,7 +123,7 @@ impl Source {
 /// `AXOutlineRow`, which names no row.
 fn subrole_is_the_name(node: &Node) -> bool {
     node.label.trim().is_empty()
-        && node.value.trim().is_empty()
+        && node.public_value().trim().is_empty()
         && node.identifier.trim().is_empty()
 }
 

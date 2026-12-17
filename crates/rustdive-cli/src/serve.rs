@@ -150,8 +150,8 @@ const WARM_TTL: Duration = Duration::from_millis(500);
 /// Everything the service answers. One place, so `hello` and the fallback in
 /// the match cannot drift apart. Sorted, and a test keeps the sorting fixed.
 pub const OPS: &[&str] = &[
-    "approve", "apps", "capture", "hello", "listen", "ping", "plan", "press", "resolve", "scroll",
-    "speech", "stop", "stopped", "trust", "type",
+    "approve", "apps", "capture", "hello", "listen", "pending", "ping", "plan", "press", "resolve",
+    "scroll", "speech", "stop", "stopped", "trust", "type",
 ];
 
 /// Where the socket lives.
@@ -676,7 +676,7 @@ pub fn publish_mark(label: &str, rect: rustdive_core::Rect, scale: f64, hold: f6
     publish_mark_styled(label, rect, scale, hold, "rect", "");
 }
 
-/// A mark with a shape ("rect" or "circle") and an optional CSS colour. Both
+/// A mark with a shape ("rect", "circle", "arrow" or "line") and an optional CSS colour. Both
 /// are additions to target.json; an overlay that does not know them draws the
 /// yellow rectangle it always drew.
 pub fn publish_mark_styled(
@@ -2092,6 +2092,29 @@ impl Approvals {
     fn forget(&mut self, nonce: &str) {
         self.map.remove(nonce);
     }
+
+    /// The open questions, soonest to expire first. Only what a client needs
+    /// to decide: nonce, target, risk, decision and how long is left.
+    fn list(&mut self, now: u64) -> Vec<Value> {
+        self.purge(now);
+        let mut rows: Vec<(&String, &PendingApproval)> = self.map.iter().collect();
+        rows.sort_by_key(|(_, p)| p.expires);
+        rows.into_iter()
+            .map(|(nonce, p)| {
+                json!({
+                    "nonce": nonce,
+                    "pid": p.pid,
+                    "id": p.id,
+                    "risk": p.risk.tag(),
+                    "decision": p.decision.tag(),
+                    "answered": p.answer.is_some(),
+                    "allow": p.answer.map(|a| a.allow),
+                    "confirm_irreversible": p.answer.map(|a| a.confirm_irreversible),
+                    "expires_in_s": p.expires.saturating_sub(now),
+                })
+            })
+            .collect()
+    }
 }
 
 /// The service's one book. Process-global because a nonce is answered by a
@@ -2252,6 +2275,23 @@ fn approve_reply(req: &Value, state: &mut State, token: &str) -> Value {
     })
 }
 
+fn pending_reply(req: &Value, _state: &mut State, token: &str) -> Value {
+    if !authorized(req, token) {
+        return json!({
+            "ok": false,
+            "code": "unauthorized",
+            "error": "unauthorized: listing pending approvals needs the session token",
+        });
+    }
+    let now = now_s() as u64;
+    let rows = {
+        let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
+        book.list(now)
+    };
+    let count = rows.len();
+    json!({"ok": true, "pending": rows, "count": count, "ttl_s": APPROVAL_TTL_S})
+}
+
 fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
     let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -2271,6 +2311,8 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
         }
 
         "approve" => approve_reply(req, state, token),
+
+        "pending" => pending_reply(req, state, token),
 
         "ping" => {
             let (hits, misses) = state
@@ -5744,6 +5786,38 @@ mod tests {
         assert!(admit(&good, TOKEN).is_ok());
         let r = approve_reply(&good, &mut state, TOKEN);
         assert_eq!(r["code"], json!("unknown_nonce"));
+    }
+
+    #[test]
+    fn pending_lists_open_questions_and_hides_none_of_the_fields_a_decision_needs() {
+        let mut book = fresh();
+        let a = book.request(10, 20, Risk::Unknown, Decision::Preview, NOW);
+        let b = book.request(11, 21, Risk::Irreversible, Decision::Preview, NOW + 5);
+        book.answer(&a.nonce, Answer::allow(true), NOW)
+            .expect("Preview is approvable");
+        let rows = book.list(NOW + 10);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["nonce"], json!(a.nonce));
+        assert_eq!(rows[0]["answered"], json!(true));
+        assert_eq!(rows[0]["allow"], json!(true));
+        assert_eq!(rows[0]["expires_in_s"], json!(110));
+        assert_eq!(rows[1]["nonce"], json!(b.nonce));
+        assert_eq!(rows[1]["answered"], json!(false));
+        assert_eq!(rows[1]["risk"], json!("irreversible"));
+        assert!(book.list(NOW + APPROVAL_TTL_S + 10).is_empty());
+    }
+
+    #[test]
+    fn pending_needs_the_session_token() {
+        let mut state = leerer_zustand();
+        let r = pending_reply(&json!({"op": "pending"}), &mut state, TOKEN);
+        assert_eq!(r["code"], json!("unauthorized"));
+        let r = pending_reply(
+            &json!({"op": "pending", "token": OTHER_TOKEN}),
+            &mut state,
+            TOKEN,
+        );
+        assert_eq!(r["code"], json!("unauthorized"));
     }
 
     /// The token is required for *every* op, `stop` and `listen` included.

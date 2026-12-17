@@ -1,11 +1,13 @@
 //! Where the models come from.
 //!
-//! Three roles, and they are not interchangeable:
+//! Four roles, and they are not interchangeable:
 //!
 //! * `embed` ranks the tree. It is the ranking itself — path 2 in `task`.
-//! * `llm` is a large chat model. It is asked for words, not for a decision:
-//!   which other phrasings a goal could have. That answers a different question
-//!   than an embedding does, and it is the only place a 35B model helps here.
+//! * `llm` is a chat model. It is asked for words, not for a decision: which
+//!   other phrasings a goal could have, short answers, drafting, one-word
+//!   checks. Small and fast is the point.
+//! * `planner` plans `do` steps. Unset, it uses `llm`. A stronger endpoint
+//!   here buys better steps without slowing the one-word classifications.
 //! * `vision` reads the screen when the tree has nothing to rank: a
 //!   vision-language model that names elements, or a multimodal embedder that
 //!   compares a crop against the goal. `kind` says which of the two answers.
@@ -55,6 +57,10 @@ impl Model {
 pub struct Config {
     pub embed: Option<Model>,
     pub llm: Option<Model>,
+    /// The chat model that plans `do` steps. Separate from `llm` so a fast
+    /// local model can answer classification and wording while a stronger
+    /// endpoint plans. Falls back to `llm` when unset.
+    pub planner: Option<Model>,
     pub vision: Option<Model>,
     /// Standing preferences the user wrote down ("custom instructions"), added
     /// to the prompts that shape text and plans.
@@ -82,7 +88,10 @@ pub fn setting(key: &str) -> Option<String> {
 /// `None`/empty. Used for state the composer persists (card colours). Refuses
 /// the keys that belong to the model roles and instructions.
 pub fn set_setting(key: &str, value: Option<&str>) -> Result<PathBuf, String> {
-    if matches!(key, "version" | "embed" | "llm" | "vision" | "instructions") {
+    if matches!(
+        key,
+        "version" | "embed" | "llm" | "planner" | "vision" | "instructions"
+    ) {
         return Err(format!("{key} is not a free setting"));
     }
     let (mut cfg, _) = Config::load();
@@ -239,7 +248,7 @@ impl Config {
             for (key, value) in obj {
                 if !matches!(
                     key.as_str(),
-                    "version" | "embed" | "llm" | "vision" | "instructions"
+                    "version" | "embed" | "llm" | "planner" | "vision" | "instructions"
                 ) {
                     extra.insert(key.clone(), value.clone());
                 }
@@ -253,6 +262,7 @@ impl Config {
         Config {
             embed: v.get("embed").and_then(Model::from_json),
             llm: v.get("llm").and_then(Model::from_json),
+            planner: v.get("planner").and_then(Model::from_json),
             vision: v.get("vision").and_then(Model::from_json),
             instructions,
             extra,
@@ -269,6 +279,9 @@ impl Config {
         }
         if let Some(m) = &self.llm {
             out["llm"] = m.to_json();
+        }
+        if let Some(m) = &self.planner {
+            out["planner"] = m.to_json();
         }
         if let Some(m) = &self.vision {
             out["vision"] = m.to_json();
@@ -499,6 +512,46 @@ pub fn resolve_llm() -> (Option<Model>, &'static str, Option<String>) {
     (model, source, warning)
 }
 
+/// The planner's chat model: the dedicated `planner` role when configured
+/// (with its own `RUSTDIVE_PLANNER_*` overrides), otherwise the `llm` role.
+///
+/// Splitting the two lets classification keep its 400 ms budget on a small
+/// local model while `do` plans on a stronger endpoint — a remote planner
+/// would otherwise time out every one-word classification.
+pub fn resolve_planner() -> (Option<Model>, &'static str, Option<String>) {
+    let (cfg, warning) = Config::load();
+    let mut model = cfg.planner.filter(|m| m.enabled);
+    let mut source = if model.is_some() { "config" } else { "none" };
+
+    if let Ok(url) = std::env::var("RUSTDIVE_PLANNER_URL")
+        && !url.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.url = url;
+        entry.enabled = true;
+        source = "environment";
+    }
+    if let Ok(name) = std::env::var("RUSTDIVE_PLANNER_MODEL")
+        && !name.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.model = name;
+        source = "environment";
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_PLANNER_KEY")
+        && !key.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.api_key = Some(key);
+        source = "environment";
+    }
+    if model.is_some() || source == "environment" {
+        return (model, source, warning);
+    }
+    let (llm, llm_source, _) = resolve_llm();
+    (llm, llm_source, warning)
+}
+
 // ---------------------------------------------------------------- Command
 
 /// The vision role as configured. `None` means: none was set up.
@@ -553,15 +606,17 @@ pub fn cmd(args: &[String]) -> bool {
             eprintln!("unknown: rustdive config {other}");
             eprintln!("    rustdive config [show]");
             eprintln!(
-                "    rustdive config set --role embed|llm|vision --url HOST:PORT --model NAME \
-                 [--key K] [--kind caption|embed]"
+                "    rustdive config set --role embed|llm|planner|vision --url HOST:PORT --model NAME \
+                 [--key K] [--kind caption|embed|ground]"
             );
             eprintln!(
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
                  --mode fast|balanced|accurate | --speak never|asked|always | \
                  --proactive off|card|voice"
             );
-            eprintln!("    rustdive config unset --role embed|llm|vision|--instructions|--pace …");
+            eprintln!(
+                "    rustdive config unset --role embed|llm|planner|vision|--instructions|--pace …"
+            );
             false
         }
     }
@@ -576,6 +631,7 @@ fn role(args: &[String]) -> Option<&'static str> {
     match flag(args, "--role").as_deref() {
         Some("embed") => Some("embed"),
         Some("llm") => Some("llm"),
+        Some("planner") => Some("planner"),
         Some("vision") => Some("vision"),
         _ => None,
     }
@@ -598,6 +654,29 @@ fn show() -> bool {
             .map(Model::shown_key)
             .unwrap_or_else(|| "none".into())
     );
+
+    match resolve_llm() {
+        (Some(m), source, _) => {
+            println!("llm       {} · {} · {}", m.url, m.model, source);
+            println!("          key {}", m.shown_key());
+            if let Err(e) = m.check() {
+                eprintln!("Warning   llm: {e}");
+            }
+        }
+        (None, _, _) => {
+            println!("llm       not configured");
+            println!("          Wording expansion and questions use Apple's model instead.");
+        }
+    }
+
+    match resolve_planner() {
+        (Some(m), source, _) if cfg.planner.is_some() || source == "environment" => {
+            println!("planner   {} · {} · {}", m.url, m.model, source);
+            println!("          key {}", m.shown_key());
+        }
+        (Some(_), _, _) => println!("planner   same as llm"),
+        (None, _, _) => println!("planner   not configured (no llm either)"),
+    }
 
     match resolve_vision() {
         (Some(m), source, _) => {
@@ -629,7 +708,7 @@ fn show() -> bool {
         }
     }
     println!();
-    println!("All three roles are optional. Path 1 needs no model at all, and the");
+    println!("All roles are optional. Path 1 needs no model at all, and the");
     println!("OCR stage of the pixel path needs none either.");
     println!("Try it:   rustdive models");
     true
@@ -709,7 +788,8 @@ fn set(args: &[String]) -> bool {
     }
     let Some(role) = role(args) else {
         eprintln!(
-            "Which role? --role embed (ranks the tree), --role llm (chat model) or \
+            "Which role? --role embed (ranks the tree), --role llm (chat model), \
+             --role planner (plans `do` steps; falls back to llm) or \
              --role vision (reads the screen)."
         );
         return false;
@@ -720,6 +800,7 @@ fn set(args: &[String]) -> bool {
     let (url, model, kind) = {
         let slot = match role {
             "embed" => cfg.embed.get_or_insert_with(Model::default),
+            "planner" => cfg.planner.get_or_insert_with(Model::default),
             "vision" => cfg.vision.get_or_insert_with(Model::default),
             _ => cfg.llm.get_or_insert_with(Model::default),
         };
@@ -736,9 +817,10 @@ fn set(args: &[String]) -> bool {
             slot.api_key = if key == "-" { None } else { Some(key) };
         }
         if let Some(kind) = flag(args, "--kind") {
-            if !matches!(kind.as_str(), "caption" | "embed") {
+            if !matches!(kind.as_str(), "caption" | "embed" | "ground") {
                 eprintln!(
-                    "--kind is caption (a vision-language model) or embed (a multimodal one)."
+                    "--kind is caption (a vision-language model), embed (a multimodal one) \
+                     or ground (a grounding model that returns one click point)."
                 );
                 return false;
             }
@@ -803,7 +885,7 @@ fn unset(args: &[String]) -> bool {
             .filter(|(f, _)| args.iter().any(|a| a == f))
             .collect();
         if asked.is_empty() {
-            eprintln!("Which role? --role embed, --role llm or --role vision.");
+            eprintln!("Which role? --role embed, --role llm, --role planner or --role vision.");
             return false;
         }
         let (mut cfg, _) = Config::load();
@@ -829,12 +911,13 @@ fn unset(args: &[String]) -> bool {
         };
     }
     let Some(role) = role(args) else {
-        eprintln!("Which role? --role embed, --role llm or --role vision.");
+        eprintln!("Which role? --role embed, --role llm, --role planner or --role vision.");
         return false;
     };
     let (mut cfg, _) = Config::load();
     let existed = match role {
         "embed" => cfg.embed.take().is_some(),
+        "planner" => cfg.planner.take().is_some(),
         "vision" => cfg.vision.take().is_some(),
         _ => cfg.llm.take().is_some(),
     };
@@ -946,7 +1029,27 @@ mod tests {
         assert_eq!(v["version"], json!(1));
         assert!(v.get("embed").is_some());
         assert!(v.get("llm").is_none());
+        assert!(v.get("planner").is_none());
         assert!(v.get("vision").is_none());
+    }
+
+    #[test]
+    fn the_planner_role_round_trips_through_the_file() {
+        let planner = Model {
+            url: "spark-2c73:8080".into(),
+            model: "deepseek-v4.1-flash".into(),
+            ..Model::default()
+        };
+        let cfg = Config {
+            planner: Some(planner.clone()),
+            ..Config::default()
+        };
+        let back = Config::from_json(&cfg.to_json());
+        assert_eq!(back.planner, Some(planner));
+        // A file without the key has no planner and therefore falls back to llm.
+        let older = Config::from_json(&json!({"llm": {"url": "h:1", "model": "m"}}));
+        assert!(older.planner.is_none());
+        assert!(older.llm.is_some());
     }
 
     #[test]
@@ -974,6 +1077,7 @@ mod tests {
         let args = |role: &str| vec!["set".to_string(), "--role".to_string(), role.to_string()];
         assert_eq!(role(&args("embed")), Some("embed"));
         assert_eq!(role(&args("llm")), Some("llm"));
+        assert_eq!(role(&args("planner")), Some("planner"));
         assert_eq!(role(&args("vision")), Some("vision"));
         assert_eq!(role(&args("llmm")), None);
     }

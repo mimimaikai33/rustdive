@@ -105,7 +105,7 @@ fn extract(nodes: &[Node]) -> Vec<&Node> {
 }
 
 fn has_text(node: &Node) -> bool {
-    !node.label.trim().is_empty() || !node.value.trim().is_empty()
+    !node.label.trim().is_empty() || !node.value.trim().is_empty() || node.is_secure()
 }
 
 /// The element that takes the next keystroke.
@@ -138,6 +138,9 @@ fn focused_of(nodes: &[Node]) -> Option<&Node> {
 /// no text reports nothing, and a read-back of "nothing" would compare equal to
 /// "nothing" and call itself a pass.
 fn readable_value(node: &Node) -> Option<&str> {
+    if node.is_secure() {
+        return None;
+    }
     if is_text_input(node) || !node.value.is_empty() {
         Some(node.value.as_str())
     } else {
@@ -150,7 +153,7 @@ fn to_json(node: &Node) -> String {
     serde_json::json!({
         "role": node.role,
         "label": node.label,
-        "value": node.value,
+        "value": node.public_value(),
         "identifier": node.identifier,
         "rect": {
             "x": node.bounds.x,
@@ -174,9 +177,12 @@ fn human(node: &Node) -> String {
         out.push(' ');
         out.push_str(&quoted(&node.label, HUMAN_CHARS));
     }
-    if !node.value.trim().is_empty() {
+    let value = node.public_value();
+    if !value.trim().is_empty() {
         out.push_str(" = ");
-        out.push_str(&quoted(&node.value, HUMAN_CHARS));
+        out.push_str(&quoted(value, HUMAN_CHARS));
+    } else if node.is_secure() {
+        out.push_str(" = •••• (secure, hidden)");
     }
     out.push_str(&format!(
         " · {:.0},{:.0} {:.0}x{:.0}",
@@ -415,7 +421,7 @@ fn normalize(text: &str) -> String {
 /// the same control is called the same thing by both paths.
 fn sources(node: &Node) -> [(Source, String); 5] {
     let label = normalize(&node.label);
-    let (name, prompt) = if node.value.trim().is_empty() {
+    let (name, prompt) = if node.public_value().trim().is_empty() {
         (String::new(), label)
     } else {
         (label, String::new())
@@ -424,7 +430,7 @@ fn sources(node: &Node) -> [(Source, String); 5] {
         (Source::Label, name),
         (Source::Placeholder, prompt),
         (Source::Identifier, normalize(&node.identifier)),
-        (Source::Value, normalize(&node.value)),
+        (Source::Value, normalize(node.public_value())),
         (
             Source::Subrole,
             normalize(node.subrole.strip_prefix("AX").unwrap_or(&node.subrole)),
@@ -1009,7 +1015,7 @@ pub fn type_into_field(pid: i32, name: &str, text: &str, verify_text: bool) -> b
                     "  {} {:?} · value {:?}",
                     field.role_short(),
                     truncate(&field.label, 48),
-                    truncate(&field.value, 48)
+                    truncate(field.public_value(), 48)
                 );
             }
             if resolution.fields.len() > LISTED_FIELDS {
@@ -1020,6 +1026,14 @@ pub fn type_into_field(pid: i32, name: &str, text: &str, verify_text: bool) -> b
     };
 
     let node = found.node;
+    if node.is_secure() {
+        eprintln!(
+            "{} is a secure field (password) — nothing typed. Type into it by hand, \
+             or focus it and use `rustdive type --pid {pid} --text …`.",
+            found.describe()
+        );
+        return false;
+    }
     println!("Field    {}", found.describe());
     let before = readable_value(node).map(str::to_string);
 
@@ -1129,6 +1143,9 @@ fn re_read(
     name: &str,
     before: Option<&str>,
 ) -> Result<String, String> {
+    if node.is_secure() {
+        return Err("a secure field does not report a readable value".to_string());
+    }
     let mut last: Option<String> = None;
     for attempt in 0..SETTLE_TRIES {
         if attempt > 0 {
@@ -1314,6 +1331,35 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "Suche");
         assert_eq!(items[0].value, "");
+    }
+
+    #[test]
+    fn a_secure_field_hides_its_value_in_every_output() {
+        let mut secure = field("AXTextField", "Password", "••••••••", "");
+        secure.subrole = "AXSecureTextField".into();
+        assert!(secure.is_secure());
+        assert_eq!(secure.public_value(), "");
+        assert_eq!(readable_value(&secure), None);
+        let mut unnamed = secure.clone();
+        unnamed.label.clear();
+        assert!(
+            has_text(&unnamed),
+            "a secure field stays listed without a name"
+        );
+        let json = to_json(&secure);
+        assert!(!json.contains('•'), "{json}");
+        assert!(json.contains("\"value\":\"\""), "{json}");
+        let line = human(&secure);
+        assert!(
+            !line.contains('•') || line.contains("secure, hidden"),
+            "{line}"
+        );
+        assert!(line.contains("Password"), "{line}");
+        assert_eq!(secure.redacted().value, "");
+        assert_eq!(
+            field("AXTextField", "Name", "Ada", "").public_value(),
+            "Ada"
+        );
     }
 
     #[test]

@@ -202,7 +202,7 @@ rustdive stop [--clear]       the brake: no keystroke and no press until you cle
 rustdive mark --pid P        a highlight on the screen that points at something
                               and presses nothing: --label "…" for a free label,
                               --goal NAME to mark where that element is,
-                              --shape rect|circle, --color blue|#rrggbb, --seconds S
+                              --shape rect|circle|arrow|line, --color blue|#rrggbb, --seconds S
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
 rustdive rate --pid P TARGET  clicks per minute: resolve, press, verdict, per stage;
                               --cold is the control that drops the tree generation
@@ -237,14 +237,15 @@ parse fails closed: every action becomes a question.
 
 ## Use another model
 
-Three roles, and they are not interchangeable. All can point anywhere that speaks
+Four roles, and they are not interchangeable. All can point anywhere that speaks
 plain HTTP — local, in the tailnet, or a machine on your desk.
 
 | Role | What it does | Default |
 |---|---|---|
-| `embed` | ranks the tree for path 2 | local Ollama, `embeddinggemma:300m` |
-| `llm` | names other phrasings when a goal matches nothing literally, and plans the steps of `do` | none |
-| `vision` | names what the pixels show where OCR has no word and the tree has no node — `--kind caption` for a vision-language model, `--kind embed` for a multimodal embedder | none |
+| `embed` | ranks the tree for path 2 | local Ollama; this Mac runs `embeddinggemma-2:440m-local` |
+| `llm` | names other phrasings when a goal matches nothing literally, answers and classifies one-word checks | none |
+| `planner` | plans the steps of `do`; unset it falls back to `llm` | none (same as `llm`) |
+| `vision` | names what the pixels show where OCR has no word and the tree has no node — `--kind caption` for a vision-language model, `--kind embed` for a multimodal embedder, `--kind ground` for a grounding model that answers one click point | none |
 
 The pixel path does not need the vision role to work: `rustdive see` and
 `run --pixels` read text with the system's own recogniser first, on device, in
@@ -253,8 +254,10 @@ about 100 ms per megapixel. A model is the second opinion, not the first.
 ```
 rustdive config                                        # what is set, and where it comes from
 rustdive config set --role llm --url 100.64.0.2:8000 --model Qwen4-35B-A3B
-rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma:300m
+rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma-2:440m-local
+rustdive config set --role planner --url spark-2c73:8080 --model deepseek-v4.1-flash
 rustdive config set --role vision --url 127.0.0.1:11434 --model qwen2.5vl:7b --kind caption
+rustdive config set --role vision --url 127.0.0.1:11434 --model ahmadwaqar/holo-3.1:4b-q4 --kind ground
 rustdive config set --role llm --key sk-…              # bearer token, file is 0600
 rustdive config unset --role llm                       # back to the default
 
@@ -309,11 +312,13 @@ Nothing needs a server. The default path — the accessibility tree and the loca
   model can see a screenshot. What it is not: a computer-use model. It has no
   action or coordinate surface — it cannot click, type or press anything. It
   answers and suggests words; the ranker and the gate decide as always.
-- **A small local chat model for phrasing and `do` plans.**
-  `ollama pull qwen3:1.7b` (1.4 GB), then
-  `rustdive config set --role llm --url http://127.0.0.1:11434 --model qwen3:1.7b`.
-  With `reasoning_effort=none` the expansion returns in 2.7 s on the M4
-  without touching the network.
+- **A small local chat model for phrasing, answers and `do` plans.**
+  `ollama pull qwen3.5:4b` (4.0 GB), then
+  `rustdive config set --role llm --url http://127.0.0.1:11434 --model qwen3.5:4b`.
+  With thinking off (`enable_thinking=false`, `reasoning_effort=none`) on the M4
+  it classifies an intent in 0.14–0.20 s, answers a two-sentence question in
+  about 2.5 s and plans one `do` step in 0.74–1.28 s warm. A stronger planner on
+  another machine can be set with `--role planner` (falls back to `llm`).
 - **A vision model for the pixel path (optional).** `qwen3-vl:2b-instruct`
   (1.9 GB) or `qwen3-vl:4b-instruct` (3.3 GB) as `--kind caption` — the
   non-thinking tags. Measured on a TextEdit window: 20.3 s cold (model load),
@@ -325,6 +330,13 @@ Nothing needs a server. The default path — the accessibility tree and the loca
   answer". GUI-agent specialists exist on Ollama too (`maternion/mai-ui:2b`
   2.6 GB — 73.5 % ScreenSpot-Pro at 8B, UI-TARS-1.5-7B, GUI-Owl). The pixel path
   still reads OCR first; a model is the second opinion.
+- **A grounding model for one named element (optional).**
+  `ollama pull ahmadwaqar/holo-3.1:4b-q4` (3.7 GB), `--kind ground`. It answers
+  one JSON point in `[0,1000]` image space: 15/15 hits inside the element's
+  rectangle on the fixture, 0.74–0.76 s warm (4.2–4.4 s on a new screenshot
+  while the image prefix caches). `see --goal` returns a 24×24 px box around
+  that point; `run --pixels` asks it when OCR text exists but names no match,
+  where a caption's 20–50 s would never be a live step.
 
 ## The menu bar and the HUD
 
@@ -350,7 +362,7 @@ is not a second decision.
 
 **The overlay.** A borderless, click-through window at status-bar level polls
 `target.json` ten times a second: a blue rounded ring around the element the
-next press will hit, and a mark — a filled rectangle or circle with a label
+next press will hit, and a mark — a filled rectangle, circle, arrow or line with a label
 under it — that holds for `--seconds` and fades out over 0.6 s. It joins every
 space, ignores the mouse, and repaints only when the target or its fade
 changed. `⌥⌘D`, `⌥⌘R` and a double Esc within 0.6 s also end a run from the

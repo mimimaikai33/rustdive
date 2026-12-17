@@ -5,6 +5,51 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.24] – 2026-12-17
+
+A separate planner role, a grounding model for one-point screen answers,
+password fields that stay hidden, a clipboard that comes back after mail
+replies, arrow and line marks, and approvals answerable from a terminal.
+
+### Added
+
+- **`planner` role.** `rustdive config set --role planner …` (or
+  `RUSTDIVE_PLANNER_URL/_MODEL/_KEY`) plans `do` steps on a stronger endpoint
+  while classification and wording keep the small local `llm`; unset it falls
+  back to `llm`. `config show` prints every configured role.
+- **Grounding vision kind (`--kind ground`).** `ahmadwaqar/holo-3.1:4b-q4`
+  answers one point in `[0,1000]` image space: 15/15 hits inside the element's
+  AX rectangle on the fixture, 0.74–0.76 s warm (4.2–4.4 s on a new
+  screenshot). `see --goal` returns a 24×24 px box around the point;
+  `run --pixels` asks it when OCR read other text but names no match; numbers in
+  `docs/measurements/models.md` §11.
+- **Arrow and line marks.** `mark --shape rect|circle|arrow|line`; the overlay
+  draws an arrow (with arrowhead and dark underlay) or a line. Spoken "umkreise
+  …"/"zeig mir wo …" now carries shape and colour ("in blau", "mit Pfeil",
+  "mit Linie"); "umkreise" defaults to a circle.
+- **Approvals from a terminal.** Token-checked `pending` op lists open
+  approval questions (soonest first, same book as the window);
+  `rustdive pending [--json]` and `rustdive approve NONCE [--deny]
+  [--irreversible]` answer them.
+- **Mail clipboard survives.** `MailReply` saves the plain-text clipboard and
+  `MailSend` restores it after the send (unless a copy was made in between); a
+  clipboard holding an image or files is never overwritten — the draft is typed
+  into the focused field instead.
+
+### Fixed
+
+- **Password fields stay hidden.** `AXSecureTextField` values are cleared at
+  capture, `dump`/`text` never print them, `type --field` refuses before
+  touching focus; measured on an `NSSecureTextField` fixture
+  (`docs/measurements/text.md`).
+- **Stale help and docs.** `--help` describes the policy file instead of "NOT
+  BUILT YET"; README and `docs/parity.md` name the current models
+  (`qwen3.5:4b`, `embeddinggemma-2:440m-local`); `planner.md` §7.4 records the
+  rebuilt bundle and `rust-version = 1.89`.
+- **Planner JSON robustness.** `{"action":"done"}` ends a plan like
+  `{"done":true}`; a second object in a closing remark no longer loses the
+  first.
+
 ## [0.0.23] – 2026-12-17
 
 The composer keeps what a person takes over from, the workspace edits the

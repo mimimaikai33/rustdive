@@ -778,7 +778,16 @@ fn by_pixels(pid: i32, goal: &str) -> Result<Pick, String> {
             // to 52 s on this Mac — never a live step. A window OCR already
             // read text from is not a pure icon surface, so the slow model is
             // asked only when OCR read nothing at all.
-            if first_ocr_found > 0 {
+            // A grounding model is fast enough for a live step when the image
+            // prefix is cached (0.74–0.76 s warm measured), so it may answer
+            // even when OCR read other text on the window. A caption round
+            // trip on a full Retina window was measured at 24 to 52 s — never
+            // a live step — so caption and embed stay restricted to windows
+            // where OCR read nothing at all.
+            let ground = role
+                .as_ref()
+                .is_some_and(|m| crate::see::Kind::of(m) == crate::see::Kind::Ground);
+            if first_ocr_found > 0 && !ground {
                 return Err(without_vision);
             }
             let second = crate::see::look(pid, Some(goal), true)?;

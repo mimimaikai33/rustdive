@@ -86,6 +86,30 @@ impl Node {
     pub fn role_short(&self) -> &str {
         self.role.strip_prefix("AX").unwrap_or(&self.role)
     }
+
+    /// A password field: AppKit reports it as AXTextField with subrole
+    /// AXSecureTextField, and its value is a secret — masked characters on
+    /// macOS, but never to be printed, sent to a model or typed into by name.
+    pub fn is_secure(&self) -> bool {
+        self.subrole.eq_ignore_ascii_case("AXSecureTextField")
+    }
+
+    /// The value safe to print or send: empty for a secure field.
+    pub fn public_value(&self) -> &str {
+        if self.is_secure() { "" } else { &self.value }
+    }
+
+    /// A copy safe to print or send: same node, empty value for a secure field.
+    pub fn redacted(&self) -> Node {
+        if self.is_secure() && !self.value.is_empty() {
+            Node {
+                value: String::new(),
+                ..self.clone()
+            }
+        } else {
+            self.clone()
+        }
+    }
 }
 
 /// Resolution and scaling of the display the snapshot was taken on.

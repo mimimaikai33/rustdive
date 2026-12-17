@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -55,7 +56,11 @@ pub enum Step {
     /// in it.
     FocusWindow { title: String },
     /// Highlight where an element is on screen: points, presses nothing.
-    Show { goal: String },
+    Show {
+        goal: String,
+        shape: String,
+        color: String,
+    },
 }
 
 impl Step {
@@ -77,7 +82,9 @@ impl Step {
             Step::MailReply { .. } => "draft reply".into(),
             Step::MailSend => "send reply".into(),
             Step::FocusWindow { title } => format!("window {title}"),
-            Step::Show { goal } => format!("show {}", goal.chars().take(24).collect::<String>()),
+            Step::Show { goal, .. } => {
+                format!("show {}", goal.chars().take(24).collect::<String>())
+            }
         }
     }
 }
@@ -1684,8 +1691,56 @@ pub fn mail_draft_request(text: &str) -> bool {
 /// typed into an app.
 static LAST_DRAFT: Mutex<Option<String>> = Mutex::new(None);
 
-/// Puts a text on the macOS clipboard through `pbcopy`.
-fn copy_to_clipboard(text: &str) -> bool {
+/// Where the MailReply draft was put: on the clipboard, or nowhere because
+/// the clipboard held something that is not plain text.
+static DRAFT_ON_CLIPBOARD: AtomicBool = AtomicBool::new(false);
+
+/// The plain-text clipboard the draft replaced, saved once and put back after
+/// the reply was pasted or sent. Outer `None` means nothing is pending.
+static CLIPBOARD_BACKUP: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+/// Whether `osascript -e 'clipboard info'` describes plain text only.
+///
+/// The output is `type, bytes, type, bytes …`. Text clipboards list only the
+/// four text spellings; an image or file clipboard lists at least one other
+/// type, and putting a draft over it would destroy data `pbcopy` cannot write
+/// back.
+fn clipboard_info_is_text(info: &str) -> bool {
+    let mut parts = info.split(',').map(str::trim);
+    while let Some(kind) = parts.next() {
+        if parts.next().is_none() {
+            break;
+        }
+        if !matches!(
+            kind,
+            "«class utf8»" | "«class ut16»" | "string" | "Unicode text" | "«class TEXT»"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn clipboard_is_plain_text() -> bool {
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "clipboard info"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| clipboard_info_is_text(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn read_clipboard_text() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn write_clipboard_text(text: &str) -> bool {
     use std::io::Write;
     let Ok(mut child) = std::process::Command::new("/usr/bin/pbcopy")
         .stdin(std::process::Stdio::piped())
@@ -1697,6 +1752,56 @@ fn copy_to_clipboard(text: &str) -> bool {
         let _ = stdin.write_all(text.as_bytes());
     }
     child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Copied {
+    /// On the clipboard; the previous plain-text clipboard is saved.
+    Placed,
+    /// The clipboard held non-text data and was left alone.
+    ClipboardKept,
+    /// Plain-text clipboard, but writing failed.
+    Failed,
+}
+
+/// Copies the draft to the clipboard when that can be undone.
+///
+/// Plain text is saved first and restored after the send. A clipboard holding
+/// an image or files is never overwritten: `pbcopy` cannot write those back,
+/// so the draft stays on the card and `send_mail_reply` types it directly.
+fn copy_to_clipboard(draft: &str) -> Copied {
+    if !clipboard_is_plain_text() {
+        DRAFT_ON_CLIPBOARD.store(false, Ordering::Release);
+        return Copied::ClipboardKept;
+    }
+    if let Ok(mut backup) = CLIPBOARD_BACKUP.lock()
+        && backup.is_none()
+    {
+        *backup = Some(read_clipboard_text());
+    }
+    if write_clipboard_text(draft) {
+        DRAFT_ON_CLIPBOARD.store(true, Ordering::Release);
+        Copied::Placed
+    } else {
+        DRAFT_ON_CLIPBOARD.store(false, Ordering::Release);
+        Copied::Failed
+    }
+}
+
+/// Puts the saved clipboard back, but only while the clipboard still holds
+/// the draft this flow placed there: a copy the person made in between wins.
+fn restore_clipboard(draft: &str) {
+    let placed = DRAFT_ON_CLIPBOARD.swap(false, Ordering::AcqRel);
+    let saved = CLIPBOARD_BACKUP.lock().ok().and_then(|mut b| b.take());
+    if !placed {
+        return;
+    }
+    if read_clipboard_text().as_deref() != Some(draft) {
+        return;
+    }
+    if let Some(Some(text)) = saved {
+        let _ = write_clipboard_text(&text);
+    }
 }
 
 /// How much time and model the assistant spends: fast (short waits, short
@@ -1944,23 +2049,70 @@ pub fn theme_request(text: &str) -> Option<ThemeRequest> {
     Some(theme)
 }
 
+/// A highlight request: the element to mark, plus the shape and colour asked
+/// for.
+pub struct ShowSpec {
+    pub goal: String,
+    pub shape: String,
+    pub color: String,
+}
+
 /// "zeig mir wo der Speichern-Knopf ist", "umkreise Senden", "show me where
-/// Save is": highlight an element without pressing it.
-pub fn show_request(text: &str) -> Option<String> {
+/// Save is": highlight an element without pressing it. A trailing "mit Pfeil"/
+/// "mit Linie"/"in blau" picks the shape and colour ("umkreise" defaults to a
+/// circle).
+pub fn show_spec(text: &str) -> Option<ShowSpec> {
     let low = text.trim().to_lowercase();
     let prefixes: &[(&str, &str)] = &[
-        ("zeig mir bitte wo ", ""),
-        ("zeig mir wo ", ""),
-        ("zeig mir, wo ", ""),
-        ("umkreise ", ""),
-        ("markiere ", ""),
-        ("highlighte ", ""),
-        ("highlight ", ""),
-        ("show me where ", " is"),
-        ("point to ", ""),
-        ("circle ", ""),
+        ("zeig mir bitte wo ", "rect"),
+        ("zeig mir wo ", "rect"),
+        ("zeig mir, wo ", "rect"),
+        ("umkreise ", "circle"),
+        ("markiere ", "rect"),
+        ("highlighte ", "rect"),
+        ("highlight ", "rect"),
+        ("show me where ", "rect"),
+        ("point to ", "rect"),
+        ("circle ", "circle"),
     ];
-    for (prefix, _) in prefixes {
+    const SHAPES: &[(&str, &str)] = &[
+        (" mit einem pfeil", "arrow"),
+        (" als pfeil", "arrow"),
+        (" mit pfeil", "arrow"),
+        (" arrow", "arrow"),
+        (" pfeil", "arrow"),
+        (" mit einer linie", "line"),
+        (" als linie", "line"),
+        (" mit linie", "line"),
+        (" line", "line"),
+        (" linie", "line"),
+        (" mit einem kreis", "circle"),
+        (" als kreis", "circle"),
+        (" mit kreis", "circle"),
+        (" kreis", "circle"),
+        (" mit einem rechteck", "rect"),
+        (" als rechteck", "rect"),
+        (" mit rechteck", "rect"),
+        (" rechteck", "rect"),
+    ];
+    const COLORS: &[(&str, &str)] = &[
+        (" in blau", "blue"),
+        (" in blue", "blue"),
+        (" in rot", "red"),
+        (" in red", "red"),
+        (" in gelb", "yellow"),
+        (" in yellow", "yellow"),
+        (" in grün", "green"),
+        (" in gruen", "green"),
+        (" in green", "green"),
+        (" in orange", "orange"),
+        (" in lila", "purple"),
+        (" in purple", "purple"),
+        (" in weiß", "white"),
+        (" in weiss", "white"),
+        (" in white", "white"),
+    ];
+    for (prefix, default_shape) in prefixes {
         if low.starts_with(prefix) {
             let start = prefix.len();
             // Use byte index from the lowercased prefix (same length for these ASCII prefixes).
@@ -1970,10 +2122,47 @@ pub fn show_request(text: &str) -> Option<String> {
             let mut goal = text[start..]
                 .trim()
                 .trim_end_matches(['?', '!', '.'])
-                .trim();
-            for tail in [" ist", " is", " sind", " are", " liegt", " sits"] {
-                if goal.to_lowercase().ends_with(tail) {
-                    goal = goal[..goal.len() - tail.len()].trim();
+                .trim()
+                .to_string();
+            let mut shape = (*default_shape).to_string();
+            let mut color = String::new();
+            loop {
+                let before = goal.clone();
+                for tail in [" ist", " is", " sind", " are", " liegt", " sits"] {
+                    if goal.to_lowercase().ends_with(tail) {
+                        let cut = goal.len() - tail.len();
+                        if goal.is_char_boundary(cut) {
+                            goal = goal[..cut].trim_end().to_string();
+                        }
+                    }
+                }
+                let lower = goal.to_lowercase();
+                let mut stripped = false;
+                for (suffix, val) in SHAPES {
+                    if lower.ends_with(suffix) {
+                        let cut = goal.len() - suffix.len();
+                        if cut > 0 && goal.is_char_boundary(cut) {
+                            goal = goal[..cut].trim_end().to_string();
+                            shape = (*val).to_string();
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+                if !stripped {
+                    for (suffix, val) in COLORS {
+                        if lower.ends_with(suffix) {
+                            let cut = goal.len() - suffix.len();
+                            if cut > 0 && goal.is_char_boundary(cut) {
+                                goal = goal[..cut].trim_end().to_string();
+                                color = (*val).to_string();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if goal == before {
+                    break;
                 }
             }
             if goal.is_empty() {
@@ -1983,10 +2172,15 @@ pub fn show_request(text: &str) -> Option<String> {
             if has_mail_word(&goal.to_lowercase()) {
                 return None;
             }
-            return Some(goal.to_string());
+            return Some(ShowSpec { goal, shape, color });
         }
     }
     None
+}
+
+/// The goal alone, for callers that do not care about shape and colour.
+pub fn show_request(text: &str) -> Option<String> {
+    show_spec(text).map(|s| s.goal)
 }
 
 /// The whole router: stop/help first, then multi-step, then a single fast
@@ -2046,9 +2240,13 @@ pub fn route(text: &str) -> Route {
             summary: "Send reply".into(),
         });
     }
-    if let Some(goal) = show_request(trimmed) {
+    if let Some(spec) = show_spec(trimmed) {
         return Route::Act(Plan {
-            steps: vec![Step::Show { goal }],
+            steps: vec![Step::Show {
+                goal: spec.goal,
+                shape: spec.shape,
+                color: spec.color,
+            }],
             summary: "Highlight".into(),
         });
     }
@@ -2235,7 +2433,9 @@ pub fn step_key(step: &Step) -> String {
         Step::MailReply { instruction } => format!("mail:reply:{}", plain(instruction)),
         Step::MailSend => "mail:send".into(),
         Step::FocusWindow { title } => format!("window:{}", plain(title)),
-        Step::Show { goal } => format!("show:{}", plain(goal)),
+        Step::Show { goal, shape, color } => {
+            format!("show:{}:{}:{}", plain(goal), shape, color)
+        }
     }
 }
 
@@ -2439,7 +2639,13 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                             if let Ok(mut slot) = LAST_DRAFT.lock() {
                                 *slot = Some(draft.clone());
                             }
-                            let note = if copied { "" } else { " (clipboard failed)" };
+                            let note = match copied {
+                                Copied::Placed => "",
+                                Copied::ClipboardKept => {
+                                    " (not on clipboard: it holds non-text content; Send types it)"
+                                }
+                                Copied::Failed => " (clipboard failed)",
+                            };
                             (true, format!("Reply draft{note}:\n{draft}"))
                         }
                         Ok(_) => (false, "empty reply".into()),
@@ -2465,10 +2671,12 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                     }
                 }
             }
-            Step::Show { goal } => {
+            Step::Show { goal, shape, color } => {
                 let pid = front_pid();
                 let ok = match pid {
-                    Some(pid) => crate::serve::mark_goal(pid, goal, goal, 5.0, "rect", ""),
+                    Some(pid) => {
+                        crate::serve::mark_goal(pid, goal, goal, 5.0, shape, color.as_str())
+                    }
                     None => false,
                 };
                 (ok, format!("Show {goal}"))
@@ -2639,11 +2847,29 @@ fn send_mail_reply() -> (bool, String) {
                         .into(),
                 );
             }
-            if !crate::serve::press_key("cmd+v", pid)
-                .map(service_ok)
-                .unwrap_or(false)
-            {
-                return (false, "could not paste the draft".into());
+            let placed = DRAFT_ON_CLIPBOARD.load(Ordering::Acquire);
+            let ok = if placed {
+                crate::serve::press_key("cmd+v", pid)
+                    .map(service_ok)
+                    .unwrap_or(false)
+            } else {
+                // The clipboard held non-text data and was left alone, so
+                // the draft is typed into the focused field instead.
+                crate::serve::type_text(&draft, pid)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                    .unwrap_or(false)
+            };
+            if !ok {
+                return (
+                    false,
+                    if placed {
+                        "could not paste the draft".into()
+                    } else {
+                        "could not type the draft".into()
+                    },
+                );
             }
             std::thread::sleep(Duration::from_millis(450));
             let after = crate::stream::snapshot(pid).ok();
@@ -2651,11 +2877,17 @@ fn send_mail_reply() -> (bool, String) {
                 return (false, "the reply field did not take the draft".into());
             }
         }
+        let sent = crate::run::run_with(pid, "send", true, 180, true);
+        restore_clipboard(&draft);
+        if sent {
+            if let Ok(mut slot) = LAST_DRAFT.lock() {
+                *slot = None;
+            }
+            return (true, "Reply sent".into());
+        }
+        return (false, "no Send control pressed — nothing was sent".into());
     }
     if crate::run::run_with(pid, "send", true, 180, true) {
-        if let Ok(mut slot) = LAST_DRAFT.lock() {
-            *slot = None;
-        }
         (true, "Reply sent".into())
     } else {
         (false, "no Send control pressed — nothing was sent".into())
@@ -2737,6 +2969,31 @@ mod tests {
         match route(text) {
             Route::Act(p) => p.steps,
             other => panic!("expected an action for {text:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clipboard_info_tells_text_from_rich_content() {
+        assert!(clipboard_info_is_text(
+            "«class utf8», 13, «class ut16», 28, string, 13, Unicode text, 26"
+        ));
+        assert!(!clipboard_info_is_text(
+            "«class PNGf», 53556, «class AVIF», 13887, TIFF picture, 3183080"
+        ));
+        assert!(clipboard_info_is_text(""));
+    }
+
+    #[test]
+    #[ignore = "touches the live clipboard; run explicitly"]
+    fn draft_copy_saves_and_restores_the_text_clipboard() {
+        let original = read_clipboard_text();
+        assert!(write_clipboard_text("before-draft"));
+        assert_eq!(copy_to_clipboard("the draft"), Copied::Placed);
+        assert_eq!(read_clipboard_text().as_deref(), Some("the draft"));
+        restore_clipboard("the draft");
+        assert_eq!(read_clipboard_text().as_deref(), Some("before-draft"));
+        if let Some(original) = original {
+            let _ = write_clipboard_text(&original);
         }
     }
 
@@ -3312,13 +3569,36 @@ mod tests {
         assert!(show_request("zeig mir die E-Mails").is_none());
         match route("umkreise den Senden Knopf") {
             Route::Act(p) => assert!(
-                matches!(p.steps.as_slice(), [Step::Show { goal }] if goal == "den Senden Knopf")
+                matches!(p.steps.as_slice(), [Step::Show { goal, .. }] if goal == "den Senden Knopf")
             ),
             other => panic!("expected a show plan, got {other:?}"),
         }
         match route("zeig mir wo der Speichern Knopf ist") {
             Route::Act(p) => assert!(matches!(p.steps.as_slice(), [Step::Show { .. }])),
             other => panic!("expected a show plan, got {other:?}"),
+        }
+        let spec = show_spec("umkreise Senden in blau").unwrap();
+        assert_eq!(
+            (spec.goal.as_str(), spec.shape.as_str(), spec.color.as_str()),
+            ("Senden", "circle", "blue")
+        );
+        let spec = show_spec("zeig mir wo Speichern ist mit Pfeil").unwrap();
+        assert_eq!(
+            (spec.goal.as_str(), spec.shape.as_str(), spec.color.as_str()),
+            ("Speichern", "arrow", "")
+        );
+        let spec = show_spec("show me where Save is mit Linie in rot").unwrap();
+        assert_eq!(
+            (spec.goal.as_str(), spec.shape.as_str(), spec.color.as_str()),
+            ("Save", "line", "red")
+        );
+        match route("umkreise Senden in blau") {
+            Route::Act(p) => assert!(matches!(
+                p.steps.as_slice(),
+                [Step::Show { goal, shape, color }]
+                    if goal == "Senden" && shape == "circle" && color == "blue"
+            )),
+            other => panic!("expected a styled show plan, got {other:?}"),
         }
     }
 

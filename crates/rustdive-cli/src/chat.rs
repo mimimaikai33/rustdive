@@ -104,7 +104,7 @@ pub fn preview_plan(pid: i32, goal: &str, nodes: &[Node], menus: &[Node]) -> Val
     let mut matches: Vec<Value> = all
         .iter()
         .filter(|n| {
-            let hay = format!("{} {} {}", n.label, n.value, n.role).to_lowercase();
+            let hay = format!("{} {} {}", n.label, n.public_value(), n.role).to_lowercase();
             keys.iter().any(|k| hay.contains(k))
         })
         .take(12)
@@ -113,7 +113,7 @@ pub fn preview_plan(pid: i32, goal: &str, nodes: &[Node], menus: &[Node]) -> Val
                 "id": n.id.0,
                 "role": n.role_short(),
                 "label": n.label,
-                "value": n.value,
+                "value": n.public_value(),
                 "enabled": n.enabled,
                 "bounds": {"x": n.bounds.x, "y": n.bounds.y, "w": n.bounds.w, "h": n.bounds.h},
             })
@@ -129,7 +129,7 @@ pub fn preview_plan(pid: i32, goal: &str, nodes: &[Node], menus: &[Node]) -> Val
                     "id": n.id.0,
                     "role": n.role_short(),
                     "label": n.label,
-                    "value": n.value,
+                    "value": n.public_value(),
                     "enabled": n.enabled,
                     "bounds": {"x": n.bounds.x, "y": n.bounds.y, "w": n.bounds.w, "h": n.bounds.h},
                 })

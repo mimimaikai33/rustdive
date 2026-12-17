@@ -670,6 +670,18 @@ pool (`semantic_pool`, 48 entries) changes at its edges:
 | Safari | 48 entries | 48 entries | one `Group: CodeStyleGroup` |
 | TextEdit | 3 entries | 6 entries | the three glyph buttons, now named `Button: CloseButton`, `Button: MinimizeButton`, `Button: FullScreenButton` |
 
+## A password field, measured on a fixture (2026-12-17)
+
+A synthetic AppKit window with an `NSSecureTextField` holding `hunter2secret`:
+the tree reports role `AXTextField`, subrole `AXSecureTextField`, label
+`Password` (the prompt), and an `AXValue` of 13 masked bullets (`U+F79A`) —
+AppKit masks it, the clear text never appeared. RustDive now clears the value
+at capture (`ax.rs`), so `dump` prints `"value":""`, `text` prints
+`TextField "Password" = •••• (secure, hidden)`, and `type --field Password
+--confirm` refuses with exit 1 before any focus write. Plain `type --text`
+still works on a field focused by hand; a secure field reads back as
+unreadable, never as verified.
+
 ## What is not measured, and why
 
 | Not measured | Why |
@@ -677,7 +689,6 @@ pool (`semantic_pool`, 48 entries) changes at its edges:
 | `verified: false` on a real app | It needs a focused element that reports a value and then swallows keystrokes. Nothing reachable on this machine does both: the fields either take the text (verified true) or refuse the focus (unverified). The comparison is covered by unit tests. |
 | `AXPress` as a focus action, on its own | It was only reached as the second step, on a WebKit text area whose write alone did not take the keyboard out of the address field; what it cost and what it returned there was not timed separately. |
 | The ambiguity refusal against two real fields | No two fields on this machine answer to the same name. Both the tie and the order (exact before contained, label before identifier before value before subrole) are covered by unit tests. |
-| A password or secure field | Reaching one on this machine means touching the user's accounts. The tree would report bullets; not measured. |
 | Xcode, Notes, Mail, and every other app | Not read. The cost of a window is the cost of its rows, so a number guessed from the four apps above would be cheap and dishonest. |
 | Per-item extraction cost | Folded into the 30 to 45 ms wall-clock difference above; not separated. |
 | Anything on Linux | The reader is `AXUIElement`; the Linux module has no tree reader to measure. |

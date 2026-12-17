@@ -464,18 +464,20 @@ fn objects(slice: &str) -> Vec<Value> {
 ///
 /// The difference is not a preference, it is the kind of question: a captioning
 /// model is asked to name elements it sees; an embedding model is asked to
-/// compare a crop against a goal. Both are vision, only one of them can invent a
-/// rectangle.
+/// compare a crop against a goal; a grounding model is asked where one named
+/// element is. All are vision, only caption and ground can invent a rectangle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Caption,
     Embed,
+    Ground,
 }
 
 impl Kind {
     pub fn of(model: &Model) -> Kind {
         match model.kind.trim().to_ascii_lowercase().as_str() {
             "embed" | "embedding" => Kind::Embed,
+            "ground" | "grounding" => Kind::Ground,
             _ => Kind::Caption,
         }
     }
@@ -484,6 +486,7 @@ impl Kind {
         match self {
             Kind::Caption => "caption",
             Kind::Embed => "embed",
+            Kind::Ground => "ground",
         }
     }
 }
@@ -539,6 +542,172 @@ fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> S
     .to_string()
 }
 
+/// The grounding request body: one named element, asked for one JSON object
+/// with normalized `x`/`y` in `[0, 1000]`.
+///
+/// Measured with `ahmadwaqar/holo-3.1:4b-q4` behind Ollama's OpenAI endpoint:
+/// through the `tools` schema the model put a malformed pair in `content`
+/// (`"coordinate":106, 825`) and no tool call, while the plain one-object
+/// request answered clean at 0.74–0.76 s warm (15/15 on the fixture). The
+/// parser below still reads a tool-call pair when a server does return one.
+fn ground_body(model: &str, frame: &Frame, png: &[u8], goal: &str) -> String {
+    let system = "You locate one UI element in a screenshot of a macOS window. \
+                  Answer with one JSON object and nothing else: \
+                  {\"action\":\"left_click\",\"x\":<int>,\"y\":<int>} where x and y \
+                  are integers in [0,1000] normalized to the image, origin top-left. \
+                  Pick the element the task names. No prose.";
+    let user = format!(
+        "The image is {}x{} pixels and shows a window of {:.0}x{:.0} points.\nTask: {}",
+        frame.pixels.0,
+        frame.pixels.1,
+        frame.pixels.0 as f64 / frame.ratio,
+        frame.pixels.1 as f64 / frame.ratio,
+        goal.trim()
+    );
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": [
+                {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": data_uri(png)}},
+            ]},
+        ],
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "none",
+        "max_tokens": 120,
+        "stream": false,
+    })
+    .to_string()
+}
+
+/// The box around a grounded point: 24 image pixels square, clamped inside the
+/// image. The centre is the coordinate the model gave; the pixel press clicks
+/// the rectangle's centre, so the box never moves the point it came from.
+fn ground_element(frame: &Frame, label: &str, nx: f64, ny: f64) -> Option<Element> {
+    if !nx.is_finite() || !ny.is_finite() {
+        return None;
+    }
+    let (w, h) = (frame.pixels.0 as f64, frame.pixels.1 as f64);
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let px = (nx / 1000.0 * w).clamp(0.0, w);
+    let py = (ny / 1000.0 * h).clamp(0.0, h);
+    let side_x = 24.0_f64.min(w);
+    let side_y = 24.0_f64.min(h);
+    let x = (px - side_x / 2.0).clamp(0.0, (w - side_x).max(0.0));
+    let y = (py - side_y / 2.0).clamp(0.0, (h - side_y).max(0.0));
+    Some(Element {
+        role: "button".into(),
+        label: label.trim().to_string(),
+        rect: Rect::new(x, y, side_x, side_y),
+    })
+}
+
+fn ground_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn ground_point(v: &Value) -> Option<(f64, f64)> {
+    let o = v.as_object()?;
+    if let (Some(x), Some(y)) = (
+        o.get("x").and_then(ground_num),
+        o.get("y").and_then(ground_num),
+    ) {
+        return Some((x, y));
+    }
+    let c = o
+        .get("coordinate")
+        .or_else(|| o.get("coordinates"))
+        .or_else(|| o.get("point"))?;
+    match c {
+        Value::Array(a) if a.len() >= 2 => Some((ground_num(&a[0])?, ground_num(&a[1])?)),
+        Value::Object(p) => Some((
+            p.get("x").and_then(ground_num)?,
+            p.get("y").and_then(ground_num)?,
+        )),
+        // `{"coordinate": 104, "y": 828}` — the pair split over two keys.
+        Value::Number(_) | Value::String(_) => {
+            Some((ground_num(c)?, o.get("y").and_then(ground_num)?))
+        }
+        _ => None,
+    }
+}
+
+/// A pair written without its brackets, e.g. `"coordinate":106, 825`.
+fn ground_pair_in_text(s: &str) -> Option<(f64, f64)> {
+    fn take(s: &str) -> Option<(f64, &str)> {
+        let s = s.trim_start();
+        let end = s
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].parse::<f64>().ok()?, &s[end..]))
+    }
+    let i = s.find("\"coordinate\"")? + "\"coordinate\"".len();
+    let rest = s[i..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('[').unwrap_or(rest).trim_start();
+    let (x, rest) = take(rest)?;
+    let rest = rest.trim_start().strip_prefix(',')?.trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let (y, _) = take(rest)?;
+    Some((x, y))
+}
+
+/// Pulls the grounded coordinate out of the reply.
+///
+/// Accepted shapes: a JSON object with `x`/`y` (the requested one), a tool
+/// call whose `arguments` carry `coordinate: [x,y]` (a JSON string or an
+/// object, depending on the server), and a pair split as
+/// `{"coordinate": 104, "y": 828}`. A malformed pair without brackets is read
+/// when the digits follow the key directly. Anything else is a miss — a number
+/// invented out of prose would be a click nobody measured.
+pub fn parse_ground(raw: &str, frame: &Frame, label: &str) -> Result<Vec<Element>, String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
+    let msg = v
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .ok_or("no message in the reply")?;
+    let args = msg
+        .get("tool_calls")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|t| t.get("function"))
+        .and_then(|f| f.get("arguments"));
+    let args_text = match args {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let parsed_args: Option<Value> = match args {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+        Some(v) => Some(v.clone()),
+        None => None,
+    };
+    let content_text = msg.get("content").and_then(Value::as_str).unwrap_or("");
+    let content_json = content_text
+        .find('{')
+        .and_then(|i| serde_json::from_str::<Value>(&content_text[i..]).ok());
+    let pair = parsed_args
+        .as_ref()
+        .or(content_json.as_ref())
+        .and_then(ground_point)
+        .or_else(|| args_text.and_then(ground_pair_in_text))
+        .or_else(|| ground_pair_in_text(content_text));
+    match pair.and_then(|(x, y)| ground_element(frame, label, x, y)) {
+        Some(e) => Ok(vec![e]),
+        None => Err("no coordinate in the grounding answer".into()),
+    }
+}
+
 /// A connected vision endpoint.
 pub struct Vision {
     conn: Conn,
@@ -567,6 +736,19 @@ impl Vision {
         let raw = self.conn.post_json("/v1/chat/completions", &body)?;
         let text = answer_text(&raw)?;
         parse_elements(&text, frame.pixels)
+    }
+
+    /// Where one named element is, in image pixels — one box around the
+    /// coordinate a grounding model returned.
+    pub fn ground(
+        &mut self,
+        png: &[u8],
+        frame: &Frame,
+        goal: &str,
+    ) -> Result<Vec<Element>, String> {
+        let body = ground_body(&self.model.model, frame, png, goal);
+        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        parse_ground(&raw, frame, goal)
     }
 
     /// One embedding of a cropped image.
@@ -1107,6 +1289,7 @@ pub fn look(pid: i32, goal: Option<&str>, ask: bool) -> Result<Look, String> {
                 let kind = vision.kind;
                 let outcome = match kind {
                     Kind::Caption => caption_stage(&mut vision, &look, goal, &known),
+                    Kind::Ground => ground_stage(&mut vision, &look, goal, &known),
                     Kind::Embed => embed_stage(&mut vision, &look, goal, &nodes),
                 };
                 match outcome {
@@ -1153,6 +1336,23 @@ fn caption_stage(
     let png = look.capture.png().map_err(|e| e.to_string())?;
     let elements = vision.caption(&png, &look.frame, goal)?;
     Ok(Staged::Elements(model_nodes(&look.frame, &elements, known)))
+}
+
+fn ground_stage(
+    vision: &mut Vision,
+    look: &Look,
+    goal: Option<&str>,
+    _known: &[Rect],
+) -> Result<Staged, String> {
+    let Some(goal) = goal.filter(|g| !g.trim().is_empty()) else {
+        return Err("ground mode needs a goal: it locates one element for it".into());
+    };
+    let png = look.capture.png().map_err(|e| e.to_string())?;
+    let elements = vision.ground(&png, &look.frame, goal)?;
+    // Not filtered against OCR rectangles like a caption: the box is the
+    // answer to the question that was asked, and when OCR already carries the
+    // same words dropping it would turn a hit into a no-op.
+    Ok(Staged::Elements(model_nodes(&look.frame, &elements, &[])))
 }
 
 fn embed_stage(
@@ -1239,7 +1439,7 @@ pub fn stage(ocr_found: usize, role: Option<&Model>) -> Stage {
 /// The line that configures a vision role — printed where a pixel press is
 /// refused, because a refusal without the next step is a dead end.
 pub const CONFIG_LINE: &str = "rustdive config set --role vision --url HOST:PORT --model NAME \
-                               [--kind caption|embed]";
+                               [--kind caption|embed|ground]";
 
 // ---------------------------------------------------------------------- cli
 
@@ -1439,6 +1639,79 @@ mod tests {
             ratio: 2.0,
             origin: Point::new(100.0, 50.0),
         }
+    }
+
+    #[test]
+    fn ground_kind_is_recognised_and_carries_its_tag() {
+        let mut m = Model::default();
+        m.kind = "ground".into();
+        assert_eq!(Kind::of(&m), Kind::Ground);
+        assert_eq!(Kind::Ground.tag(), "ground");
+        m.kind = "grounding".into();
+        assert_eq!(Kind::of(&m), Kind::Ground);
+    }
+
+    #[test]
+    fn a_grounded_coordinate_becomes_a_box_around_that_point() {
+        let f = Frame {
+            pixels: (880, 904),
+            ratio: 2.0,
+            origin: Point::new(240.0, 330.0),
+        };
+        let raw = concat!(
+            r#"{"choices":[{"message":{"content":"","tool_calls":[{"type":"function","#,
+            r#""function":{"name":"computer_use","arguments":"#,
+            r#""{\"action\":\"left_click\",\"coordinate\":[105,826]}"}}]}}]}"#
+        );
+        let els = parse_ground(raw, &f, "Add").expect("parsed");
+        assert_eq!(els.len(), 1);
+        let c = els[0].rect.center();
+        assert!((c.x - 105.0 / 1000.0 * 880.0).abs() < 0.01, "{c:?}");
+        assert!((c.y - 826.0 / 1000.0 * 904.0).abs() < 0.01, "{c:?}");
+        assert_eq!(els[0].label, "Add");
+    }
+
+    #[test]
+    fn ground_reads_object_arguments_and_content_json_and_refuses_prose() {
+        let f = frame();
+        let object_args = concat!(
+            r#"{"choices":[{"message":{"tool_calls":[{"function":"#,
+            r#"{"arguments":{"coordinate":[500,500]}}}]}}]}"#
+        );
+        assert!(parse_ground(object_args, &f, "x").is_ok());
+        let content_json = concat!(
+            r#"{"choices":[{"message":{"content":"#,
+            r#""{\"action\":\"left_click\",\"coordinate\":[500,500]}"}}]}"#
+        );
+        assert!(parse_ground(content_json, &f, "x").is_ok());
+        let prose = r#"{"choices":[{"message":{"content":"Click the Add button."}}]}"#;
+        assert!(parse_ground(prose, &f, "x").is_err());
+    }
+
+    #[test]
+    fn ground_reads_the_clean_xy_answer_and_tolerates_broken_pairs() {
+        let f = frame();
+        let clean = concat!(
+            r#"{"choices":[{"message":{"content":"#,
+            r#""{\"action\":\"left_click\",\"x\":108,\"y\":828}"}}]}"#
+        );
+        let els = parse_ground(clean, &f, "Add").expect("xy");
+        assert_eq!(els[0].label, "Add");
+        let split = concat!(
+            r#"{"choices":[{"message":{"content":"#,
+            r#""{\"action\":\"left_click\",\"coordinate\":104,\"y\":828}"}}]}"#
+        );
+        assert!(parse_ground(split, &f, "Add").is_ok());
+        let malformed = concat!(
+            r#"{"choices":[{"message":{"content":"#,
+            r#""{\"action\":\"left_click\",\"coordinate\":106, 825}"}}]}"#
+        );
+        let els = parse_ground(malformed, &f, "Add").expect("malformed pair");
+        let c = els[0].rect.center();
+        assert!(
+            (c.x - 106.0 / 1000.0 * f.pixels.0 as f64).abs() < 0.01,
+            "{c:?}"
+        );
     }
 
     #[test]

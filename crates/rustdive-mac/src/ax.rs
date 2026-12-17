@@ -1359,18 +1359,25 @@ unsafe fn walk(
         } else {
             let id = NodeId::derive(app_id, scope, &role, &label, path);
             let actionable = !actions.is_empty();
+            let subrole = vals[A_SUBROLE]
+                .as_ref()
+                .and_then(|c| c.as_string())
+                .unwrap_or_default();
+            let mut value = vals[A_VALUE]
+                .as_ref()
+                .and_then(|c| c.as_string())
+                .unwrap_or_default();
+            // A password field's value is a secret; macOS masks it to bullets,
+            // and it still has no business in a tree, a prompt or a journal.
+            if subrole.eq_ignore_ascii_case("AXSecureTextField") {
+                value.clear();
+            }
             out.push(Node {
                 id,
-                subrole: vals[A_SUBROLE]
-                    .as_ref()
-                    .and_then(|c| c.as_string())
-                    .unwrap_or_default(),
+                subrole,
                 role,
                 label,
-                value: vals[A_VALUE]
-                    .as_ref()
-                    .and_then(|c| c.as_string())
-                    .unwrap_or_default(),
+                value,
                 identifier: vals[A_IDENTIFIER]
                     .as_ref()
                     .and_then(|c| c.as_string())

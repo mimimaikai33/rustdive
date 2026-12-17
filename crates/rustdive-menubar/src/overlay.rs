@@ -206,6 +206,10 @@ mod sys {
         fn CGContextSetRGBStrokeColor(ctx: *mut c_void, r: f64, g: f64, b: f64, a: f64);
         fn CGContextSetLineWidth(ctx: *mut c_void, w: f64);
         fn CGContextAddPath(ctx: *mut c_void, path: *mut c_void);
+        fn CGContextMoveToPoint(ctx: *mut c_void, x: f64, y: f64);
+        fn CGContextAddLineToPoint(ctx: *mut c_void, x: f64, y: f64);
+        fn CGContextClosePath(ctx: *mut c_void);
+        fn CGContextSetLineCap(ctx: *mut c_void, cap: i32);
         fn CGContextFillPath(ctx: *mut c_void);
         fn CGContextStrokePath(ctx: *mut c_void);
         fn CGPathCreateWithRoundedRect(
@@ -316,9 +320,11 @@ mod sys {
             }
 
             // A mark says "look here": filled highlight, custom colour or the
-            // system's yellow, rectangle or circle as asked.
+            // system's yellow, rectangle, circle, arrow or line as asked.
             let m_box = inset(box_, 6.0);
-            if c.shape == "circle" || c.shape == "oval" || c.shape == "ellipse" {
+            if c.shape == "arrow" || c.shape == "line" {
+                draw_arrow_or_line(ctx, m_box, (r, g, b), alpha, c.shape == "arrow");
+            } else if c.shape == "circle" || c.shape == "oval" || c.shape == "ellipse" {
                 fill_ellipse(
                     ctx,
                     m_box,
@@ -408,6 +414,66 @@ mod sys {
             CGContextAddPath(ctx, path);
             CGContextStrokePath(ctx);
             CGPathRelease(path);
+        }
+    }
+
+    /// A diagonal line or arrow across the marked element, drawn over a dark
+    /// underlay so it reads on light and dark windows. The arrowhead sits at
+    /// the upper right end of the line.
+    unsafe fn draw_arrow_or_line(
+        ctx: *mut c_void,
+        box_: CGRect,
+        rgb: (f64, f64, f64),
+        alpha: f64,
+        arrow: bool,
+    ) {
+        let pad = 3.0;
+        let x0 = box_.origin.x + pad;
+        let y0 = box_.origin.y + box_.size.height - pad;
+        let x1 = box_.origin.x + box_.size.width - pad;
+        let y1 = box_.origin.y + pad;
+        unsafe fn stroke(
+            ctx: *mut c_void,
+            x0: f64,
+            y0: f64,
+            x1: f64,
+            y1: f64,
+            width: f64,
+            rgb: (f64, f64, f64),
+            alpha: f64,
+        ) {
+            unsafe {
+                CGContextSetRGBStrokeColor(ctx, rgb.0, rgb.1, rgb.2, alpha);
+                CGContextSetLineWidth(ctx, width);
+                CGContextSetLineCap(ctx, 1);
+                CGContextMoveToPoint(ctx, x0, y0);
+                CGContextAddLineToPoint(ctx, x1, y1);
+                CGContextStrokePath(ctx);
+            }
+        }
+        unsafe {
+            stroke(ctx, x0, y0, x1, y1, 6.0, (0.05, 0.06, 0.08), 0.35 * alpha);
+            stroke(ctx, x0, y0, x1, y1, 3.0, rgb, 0.9 * alpha);
+            if !arrow {
+                return;
+            }
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len < 1.0 {
+                return;
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let size = 14.0_f64.min(len * 0.45);
+            let half = size * 0.45;
+            let bx = x1 - ux * size;
+            let by = y1 - uy * size;
+            let (px, py) = (-uy, ux);
+            CGContextSetRGBFillColor(ctx, rgb.0, rgb.1, rgb.2, 0.9 * alpha);
+            CGContextMoveToPoint(ctx, x1, y1);
+            CGContextAddLineToPoint(ctx, bx + px * half, by + py * half);
+            CGContextAddLineToPoint(ctx, bx - px * half, by - py * half);
+            CGContextClosePath(ctx);
+            CGContextFillPath(ctx);
         }
     }
 

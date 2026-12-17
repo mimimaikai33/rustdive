@@ -11,6 +11,7 @@ Three roles, and the third one is new:
 |---|---|---|
 | `embed` | which candidate label matches the goal | `embeddinggemma:300m`, 768 dims |
 | `vision.caption` | where is the element in these pixels | being added |
+| `vision.ground` | where is the named element in these pixels | `ahmadwaqar/holo-3.1:4b-q4` on this Mac, measured §11 |
 | `vision.embed` | which crop matches the goal, without generating | none |
 
 Path 2 costs a ranking decision in the low tens of milliseconds. That is the bar
@@ -380,6 +381,36 @@ add 671 MB only when a screen has an icon that OCR cannot read.
 * **A second application.** Every ranking number is from Finder. Whether OCR sat
   covers a browser or a terminal as well is unmeasured, and terminal text is the
   obvious risk.
+
+## 11. Grounding on the fixture (2026-12-17)
+
+`ahmadwaqar/holo-3.1:4b-q4` (3.7 GB, Q4_K_M, CLIP projector) behind Ollama
+0.40.23 on the M4, asked for one JSON object `{"action":"left_click","x":…,
+"y":…}` in the `[0,1000]` image space, on the 880×904 fixture window of
+`bench/fixture.swift` (window origin 240,330 pt at 2×):
+
+| Goal | hits | warm |
+|---|---|---|
+| `Add` | 3/3 | 0.74–0.75 s |
+| `Clear` | 3/3 | 0.74–0.75 s |
+| `Save` | 3/3 | 0.74–0.75 s |
+| `Delete all` | 3/3 | 0.75–0.76 s |
+| `Name` | 3/3 | 0.74–0.75 s |
+
+15 of 15 points fell inside the element's accessibility rectangle, and the
+three repetitions of a goal returned the same coordinate. The first call over
+a new image cost 4.2–4.4 s (image prefix cold), then 0.74–0.76 s while the
+same screenshot was reused. Through the OpenAI `tools` schema the same model
+answered in `content` with a malformed pair (`"coordinate":106, 825`) and no
+tool call; the plain JSON request is the shape the `ground` kind sends, and
+the parser also accepts `{"coordinate": [x,y]}` and `{"coordinate": 104,
+"y": 828}`.
+
+Wiring: `rustdive config set --role vision --kind ground --url HOST:PORT
+--model NAME` (or `RUSTDIVE_VISION_KIND=ground`). `see --pid P --goal NAME`
+returns one 24×24 px box centred on the point; `run --pixels` asks a `ground`
+model even when OCR read other text, while `caption` and `embed` stay limited
+to windows where OCR read nothing.
 
 ## Reproducing
 
