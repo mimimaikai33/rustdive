@@ -1015,6 +1015,39 @@ fn is_captcha_line(label: &str) -> bool {
         || low.contains("human verification")
 }
 
+/// The sentence a robot-check checkbox actually shows.
+fn is_robot_sentence(label: &str) -> bool {
+    let low = label.to_lowercase();
+    [
+        "kein roboter",
+        "not a robot",
+        "are you human",
+        "verify you are human",
+        "human verification",
+        "sind sie ein mensch",
+        "sind sie kein roboter",
+        "i am human",
+    ]
+    .iter()
+    .any(|s| low.contains(s))
+}
+
+/// The one robot-check line on the window, if there is one.
+///
+/// A page can show the word "Captcha" in a heading beside the checkbox text; the
+/// checkbox sentence wins when both are present. A solved check is skipped
+/// already (`is_captcha_line`), and a file name or tab title is no control.
+fn captcha_hit(nodes: &[Node]) -> Option<&Node> {
+    let mut hits: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| is_captcha_line(&n.label) && !looks_like_address(&n.label))
+        .collect();
+    if hits.len() != 1 {
+        hits.retain(|n| is_robot_sentence(&n.label));
+    }
+    (hits.len() == 1).then(|| hits[0])
+}
+
 /// The robot check as a pixel pick: OCR only (230 ms, no model), one line.
 ///
 /// More than one line is not a coin flip: a captcha shows its checkbox text and
@@ -1027,15 +1060,7 @@ fn captcha_pick(pid: i32, goal: &str) -> Option<Pick> {
         "Pixels   {}x{} px · {} of {} text line(s) became elements in {:.0} ms",
         look.frame.pixels.0, look.frame.pixels.1, look.ocr_found, look.lines, look.ocr_ms
     );
-    let mut hits: Vec<&Node> = look
-        .nodes
-        .iter()
-        .filter(|n| is_captcha_line(&n.label) && !looks_like_address(&n.label))
-        .collect();
-    if hits.len() != 1 {
-        return None;
-    }
-    let node = hits.pop()?.clone();
+    let node = captcha_hit(&look.nodes)?.clone();
     let (risk, decision) = task::assess(&node, &look.nodes);
     Some(Pick {
         name: node.label.clone(),
@@ -1306,5 +1331,31 @@ mod tests {
         assert!(looks_like_address("@ rd_captcha.html"));
         assert!(looks_like_address("https://example.com/captcha"));
         assert!(!looks_like_address("Ich bin kein Roboter"));
+    }
+
+    #[test]
+    fn the_checkbox_sentence_wins_over_a_captcha_heading() {
+        use rustdive_core::{NodeId, Rect};
+        let line = |label: &str| Node {
+            id: NodeId(label.len() as u64),
+            role: "AXStaticText".into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        };
+        let two = vec![line("Captcha"), line("Ich bin kein Roboter")];
+        assert_eq!(
+            captcha_hit(&two).map(|n| n.label.as_str()),
+            Some("Ich bin kein Roboter")
+        );
+        let solved = vec![line("Captcha geloest"), line("Status: erfolgreich")];
+        assert!(captcha_hit(&solved).is_none());
+        let tab = vec![line("@ rd_captcha.html")];
+        assert!(captcha_hit(&tab).is_none());
     }
 }

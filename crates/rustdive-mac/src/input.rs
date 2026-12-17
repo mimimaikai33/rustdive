@@ -454,22 +454,6 @@ pub fn double_click_at(x: f64, y: f64) -> bool {
     }
 }
 
-/// Moves the pointer to a point the way a hand does, without pressing.
-pub fn move_to(x: f64, y: f64) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if !x.is_finite() || !y.is_finite() || !sys::allowed() {
-            return false;
-        }
-        sys::move_to(x, y)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (x, y);
-        false
-    }
-}
-
 // ---------------------------------------------------- the blind-post decisions
 //
 // A click aims at an element the tree named, and the tree says where it is. A
@@ -1042,24 +1026,6 @@ mod sys {
                 note_own_post();
             }
             first && second
-        }
-    }
-
-    pub(super) fn move_to(x: f64, y: f64) -> bool {
-        if !allowed() {
-            return false;
-        }
-        let point = CGPoint { x, y };
-        unsafe {
-            let source = CGEventSourceCreate(HID_STATE);
-            if source.is_null() {
-                return false;
-            }
-            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
-            glide(source, point);
-            CFRelease(source as *const c_void);
-            note_own_post();
-            true
         }
     }
 
