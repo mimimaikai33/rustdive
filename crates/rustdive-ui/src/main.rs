@@ -301,6 +301,25 @@ fn main() -> std::process::ExitCode {
                             };
                         });
                     }
+                    Cmd::ResetMemory => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match rustdive::serve::request_memory_reset() {
+                            Ok(_) => {
+                                ws.messages.clear();
+                                ws.pending.clear();
+                                ws.last_plan = None;
+                                ws.last_result = None;
+                                ws.note = "Memory cleared — new session.".to_string();
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                ws.note = format!("Not cleared: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
                     Cmd::Setting { key, value } => {
                         let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
                         match rustdive::config::apply_setting(&key, value.as_deref()) {
@@ -394,6 +413,7 @@ fn settings_json() -> serde_json::Value {
             "mode": rustdive::config::setting("mode").unwrap_or_else(|| "balanced".into()),
             "speak": rustdive::config::setting("speak").unwrap_or_else(|| "never".into()),
             "proactive": rustdive::config::setting("proactive").unwrap_or_else(|| "card".into()),
+            "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
         },
         "error": err,
     })
@@ -474,6 +494,8 @@ enum Cmd {
         key: String,
         value: Option<String>,
     },
+    /// Clear the composer's session memory from the Settings view.
+    ResetMemory,
     Refresh,
 }
 
@@ -532,7 +554,7 @@ fn cmd(url: &str) -> Option<Cmd> {
             let key = json.get("key")?.as_str()?.trim().to_string();
             let known = matches!(
                 key.as_str(),
-                "instructions" | "pace" | "mode" | "speak" | "proactive"
+                "instructions" | "pace" | "mode" | "speak" | "proactive" | "hotkey"
             );
             if !known {
                 return None;
@@ -543,6 +565,7 @@ fn cmd(url: &str) -> Option<Cmd> {
             };
             Some(Cmd::Setting { key, value })
         }
+        "reset_memory" => Some(Cmd::ResetMemory),
         "refresh" => Some(Cmd::Refresh),
         _ => None,
     }

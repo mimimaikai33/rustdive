@@ -111,9 +111,54 @@ pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Canonical spelling of a global shortcut such as `ctrl+space`: lowercase,
+/// aliases resolved, modifiers in a fixed order (`ctrl`, `opt`, `shift`,
+/// `cmd`). `None` for an unknown token or a shortcut with no ctrl/opt/cmd — a
+/// plain key would be stolen from every app.
+pub fn canonical_hotkey(raw: &str) -> Option<String> {
+    let mut mods = [false; 4]; // ctrl, opt, shift, cmd
+    let mut key = String::new();
+    for token in raw.split('+').map(|t| t.trim().to_lowercase()) {
+        if token.is_empty() || !key.is_empty() {
+            return None;
+        }
+        match token.as_str() {
+            "ctrl" | "control" | "⌃" => mods[0] = true,
+            "opt" | "alt" | "option" | "⌥" => mods[1] = true,
+            "shift" | "⇧" => mods[2] = true,
+            "cmd" | "command" | "⌘" | "super" => mods[3] = true,
+            other => {
+                key = match other {
+                    "space" | "spacebar" => "space".to_string(),
+                    "return" | "enter" => "return".to_string(),
+                    "esc" | "escape" => "esc".to_string(),
+                    "delete" | "backspace" => "delete".to_string(),
+                    k if k.len() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                        k.to_string()
+                    }
+                    _ => return None,
+                };
+            }
+        }
+    }
+    if key.is_empty() || !(mods[0] || mods[1] || mods[3]) {
+        return None;
+    }
+    let mut out = String::new();
+    for (on, name) in mods.iter().zip(["ctrl", "opt", "shift", "cmd"]) {
+        if *on {
+            out.push_str(name);
+            out.push('+');
+        }
+    }
+    out.push_str(&key);
+    Some(out)
+}
+
 /// Applies one preference (`instructions`, `pace`, `mode`, `speak`,
-/// `proactive`) to the config file. An empty value clears it. Returns the
-/// phrase the caller can show; refuses anything outside the table above.
+/// `proactive`, `hotkey`) to the config file. An empty value clears it.
+/// Returns the phrase the caller can show; refuses anything outside the table
+/// above.
 pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
     let (mut cfg, _) = Config::load();
     let key = key.trim();
@@ -153,6 +198,23 @@ pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
                 }
             }
         }
+        "hotkey" => match value {
+            None => {
+                cfg.extra.remove("hotkey");
+                "hotkey cleared".to_string()
+            }
+            Some(v) => match canonical_hotkey(v) {
+                Some(c) => {
+                    cfg.extra.insert("hotkey".to_string(), json!(c));
+                    format!("hotkey = {c}")
+                }
+                None => {
+                    return Err(
+                        "hotkey must look like ctrl+space (ctrl/opt/shift/cmd + a key)".into(),
+                    );
+                }
+            },
+        },
         other => return Err(format!("{other} is not a setting that can be edited here")),
     };
     cfg.save()?;
@@ -612,7 +674,7 @@ pub fn cmd(args: &[String]) -> bool {
             eprintln!(
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
                  --mode fast|balanced|accurate | --speak never|asked|always | \
-                 --proactive off|card|voice"
+                 --proactive off|card|voice | --hotkey ctrl+space"
             );
             eprintln!(
                 "    rustdive config unset --role embed|llm|planner|vision|--instructions|--pace …"
@@ -757,8 +819,24 @@ fn set_settings(args: &[String]) -> bool {
         cfg.extra.insert(key.to_string(), json!(low));
         changed.push(format!("{key} = {low}"));
     }
+    if let Some(value) = flag(args, "--hotkey") {
+        match canonical_hotkey(&value) {
+            Some(c) => {
+                cfg.extra.insert("hotkey".to_string(), json!(c));
+                changed.push(format!("hotkey = {c}"));
+            }
+            None => {
+                eprintln!(
+                    "Not accepted: --hotkey must look like ctrl+space (ctrl/opt/shift/cmd + a key)."
+                );
+                return false;
+            }
+        }
+    }
     if changed.is_empty() {
-        eprintln!("Nothing to set. Give --instructions, --pace, --mode, --speak or --proactive.");
+        eprintln!(
+            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive or --hotkey."
+        );
         return false;
     }
     match cfg.save() {
@@ -782,6 +860,7 @@ fn set(args: &[String]) -> bool {
         "--mode",
         "--speak",
         "--proactive",
+        "--hotkey",
     ];
     if role(args).is_none() && setting_flags.iter().any(|f| args.iter().any(|a| a == f)) {
         return set_settings(args);
@@ -878,6 +957,7 @@ fn unset(args: &[String]) -> bool {
             ("--mode", "mode"),
             ("--speak", "speak"),
             ("--proactive", "proactive"),
+            ("--hotkey", "hotkey"),
         ];
         let asked: Vec<(&str, &str)> = keys
             .iter()
@@ -1128,6 +1208,25 @@ mod tests {
         assert_eq!(v["llm"]["model"], json!("qwen3:1.7b"));
         cfg.set_extra("hud_bg", Some("   "));
         assert!(cfg.to_json().get("hud_bg").is_none());
+    }
+
+    #[test]
+    fn hotkeys_are_canonical_and_need_a_modifier() {
+        assert_eq!(
+            canonical_hotkey("Ctrl + Space").as_deref(),
+            Some("ctrl+space")
+        );
+        assert_eq!(
+            canonical_hotkey("shift+cmd+space").as_deref(),
+            Some("shift+cmd+space")
+        );
+        assert_eq!(
+            canonical_hotkey("alt+return").as_deref(),
+            Some("opt+return")
+        );
+        assert_eq!(canonical_hotkey("space"), None);
+        assert_eq!(canonical_hotkey("ctrl+"), None);
+        assert_eq!(canonical_hotkey("ctrl+hyper+space"), None);
     }
 
     #[test]

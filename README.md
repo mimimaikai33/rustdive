@@ -266,12 +266,12 @@ rustdive config set --pace slow|normal|fast            # cursor, click and key s
 rustdive config set --mode fast|balanced|accurate      # model wait and step budget
 rustdive config set --speak never|asked|always         # voice policy
 rustdive config set --proactive off|card|voice         # suggestion after silence
+rustdive config set --hotkey ctrl+space                # activation shortcut (default)
 rustdive config unset --instructions                   # or --pace, --mode, …
-```
 
-The same five preferences can be edited in the `rustdive ui` window under
-**Settings** (instructions text field, four selects); both write the same local
-`config.json` through the same value table. Card colours set by voice
+The same preferences can be edited in the `rustdive ui` window under
+**Settings** (instructions text field, four selects, activation shortcut
+field); both write the same local `config.json` through the same validation. Card colours set by voice
 (`hud_bg`/`hud_fg`) are stored there too and come back on the next start.
 
 Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with
@@ -346,13 +346,14 @@ rustdive bar
 
 A status item, a popover and a floating panel that hangs over the active app
 **without taking its focus** (`.nonactivatingPanel` — a HUD that took focus would
-steal the focus the next keystroke is meant for). Three global hotkeys, registered
+steal the focus the next keystroke is meant for). Global hotkeys, registered
 through Carbon so they need no Accessibility grant:
 
 | Key | What it does |
 |---|---|
 | `⌥⌘D` | stops every keystroke and press, or releases the brake |
 | `⌥⌘R` | shows and hides the HUD |
+| `⌃Space` (configurable) | same HUD shortcut as `⌥⌘R`; change with `rustdive config set --hotkey cmd+shift+space` or the Settings field (takes effect at the next menu bar start) |
 | `⌃⌥Space` | push to talk: hold, speak, release; the transcript runs as a goal |
 
 `⌃⌥Space` and not `⌃Space`, because the system uses that one to switch the input

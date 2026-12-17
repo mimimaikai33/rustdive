@@ -992,6 +992,29 @@ pub fn journal_path() -> PathBuf {
     std::env::temp_dir().join("rustdive-journal.jsonl")
 }
 
+/// One-shot marker asking the composer to forget what it remembers. Beside
+/// the journal, like the brake: the workspace Settings card and the composer
+/// are different processes, and a file reaches the composer without a socket.
+pub fn memory_reset_path() -> PathBuf {
+    journal_path().with_file_name("memory.reset")
+}
+
+pub fn take_memory_reset_at(path: &std::path::Path) -> bool {
+    std::fs::remove_file(path).is_ok()
+}
+
+/// Consumes a pending reset request.
+pub fn take_memory_reset() -> bool {
+    take_memory_reset_at(&memory_reset_path())
+}
+
+/// Writes the request; the composer picks it up on its next tick.
+pub fn request_memory_reset() -> Result<PathBuf, String> {
+    let path = memory_reset_path();
+    std::fs::write(&path, b"1").map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Appends an entry to the chain in the file — under the writer lock, and from
 /// what the file says.
 ///
@@ -5786,6 +5809,16 @@ mod tests {
         assert!(admit(&good, TOKEN).is_ok());
         let r = approve_reply(&good, &mut state, TOKEN);
         assert_eq!(r["code"], json!("unknown_nonce"));
+    }
+
+    #[test]
+    fn a_memory_reset_marker_is_consumed_once() {
+        let path = std::env::temp_dir().join(format!("rustdive-reset-{}.flag", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!take_memory_reset_at(&path));
+        std::fs::write(&path, b"1").expect("marker written");
+        assert!(take_memory_reset_at(&path));
+        assert!(!take_memory_reset_at(&path));
     }
 
     #[test]

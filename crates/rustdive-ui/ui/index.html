@@ -194,6 +194,21 @@
               <label for="pref-proactive">Proactive cards</label>
               <select id="pref-proactive"><option value="off">off</option><option value="card">card</option><option value="voice">voice</option></select>
             </div>
+            <div class="full">
+              <label>Session memory</label>
+              <div class="row">
+                <button id="pref-reset-memory" class="btn">Reset memory</button>
+                <span class="hint">Same as saying "vergiss alles" — clears the composer's session context; the journal stays.</span>
+              </div>
+            </div>
+            <div class="full">
+              <label for="pref-hotkey">Activation shortcut</label>
+              <div class="row">
+                <input id="pref-hotkey" maxlength="40" placeholder="ctrl+space" />
+                <button id="pref-hotkey-save">Save shortcut</button>
+                <span class="hint">e.g. ctrl+space · takes effect at the next menu bar start</span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -399,6 +414,8 @@ function renderPrefs(p) {
     const el = $("pref-" + key);
     if (el && document.activeElement !== el && p[key] && [...el.options].some(o => o.value === p[key])) el.value = p[key];
   }
+  const hot = $("pref-hotkey");
+  if (hot && document.activeElement !== hot && p.hotkey) hot.value = p.hotkey;
 }
 
 function renderPermissions(p) {
@@ -518,6 +535,18 @@ for (const key of ["pace", "mode", "speak", "proactive"]) {
     sendCmd({op: "setting", key: key, value: e.target.value});
   });
 }
+$("pref-reset-memory").addEventListener("click", () => {
+  $("pref-note").textContent = "Resetting memory…";
+  sendCmd({op: "reset_memory"});
+});
+$("pref-hotkey-save").addEventListener("click", () => {
+  const value = $("pref-hotkey").value.trim() || "ctrl+space";
+  $("pref-note").textContent = "Saving hotkey…";
+  sendCmd({op: "setting", key: "hotkey", value: value});
+});
+$("pref-hotkey").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("pref-hotkey-save").click(); }
+});
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
 </script>

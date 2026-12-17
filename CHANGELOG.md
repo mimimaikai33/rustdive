@@ -31,6 +31,13 @@ replies, arrow and line marks, and approvals answerable from a terminal.
   approval questions (soonest first, same book as the window);
   `rustdive pending [--json]` and `rustdive approve NONCE [--deny]
   [--irreversible]` answer them.
+- **Configurable activation shortcut.** `hotkey` setting (default `ctrl+space`,
+  `config set --hotkey`, Settings field) registered by the menu bar through
+  Carbon alongside `⌥⌘D`/`⌥⌘R`; takes effect at the next menu bar start.
+- **Reset memory from Settings.** The workspace Settings card has a Reset
+  memory button; it clears the workspace conversation and leaves a one-shot
+  marker the composer consumes, clearing session context like "vergiss alles"
+  (the journal stays).
 - **Mail clipboard survives.** `MailReply` saves the plain-text clipboard and
   `MailSend` restores it after the send (unless a copy was made in between); a
   clipboard holding an image or files is never overwritten — the draft is typed

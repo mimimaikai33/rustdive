@@ -10,6 +10,86 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static STOP: AtomicBool = AtomicBool::new(false);
 static HUD: AtomicBool = AtomicBool::new(false);
 
+/// The activation shortcut when the config names none.
+pub const DEFAULT_HOTKEY: &str = "ctrl+space";
+
+fn key_code(k: &str) -> Option<u32> {
+    let c = k.chars().collect::<Vec<_>>();
+    if c.len() != 1 {
+        return None;
+    }
+    Some(match c[0].to_ascii_lowercase() {
+        'a' => 0,
+        's' => 1,
+        'd' => 2,
+        'f' => 3,
+        'h' => 4,
+        'g' => 5,
+        'z' => 6,
+        'x' => 7,
+        'c' => 8,
+        'v' => 9,
+        'b' => 11,
+        'q' => 12,
+        'w' => 13,
+        'e' => 14,
+        'r' => 15,
+        'y' => 16,
+        't' => 17,
+        '1' => 18,
+        '2' => 19,
+        '3' => 20,
+        '4' => 21,
+        '6' => 22,
+        '5' => 23,
+        '9' => 25,
+        '7' => 26,
+        '8' => 28,
+        '0' => 29,
+        'o' => 31,
+        'u' => 32,
+        'i' => 34,
+        'p' => 35,
+        'l' => 37,
+        'j' => 38,
+        'k' => 40,
+        'n' => 45,
+        'm' => 46,
+        _ => return None,
+    })
+}
+
+/// Canonical shortcut text (`ctrl+space`) to the Carbon key code and modifier
+/// mask. `None` when the key is not in the table.
+pub fn parse_hotkey(raw: &str) -> Option<(u32, u32)> {
+    let canonical = rustdive::config::canonical_hotkey(raw)?;
+    let mut parts = canonical.split('+');
+    let key = parts.next_back()?;
+    let mut mods = 0u32;
+    for m in parts {
+        mods |= match m {
+            "ctrl" => 0x1000,
+            "opt" => 0x800,
+            "shift" => 0x200,
+            "cmd" => 0x100,
+            _ => return None,
+        };
+    }
+    let code = match key {
+        "space" => 49,
+        "return" => 36,
+        "tab" => 48,
+        "esc" => 53,
+        "delete" => 51,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        k => key_code(k)?,
+    };
+    Some((code, mods))
+}
+
 /// Was the stop key pressed since the last look?
 pub fn took_stop() -> bool {
     STOP.swap(false, Ordering::AcqRel)
@@ -129,7 +209,7 @@ mod sys {
         if status == 0 && id.signature == HOTKEY_SIGNATURE {
             match id.id {
                 1 => STOP.store(true, Ordering::Release),
-                2 => HUD.store(true, Ordering::Release),
+                2 | 3 => HUD.store(true, Ordering::Release),
                 _ => {}
             }
         }
@@ -198,10 +278,17 @@ mod sys {
             }
         }
         let mut registered = 0usize;
-        for (code, modifiers, id) in [
+        let mut keys = vec![
             (KEY_D, CMD_KEY | OPTION_KEY, 1u32),
             (KEY_R, CMD_KEY | OPTION_KEY, 2u32),
-        ] {
+        ];
+        let activation = rustdive::config::setting("hotkey")
+            .and_then(|v| parse_hotkey(&v))
+            .or_else(|| parse_hotkey(DEFAULT_HOTKEY));
+        if let Some((code, modifiers)) = activation {
+            keys.push((code, modifiers, 3u32));
+        }
+        for (code, modifiers, id) in keys {
             let mut hot: EventHotKeyRef = std::ptr::null_mut();
             let status = unsafe {
                 RegisterEventHotKey(
@@ -258,5 +345,22 @@ pub fn install() -> usize {
     #[cfg(not(target_os = "macos"))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_activation_shortcut_parses_to_carbon_codes() {
+        assert_eq!(parse_hotkey("ctrl+space"), Some((49, 0x1000)));
+        assert_eq!(parse_hotkey("Ctrl + Space"), Some((49, 0x1000)));
+        assert_eq!(parse_hotkey("cmd+shift+space"), Some((49, 0x100 | 0x200)));
+        assert_eq!(parse_hotkey("opt+return"), Some((36, 0x800)));
+        assert_eq!(parse_hotkey("ctrl+alt+d"), Some((2, 0x1000 | 0x800)));
+        assert_eq!(parse_hotkey("space"), None);
+        assert_eq!(parse_hotkey("ctrl+hyper+space"), None);
+        assert_eq!(parse_hotkey("ctrl+f13"), None);
     }
 }

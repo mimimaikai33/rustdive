@@ -1070,6 +1070,21 @@ pub fn run() -> std::process::ExitCode {
             return std::process::ExitCode::SUCCESS;
         }
 
+        // A reset asked for in the workspace Settings card: clear the same
+        // session memory the spoken "vergiss alles" clears.
+        if rustdive::serve::take_memory_reset() {
+            last_result = None;
+            resume_state = None;
+            pending.clear();
+            approval_question = None;
+            patch(&fenster, &state, |s| {
+                s.text = "Memory cleared — new session.".into();
+                s.note = "Session reset".into();
+                s.trace.clear();
+                s.transcript.clear();
+            });
+        }
+
         // A sentence is handled on its own thread: answering may talk to a model
         // for a second and acting may take longer, and the panel must keep
         // drawing and keep taking "stop". The microphone stays open across it:

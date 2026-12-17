@@ -31,13 +31,17 @@ has a paid Developer ID membership.
       sentence to end (`TURN_SILENCE_S = 1.2 s` in
       `crates/rustdive-speaking/src/main.rs`). *Next:* early commit on a stable
       partial with a clear imperative route; stop/steer still wins.
-- [ ] **B2 — No configurable global activation shortcut.** `hotkeys.rs` knows
-      only `⌥⌘D` (stop), `⌥⌘R` (HUD) and double-Esc. *Next:* a configurable
-      hotkey setting (default `ctrl+space`) registered in the menu bar process.
+- [x] **B2 — Configurable activation shortcut.** Done 2026-12-17: `hotkey`
+      setting (default `ctrl+space`, canonical `ctrl/opt/shift/cmd+key`,
+      `config set --hotkey`, Settings field) registered by the menu bar through
+      Carbon alongside `⌥⌘D`/`⌥⌘R`; takes effect at the next menu bar start.
 - [ ] **B3 — Keep-focus not configurable.** The composer behaviour is fixed.
       *Next:* a `keep_focus` setting (`auto|always|never`) in settings and UI.
-- [ ] **B4 — "Reset memory" only by voice.** `intent.rs` has `reset_request`;
-      the Settings card has no button. *Next:* a reset control in Settings.
+- [x] **B4 — "Reset memory" in Settings.** Done 2026-12-17: the workspace
+      Settings card has a Reset memory button (`reset_memory` workspace op);
+      it clears the workspace conversation and writes a one-shot marker
+      (`serve::request_memory_reset`) that the composer consumes on its next
+      tick, clearing `last_result`, the resume state and pending sentences.
 
 ## C. Planner and models
 
