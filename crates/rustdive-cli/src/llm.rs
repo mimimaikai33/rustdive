@@ -527,6 +527,42 @@ pub fn draft_post(platform: &str, topic: &str) -> Result<String, String> {
     Ok(text.chars().take(700).collect())
 }
 
+/// What a sentence the rules could not place asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IntentGuess {
+    Action,
+    Question,
+    Smalltalk,
+}
+
+/// Reads the classifier's one-word answer. Tolerates a sentence around the
+/// label; never guesses between the classes.
+pub fn parse_intent_guess(raw: &str) -> Option<IntentGuess> {
+    let low = raw.trim().to_lowercase();
+    let first = low.split_whitespace().next().unwrap_or("");
+    let word: String = first.chars().filter(|c| c.is_alphabetic()).collect();
+    match word.as_str() {
+        "action" | "act" | "command" | "instruction" => Some(IntentGuess::Action),
+        "question" | "ask" => Some(IntentGuess::Question),
+        "smalltalk" | "chat" | "none" | "silent" | "other" => Some(IntentGuess::Smalltalk),
+        _ => None,
+    }
+}
+
+/// Classifies a full sentence the router could not place: an instruction to
+/// operate the Mac (even unusually worded, with speech-recognition errors), a
+/// question, or plain talk? Local chat model first (fast, ~0.15 s warm), Apple's
+/// on-device model as fallback. The model only names the shape — an Action still
+/// runs through `run`/the planner and the gate; it never picks an element.
+pub fn classify_intent(sentence: &str) -> Option<IntentGuess> {
+    let system = "You classify one sentence spoken to a Mac assistant. Answer with exactly one word: ACTION if the person asks the assistant to do something on the computer, QUESTION if they ask for information or an explanation, SMALLTALK otherwise.";
+    let user =
+        format!("Sentence (German or English, may contain speech-recognition errors): {sentence}");
+    let (model, _) = configured();
+    let (text, _) = complete_with(system, &user, model, apple_fm(), true, 400).ok()?;
+    parse_intent_guess(&text)
+}
+
 /// Drafts the text a person asked to be written (a poem, a message, a
 /// summary) for `intent::Step::Draft`. The reply is the content only, in the
 /// language of the request.
@@ -544,6 +580,18 @@ pub fn draft_text(instruction: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intent_guesses_are_parsed_without_guessing() {
+        assert_eq!(parse_intent_guess("ACTION"), Some(IntentGuess::Action));
+        assert_eq!(parse_intent_guess("Question."), Some(IntentGuess::Question));
+        assert_eq!(
+            parse_intent_guess("smalltalk"),
+            Some(IntentGuess::Smalltalk)
+        );
+        assert_eq!(parse_intent_guess("maybe"), None);
+        assert_eq!(parse_intent_guess(""), None);
+    }
 
     #[test]
     fn a_plain_array_is_read() {

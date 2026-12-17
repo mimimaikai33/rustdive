@@ -69,6 +69,10 @@ pub enum Route {
     Stop,
     Help,
     Empty,
+    /// A full sentence the rules could not place: neither fast command, nor
+    /// imperative, nor question, nor acknowledgement. The caller may ask a
+    /// model whether it is an instruction, a question or plain talk.
+    Unknown(String),
     Answer(String),
     Act(Plan),
 }
@@ -1268,10 +1272,14 @@ pub fn route(text: &str) -> Route {
             summary: "Action".into(),
         });
     }
-    // What is left is neither a fast command nor a question. Talking back to
-    // plain talk — a passing remark, a fragment cut from the recognizer — is
-    // the assistant answering when it was not asked. It stays silent.
-    Route::Empty
+    // What is left is neither a fast command nor a question. A fragment (one
+    // stray word cut from the recognizer) stays silent; a full sentence is
+    // handed to the caller's intent classifier, which may still read an
+    // unusual instruction out of it or keep plain talk silent.
+    if low.split_whitespace().count() < 2 {
+        return Route::Empty;
+    }
+    Route::Unknown(trimmed.to_string())
 }
 
 /// Does "schreib …" ask for content to be generated (a poem, a message, a
@@ -1768,13 +1776,15 @@ mod tests {
 
     #[test]
     fn plain_talk_is_not_answered_aloud() {
-        // A passing remark and a recognizer fragment are not a request.
-        assert_eq!(
+        // A passing remark and a recognizer fragment are not a request: the
+        // fragment stays Empty, a full remark is Unknown for the classifier
+        // (which keeps plain talk silent).
+        assert!(matches!(
             route("Für mal ob das Sinn machen das funktioniert"),
-            Route::Empty
-        );
+            Route::Unknown(_)
+        ));
         assert_eq!(route("Drücke"), Route::Empty);
-        assert_eq!(route("ja das ist schön"), Route::Empty);
+        assert!(matches!(route("ja das ist schön"), Route::Unknown(_)));
         // An explicit ask to be told something is answered.
         assert!(matches!(route("Erzähl mir einen Witz"), Route::Answer(_)));
         assert!(matches!(

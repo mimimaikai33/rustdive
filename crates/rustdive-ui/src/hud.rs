@@ -580,8 +580,23 @@ fn spawn_work(
                 speak = intent::speaks_actions(mode);
             }
         } else {
-            match intent::route(&goal) {
-                Route::Empty => {
+            // A full sentence the rules could not place gets one question to
+            // the local model: is it an instruction (even unusually worded or
+            // with recognition errors), a question, or plain talk? An Action
+            // is still only a goal for `run`/the planner, never a picked element.
+            let route = match intent::route(&goal) {
+                Route::Unknown(q) => match rustdive::llm::classify_intent(&q) {
+                    Some(rustdive::llm::IntentGuess::Action) => Route::Act(Plan {
+                        steps: vec![intent::Step::Run { goal: q }],
+                        summary: "Action".into(),
+                    }),
+                    Some(rustdive::llm::IntentGuess::Question) => Route::Answer(q),
+                    _ => Route::Empty,
+                },
+                r => r,
+            };
+            match route {
+                Route::Empty | Route::Unknown(_) => {
                     text = String::new();
                     note = String::new();
                     speak = false;
@@ -1007,6 +1022,17 @@ pub fn run() -> std::process::ExitCode {
                             s.trace.clear();
                             s.note = "Working…".into();
                         });
+                        continue;
+                    }
+                    if text.trim().is_empty() && trace.is_empty() && note.trim().is_empty() {
+                        // Nothing to show (the classifier read plain talk, or
+                        // a step produced no report): the card stays as it is.
+                        mode = if live && listener.is_some() {
+                            "listening"
+                        } else {
+                            "idle"
+                        };
+                        patch(&fenster, &state, |s| s.mode = mode);
                         continue;
                     }
                     debug(&format!("work speak={speak}: {text}"));
