@@ -19,25 +19,28 @@ genuinely better, this file says so.
 | The action itself | not separated from the thinking | **0.4–0.6 ms** (`AXPress`, or a posted click). Perception is the whole cost, doing is nearly free | `latency.md` §2 |
 | Clicks per minute | up to 324/min | **185.9/min** measured on a 639-node Finder window, **406.6/min** on a 1377-node WebKit window, each click followed by a verdict. `rustdive rate` reprints it on demand, `--cold` is the control | `latency.md` |
 | Tree reuse | n/a (pixels every frame) | one generation per read, reused by the press that follows; a press that reuses it skips its own walk (**472–506 → 161–169 ms** press round trip) | `latency.md` |
-| Continuous perception | video stream, 30 fps | the tree as a stream, **2.5–11.4 Hz** held, one JSON line per change and nothing per unchanged frame; a pixel path that reads the screen on demand | `crates/rustdive-cli/src/live.rs`, README |
-| Planner | chains autonomously | `rustdive do`: one step at a time from the local chat model, ranked and gated like any other goal, 6 steps default, 12 hard cap, every refusal a named end | `docs/measurements/planner.md` |
-| Cost of one plan step | not public | **55–70 ms** of own work per step; the model round trip dominates at **902 ms** median to a 35B on a DGX Spark over a tailnet. With a model on the same machine it drops to that machine's decode speed | `planner.md` |
-| Continuous audio, barge-in | streaming audio, interruptible | `listen --follow` keeps one stream open across sentences; `--interrupt` ends the step in flight with a sentence; `stop --once` does it without a phase-locked latch. Abort measured at **p50 291 ms, max 496 ms** | `docs/measurements/barge-in.md` |
-| The human wins | interruption gesture | any keystroke or mouse movement within **1500 ms** stands the chain back; the probe costs **0.08 µs**; the latch is `⌥⌘D` and survives a restart | `barge-in.md` |
-| Pixel path | everything is pixels | `see` and `run --pixels`: system OCR first (**55–101 ms per megapixel**, no model, exact rectangles), the vision role only for what has no text | `docs/measurements/pixels.md` |
+| Continuous perception | video stream, 30 fps | the tree as a stream, **2.5–11.4 Hz** held, one JSON line per change and nothing per unchanged frame; the pixel stream reads the front window, or the **whole main display** with `stream --desktop` (OCR + 16×16 grid, pure visual changes included); pixels stay local and no video model sees the frames | `crates/rustdive-cli/src/live.rs`, `stream.rs`, README |
+| Planner | chains autonomously across apps | `rustdive do`: one step at a time from the local chat model, ranked and gated like any other goal, **6 steps default, 12 hard cap**; `launch` and `switch_app` steps let a chain cross apps; a gate that asks the person pauses for **yes/no** in the composer instead of ending the run; every refusal a named end | `docs/measurements/planner.md`, `planner.rs` |
+| Cost of one plan step | not public | **55–70 ms** of own work per step; the model round trip dominates at **902 ms** median to a 35B on a DGX Spark over a tailnet. With a model on the same machine it drops to that machine's decode speed (local `qwen3:1.7b` on the MacBook) | `planner.md` |
+| Continuous audio, barge-in | streaming audio, interruptible | `listen --follow` keeps one stream open across sentences; `--interrupt` ends the step in flight with a sentence; `stop --once` does it without a phase-locked latch; a new spoken sentence during work steers the run; talking over an enabled voice stops it at once. Abort measured at **p50 291 ms, max 496 ms** | `docs/measurements/barge-in.md` |
+| Bilingual speech | one language per turn | German and English are recognised in separate lanes by the same microphone; a command in either language routes without switching the input source; natural DE/EN imperatives (typo- and mishearing-tolerant) reach the planner | `crates/rustdive-speaking`, `intent.rs` |
+| The human wins | interruption gesture | any keystroke or mouse movement within **1500 ms** stands the chain back; the probe costs **0.08 µs**; the latch is `⌥⌘D` and survives a restart; **Esc twice within 0.6 s** stops everything through a listen-only tap; the work card is click-through; the microphone stays open while work runs | `barge-in.md`, `hotkeys.rs`, `hud.rs` |
+| Pixel path | everything is pixels | `see` and `run --pixels`: system OCR first (**55–101 ms per megapixel**, no model, exact rectangles), the vision role only for what has no text; pixel clicks are tried before an AX action when the tree has no candidate; a CAPTCHA goal tolerates mishearings and prefers the checkbox sentence | `docs/measurements/pixels.md`, `run.rs` |
 | Proving a pixel click | not applicable | a second OCR pass on the **same window** — a green may not come from another window's words, and the tree may not decide it. Green only if a line appeared or left, otherwise *unverified*. A whole-window second look costs **~180–312 ms**, plus **0.32 ms** to prove the app is in front and the window is the same one | `pixels.md` §6 |
 | Text-heavy work | read, target by name, verify | `rustdive text` (**156 ms** for a 721-item page), `type --field NAME --verify` (name the field, focus it, type **0.8–1.5 ms**, read the value back) | `docs/measurements/text.md` |
-| Naming an element | model decides | arithmetic over label, value, identifier and subrole: Finder **5 → 608** nameable elements, Safari 269 → 399. A tie refuses instead of guessing | `text.md` |
-| Annotations | draws on the screen | `rustdive mark`: a highlighted rectangle with its label, held for a few seconds, fading. It points, it does not press. Drawing itself is not attempted | `barge-in.md`, `packaging/menubar` |
-| Safety | real-time probes, auto-pause | four risk classes, fail-closed on unknown on every path including `press --confirm`, a shared best score that refuses instead of picking, a latch that outranks every message, a one-shot interrupt, a journal chain that `replay` verifies, and a session token on every request (**1.7–3.4 ns** per compare) | `crates/rustdive-core/src/gate.rs`, `kill.rs`, `journal.rs` |
-| What is on screen | live video | the change stream, the target ring, the mark, the journal as it is written, in the window and the HUD | README |
-| Model-agnostic | cloud only | any endpoint that speaks plain HTTP: `embed`, `llm`, `vision` (caption or embed), env or config file, local by default | README |
-| Spoken replies | not offered (silent text bubbles) | `rustdive say TEXT` — the system voice, no model and no network; presses nothing | `crates/rustdive-cli/src/say.rs` |
+| Naming an element | model decides | arithmetic over label, value, identifier and subrole: Finder **5 → 608** nameable elements, Safari 269 → 399. A tie refuses instead of guessing. An unclassified full sentence gets one local-model question (instruction / question / plain talk) — the model supplies words, never a node or a risk | `text.md`, `intent.rs`, `llm.rs` |
+| Annotations | draws on the screen | `rustdive mark --goal NAME [--shape rect\|circle] [--color blue\|#rrggbb]` and spoken "zeig mir wo …"/"umkreise …"/"show me where …" highlight an element without pressing it; the overlay polls `target.json` at 10 Hz and draws the blue ring around the next press and a filled, labelled mark that holds and fades over 0.6 s. Card colours change by voice ("Hintergrund blau") | `serve.rs`, `crates/rustdive-menubar/src/overlay.rs`, README |
+| Safety | real-time probes, auto-pause | four risk classes, fail-closed on unknown on every path including `press --confirm`, a shared best score that refuses instead of picking, a latch that outranks every message, a one-shot interrupt, a journal chain that `replay` verifies, and a session token on every request (**1.7–3.4 ns** per compare). A compiled **policy file** (`allow`/`ask`/`deny`) can only tighten the gate. Screen text is fenced as untrusted data and instruction-like text flagged; output is checked before it is shown (secret shapes redacted, risky words verified by a one-word local-model verdict). Irreversible actions (send, delete) pause for a person | `crates/rustdive-core/src/gate.rs`, `policy.rs`, `kill.rs`, `journal.rs`, `crates/rustdive-cli/src/safety.rs` |
+| What is on screen | live video | the change stream, the target ring, the mark, the journal as it is written, in the window and the HUD; the whole desktop is readable with `stream --desktop` and as question context | README |
+| Model-agnostic | cloud only | any endpoint that speaks plain HTTP: `embed`, `llm`, `vision` (caption or embed), env or config file, local by default; local `qwen3:1.7b`, `qwen3-vl:2b-instruct`, Apple's on-device `fm` | README |
+| Spoken replies | not offered (silent text bubbles) | silent by default (`VoiceMode::Never`), opt-in `RUSTDIVE_SPEAK=asked\|always` with echo guard and barge-in; `rustdive say TEXT` speaks with the local natural voice (Kokoro/Supertonic, system fallback) and presses nothing | `crates/rustdive-cli/src/voice.rs`, `say.rs` |
 | Voice from another device | account and cloud | `rustdive relay --bind ADDR:PORT --pid P`: `POST /goal` with the session token; the goal takes the same brake, gate and journal; 202 queues it | `crates/rustdive-cli/src/relay.rs` |
 | On-device model | cloud only | a question with no chat role configured goes to Apple's on-device model (`/usr/bin/fm`, macOS 26+); 1.6 s end to end on the test M4; it also answers label expansion when no chat role is set | `crates/rustdive-cli/src/llm.rs` |
+| Mailbox on screen | edits mail in its app | "prüfe meine E-Mails"/"check my mail" reads the visible mailbox and recommends which message to answer first and what to reply; "antworte auf die erste E-Mail" drafts the reply on the local model and puts it on the clipboard; sending goes through the planner and the irreversible gate, which asks a person first | `intent.rs`, `llm.rs`, README |
+| Settings | custom instructions, mouse speed, model speed, keep-focus, reset memory | `config.json` `instructions` (standing custom instructions appended to answer/plan/draft/triage prompts), `pace` (cursor/click/key speed), `mode` (model wait and step budget), `speak`, `proactive`; CLI `config set --instructions\|--pace\|--mode\|--speak\|--proactive`; "vergiss alles"/"reset memory" clears session context; the composer never activates the app until you type | `config.rs`, `intent.rs`, `hud.rs`, README |
 | MacBook without a server | cloud account required | nothing needs a server: tree + local `embeddinggemma`; Apple's model answers and expands wording; a 1.4 GB local chat model (`qwen3:1.7b`) and a local vision model (`qwen3-vl:2b-instruct`) plug into the `llm` and `vision` roles on `127.0.0.1:11434` | README, `llm.rs` |
-| Windows / Linux | neither | **not implemented.** `rustdive-linux` compiles and returns `Unsupported`. macOS 13+ only | `crates/rustdive-linux` |
-| Unnotarized | not applicable | a Developer ID signature without the notarisation seal, documented with the exact `spctl` output | README |
+| Windows / Linux | Windows announced "soon" | **not implemented.** `rustdive-linux` compiles and returns `Unsupported`. macOS 13+ only | `crates/rustdive-linux` |
+| Not notarized | not applicable | a Developer ID signature without the notarisation seal, documented with the exact `spctl` output | README |
 
 ## The two advantages that are not speed
 
@@ -50,22 +53,42 @@ It is not a log to be rotated away; it is the proof of what happened on this
 desktop, and `rustdive replay` checks the chain. A file whose chain has forked is
 refused, and the service sets it aside as evidence instead of rewriting it.
 
-**Cost and availability.** No subscription, no quota, no key, no weekly limit. The
-program is free, the models are yours, and the loop keeps working when the network
-does not: `cargo` once, then nothing but the local socket. The one setting that
-sends anything anywhere is a model role pointed at another host on purpose, and
-`rustdive status` names the endpoint once it is used.
+**Cost and availability.** No subscription, no quota, no key, no weekly limit.
+The program is free, the models are yours, and the loop keeps working when the
+network does not: `cargo` once, then nothing but the local socket. The one
+setting that sends anything anywhere is a model role pointed at another host on
+purpose, and `rustdive status` names the endpoint once it is used. The composer
+also works in regions the paid product did not open at launch.
+
+## Where the live-video shape is still ahead
+
+- **Video understanding.** The reference streams live video of the desktop to a
+  frontier model, so the model sees motion while actions run. RustDive reads the
+  tree as a change stream and the screen as OCR + a 16×16 luminance grid on
+  demand; no model watches video frames. A canvas animation or a game is noticed
+  as changed pixels, not understood.
+- **Frontier-model task intelligence.** A local 1.7b planner plus an arithmetic
+  ranker is far more brittle on open-ended, multi-app goals than a large cloud
+  model; the 1:1 depth comes from the router, the planner prompt, the ranker and
+  the gate, not from model size.
+- **Windows.** The reference says Windows is coming; this tool is macOS only.
+- **Notarisation.** The reference ships through the App Store; this one carries a
+  Developer ID signature without the notarisation seal (a paid membership).
 
 ## What this tool does not do, stated plainly
 
 - **No video understanding.** A screen recording is not watched. A pixel press is
-  a still image, read for words.
-- **No model in the decision.** The ranker is arithmetic and the gate is a table.
-  A model may supply words; it never decides that something is safe.
-- **No cross-app chain.** An app switch is a second invocation.
-- **No Linux or Windows backend**, beyond a scaffold that compiles.
+  a still image, read for words; the stream is OCR text plus a coarse luminance
+  grid.
+- **No model in the safety decision.** The ranker is arithmetic and the gate is a
+  table (plus a compiled policy file). A model may supply words or a one-word
+  safety verdict; it never decides that something is safe.
+- **No Windows or Linux backend**, beyond a scaffold that compiles.
 - **No notarisation**, so the first launch is a dialog and a trip to Settings.
+- **No Mail.app integration.** The mailbox path reads what is on screen and
+  drafts on the clipboard; on a Mac with no mail account configured the
+  end-to-end mail task runs in webmail, and sending is a gated action.
 - **No numbers for**: a game or canvas press end to end, a press on an app with no
-  accessibility tree at all, and anything on the DGX Spark beyond `rustdive models`
-  answering ok. Each measurement document ends with the same list for its own
-  area, and none of these is rounded into a claim.
+  accessibility tree at all, and the whole-desktop stream's own throughput. Each
+  measurement document ends with the same list for its own area, and none of these
+  is rounded into a claim.

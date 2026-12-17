@@ -158,7 +158,8 @@ rustdive live --pid P          the tree as a stream: one JSON line per change, w
 rustdive stream [--pid P]     the screen as a live stream: capture the front window,
                               OCR + 16×16 luminance grid, one JSON line per text or
                               visual change (--once, --seconds S, --hz N, --json);
-                              pixels stay local
+                              --desktop captures the whole main display instead of
+                              one window; pixels stay local
 rustdive text [--pid P]       what the window says, one line per readable thing;
                               --focus names the element that takes the next keystroke
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
@@ -198,8 +199,10 @@ rustdive listen [--file F]    speech while it happens: partial results as they a
 rustdive stop [--clear]       the brake: no keystroke and no press until you clear it,
                               and it survives a restart of the service. --once ends the
                               step in flight and nothing else
-rustdive mark --pid P --label "…" [--seconds S]   a highlight on the screen that
-                              points at something and presses nothing
+rustdive mark --pid P        a highlight on the screen that points at something
+                              and presses nothing: --label "…" for a free label,
+                              --goal NAME to mark where that element is,
+                              --shape rect|circle, --color blue|#rrggbb, --seconds S
 rustdive bench --pid P TARGET measure: stages, percentiles, control run with --no-act
 rustdive rate --pid P TARGET  clicks per minute: resolve, press, verdict, per stage;
                               --cold is the control that drops the tree generation
@@ -219,7 +222,18 @@ rustdive replay               verify the journal: chain, head, entries
 in one. `dump --all` reads every window an app has, and both report "N of M
 windows" so the difference is visible.
 
-Not built yet: a policy compiler.
+The five settings above are not model roles: they live in the same file and shape
+how RustDive behaves. `instructions` are the standing custom instructions,
+appended to the prompts that answer, plan, draft and triage — bounded to 600
+characters and never mixed into untrusted screen text. A save that changes a
+model role keeps them intact. Environment variables still win over the file.
+
+A policy file (`policy.json` beside `config.json`, or `RUSTDIVE_POLICY`) is
+compiled into the gate: `allow`, `ask` and `deny` rules over role, label and
+value (`|` alternatives, `*` wildcard). It can only make the gate stricter, with
+one deliberate exception — an `allow` rule may lift a benign unknown control to
+reversible, never an irreversible danger word. A file that exists but does not
+parse fails closed: every action becomes a question.
 
 ## Use another model
 
@@ -243,6 +257,13 @@ rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma:30
 rustdive config set --role vision --url 127.0.0.1:11434 --model qwen2.5vl:7b --kind caption
 rustdive config set --role llm --key sk-…              # bearer token, file is 0600
 rustdive config unset --role llm                       # back to the default
+
+rustdive config set --instructions "Answer in German, keep it short"
+rustdive config set --pace slow|normal|fast            # cursor, click and key speed
+rustdive config set --mode fast|balanced|accurate      # model wait and step budget
+rustdive config set --speak never|asked|always         # voice policy
+rustdive config set --proactive off|card|voice         # suggestion after silence
+rustdive config unset --instructions                   # or --pace, --mode, …
 ```
 
 Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with
@@ -321,6 +342,14 @@ through Carbon so they need no Accessibility grant:
 source — a talk key that also changes the keyboard layout would type the
 transcript into the wrong language. The recognizer ends on silence, so releasing
 is not a second decision.
+
+**The overlay.** A borderless, click-through window at status-bar level polls
+`target.json` ten times a second: a blue rounded ring around the element the
+next press will hit, and a mark — a filled rectangle or circle with a label
+under it — that holds for `--seconds` and fades out over 0.6 s. It joins every
+space, ignores the mouse, and repaints only when the target or its fade
+changed. `⌥⌘D`, `⌥⌘R` and a double Esc within 0.6 s also end a run from the
+menu bar; any keystroke or mouse movement by the person stands a chain back.
 
 Measured: `⌥⌘D` → `{"stopped": 1, "ok": 1, "durable": 1}`, and the marker file is
 on disk, so a restarted service stays stopped. The panel shows service state,
@@ -447,6 +476,9 @@ service, the gate, the brake and the journal. It speaks German and English:
 | "lies das vor", "read it aloud" | the last result on the card is read again, no model involved (audible when the voice is enabled) |
 | "help", "what can you do", "was kannst du" | the built-in capability answer, no model involved |
 | "stop", "sei still", "be quiet" | stops the voice and ends the step in flight (`stop --once`), no brake |
+| "vergiss alles", "neue Sitzung", "reset memory" | clears the card's remembered context; the journal is never touched, a fresh session starts |
+| "Mach den Hintergrund blau", "change the text color to white", "Farben zurücksetzen" | recolours the card (`#rrggbb` also accepted); reset returns to the default palette |
+| "zeig mir wo der Speichern-Knopf ist", "umkreise Senden", "show me where Save is" | highlights that element on screen — no press, no gate, no journal; the overlay draws the mark |
 
 While the card is open it suggests what makes sense in the app in front ("New
 tab", "Save", "Undo" …); a tap sends the same phrase a spoken sentence takes.
@@ -482,8 +514,11 @@ text with the system OCR, hash it, and keep a 16×16 luminance grid, emitting on
 JSON line per text **or pure visual** change (`"visual": true` when only the
 picture moved: chart redraws, swapped images, colour/layout shifts) — pixels
 stay on the machine and no model is called per frame. `--once` gives one
-snapshot; the composer uses it for questions about the screen, and `rustdive
-see` remains the on-demand deep look with PNG + optional vision model.
+snapshot; `--desktop` runs the same pipeline over the whole main display —
+every visible window in one capture and one change stream. The composer uses
+the whole desktop first for questions about the screen (front window as
+fallback), and `rustdive see` remains the on-demand deep look with PNG +
+optional vision model.
 
 Say it or type it: the small keyboard chip beside the orb opens the same card
 with a text field; the panel only becomes active and takes the keyboard while
@@ -544,7 +579,7 @@ nothing here is rounded in the flattering direction.
 | Planning one step (`do`) | 55–70 ms of own work; 902 ms round trip to a 35B over a tailnet |
 | Read a window, 989 elements | 75.7 ms (p50 of nine reads, same window) |
 | Read the focused window, 188 elements | 37.2 ms |
-| Read a whole app, 7 windows | not done: the focused window is the default |
+| Read a whole app, 7 windows | not done as one tree read; `stream --desktop` OCRs the whole main display as pixels |
 | Capture a window as a picture | 85.1 ms, 770 KB PNG for a 1512×949 pt window |
 | Read the words on a window (OCR) | 55–101 ms per megapixel; 227 ms for 79 lines |
 | Read what a window says (`text`) | 156 ms for a 721-item page |
@@ -611,10 +646,11 @@ screen without any endpoint at all.
   one step at a time, ranks it, and hands it to the same gate as every other
   command: the model supplies words, not decisions. Six steps by default, twelve at
   most, and every refusal ends the loop instead of retrying a wording.
-- **One app per chain.** An app switch is a second invocation.
-- **One window per read.** The focused window is what is read, so a target in a
-  second window of the same app is not found until that window has the focus.
-  `dump --all` shows everything; no goal runs against all of it.
+- **One window per tree read.** The focused window is what the tree ranker
+  reads, so a target in a second window of the same app is not found until that
+  window has the focus. The planner can switch apps (`launch`, `switch_app`)
+  and keep going; `dump --all` shows everything, and `stream --desktop` reads
+  the whole main display as pixels for questions and change detection.
 - **A tie is a name, not an answer.** The ranking now reads labels, values,
   identifiers and subroles, which makes a window of files nameable at all — and it
   makes some goals ambiguous that used to have no candidate. When two candidates

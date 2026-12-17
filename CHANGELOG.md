@@ -5,6 +5,94 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.22] – 2026-12-17
+
+A whole session: unclassified speech asks the local model what it is, German and
+English are heard in their own lanes, the planner crosses apps with a gate that
+asks a person, the mailbox on screen gets triaged and answered in a draft, a
+policy file and two safety tiers guard screen and output — and the overlay that
+draws the target ring and marks is back in Rust.
+
+### Added
+
+- **Intent classification for speech the router could not place**
+  (`13c9dd2`). A full sentence that is neither a fast command nor a question gets
+  one local-model question: is it an instruction, a question or plain talk? An
+  instruction still becomes a goal for `run`/the planner — the model never picks
+  an element or a risk.
+- **Planner chains across apps** (`70f25a5`, `a6a9166`). `do` gained `launch` and
+  `switch_app` steps, a prompt a small model can follow, and a gate that asks the
+  person (yes/no through the composer) instead of silently ending the run. A
+  spoken command is the decision for an unknown control (`ba37100`): no second
+  allow question for a control the person just named.
+- **Mail triage and reply drafting on the local model** (`706d0a0`). "prüfe meine
+  E-Mails" reads the mailbox on screen and recommends which message to answer
+  first and what the reply should say; "antworte auf die erste E-Mail" drafts the
+  reply body (same language, steered by what the person adds) and puts it on the
+  clipboard. Sending goes through the planner and the irreversible gate, which
+  pauses for a person first.
+- **Bilingual recognition, German and English in their own lanes** (`fb1413e`,
+  `57b5ba2`). Both languages are heard equally by the same microphone; a command
+  in either language routes without switching the input source. Live tasks just
+  run while the person is still speaking.
+- **Policy file and two safety tiers** (`0c4fc2a`). `policy.json` (beside
+  `config.json`, or `RUSTDIVE_POLICY`) is compiled into `allow`/`ask`/`deny`
+  rules over role, label and value; it can only tighten the gate, except that an
+  `allow` may lift a benign unknown control to reversible. Screen text is fenced
+  in `<untrusted_screen>`/`<untrusted_elements>` with closing tags defused and
+  instruction-like text flagged; output is checked before it is shown or spoken
+  (secret shapes redacted, risky vocabulary sent to a one-word local-model
+  verdict). `RUSTDIVE_PACE=slow|normal|fast` scales the glided pointer, click,
+  drag and key dwell; `RUSTDIVE_MODE=fast|balanced|accurate` scales model waits
+  and step budgets.
+- **A human hand on the mouse and the keyboard** (`d002659`, `28f602b`,
+  `84961ba`). Clicks glide along a curve with hover and click dwell, double
+  clicks carry a click count, drags curve, keys stay down long enough to be
+  sampled; pixel clicks are tried before an AX action when the tree has no
+  candidate. A CAPTCHA goal tolerates recognizer mishearings ("Picture",
+  "Fleck"), prefers the checkbox sentence over a "Captcha" heading, filters
+  tab/URL labels, and never re-clicks a solved check. The composer is
+  click-through while it works.
+- **Global stop and HUD toggle in the Rust menu bar** (`89e3073`). `⌥⌘D`
+  toggles the brake, `⌥⌘R` toggles the composer, `⌃⌥Space` is push-to-talk and
+  Esc twice within 0.6 s stops everything through a listen-only event tap.
+- **Standing instructions and settings.** `config.json` carries
+  `instructions` (custom instructions appended to the prompts that answer, plan,
+  draft and triage — bounded, never mixed into screen data) and the settings
+  `speak`, `proactive`, `pace`, `mode`. New CLI:
+  `rustdive config set --instructions "…" | --pace … | --mode … | --speak … |
+  --proactive …`. `pace` and `mode` now read the file when the environment is
+  unset. A save that changes a model role keeps every non-role key — before,
+  `to_json` dropped them.
+- **Session reset.** "vergiss alles", "neue Sitzung", "reset memory", "forget
+  everything" clear the composer's remembered context and start a fresh session;
+  the journal is untouched.
+- **Card colours by voice.** "Mach den Hintergrund blau", "change the text color
+  to white", "Hintergrund blau und Text weiß" (hex too) recolour the card;
+  "Farben zurücksetzen"/"reset the colors" returns to the default palette.
+- **Highlighting without pressing.** `rustdive mark --pid P --goal NAME
+  [--shape rect|circle] [--color blue|#rrggbb] [--seconds S]` marks where the
+  ranker finds an element; spoken "zeig mir wo …", "umkreise …", "show me where
+  …" does the same with no gate and no press. `target.json` gained additive
+  `shape` and `color` fields.
+- **The overlay is back in Rust.** The click-through status-bar window that polls
+  `target.json` ten times a second and paints the blue ring around the next press
+  and a filled, labelled mark (rectangle or circle, custom colour, hold then
+  0.6 s fade) was dropped in the Swift-to-Rust menu bar port (`21f8330`): the
+  service wrote `target.json` and nobody drew it. It now lives in
+  `crates/rustdive-menubar/src/overlay.rs`, joins every space, ignores the
+  mouse and repaints only when the target or its fade changed.
+- **Whole-desktop perception.** `rustdive stream --desktop` captures the main
+  display and runs the same OCR + 16×16 grid change stream over every visible
+  window; questions in the composer read the whole desktop first and fall back to
+  the front window.
+
+### Fixed
+
+- Model-role saves no longer drop non-role settings (`speak`, `proactive`,
+  `pace`, `mode`, `instructions`) from `config.json`.
+- The target ring and marks are visible again (see above).
+
 ## [0.0.21] – 2026-12-17
 
 A silent live session: the composer listens, acts, streams text — and reads nothing into the microphone.
