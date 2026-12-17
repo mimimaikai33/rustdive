@@ -66,7 +66,6 @@ sends anything anywhere is a model role pointed at another host on purpose, and
 - **No Linux or Windows backend**, beyond a scaffold that compiles.
 - **No notarisation**, so the first launch is a dialog and a trip to Settings.
 - **No numbers for**: a game or canvas press end to end, a press on an app with no
-  accessibility tree at all, the caption mode with a model actually installed, and
-  anything on the DGX Spark other than the one 35B chat model. Each measurement
-  document ends with the same list for its own area, and none of these is rounded
-  into a claim.
+  accessibility tree at all, and anything on the DGX Spark beyond `rustdive models`
+  answering ok. Each measurement document ends with the same list for its own
+  area, and none of these is rounded into a claim.

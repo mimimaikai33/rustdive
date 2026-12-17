@@ -281,13 +281,15 @@ Nothing needs a server. The default path — the accessibility tree and the loca
   without touching the network.
 - **A vision model for the pixel path (optional).** `qwen3-vl:2b-instruct`
   (1.9 GB) or `qwen3-vl:4b-instruct` (3.3 GB) as `--kind caption` — the
-  non-thinking tags. Do not use the plain `qwen3-vl:2b`: on Ollama it is the
-  thinking variant (renderer `qwen3-vl-thinking`), and on Ollama 0.40 neither
-  `think:false` nor `reasoning_effort=none` stopped it — measured: 69.5 s,
-  2048 tokens of reasoning, empty `content`, "no array in the answer". GUI-agent
-  specialists exist on Ollama too (`maternion/mai-ui:2b` 2.6 GB — 73.5 %
-  ScreenSpot-Pro at 8B, UI-TARS-1.5-7B, GUI-Owl). The pixel path still reads OCR
-  first; a model is the second opinion.
+  non-thinking tags. Measured on a TextEdit window: 20.3 s cold (model load),
+  6.7 s warm, and it named the red close button ("close", 37x37 pt) that the
+  accessibility tree leaves unlabelled. Do not use the plain `qwen3-vl:2b`: on
+  Ollama it is the thinking variant (renderer `qwen3-vl-thinking`), and on
+  Ollama 0.40 neither `think:false` nor `reasoning_effort=none` stopped it —
+  measured: 69.5 s, 2048 tokens of reasoning, empty `content`, "no array in the
+  answer". GUI-agent specialists exist on Ollama too (`maternion/mai-ui:2b`
+  2.6 GB — 73.5 % ScreenSpot-Pro at 8B, UI-TARS-1.5-7B, GUI-Owl). The pixel path
+  still reads OCR first; a model is the second opinion.
 
 ## The menu bar and the HUD
 

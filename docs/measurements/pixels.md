@@ -123,25 +123,41 @@ port:
 
 ### caption mode: a vision-language model names elements
 
-Not measured, because **no vision-language model runs on this machine**. What
-was measured is the honest failure: asked with an image, Ollama 0.40.22 answers
+Measured on an M4 MacBook with Ollama 0.40.23 and `qwen3-vl:2b-instruct`
+(1.9 GB) against a 656x422 pt TextEdit window (1312x844 px):
+
+    ollama pull qwen3-vl:2b-instruct
+    rustdive config set --role vision --url 127.0.0.1:11434 --model qwen3-vl:2b-instruct --kind caption
+    rustdive see --pid P --goal "close the window"
+
+| Stage | Time | Result |
+|---|---|---|
+| Capture | 92 ms | 1312x844 px |
+| OCR | 204 ms | 2 text lines (`AXStaticText` nodes) |
+| Caption | 20.3 s cold (model load), 6.7 s warm | 1 element: `AXButton` "close", 37x37 pt at 322,171 — the window's red close button, which the accessibility tree leaves unlabelled |
+
+The caption node carries the same shape as an OCR node and goes through the same
+ranker and gate. The pixel click that would follow was not posted on that
+window.
+
+The request is the common `/v1` form: one `/v1/chat/completions` with a `text`
+part and an `image_url` part carrying the PNG as a `data:` URI, `temperature 0`,
+`chat_template_kwargs.enable_thinking false`, `reasoning_effort "none"`, and a
+system prompt asking for a JSON array of `{role, label, x, y, w, h}` in image
+pixels. With no vision model, asked with an image, Ollama answers
 
     HTTP 400: Multimodal data provided, but model does not support multimodal requests.
 
-for `qwen3:1.7b`, the only chat model installed. `rustdive run --pixels` prints
-that as a `Note` and keeps the OCR answer — a model that is missing must not cost
-the stage that works. The request itself uses the common `/v1` form: one
-`/v1/chat/completions` with a `text` part and an `image_url` part carrying the
-PNG as a `data:` URI, `temperature 0`, `chat_template_kwargs.enable_thinking
-false`, and a system prompt asking for a JSON array of
-`{role, label, x, y, w, h}` in image pixels.
+for `qwen3:1.7b`; `rustdive run --pixels` prints that as a `Note` and keeps the
+OCR answer — a model that is missing must not cost the stage that works.
 
-To put one behind it:
-
-    ollama pull qwen2.5vl:7b     # registry check: 200 for 3b, 7b, 32b
-    rustdive config set --role vision --url 127.0.0.1:11434 --model qwen2.5vl:7b
-
-or, with llama.cpp:
+**Use the `-instruct` tag.** The plain `qwen3-vl:2b` tag on Ollama is the
+thinking variant (renderer `qwen3-vl-thinking`, thinking default true), and on
+Ollama 0.40.23 neither `reasoning_effort: "none"` on `/v1` nor `think: false` on
+native `/api/chat` stopped it: measured against the same window, 69.5 s, 2048
+tokens of reasoning, empty `content`, printed as `Note ... no array in the
+answer`. `qwen3-vl:2b-instruct` (1.9 GB) or `qwen3-vl:4b-instruct` (3.3 GB) is
+the non-thinking variant and is the one to pull. With llama.cpp instead:
 
     llama-server -m Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf --mmproj mmproj-Qwen2.5-VL-7B-f16.gguf --port 8080
     rustdive config set --role vision --url 127.0.0.1:8080 --model qwen2.5vl
@@ -421,10 +437,11 @@ make a step greener than the whole window would.
 
 ## 7. What is not measured here, and why
 
-* **caption mode end to end.** No vision-language model runs on this machine;
-  the request shape was written against the common `/v1/chat/completions` surface and the
-  measured answer is the 400 above. The commands that would start one are in
-  section 4.
+* **A pixel press decided from caption elements.** The caption stage was measured
+  end to end (section 4), but the press that would follow was not posted — the
+  window belonged to another task and a press cannot be taken back. The ranking
+  and the gate over pixel nodes are unit tests
+  (`a_pixel_press_is_decided_by_the_same_ranker_as_the_tree`).
 * **embed mode with a working image embedder.** The installed multimodal model
   answers without looking at the image (section 4). The guard refuses; nothing
   was measured against a server that embeds images.
