@@ -9,6 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static HUD: AtomicBool = AtomicBool::new(false);
+static HOLD_DOWN: AtomicBool = AtomicBool::new(false);
+static HOLD_UP: AtomicBool = AtomicBool::new(false);
+
+/// Hold-to-talk: when `hotkey_hold` is `on`, the activation shortcut is a
+/// press-and-hold key instead of a toggle. The event tap reports key-down and
+/// key-up to the menu bar loop, which relays them to the composer.
+pub fn hold_mode() -> bool {
+    rustdive::config::setting("hotkey_hold").is_some_and(|v| v.eq_ignore_ascii_case("on"))
+}
 
 /// The activation shortcut when the config names none.
 pub const DEFAULT_HOTKEY: &str = "ctrl+space";
@@ -100,6 +109,16 @@ pub fn took_hud() -> bool {
     HUD.swap(false, Ordering::AcqRel)
 }
 
+/// Did the hold-to-talk key go down since the last look?
+pub fn took_hold_down() -> bool {
+    HOLD_DOWN.swap(false, Ordering::AcqRel)
+}
+
+/// Did the hold-to-talk key come up since the last look?
+pub fn took_hold_up() -> bool {
+    HOLD_UP.swap(false, Ordering::AcqRel)
+}
+
 #[cfg(target_os = "macos")]
 mod sys {
     use super::*;
@@ -163,6 +182,7 @@ mod sys {
             user_info: *mut c_void,
         ) -> *mut c_void;
         fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -189,6 +209,30 @@ mod sys {
     const KEY_R: u32 = 15;
 
     const KEY_DOWN: u32 = 10;
+    const KEY_UP: u32 = 11;
+
+    // The activation key while hold-to-talk is on: key code + 1 (0 = unset)
+    // and the CGEventFlags that must be held, mapped from Carbon's masks.
+    static HOLD_KEY: AtomicU64 = AtomicU64::new(0);
+    static HOLD_FLAGS: AtomicU64 = AtomicU64::new(0);
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+
+    fn cg_flags(carbon: u32) -> u64 {
+        let mut out = 0u64;
+        if carbon & 0x100 != 0 {
+            out |= 1 << 20; // cmd
+        }
+        if carbon & 0x200 != 0 {
+            out |= 1 << 17; // shift
+        }
+        if carbon & 0x800 != 0 {
+            out |= 1 << 19; // opt
+        }
+        if carbon & 0x1000 != 0 {
+            out |= 1 << 18; // ctrl
+        }
+        out
+    }
 
     extern "C" fn carbon_handler(_next: *mut c_void, event: EventRef, _user: *mut c_void) -> i32 {
         let mut id = EventHotKeyID {
@@ -238,14 +282,25 @@ mod sys {
         if kind == 0xFFFF_FFFE || kind == 0xFFFF_FFFF {
             return event;
         }
-        if kind == KEY_DOWN && !event.is_null() {
+        if !event.is_null() && (kind == KEY_DOWN || kind == KEY_UP) {
             let code = unsafe { CGEventGetIntegerValueField(event, 9) };
-            if code == 53 {
+            if code == 53 && kind == KEY_DOWN {
                 let now = now_ms();
                 let last = LAST_ESC_MS.swap(now, Ordering::AcqRel);
                 if now.saturating_sub(last) <= DOUBLE_ESC_MS {
                     LAST_ESC_MS.store(0, Ordering::Release);
                     STOP.store(true, Ordering::Release);
+                }
+            }
+            let held = HOLD_KEY.load(Ordering::Acquire);
+            if held != 0 && code + 1 == held as i64 {
+                let flags = unsafe { CGEventGetFlags(event) };
+                let want = HOLD_FLAGS.load(Ordering::Acquire);
+                if kind == KEY_DOWN && flags & want == want {
+                    HOLDING.store(true, Ordering::Release);
+                    HOLD_DOWN.store(true, Ordering::Release);
+                } else if kind == KEY_UP && HOLDING.swap(false, Ordering::AcqRel) {
+                    HOLD_UP.store(true, Ordering::Release);
                 }
             }
         }
@@ -286,7 +341,12 @@ mod sys {
             .and_then(|v| parse_hotkey(&v))
             .or_else(|| parse_hotkey(DEFAULT_HOTKEY));
         if let Some((code, modifiers)) = activation {
-            keys.push((code, modifiers, 3u32));
+            if hold_mode() {
+                HOLD_KEY.store(code as u64 + 1, Ordering::Release);
+                HOLD_FLAGS.store(cg_flags(modifiers), Ordering::Release);
+            } else {
+                keys.push((code, modifiers, 3u32));
+            }
         }
         for (code, modifiers, id) in keys {
             let mut hot: EventHotKeyRef = std::ptr::null_mut();
@@ -310,7 +370,7 @@ mod sys {
         // Listen-only tap for the double-Esc stop. Without Accessibility
         // permission CGEventTapCreate returns null and the stop key stays the
         // one global gesture.
-        let mask: u64 = 1 << KEY_DOWN;
+        let mask: u64 = (1 << KEY_DOWN) | (1 << KEY_UP);
         let tap = unsafe {
             CGEventTapCreate(
                 1, // kCGSessionEventTap

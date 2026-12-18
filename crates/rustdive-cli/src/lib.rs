@@ -16,6 +16,7 @@ pub mod doctor;
 pub mod dump;
 pub mod embed;
 pub mod intent;
+pub mod jobs;
 pub mod latency;
 pub mod live;
 pub mod llm;

@@ -141,6 +141,13 @@ fn main() -> ExitCode {
             if hotkeys::took_hud() {
                 toggle_hud();
             }
+            if hotkeys::took_hold_down() {
+                hold_state(false);
+                ensure_hud();
+            }
+            if hotkeys::took_hold_up() {
+                hold_state(true);
+            }
         }
         // A click in the menu only sets a flag; the tick does the work.
         if objc::nimm_stop() {
@@ -226,12 +233,11 @@ fn open_dashboard() {
 /// is not running and asked to end when it is. The single-instance lock keeps
 /// a second composer from stacking on the first.
 #[cfg(target_os = "macos")]
-fn toggle_hud() {
+fn hud_pids() -> Vec<String> {
     let out = std::process::Command::new("/usr/bin/pgrep")
         .args(["-f", "rustdive-ui --hud"])
         .output();
-    let pids: Vec<String> = out
-        .ok()
+    out.ok()
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -239,15 +245,10 @@ fn toggle_hud() {
                 .filter(|l| !l.is_empty())
                 .collect()
         })
-        .unwrap_or_default();
-    if !pids.is_empty() {
-        for pid in pids {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-TERM", &pid])
-                .status();
-        }
-        return;
-    }
+        .unwrap_or_default()
+}
+
+fn spawn_hud() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -260,6 +261,33 @@ fn toggle_hud() {
                 .stderr(std::process::Stdio::null())
                 .spawn();
         }
+    }
+}
+
+fn toggle_hud() {
+    let pids = hud_pids();
+    if !pids.is_empty() {
+        for pid in pids {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pid])
+                .status();
+        }
+        return;
+    }
+    spawn_hud();
+}
+
+/// Hold-to-talk: the composer polls this file; "down" opens the microphone,
+/// "up" lets the sentence finish and closes it. A file works across the two
+/// processes without another socket.
+fn hold_state(up: bool) {
+    let path = rustdive::serve::journal_path().with_file_name("hold.state");
+    let _ = std::fs::write(path, if up { "up\n" } else { "down\n" });
+}
+
+fn ensure_hud() {
+    if hud_pids().is_empty() {
+        spawn_hud();
     }
 }
 

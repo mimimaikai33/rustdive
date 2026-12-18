@@ -31,6 +31,18 @@ pub struct Llm {
     timeout: Duration,
 }
 
+/// A cheap health check: can this endpoint be reached at all right now?
+/// One TCP handshake with a short timeout; no prompt is sent and no model is
+/// loaded. Used before a plan so a dead planner endpoint switches to the
+/// fallback immediately instead of failing on the first round trip.
+pub fn reachable(model: &Model, timeout: Duration) -> bool {
+    if model.check().is_err() {
+        return false;
+    }
+    let (host, port) = model.host_port();
+    Conn::connect(&host, port, timeout).is_ok()
+}
+
 impl Llm {
     pub fn connect(model: Model) -> Result<Llm, String> {
         Llm::connect_timeout(model, Duration::from_secs(30))

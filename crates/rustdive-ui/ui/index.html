@@ -229,6 +229,13 @@
                 <span class="hint">e.g. ctrl+space · takes effect at the next menu bar start</span>
               </div>
             </div>
+            <div class="full">
+              <label for="pref-hotkey-hold">Shortcut behaviour</label>
+              <div class="row">
+                <select id="pref-hotkey-hold"><option value="off">Toggle HUD</option><option value="on">Hold to talk (needs Accessibility)</option></select>
+                <span class="hint">Hold-to-talk listens only while the shortcut is held</span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -440,6 +447,8 @@ function renderPrefs(p) {
   }
   const hot = $("pref-hotkey");
   if (hot && document.activeElement !== hot && p.hotkey) hot.value = p.hotkey;
+  const hold = $("pref-hotkey-hold");
+  if (hold && document.activeElement !== hold) hold.value = p.hotkey_hold === "on" ? "on" : "off";
 }
 
 function renderWorkflows(ws) {
@@ -601,6 +610,7 @@ $("pref-hotkey-save").addEventListener("click", () => {
 $("pref-hotkey").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); $("pref-hotkey-save").click(); }
 });
+$("pref-hotkey-hold").addEventListener("change", (e) => sendCmd({op: "setting", key: "hotkey_hold", value: e.target.value}));
 $("workflow-recording").addEventListener("change", (e) => sendCmd({op: "setting", key: "workflow_recording", value: e.target.checked ? "on" : "off"}));
 $("workflow-clear").addEventListener("click", () => sendCmd({op: "workflow_clear"}));
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));

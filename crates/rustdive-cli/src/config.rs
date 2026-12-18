@@ -1,6 +1,6 @@
 //! Where the models come from.
 //!
-//! Five roles, and they are not interchangeable:
+//! Six roles, and they are not interchangeable:
 //!
 //! * `embed` ranks the tree. It is the ranking itself — path 2 in `task`.
 //! * `llm` is a chat model. It is asked for words, not for a decision: which
@@ -124,6 +124,8 @@ pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
         "proactive" => Some(&["off", "card", "voice"]),
         "keep_focus" => Some(&["auto", "always", "never"]),
         "workflow_recording" => Some(&["on", "off"]),
+        "planner_fallback" => Some(&["on", "off"]),
+        "hotkey_hold" => Some(&["on", "off"]),
         _ => None,
     }
 }
@@ -198,7 +200,8 @@ pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
                 "instructions set".to_string()
             }
         },
-        "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "workflow_recording" => {
+        "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "workflow_recording"
+        | "planner_fallback" | "hotkey_hold" => {
             let allowed = allowed_setting_values(key).unwrap_or(&[]);
             match value {
                 None => {
@@ -646,6 +649,50 @@ pub fn resolve_planner() -> (Option<Model>, &'static str, Option<String>) {
     (llm, llm_source, warning)
 }
 
+/// The secondary planner when the primary endpoint is not the local `llm`
+/// role. Disabled by `planner_fallback=off` in config.json or
+/// `RUSTDIVE_PLANNER_FALLBACK=off`; unset when the planner already is `llm`.
+pub fn resolve_planner_fallback() -> Option<Model> {
+    let off = std::env::var("RUSTDIVE_PLANNER_FALLBACK")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
+        .unwrap_or(false)
+        || setting("planner_fallback").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        });
+    if off {
+        return None;
+    }
+    let (primary, _, _) = resolve_planner();
+    let primary = primary?;
+    let (llm, _, _) = resolve_llm();
+    let llm = llm?;
+    if primary.url.trim() == llm.url.trim() && primary.model.trim() == llm.model.trim() {
+        return None;
+    }
+    Some(llm)
+}
+
+/// Time budget for one planner round trip, from `RUSTDIVE_PLANNER_TIMEOUT_S`
+/// (default 20 s, clamped 5..120). Keeps a hung tailnet endpoint from holding
+/// the whole plan until the fallback can take over.
+pub fn planner_timeout() -> std::time::Duration {
+    let secs = std::env::var("RUSTDIVE_PLANNER_TIMEOUT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(5.0, 120.0))
+        .unwrap_or(20.0);
+    std::time::Duration::from_secs_f64(secs)
+}
+
 /// The small decision model: the dedicated `decider` role when configured
 /// (with its own `RUSTDIVE_DECIDER_*` overrides), otherwise the `llm` role.
 pub fn resolve_decider() -> (Option<Model>, &'static str, Option<String>) {
@@ -846,6 +893,9 @@ fn show() -> bool {
         (Some(_), _, _) => println!("planner   same as llm"),
         (None, _, _) => println!("planner   not configured (no llm either)"),
     }
+    if let Some(f) = resolve_planner_fallback() {
+        println!("fallback  {} · {} · local chat model", f.url, f.model);
+    }
 
     match resolve_decider() {
         (Some(m), source, _) if cfg.decider.is_some() || source == "environment" => {
@@ -943,6 +993,8 @@ fn set_settings(args: &[String]) -> bool {
             "workflow_recording",
             &["on", "off"][..],
         ),
+        ("--planner-fallback", "planner_fallback", &["on", "off"][..]),
+        ("--hotkey-hold", "hotkey_hold", &["on", "off"][..]),
     ] {
         let Some(value) = flag(args, flag_name) else {
             continue;
@@ -974,7 +1026,7 @@ fn set_settings(args: &[String]) -> bool {
     }
     if changed.is_empty() {
         eprintln!(
-            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive, --keep-focus, --workflow-recording or --hotkey."
+            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive, --keep-focus, --workflow-recording, --planner-fallback, --hotkey-hold or --hotkey."
         );
         return false;
     }
@@ -1001,6 +1053,8 @@ fn set(args: &[String]) -> bool {
         "--proactive",
         "--hotkey",
         "--workflow-recording",
+        "--planner-fallback",
+        "--hotkey-hold",
     ];
     if role(args).is_none() && setting_flags.iter().any(|f| args.iter().any(|a| a == f)) {
         return set_settings(args);
@@ -1120,6 +1174,8 @@ fn unset(args: &[String]) -> bool {
             ("--proactive", "proactive"),
             ("--keep-focus", "keep_focus"),
             ("--workflow-recording", "workflow_recording"),
+            ("--planner-fallback", "planner_fallback"),
+            ("--hotkey-hold", "hotkey_hold"),
             ("--hotkey", "hotkey"),
         ];
         let asked: Vec<(&str, &str)> = keys
@@ -1448,6 +1504,8 @@ mod tests {
         assert!(allowed_setting_values("llm").is_none());
         let focus = allowed_setting_values("keep_focus").unwrap();
         assert!(focus.contains(&"auto") && focus.contains(&"always") && focus.contains(&"never"));
+        let hold = allowed_setting_values("hotkey_hold").unwrap();
+        assert!(hold.contains(&"on") && hold.contains(&"off"));
         // A bad value and an unknown key are refused before anything is written.
         assert!(apply_setting("pace", Some("warp")).is_err());
         assert!(apply_setting("hud_bg", Some("#000000")).is_err());

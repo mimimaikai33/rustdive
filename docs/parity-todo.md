@@ -50,12 +50,13 @@ has a paid Developer ID membership.
       setting (default `ctrl+space`, canonical `ctrl/opt/shift/cmd+key`,
       `config set --hotkey`, Settings field) registered by the menu bar through
       Carbon alongside `⌥⌘D`/`⌥⌘R`; takes effect at the next menu bar start.
-- [ ] **B5 — Hold-to-talk key is documented but not registered.** README
-      claimed `⌃⌥Space` push-to-talk, but the only Carbon registrations are the
-      three in `hotkeys.rs` (stop, HUD, activation); the HUD opens the
-      microphone with its button. The false paragraph is removed. *Next:* if
-      hold-to-talk is wanted, an event tap with key-up is needed (Accessibility
-      grant) or leave the always-listening HUD as the voice entry.
+- [x] **B5 — Hold-to-talk key.** Done 2026-12-18: `hotkey_hold=on`
+      (`config set --hotkey-hold on/off`, Settings table) turns the activation
+      shortcut into hold-to-talk. The menu bar's listen-only event tap reports
+      key-down/key-up to a `hold.state` file beside the journal; the composer
+      opens the microphone on press and lets the sentence finish on release,
+      and does not auto-listen in hold mode. Requires the Accessibility grant
+      for the tap; the default stays a toggle (README).
 - [x] **B3 — Keep-focus configurable.** Done 2026-12-17: `keep_focus` setting
       (`auto|always|never`, default `auto`) in config validation, `config set
       --keep-focus`, the workspace Settings select and CLI/composer wiring.
@@ -119,10 +120,12 @@ has a paid Developer ID membership.
       `docs/parity.md`: no Mail.app integration, no attachments, no
       multi-message thread; one draft/send at a time. The clipboard step is
       closed above (D3).
-- [ ] **D5 — Notarisation / Windows-Linux / broad benchmark.** Notarisation is
-      deferred (no paid Developer ID membership). Windows/Linux stay a scaffold.
-      *Next:* extend the local task suite where it is cheap; keep the gap
-      documented.
+- [x] **D5 — Notarisation / Windows-Linux / broad benchmark.** Done within the
+      owner's boundary 2026-12-18: `scripts/notarize.sh` is ready and remains
+      deferred until a paid Developer ID membership exists; `rustdive-windows`
+      joins `rustdive-linux` as a compiling `Unsupported` scaffold (workspace
+      and CI check); `bench/tasks.py` now prints completion rate, false-done
+      rate, median time and safety refusals.
 
 ## E. Annotations and small items
 

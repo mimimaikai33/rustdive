@@ -4,6 +4,7 @@ members = [
     "crates/rustdive-core",
     "crates/rustdive-mac",
     "crates/rustdive-linux",
+    "crates/rustdive-windows",
     "crates/rustdive-cli",
     "crates/rustdive-menubar",
     "crates/rustdive-ui",

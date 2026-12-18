@@ -99,6 +99,292 @@ pub struct Shot {
     pub pixels: (u32, u32),
 }
 
+/// Largest text file read/written by the planner's file tools.
+pub const MAX_FILE_BYTES: usize = 64 * 1024;
+
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            break;
+        };
+        tail.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = existing.canonicalize().unwrap_or(existing);
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// Resolves a path under the user's home or the system temp directory and
+/// refuses sensitive locations and anything outside that scope.
+///
+/// A model-supplied path is untrusted input: "read this file" or "write that
+/// file" must not reach keychains, SSH keys or RustDive's own config/journal.
+pub fn scoped_path(raw: &str, for_write: bool) -> Result<PathBuf, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("path must be a non-empty single-line string".into());
+    }
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+        format!("{home}/{rest}")
+    } else if raw == "~" {
+        std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?
+    } else {
+        raw.to_string()
+    };
+    let path = PathBuf::from(&expanded);
+    if !path.is_absolute() {
+        return Err(format!("path {raw:?} must be absolute or start with ~/"));
+    }
+    if for_write && path.exists() && path.is_dir() {
+        return Err(format!("path {raw:?} is a directory"));
+    }
+    let resolved = canonical_prefix(&path);
+    let home = std::env::var("HOME")
+        .ok()
+        .map(|h| canonical_prefix(Path::new(&h)));
+    let tmp = canonical_prefix(&std::env::temp_dir());
+    let temp_roots = [tmp, PathBuf::from("/tmp"), PathBuf::from("/private/tmp")];
+    let in_home = home.as_ref().is_some_and(|h| resolved.starts_with(h));
+    let in_tmp = temp_roots.iter().any(|root| {
+        let root = canonical_prefix(root);
+        resolved.starts_with(root)
+    });
+    if !in_home && !in_tmp {
+        return Err(format!(
+            "path {raw:?} is outside the allowed scope (home or temp)"
+        ));
+    }
+    if let Some(home) = &home
+        && resolved.starts_with(home)
+    {
+        let deny = [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gcloud",
+            "Library/Keychains",
+            "Library/Application Support/rustdive",
+            ".qoder",
+        ];
+        for d in deny {
+            if resolved.starts_with(home.join(d)) {
+                return Err(format!("path {raw:?} is in a protected location"));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn read_scoped_file(raw: &str) -> Result<String, String> {
+    let path = scoped_path(raw, false)?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!("{} is a directory", path.display()));
+    }
+    if meta.len() > MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "{} is larger than {MAX_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn write_scoped_file(raw: &str, text: &str) -> Result<String, String> {
+    let path = scoped_path(raw, true)?;
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(format!("text is larger than {MAX_FILE_BYTES} bytes"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp.{}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() as usize != bytes.len() {
+        return Err(format!(
+            "{} has {} bytes after write, expected {}",
+            path.display(),
+            meta.len(),
+            bytes.len()
+        ));
+    }
+    Ok(format!("wrote {} bytes to {}", bytes.len(), path.display()))
+}
+
+pub fn list_scoped_dir(raw: &str) -> Result<String, String> {
+    let path = scoped_path(raw, false)?;
+    let mut names: Vec<String> = std::fs::read_dir(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    if names.len() > 200 {
+        names.truncate(200);
+        names.push("… (more entries)".into());
+    }
+    if names.is_empty() {
+        Ok("(empty directory)".into())
+    } else {
+        Ok(names.join("\n"))
+    }
+}
+
+/// Read-only commands the planner may run, mapped to absolute binaries so a
+/// PATH entry cannot redirect them. No shell is involved and shell
+/// metacharacters are refused before anything is spawned.
+pub const ALLOWED_COMMANDS: &[(&str, &str)] = &[
+    ("ls", "/bin/ls"),
+    ("pwd", "/bin/pwd"),
+    ("date", "/bin/date"),
+    ("uname", "/usr/bin/uname"),
+    ("whoami", "/usr/bin/whoami"),
+    ("hostname", "/bin/hostname"),
+    ("df", "/bin/df"),
+    ("cat", "/bin/cat"),
+    ("head", "/usr/bin/head"),
+    ("tail", "/usr/bin/tail"),
+    ("wc", "/usr/bin/wc"),
+    ("stat", "/usr/bin/stat"),
+    ("file", "/usr/bin/file"),
+];
+
+pub fn run_scoped_command(command: &str) -> Result<String, String> {
+    let command = command.trim();
+    if command.is_empty() || command.chars().count() > 500 {
+        return Err("command must be 1..500 characters".into());
+    }
+    if command.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '|' | '&' | ';' | '>' | '<' | '`' | '$' | '(' | ')' | '\\' | '"' | '\'' | '\n'
+            )
+    }) {
+        return Err("command contains shell metacharacters — plain read-only commands only".into());
+    }
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 20 {
+        return Err("command needs a program and at most 20 arguments".into());
+    }
+    let program = parts[0];
+    let Some(bin) = ALLOWED_COMMANDS
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, bin)| *bin)
+    else {
+        return Err(format!(
+            "{program:?} is not in the read-only command allowlist ({})",
+            ALLOWED_COMMANDS
+                .iter()
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    let mut args: Vec<String> = Vec::new();
+    for arg in &parts[1..] {
+        if arg.starts_with('-')
+            || arg.chars().all(|c| c.is_ascii_digit())
+            || (program == "date" && arg.starts_with('+'))
+        {
+            args.push((*arg).to_string());
+            continue;
+        }
+        let resolved = scoped_path(arg, false)?;
+        args.push(resolved.display().to_string());
+    }
+    let out = std::process::Command::new(bin)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("{program} failed: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            return Err(format!("{program}: {}", err.trim()));
+        }
+        return Err(format!(
+            "{program} exited with {}",
+            out.status.code().unwrap_or(-1)
+        ));
+    }
+    if text.chars().count() > 6000 {
+        text = text.chars().take(6000).collect();
+        text.push_str("\n… (truncated)");
+    }
+    Ok(text)
+}
+
+/// Text of the current Safari tab through the running app, including pages
+/// behind a login. Uses AppleScript's `source` (the same session, no cookie
+/// export); a page with no readable text returns `Err`.
+pub fn safari_page() -> Result<String, String> {
+    let script = r#"tell application "Safari"
+    if (count of windows) = 0 then return "NO_WINDOW"
+    with timeout of 5 seconds
+        set u to URL of current tab of front window
+        set s to source of current tab of front window
+        return u & "\n" & s
+    end timeout
+end tell"#;
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| format!("osascript failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "Safari refused the AppleScript request".into()
+        } else {
+            err.chars().take(300).collect()
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let raw = raw.trim();
+    if raw == "NO_WINDOW" || raw.is_empty() {
+        return Err("Safari has no open window".into());
+    }
+    let (url, html) = raw.split_once('\n').unwrap_or(("", raw));
+    let text = html_to_text(html);
+    if text.is_empty() {
+        return Err("the current Safari tab has no readable text".into());
+    }
+    let mut out = if url.trim().is_empty() {
+        text
+    } else {
+        format!("URL: {}\n{}", url.trim(), text)
+    };
+    if out.chars().count() > 8000 {
+        out = out.chars().take(8000).collect();
+        out.push_str("\n… (truncated)");
+    }
+    Ok(out)
+}
+
 pub trait Host {
     /// Reads the tree and seals it.
     fn capture(&mut self) -> Result<SceneSnapshot, String>;
@@ -205,6 +491,41 @@ pub trait Host {
     /// Fetch a web page and return its visible text (bounded).
     fn fetch_url(&mut self, _url: &str) -> Result<String, String> {
         Err("this host cannot fetch URLs".into())
+    }
+
+    /// Titles of the app's open windows, front to back.
+    fn windows(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Raises one window of the app by title and confirms it is focused.
+    fn focus_window(&mut self, _title: &str) -> Result<String, String> {
+        Err("this host cannot focus windows".into())
+    }
+
+    /// Reads a text file under the allowed scope (home or temp).
+    fn read_file(&mut self, _path: &str) -> Result<String, String> {
+        Err("this host cannot read files".into())
+    }
+
+    /// Writes a text file under the allowed scope and verifies its size.
+    fn write_file(&mut self, _path: &str, _text: &str) -> Result<String, String> {
+        Err("this host cannot write files".into())
+    }
+
+    /// Lists a directory under the allowed scope.
+    fn list_dir(&mut self, _path: &str) -> Result<String, String> {
+        Err("this host cannot list directories".into())
+    }
+
+    /// Runs a read-only command from the allowlist with scoped path arguments.
+    fn run_command(&mut self, _command: &str) -> Result<String, String> {
+        Err("this host cannot run commands".into())
+    }
+
+    /// Reads the current Safari tab's visible text through the running app.
+    fn read_page(&mut self) -> Result<String, String> {
+        Err("this host cannot read a browser page".into())
     }
 }
 
@@ -699,6 +1020,44 @@ impl Host for MacHost {
             action: format!("pixel click {x:.0},{y:.0} pt"),
             performed: ok,
         })
+    }
+
+    fn windows(&mut self) -> Vec<String> {
+        self.handle
+            .windows()
+            .into_iter()
+            .map(|(title, _)| title)
+            .collect()
+    }
+
+    fn focus_window(&mut self, title: &str) -> Result<String, String> {
+        let focused = self
+            .handle
+            .raise_window(title)
+            .map_err(|e| format!("focus_window: {e}"))?;
+        self.tree = None;
+        self.menus.clear();
+        Ok(format!("focused window {focused:?}"))
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<String, String> {
+        read_scoped_file(path)
+    }
+
+    fn write_file(&mut self, path: &str, text: &str) -> Result<String, String> {
+        write_scoped_file(path, text)
+    }
+
+    fn list_dir(&mut self, path: &str) -> Result<String, String> {
+        list_scoped_dir(path)
+    }
+
+    fn run_command(&mut self, command: &str) -> Result<String, String> {
+        run_scoped_command(command)
+    }
+
+    fn read_page(&mut self) -> Result<String, String> {
+        safari_page()
     }
 
     fn fetch_url(&mut self, url: &str) -> Result<String, String> {

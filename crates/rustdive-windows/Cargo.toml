@@ -1,0 +1,10 @@
+[package]
+name = "rustdive-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Windows backend: it compiles, it implements nothing yet"
+
+[dependencies]
+rustdive-core.workspace = true

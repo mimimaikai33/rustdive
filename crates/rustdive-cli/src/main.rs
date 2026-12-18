@@ -77,6 +77,9 @@ USAGE
     rustdive config unset --role embed|llm|planner|decider|vision|caption
     rustdive workflows           Recorded goals and their steps: list, forget GOAL,
                                  clear
+    rustdive jobs                Durable tasks with checkpoints: list, or show ID
+                                 (running, paused, blocked, done). Resume with
+                                 `rustdive do --pid P --job ID` or --resume
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -106,7 +109,8 @@ USAGE
                                  open or read a URL, and fall back to OCR and a
                                  grounding model when the tree has no match. A
                                  step whose goal names several elements is
-                                 refused, not guessed
+                                 retried once, then refused, not guessed. --job ID
+                                 or --resume continues a durable task
     rustdive rate --pid P GOAL   Clicks per minute: resolve, press, verdict, with
                                  per-stage percentiles. --cold is the control that
                                  drops the tree generation, --no-act presses nothing
@@ -195,6 +199,78 @@ fn workflows_cmd(args: &[String]) -> Result<(), u8> {
         other => {
             eprintln!("Unknown workflows command: {other}");
             eprintln!("    rustdive workflows [list|forget GOAL|clear]");
+            Err(64)
+        }
+    }
+}
+
+fn jobs_cmd(args: &[String]) -> Result<(), u8> {
+    let all = rustdive::jobs::load();
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" | "" => {
+            if all.is_empty() {
+                println!("No jobs.");
+                return Ok(());
+            }
+            for j in &all {
+                println!(
+                    "{}  {:<8}  {}/{} step(s)  {}",
+                    j.id,
+                    j.status.tag(),
+                    j.completed_steps().len(),
+                    j.steps.len(),
+                    j.goal
+                );
+                if !j.phase.trim().is_empty() {
+                    println!("    phase: {}", j.phase);
+                }
+            }
+            Ok(())
+        }
+        "show" => {
+            let id = args.get(1).map(String::as_str).unwrap_or("");
+            let Some(j) = all.iter().find(|j| j.id == id) else {
+                eprintln!("No job {id:?}.");
+                return Err(1);
+            };
+            println!("Id        {}", j.id);
+            println!("Goal      {}", j.goal);
+            println!("Status    {}", j.status.tag());
+            println!("Phase     {}", j.phase);
+            if !j.subgoals.is_empty() {
+                println!("Subgoals  {}", j.subgoals.join(" · "));
+            }
+            for (i, s) in j.steps.iter().enumerate() {
+                println!(
+                    "  {}. {} {:?} -> {}{}",
+                    i + 1,
+                    s.action,
+                    s.goal,
+                    s.result,
+                    if s.note.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", s.note)
+                    }
+                );
+            }
+            if !j.open_goals().is_empty() {
+                println!("Open      {}", j.open_goals().join(" · "));
+            }
+            for d in &j.decisions {
+                println!("Decision  {d}");
+            }
+            for a in &j.artifacts {
+                println!("Artifact  {a}");
+            }
+            if !j.result.trim().is_empty() {
+                println!("Result    {}", j.result);
+            }
+            Ok(())
+        }
+        other => {
+            eprintln!("Unknown jobs command: {other}");
+            eprintln!("    rustdive jobs [list|show ID]");
             Err(64)
         }
     }
@@ -327,15 +403,24 @@ fn main() -> ExitCode {
             // words belong to the same sentence.
             let done = flag_values(&args, "--done");
             let prefetch = flag_value(&args, "--prefetch");
+            let job = flag_value(&args, "--job");
+            let resume = args.iter().any(|a| a == "--resume");
             let goal = positional(
                 &args,
-                &["--pid", "--settle", "--max-steps", "--done", "--prefetch"],
+                &[
+                    "--pid",
+                    "--settle",
+                    "--max-steps",
+                    "--done",
+                    "--prefetch",
+                    "--job",
+                ],
             )
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
             match pid {
-                Some(p) if !goal.trim().is_empty() => {
+                Some(p) if !goal.trim().is_empty() || resume || job.is_some() => {
                     let options = rustdive::planner::Options {
                         confirm,
                         dry,
@@ -345,6 +430,8 @@ fn main() -> ExitCode {
                         ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
                         done,
                         prefetch,
+                        job,
+                        resume,
                     };
                     if rustdive::planner::run(p, goal.trim(), &options) {
                         ExitCode::SUCCESS
@@ -355,7 +442,8 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
-                         [--max-steps 0=auto] [--ask-stdin] [--settle 180] [--done STEP]…"
+                         [--max-steps 0=auto] [--ask-stdin] [--settle 180] [--done STEP]… \
+                         [--job ID | --resume]"
                     );
                     ExitCode::from(64)
                 }
@@ -1024,6 +1112,10 @@ fn main() -> ExitCode {
             }
         }
         Some("workflows") => match workflows_cmd(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => ExitCode::from(code),
+        },
+        Some("jobs") => match jobs_cmd(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(code) => ExitCode::from(code),
         },

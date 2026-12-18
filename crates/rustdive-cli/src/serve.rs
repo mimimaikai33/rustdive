@@ -2351,6 +2351,8 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 "cache": {"hits": hits, "misses": misses},
                 "model": state.embedder.as_ref().map(|e| e.endpoint.label()),
                 "warm": &state.warm_state,
+                "planner": crate::config::resolve_planner().0.map(|m| m.model),
+                "planner_fallback": crate::config::resolve_planner_fallback().map(|m| m.model),
             })
         }
 

@@ -39,5 +39,5 @@ jobs:
       # `--locked` makes the run use the committed lockfile. Without it a run
       # can resolve versions newer than the ones anybody tested and go red for
       # a reason that is not in the diff.
-      - run: cargo check -p rustdive-core -p rustdive-linux --all-targets --locked
+      - run: cargo check -p rustdive-core -p rustdive-linux -p rustdive-windows --all-targets --locked
       - run: cargo test -p rustdive-core --release --locked

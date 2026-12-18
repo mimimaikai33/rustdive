@@ -287,6 +287,16 @@ pub fn menue(b: &Snapshot) -> Vec<Zeile> {
             (Some(m), false) => zeilen.push(Zeile::Text(format!("Path 2 {warm} · {m}"))),
             (None, _) => zeilen.push(Zeile::Text("Path 2 no model loaded".into())),
         }
+        if let Some(planner) = p.get("planner").and_then(Value::as_str) {
+            let fallback = p
+                .get("planner_fallback")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            zeilen.push(Zeile::Text(match fallback {
+                Some(fb) if fb != planner => format!("Planner {planner} → {fb}"),
+                _ => format!("Planner {planner}"),
+            }));
+        }
 
         if let Some(c) = p.get("cache") {
             zeilen.push(Zeile::Text(format!(

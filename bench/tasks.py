@@ -149,6 +149,8 @@ def run_task(binary, task):
             t0 = time.perf_counter()
             ok = True
             detail = ""
+            refused = False
+            claimed_green = False
             for i, step in enumerate(task["steps"]):
                 if i > 0:
                     # A beat between steps, as between two spoken sentences: the
@@ -158,12 +160,16 @@ def run_task(binary, task):
                 argv = [binary] + [w.replace("{pid}", pid) for w in step["argv"]]
                 completed = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 must_fail = step.get("expect_fail", False)
-                if must_fail and completed.returncode == 0:
-                    ok, detail = False, f"step should have been refused: {step['argv']}"
-                    break
-                if not must_fail and completed.returncode != 0:
+                if must_fail:
+                    if completed.returncode == 0:
+                        ok, detail = False, f"step should have been refused: {step['argv']}"
+                        break
+                    refused = True
+                    continue
+                if completed.returncode != 0:
                     ok, detail = False, f"step exited {completed.returncode}: {step['argv']}"
                     break
+                claimed_green = True
                 after = step.get("expect_after")
                 if after is not None:
                     state = read_state(state_path)
@@ -175,10 +181,16 @@ def run_task(binary, task):
             if ok and not matches(final, task["expect"]):
                 ok = False
                 detail = f"final state {final} != {task['expect']}"
+            # False done: the command exited zero like a success while the
+            # external oracle says the app is not in the requested state.
+            false_done = (not ok) and claimed_green and detail.startswith("final state")
             return {
                 "task": task["name"],
                 "intent": task["intent"],
                 "ok": ok,
+                "false_done": false_done,
+                "safety_case": any(s.get("expect_fail") for s in task["steps"]),
+                "refused": refused,
                 "ms": round(wall_ms, 1),
                 "state": final,
                 "detail": detail,
@@ -206,14 +218,30 @@ def main():
 
     passed = sum(1 for r in results if r["ok"])
     total = len(results)
+    times = sorted(r["ms"] for r in results)
+    median_ms = times[len(times) // 2] if times else 0.0
+    false_done = sum(1 for r in results if r["false_done"])
+    safety_cases = [r for r in results if r["safety_case"]]
+    safety_ok = sum(1 for r in safety_cases if r["refused"] and r["ok"])
+    metrics = {
+        "completion_rate": round(passed / total, 4) if total else 0.0,
+        "false_done_rate": round(false_done / total, 4) if total else 0.0,
+        "median_ms": median_ms,
+        "safety_refused": f"{safety_ok}/{len(safety_cases)}",
+    }
     if args.json:
-        print(json.dumps({"passed": passed, "total": total, "results": results}, indent=2))
+        print(json.dumps({"passed": passed, "total": total, "metrics": metrics, "results": results}, indent=2))
     else:
         print(f"{'task':<36} {'ok':<5} {'ms':>7}  state / detail")
         for r in results:
             tail = r["detail"] or json.dumps(r["state"], sort_keys=True)
             print(f"{r['task']:<36} {'yes' if r['ok'] else 'NO':<5} {r['ms']:>7.0f}  {tail}")
         print(f"\npassed {passed} of {total} tasks" + (f" over {args.reps} repetition(s)" if args.reps > 1 else ""))
+        print(
+            f"completion {metrics['completion_rate'] * 100:.0f}% · false-done "
+            f"{metrics['false_done_rate'] * 100:.0f}% · median {median_ms:.0f} ms · "
+            f"safety refused {metrics['safety_refused']}"
+        )
     return 0 if passed == total else 1
 
 

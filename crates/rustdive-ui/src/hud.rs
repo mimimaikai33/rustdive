@@ -397,6 +397,10 @@ impl Listener {
 struct ResumeState {
     goal: String,
     done: Vec<String>,
+    /// Durable job id, so the resume attaches to the same checkpoints.
+    job: Option<String>,
+    /// Whether the composer may continue on its own after the person paused.
+    auto: bool,
 }
 
 enum Msg {
@@ -663,7 +667,7 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
         .get("model_round_trips")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if stop == "done" {
+    let (text, mut note) = if stop == "done" {
         let answer = summary
             .get("answer")
             .and_then(Value::as_str)
@@ -688,7 +692,29 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
             format!("Plan stopped at {stop} — {green} of {count} step(s)."),
             format!("Planner · {stop} · {ms:.0} ms"),
         )
+    };
+    if let Some(items) = summary.get("artifacts").and_then(Value::as_array) {
+        let mut joined = items
+            .iter()
+            .filter_map(Value::as_str)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if joined.chars().count() > 120 {
+            joined = joined.chars().take(117).collect::<String>() + "...";
+        }
+        if !joined.is_empty() {
+            note = format!("{note} · {joined}");
+        }
     }
+    if let Some(reason) = summary
+        .get("fallback")
+        .and_then(Value::as_str)
+        .filter(|r| !r.trim().is_empty())
+    {
+        note = format!("{note} · fallback: {reason}");
+    }
+    (text, note)
 }
 
 /// Reads `rustdive do --json` output: step lines and the summary line.
@@ -736,6 +762,20 @@ struct PlannerRun {
     resume: Option<ResumeState>,
 }
 
+/// Steps a job already completed, for the HUD's resume seed.
+fn resume_from_job(job: &rustdive::jobs::Job) -> ResumeState {
+    ResumeState {
+        goal: job.goal.clone(),
+        done: job
+            .completed_steps()
+            .iter()
+            .map(|s| s.goal.clone())
+            .collect(),
+        job: Some(job.id.clone()),
+        auto: job.status == rustdive::jobs::Status::Paused,
+    }
+}
+
 /// Runs the deeper LLM planner (`rustdive do`) for an open-ended goal that
 /// neither the router nor the single-step ranker could complete. The planner
 /// presses only through the same gate, brake and journal as everything else.
@@ -744,6 +784,7 @@ struct PlannerRun {
 fn planner_fallback(
     goal: &str,
     done: &[String],
+    job: Option<&str>,
     tx: &mpsc::Sender<Msg>,
     prefix: &[String],
 ) -> Option<PlannerRun> {
@@ -763,11 +804,17 @@ fn planner_fallback(
         "--settle".into(),
         "2500".into(),
     ];
+    if let Some(id) = job {
+        args.push("--job".into());
+        args.push(id.to_string());
+    }
     for g in done {
         args.push("--done".into());
         args.push(g.clone());
     }
-    args.push(goal.to_string());
+    if !goal.trim().is_empty() {
+        args.push(goal.to_string());
+    }
     let seed = take_seed(goal);
     let mut command = std::process::Command::new(cli);
     command
@@ -845,10 +892,34 @@ fn planner_fallback(
     }
     let summary = summary?;
     let stop = summary.get("stop").and_then(Value::as_str).unwrap_or("");
-    let resume = if stop == "human-input" {
+    let job_id = summary
+        .get("job")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| job.map(str::to_string));
+    // A paused or blocked plan stays resumable; the person says "Weiter" or
+    // the composer continues itself after a human interruption.
+    let resumable = matches!(
+        stop,
+        "human-input"
+            | "stopped"
+            | "barge-in"
+            | "unverified"
+            | "red"
+            | "not-found"
+            | "ambiguous"
+            | "disabled"
+            | "model"
+            | "unparsed"
+            | "repeat"
+            | "budget"
+    );
+    let resume = if resumable {
         Some(ResumeState {
             goal: goal.to_string(),
             done: done_goals,
+            job: job_id,
+            auto: matches!(stop, "human-input"),
         })
     } else {
         None
@@ -888,7 +959,7 @@ fn spawn_work(
         if let Some(seed) = resume_seed {
             // "Weiter": run the planner again with the interrupted goal and the
             // steps that already landed as history.
-            match planner_fallback(&seed.goal, &seed.done, &tx, &[]) {
+            match planner_fallback(&seed.goal, &seed.done, seed.job.as_deref(), &tx, &[]) {
                 Some(run) => {
                     trace = run.trace;
                     text = run.text;
@@ -910,7 +981,7 @@ fn spawn_work(
             note = outcome.note;
             speak = outcome.ok && intent::speaks_actions(mode);
             if !outcome.ok
-                && let Some(run) = planner_fallback(&goal, &[], &tx, &trace)
+                && let Some(run) = planner_fallback(&goal, &[], None, &tx, &trace)
             {
                 text = run.text;
                 note = run.note;
@@ -1043,7 +1114,7 @@ fn spawn_work(
                     speak = outcome.ok && intent::speaks_actions(mode);
                     if !outcome.ok
                         && allow_planner
-                        && let Some(run) = planner_fallback(&goal, &[], &tx, &trace)
+                        && let Some(run) = planner_fallback(&goal, &[], None, &tx, &trace)
                     {
                         text = run.text;
                         note = run.note;
@@ -1154,17 +1225,35 @@ pub fn run() -> std::process::ExitCode {
         }
     };
 
+    // Hold-to-talk: with `hotkey_hold=on` the activation shortcut opens the
+    // microphone while held and closes it on release. The menu bar writes the
+    // press state to a file both processes can see.
+    let hold_mode =
+        rustdive::config::setting("hotkey_hold").is_some_and(|v| v.eq_ignore_ascii_case("on"));
+    let hold_file = rustdive::serve::journal_path().with_file_name("hold.state");
+    let read_hold = || -> Option<String> {
+        std::fs::read_to_string(&hold_file)
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    let mut hold_state: Option<String> = if hold_mode { read_hold() } else { None };
+    let hold_down = hold_mode && hold_state.as_deref() == Some("down");
+    let mut hold_released_at: Option<Instant> = None;
+
     // The panel opens with the microphone on: the first thing a person does is
     // talk. The state says "starting" until the helper reports the microphone
     // attached, so the orb never says "Listening" while the recognizer is
-    // still cold and the first words would be lost.
-    if start_listen(&mut listener, &tx) {
-        mode = "starting";
-        patch(&fenster, &state, |s| s.mode = "starting");
-    } else {
-        patch(&fenster, &state, |s| {
-            s.note = "No speech helper — type below.".into();
-        });
+    // still cold and the first words would be lost. In hold mode the mic waits
+    // for the shortcut instead.
+    if !hold_mode || hold_down {
+        if start_listen(&mut listener, &tx) {
+            mode = "starting";
+            patch(&fenster, &state, |s| s.mode = "starting");
+        } else {
+            patch(&fenster, &state, |s| {
+                s.note = "No speech helper — type below.".into();
+            });
+        }
     }
 
     // Early execution while the person is still speaking: the latest partial
@@ -1190,8 +1279,12 @@ pub fn run() -> std::process::ExitCode {
     // The gate's question while the planner waits for a yes or no.
     let mut approval_question: Option<String> = None;
     // A plan a person interrupted: "continue" resumes it, and after they pause
-    // it resumes on its own.
-    let mut resume_state: Option<ResumeState> = None;
+    // it resumes on its own. After an app restart the latest paused/blocked job
+    // from disk takes its place, so the thread survives a restart.
+    let jobs_path = rustdive::jobs::path();
+    let _ = rustdive::jobs::pause_stale_running_at(&jobs_path);
+    let mut resume_state: Option<ResumeState> =
+        rustdive::jobs::latest_resumable_at(&jobs_path).map(|j| resume_from_job(&j));
 
     // The window size follows the card, not the other way round: every tick
     // moves the frame a step toward the size this state asks for, so the panel
@@ -1206,6 +1299,47 @@ pub fn run() -> std::process::ExitCode {
                 l.stop();
             }
             return std::process::ExitCode::SUCCESS;
+        }
+
+        if hold_mode {
+            let now_state = read_hold();
+            if now_state != hold_state {
+                hold_state = now_state;
+                match hold_state.as_deref() {
+                    Some("down") => {
+                        hold_released_at = None;
+                        live = true;
+                        let was_running = listener.is_some();
+                        if start_listen(&mut listener, &tx)
+                            && !was_running
+                            && (mode == "idle" || mode == "listening")
+                        {
+                            mode = "starting";
+                            patch(&fenster, &state, |s| s.mode = "starting");
+                        }
+                    }
+                    Some("up") => {
+                        live = false;
+                        hold_released_at = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+            // Released without a final (silence, no words): close the mic after
+            // a short grace so the orb does not stay listening forever.
+            if !live
+                && let Some(at) = hold_released_at
+                && at.elapsed() >= Duration::from_millis(3500)
+            {
+                if let Some(mut l) = listener.take() {
+                    l.stop();
+                }
+                if mode == "listening" || mode == "starting" {
+                    mode = "idle";
+                    patch(&fenster, &state, |s| s.mode = "idle");
+                }
+                hold_released_at = None;
+            }
         }
 
         // A reset asked for in the workspace Settings card: clear the same
@@ -2068,6 +2202,7 @@ pub fn run() -> std::process::ExitCode {
         // sentence, nothing pending, the person's own input quiet for 1.5 s
         // and the interruption 2.2 s old.
         if let Some(seed) = resume_state.clone()
+            && seed.auto
             && partial_text.trim().is_empty()
             && pending.is_empty()
             && approval_question.is_none()

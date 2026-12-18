@@ -421,6 +421,7 @@ fn settings_json() -> serde_json::Value {
     let (embed, _, _) = rustdive::config::resolve_embed();
     let (llm, _, _) = rustdive::config::resolve_llm();
     let (planner, _, _) = rustdive::config::resolve_planner();
+    let planner_fallback = rustdive::config::resolve_planner_fallback();
     let (decider, _, _) = rustdive::config::resolve_decider();
     serde_json::json!({
         "embed": mask(&cfg.embed),
@@ -432,6 +433,8 @@ fn settings_json() -> serde_json::Value {
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
         "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
         "resolved_planner": planner.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "resolved_planner_fallback": planner_fallback.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "planner_timeout_s": rustdive::config::planner_timeout().as_secs_f64(),
         "resolved_decider": decider.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
         "prefs": {
             "instructions": rustdive::config::instructions().unwrap_or_default(),
@@ -442,6 +445,7 @@ fn settings_json() -> serde_json::Value {
             "keep_focus": rustdive::config::setting("keep_focus").unwrap_or_else(|| "auto".into()),
             "workflow_recording": rustdive::config::setting("workflow_recording").unwrap_or_else(|| "on".into()),
             "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
+            "hotkey_hold": rustdive::config::setting("hotkey_hold").unwrap_or_else(|| "off".into()),
         },
         "error": err,
     })
@@ -596,6 +600,7 @@ fn cmd(url: &str) -> Option<Cmd> {
                     | "keep_focus"
                     | "workflow_recording"
                     | "hotkey"
+                    | "hotkey_hold"
             );
             if !known {
                 return None;
