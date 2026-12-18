@@ -460,13 +460,7 @@ mod imp {
         ) -> *mut std::ffi::c_void;
         fn CGContextDrawImage(context: *mut std::ffi::c_void, rect: CGRect, image: CGImageRef);
         fn CGContextRelease(context: *mut std::ffi::c_void);
-        fn CGContextSetRGBFillColor(
-            context: *mut std::ffi::c_void,
-            r: f64,
-            g: f64,
-            b: f64,
-            a: f64,
-        );
+        fn CGContextSetRGBFillColor(context: *mut std::ffi::c_void, r: f64, g: f64, b: f64, a: f64);
         fn CGContextSetRGBStrokeColor(
             context: *mut std::ffi::c_void,
             r: f64,
@@ -983,7 +977,9 @@ mod imp {
         if w == 0 || h == 0 {
             return Err(SourceError::Os("capture has no pixels".into()));
         }
-        let scale = (MAX_SIDE as f64 / w as f64).min(MAX_SIDE as f64 / h as f64).min(1.0);
+        let scale = (MAX_SIDE as f64 / w as f64)
+            .min(MAX_SIDE as f64 / h as f64)
+            .min(1.0);
         let out_w = ((w as f64 * scale).round() as usize).max(1);
         let out_h = ((h as f64 * scale).round() as usize).max(1);
         let mut buffer = vec![0u8; out_w * out_h * 4];
@@ -1028,17 +1024,20 @@ mod imp {
                         x,
                         y: out_h as f64 - y - rh,
                     },
-                    size: CGSize { width: rw, height: rh },
+                    size: CGSize {
+                        width: rw,
+                        height: rh,
+                    },
                 }
             };
             for (number, rect) in marks {
                 if *number == 0 || !rect.area().is_finite() || rect.area() <= 0.0 {
                     continue;
                 }
-                let x = rect.x as f64 * scale;
-                let y = rect.y as f64 * scale;
-                let rw = rect.w as f64 * scale;
-                let rh = rect.h as f64 * scale;
+                let x = rect.x * scale;
+                let y = rect.y * scale;
+                let rw = rect.w * scale;
+                let rh = rect.h * scale;
                 // Outline the element so the badge is visibly attached to it.
                 CGContextSetRGBStrokeColor(ctx, 0.92, 0.12, 0.12, 1.0);
                 CGContextSetLineWidth(ctx, 2.0);
@@ -1080,7 +1079,9 @@ mod imp {
             CGContextRelease(ctx);
             CGColorSpaceRelease(space);
             if annotated.is_null() {
-                return Err(SourceError::Os("annotated image could not be created".into()));
+                return Err(SourceError::Os(
+                    "annotated image could not be created".into(),
+                ));
             }
             let out = png(annotated);
             super::CGImageRelease(annotated);

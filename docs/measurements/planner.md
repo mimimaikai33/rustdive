@@ -423,9 +423,10 @@ reported above.
 
 Measured 2026-12-18 on the same M4 with the release binary, local Ollama
 `qwen3.5:4b` as `planner`/`llm` and `ahmadwaqar/holo-3.1:4b-q4` as `vision`.
-The planner asks `/api/show` once per connection and attaches a downscaled
-screenshot (long edge 1280 px) with numbered boxes at the same elements the
-prompt lists; a `#N` goal resolves to that exact node.
+The planner asks the endpoint's model capabilities once per connection
+(`/api/show` on Ollama, `/v1/models` on OpenAI-compatible servers) and attaches
+a downscaled screenshot (long edge 1280 px) with numbered boxes at the same
+elements the prompt lists; a `#N` goal resolves to that exact node.
 
 * One dry step in Notes with the annotated screenshot: 4.4–10.7 s model time
   across runs; the same first step text-only: 4.6–5.3 s. A failed image request
@@ -447,3 +448,38 @@ prompt lists; a `#N` goal resolves to that exact node.
 Notes' Accessibility tree reports the "Neue Notiz" menu item as disabled while
 the menu is closed, so the prompt accepts key chords (`cmd+n`) and keeps
 goal-related menu commands beyond the 60-item menu cap.
+
+
+## 10. Spark DeepSeek as vision planner
+
+Measured 2026-12-18 on the same M4 with the debug binary
+(`target/debug/rustdive`). The configured `planner` is now
+`deepseek-v4.1-flash` on `100.105.13.60:8080`; `llm`, `decider`, `vision` and
+`caption` stay on the local Ollama stack. Spark's `/api/show` answers 200 but
+does not list capabilities, while `/v1/models` reports `capabilities.vision:
+true` and `input_types: ["text", "image"]`; the planner probe reads that list
+first (with its own short-lived connection so a missing `/api/show` cannot
+discard the chat connection).
+
+The same fixture goal as section 8, **"Press Save, then Clear, then Add"**,
+`--confirm --max-steps 6`, fresh fixture and an isolated HOME per repetition
+(no workflow replay), four model steps including `done`:
+
+| Rep | Whole loop | Model | Round trips | Screenshot steps | State oracle |
+|---|---|---|---|---|---|
+| 1 | 25407.0 ms | 24173 ms | 4 | 4 of 4 | `{count:1, saved:true}` |
+| 2 | 26274.7 ms | 25078 ms | 4 | 4 of 4 | `{count:1, saved:true}` |
+| 3 | 35661.6 ms | 34420 ms | 4 | 4 of 4 | `{count:1, saved:true}` |
+
+Median **26274.7 ms** whole loop / **25078 ms** model; every step carried the
+annotated screenshot and the model proposed `press Save`, `press Clear`,
+`press Add`, then `done`, each press green and confirmed by the fixture state
+file. A separate `--dry-run --max-steps 1` step took 6.0 s model time and
+proposed `press "Save"` with the screenshot attached.
+
+The local 4B model remains faster on the simple three-click fixture (section 8);
+Spark is the stronger planner for harder goals and brings native vision into
+the same step. The typing variant "Type Ada into the Name field, then press
+Save" is not scored: the plan and screenshot path ran, but in this standalone
+debug check the oracle `name` stayed empty because keystroke typing belongs to
+the signed bundle service, which was not running.

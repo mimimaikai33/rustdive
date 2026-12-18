@@ -525,7 +525,9 @@ enum Cmd {
     /// Clear the composer's session memory from the Settings view.
     ResetMemory,
     /// Forget one recorded workflow (by its goal).
-    WorkflowDelete { goal: String },
+    WorkflowDelete {
+        goal: String,
+    },
     /// Forget every recorded workflow.
     WorkflowClear,
     Refresh,

@@ -105,14 +105,7 @@ pub fn setting(key: &str) -> Option<String> {
 pub fn set_setting(key: &str, value: Option<&str>) -> Result<PathBuf, String> {
     if matches!(
         key,
-        "version"
-            | "embed"
-            | "llm"
-            | "planner"
-            | "decider"
-            | "vision"
-            | "caption"
-            | "instructions"
+        "version" | "embed" | "llm" | "planner" | "decider" | "vision" | "caption" | "instructions"
     ) {
         return Err(format!("{key} is not a free setting"));
     }

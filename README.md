@@ -154,14 +154,14 @@ Six roles, not interchangeable. Each can point at any plain HTTP/1.1 endpoint �
 |---|---|---|
 | `embed` | ranks tree candidates for path 2 | local embedding endpoint at `127.0.0.1:11434` |
 | `llm` | wording expansion, answers, one-word checks, drafts, triage | none |
-| `planner` | plans the steps of `do` one at a time: tree and menu text, OCR text when the tree is thin, a Set-of-Mark screenshot when the model accepts images, pixel grounding fallback, web search/open/read actions, auto-replay of near-identical recorded workflows; falls back to `llm` | none (same as `llm`) |
+| `planner` | plans the steps of `do` one at a time: tree and menu text, OCR text when the tree is thin, a Set-of-Mark screenshot when the model accepts images (capability read from `/v1/models`, or `/api/show` on Ollama), pixel grounding fallback, web search/open/read actions, auto-replay of near-identical recorded workflows; falls back to `llm` | none (same as `llm`) |
 | `decider` | answers the one-word checks: intent classification and output safety | none (same as `llm`) |
 | `vision` | grounds a named element to one point (`ground`, default), compares crops (`embed`), or names elements (`caption`) | none |
 | `caption` | describes a visual-only keyframe for `stream`; separate from `vision` so captioning is opt-in and never replaces grounding | none |
 
 The pixel path works without `vision`: `rustdive see` and `run --pixels` read text with the system recogniser first, on device, in about 100 ms per megapixel. A vision model is the second opinion, not the first. `vision` defaults to `kind=ground`; a captioning model is never the default role for pixel targets.
 
-**Recommended roles on a 16 GB Apple-silicon Mac.** One local chat model serves `llm` and `planner` (for example `qwen3.5:4b`), and a computer-use grounding model serves `vision --kind ground` (for example Holo3.1-4B Q4). The planner loop stays one step per round trip; a 4B planner is the right size for one JSON step. A 9B-class Q4 model (roughly 5.5 GB) fits 16 GB only if nothing else large is loaded — test for swapping before switching. A 35B-A3B MoE model does not fit locally: run the agent on the Mac and point the `planner` role at a larger machine on the tailnet (for example a DGX Spark) instead; keep the `llm` role local for short answers and classification.
+**Recommended roles on a 16 GB Apple-silicon Mac.** One local chat model serves `llm` and `planner` (for example `qwen3.5:4b`), and a computer-use grounding model serves `vision --kind ground` (for example Holo3.1-4B Q4). The planner loop stays one step per round trip; a 4B planner is the right size for one JSON step. A 9B-class Q4 model (roughly 5.5 GB) fits 16 GB only if nothing else large is loaded — test for swapping before switching. A 35B-A3B MoE model does not fit locally: run the agent on the Mac and point the `planner` role at a larger machine on the tailnet (for example a DGX Spark) instead; keep the `llm` and `decider` roles local for short answers, classification and fast checks. When the planner endpoint advertises image input, the planner attaches the annotated screenshot on every step; `RUSTDIVE_PLANNER_VISION=off` keeps a run text-only.
 
 ```
 rustdive config                                        # what is set, and from where
@@ -389,7 +389,7 @@ RUSTDIVE_PLANNER_URL=host:port   RUSTDIVE_DECIDER_URL=host:port
 RUSTDIVE_VISION_URL=host:port    RUSTDIVE_CAPTION_URL=host:port
 ```
 
-If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context for `planner`, one sentence for `decider`, pixels for `vision`, one keyframe for `caption`. Opt-in, named, and never the default. `RUSTDIVE_PLANNER_VISION=off` makes a vision-capable planner run text-only for a comparison or a slow endpoint.
+If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context and the annotated screenshot for `planner`, one sentence for `decider`, pixels for `vision`, one keyframe for `caption`. Opt-in, named, and never the default. `RUSTDIVE_PLANNER_VISION=off` makes a vision-capable planner run text-only for a comparison or a slow endpoint.
 
 Two more paths can reach the network only when the planner chooses them: `search` and `open_url` hand a URL to the default browser, and `read_url` fetches a http(s) page through `/usr/bin/curl` (http/https only, also across redirects; 8 s timeout, 2 MB cap) and puts its visible text (up to 4000 characters) into the next planner prompt — if the `planner` endpoint is remote, that page text goes there too. Fetched cookies persist in a private `http_cookies.txt` beside the journal; this is not the Safari session, so a page behind a login still has to be opened with `open_url`. Page text that looks like instructions addressed to an AI is prefixed with a warning inside the untrusted-page fence. Nothing fetches a page unless the planner proposes `read_url`. There is no telemetry, no update check, no account. The OCR stage of the pixel path is part of the system, so `see` and `run --pixels` read the screen without any endpoint at all.
 

@@ -25,9 +25,10 @@ use crate::net::Conn;
 pub struct Llm {
     conn: Conn,
     pub model: Model,
-    /// Cached `/api/show` answer: does this model take images? `None` until
+    /// Cached capability answer: does this model take images? `None` until
     /// the planner asks, so classification pays nothing for the probe.
     vision: Option<bool>,
+    timeout: Duration,
 }
 
 impl Llm {
@@ -49,6 +50,7 @@ impl Llm {
             conn,
             model,
             vision: None,
+            timeout,
         })
     }
 
@@ -94,32 +96,97 @@ impl Llm {
         reply_text(&raw)
     }
 
-    /// Does the model behind this connection accept images?
+    /// Does the model behind this endpoint accept images?
     ///
-    /// Ollama's `/api/show` names the model's capabilities; a server without
-    /// that endpoint answers 404 on a still-usable connection, which reads as
-    /// "no". Cached after the first look.
+    /// Two answers, because two server families exist. OpenAI-compatible
+    /// servers (Spark, vLLM) publish `capabilities.vision` or `input_types`
+    /// in `/v1/models`; Ollama leaves that list bare and names capabilities
+    /// in `/api/show`. The probe opens its own short-lived connection: an
+    /// endpoint without `/api/show` answers 404, which discards the socket it
+    /// arrived on, and the chat connection must survive that. Cached after
+    /// the first look.
     pub fn probe_vision(&mut self) -> bool {
         if let Some(known) = self.vision {
             return known;
         }
-        let body = json!({"model": self.model.model}).to_string();
-        let sees = self
-            .conn
-            .post_json("/api/show", &body)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .is_some_and(|v| {
-                v["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")))
-                    || v["model_info"]
-                        .as_object()
-                        .is_some_and(|info| info.keys().any(|k| k.contains("vision")))
-            });
+        let sees = self.probe_vision_once();
         self.vision = Some(sees);
         sees
     }
+
+    fn probe_vision_once(&self) -> bool {
+        let (host, port) = self.model.host_port();
+        let timeout = self.timeout.min(Duration::from_secs(8));
+        let connect = || -> Option<Conn> {
+            let mut conn = Conn::connect(&host, port, timeout).ok()?;
+            if let Some(key) = &self.model.api_key {
+                conn.authorize(key);
+            }
+            Some(conn)
+        };
+
+        let Some(mut probe) = connect() else {
+            return false;
+        };
+        if let Ok(raw) = probe.get("/v1/models")
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(sees) = vision_in_model_list(&v, &self.model.model)
+        {
+            return sees;
+        }
+
+        let Some(mut probe) = (if probe.is_dead() {
+            connect()
+        } else {
+            Some(probe)
+        }) else {
+            return false;
+        };
+        let body = json!({"model": self.model.model}).to_string();
+        probe
+            .post_json("/api/show", &body)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|v| vision_in_show(&v))
+    }
+}
+
+/// Ollama's `/api/show`: capabilities list or a `model_info` key names vision.
+fn vision_in_show(v: &Value) -> bool {
+    v["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")))
+        || v["model_info"]
+            .as_object()
+            .is_some_and(|info| info.keys().any(|k| k.contains("vision")))
+}
+
+/// Vision flag for one model from an OpenAI-style `/v1/models` list.
+///
+/// `Some(false)` only when the entry carries an explicit capability signal;
+/// a bare list (Ollama) has nothing to read here and returns `None` so the
+/// caller can ask `/api/show`.
+fn vision_in_model_list(v: &Value, model: &str) -> Option<bool> {
+    let entries = v["data"].as_array()?;
+    let entry = entries
+        .iter()
+        .find(|e| e["id"].as_str().map(str::trim) == Some(model.trim()))?;
+    if let Some(flag) = entry
+        .pointer("/capabilities/vision")
+        .and_then(Value::as_bool)
+    {
+        return Some(flag);
+    }
+    if let Some(types) = entry["input_types"].as_array() {
+        return Some(types.iter().any(|t| t.as_str() == Some("image")));
+    }
+    if let Some(modalities) = entry
+        .pointer("/architecture/input_modalities")
+        .and_then(Value::as_array)
+    {
+        return Some(modalities.iter().any(|t| t.as_str() == Some("image")));
+    }
+    None
 }
 
 /// The chat-completions request, with reasoning switched off.
@@ -944,10 +1011,149 @@ mod tests {
         let v: Value = serde_json::from_str(&body).unwrap();
         let parts = v["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts[0]["text"], "what is #2?");
-        assert_eq!(
-            parts[1]["image_url"]["url"],
-            "data:image/png;base64,iVA="
-        );
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,iVA=");
     }
 
+    /// A minimal HTTP server for the model client. Every request gets the
+    /// handler's status and body; keep-alive connections are served until the
+    /// client closes them.
+    fn antwort_server(
+        antwort: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static,
+    ) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+        let port = listener.local_addr().unwrap().port();
+        let antwort = std::sync::Arc::new(antwort);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let antwort = std::sync::Arc::clone(&antwort);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    continue;
+                                }
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let need = head_end + 4 + len;
+                        if buf.len() < need {
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    continue;
+                                }
+                            }
+                        }
+                        buf.drain(..need);
+                        let (status, body) = antwort(&path);
+                        let reason = if status == 200 { "OK" } else { "Not Found" };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if s.write_all(resp.as_bytes()).is_err() {
+                            return;
+                        }
+                        let _ = s.flush();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn model_at(port: u16, name: &str) -> Model {
+        Model {
+            url: format!("127.0.0.1:{port}"),
+            model: name.into(),
+            api_key: None,
+            enabled: true,
+            kind: String::new(),
+        }
+    }
+
+    #[test]
+    fn vision_is_detected_from_the_models_list_of_an_openai_server() {
+        // Spark-shaped `/v1/models`: capability lives in the model entry, not
+        // in Ollama's `/api/show`.
+        let port = antwort_server(|path| match path {
+            "/v1/models" => (
+                200,
+                r#"{"object":"list","data":[{"id":"deepseek-v4.1-flash","capabilities":{"vision":true},"input_types":["text","image"]}]}"#,
+            ),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "deepseek-v4.1-flash")).expect("connect");
+        assert!(llm.probe_vision());
+    }
+
+    #[test]
+    fn image_input_types_in_the_model_list_count_as_vision() {
+        let port = antwort_server(|path| match path {
+            "/v1/models" => (
+                200,
+                r#"{"data":[{"id":"other-vl","capabilities":{"vision":true}},{"id":"my-vl","input_types":["text","image"]}]}"#,
+            ),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "my-vl")).expect("connect");
+        assert!(llm.probe_vision());
+    }
+
+    #[test]
+    fn a_text_only_entry_in_a_mixed_model_list_is_not_vision() {
+        let port = antwort_server(|path| match path {
+            "/v1/models" => (
+                200,
+                r#"{"data":[{"id":"vision-model","capabilities":{"vision":true}},{"id":"text-model","capabilities":{"vision":false}}]}"#,
+            ),
+            "/api/show" => (200, r#"{"capabilities":["completion"]}"#),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "text-model")).expect("connect");
+        assert!(!llm.probe_vision());
+    }
+
+    #[test]
+    fn a_missing_show_endpoint_does_not_break_the_chat_connection() {
+        let port = antwort_server(|path| match path {
+            "/v1/models" => (200, r#"{"data":[{"id":"plain"}]}"#),
+            "/v1/chat/completions" => (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#,
+            ),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "plain")).expect("connect");
+        assert!(!llm.probe_vision());
+        assert_eq!(llm.chat("sys", "hi").expect("chat still works"), "ok");
+    }
 }

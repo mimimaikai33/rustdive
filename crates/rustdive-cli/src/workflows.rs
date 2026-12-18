@@ -65,7 +65,7 @@ pub fn related_workflows(goal: &str, all: &[Workflow]) -> Vec<Workflow> {
         })
         .filter(|(shared, _)| *shared >= 2)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().take(2).map(|(_, w)| w.clone()).collect()
 }
 
@@ -77,11 +77,11 @@ fn content_words(text: &str) -> Vec<String> {
         "aus", "bei", "nach", "über", "unter", "vor", "hinter", "ist", "sind", "war", "waren",
         "wird", "werden", "hat", "haben", "hatte", "bitte", "mal", "mir", "mich", "dir", "dich",
         "sich", "ich", "du", "er", "sie", "es", "wir", "ihr", "man", "ne", "nen", "so", "wie",
-        "als", "auch", "noch", "schon", "nur", "the", "and", "or", "but", "with", "without",
-        "for", "of", "to", "in", "on", "at", "from", "by", "is", "are", "was", "were", "be",
-        "been", "will", "would", "can", "could", "should", "has", "have", "had", "please",
-        "me", "my", "you", "your", "we", "our", "they", "them", "it", "this", "that", "these",
-        "those", "as", "also", "just", "then",
+        "als", "auch", "noch", "schon", "nur", "the", "and", "or", "but", "with", "without", "for",
+        "of", "to", "in", "on", "at", "from", "by", "is", "are", "was", "were", "be", "been",
+        "will", "would", "can", "could", "should", "has", "have", "had", "please", "me", "my",
+        "you", "your", "we", "our", "they", "them", "it", "this", "that", "these", "those", "as",
+        "also", "just", "then",
     ];
     let mut out: Vec<String> = text
         .to_lowercase()
@@ -95,8 +95,7 @@ fn content_words(text: &str) -> Vec<String> {
 }
 
 fn same_word(a: &str, b: &str) -> bool {
-    a == b
-        || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
+    a == b || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
 }
 
 /// The recorded workflow that may be replayed for this goal, if any.
@@ -440,8 +439,14 @@ mod tests {
 
     #[test]
     fn a_seed_plan_stays_valid_when_the_sentence_grows() {
-        assert!(seed_extends("mach mir eine neue Notiz auf", "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen"));
-        assert!(seed_extends("öffne Notizen", "öffne Notizen und lege eine neue an"));
+        assert!(seed_extends(
+            "mach mir eine neue Notiz auf",
+            "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen"
+        ));
+        assert!(seed_extends(
+            "öffne Notizen",
+            "öffne Notizen und lege eine neue an"
+        ));
         assert!(!seed_extends("öffne Notizen", "öffne Safari"));
         assert!(!seed_extends("", "öffne Safari"));
     }

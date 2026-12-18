@@ -609,9 +609,7 @@ fn planner_goal(text: &str) -> Option<String> {
         return None;
     }
     match intent::route(text) {
-        Route::Act(plan)
-            if plan.steps.len() == 1 && plan.summary != "Click" =>
-        {
+        Route::Act(plan) if plan.steps.len() == 1 && plan.summary != "Click" => {
             match &plan.steps[0] {
                 intent::Step::Run { goal } => Some(goal.clone()),
                 _ => None,
@@ -2373,13 +2371,10 @@ mod tests {
     fn only_planner_goals_are_prefetched_from_a_partial_sentence() {
         assert_eq!(
             planner_goal("Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen"),
-            Some(
-                "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen".to_string()
-            )
+            Some("Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen".to_string())
         );
         assert_eq!(planner_goal("click Speichern"), None);
         assert_eq!(planner_goal("Mach Notizen auf"), None);
         assert_eq!(planner_goal("Wie ist das Wetter?"), None);
     }
-
 }

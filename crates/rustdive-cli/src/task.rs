@@ -649,7 +649,13 @@ impl Host for MacHost {
                 // what lies inside the picture.
                 let x = r.x - frame.origin.x * frame.ratio;
                 let y = r.y - frame.origin.y * frame.ratio;
-                if r.w <= 0.0 || r.h <= 0.0 || x + r.w <= 0.0 || y + r.h <= 0.0 || x >= pw || y >= ph {
+                if r.w <= 0.0
+                    || r.h <= 0.0
+                    || x + r.w <= 0.0
+                    || y + r.h <= 0.0
+                    || x >= pw
+                    || y >= ph
+                {
                     None
                 } else {
                     Some((*number, Rect::new(x, y, r.w, r.h)))
@@ -3613,12 +3619,14 @@ mod tests {
     fn curl_args_bound_protocols_and_share_a_cookie_jar() {
         let jar = std::path::Path::new("/tmp/x/http_cookies.txt");
         let args = curl_args(jar);
-        let has = |pair: &[&str]| args.windows(pair.len()).any(|w| w.iter().zip(pair).all(|(a, b)| a == b));
+        let has = |pair: &[&str]| {
+            args.windows(pair.len())
+                .any(|w| w.iter().zip(pair).all(|(a, b)| a == b))
+        };
         assert!(has(&["--proto", "=http,https"]));
         assert!(has(&["--proto-redir", "=http,https"]));
         assert!(has(&["--max-redirs", "5"]));
         assert!(has(&["-c", "/tmp/x/http_cookies.txt"]));
         assert!(has(&["-b", "/tmp/x/http_cookies.txt"]));
     }
-
 }
