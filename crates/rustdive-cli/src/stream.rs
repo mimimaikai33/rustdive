@@ -18,8 +18,9 @@
 //! full-resolution OCR, optional vision role) for anything that needs to be read
 //! rather than noticed.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustdive_mac::screen::{self, TextLine};
 
@@ -50,6 +51,14 @@ pub const VISUAL_DIFF_MIN: f64 = 1.2;
 /// one model call is 1–6 s on a local model, so an unbudgeted call per changed
 /// frame would queue work faster than the model can answer.
 pub const SCENE_GAP: Duration = Duration::from_secs(8);
+/// How long a stored scene sentence may be used as HUD question context.
+pub const SCENE_CONTEXT_AGE: Duration = Duration::from_secs(90);
+/// How many scene sentences are kept on disk for the HUD.
+const SCENE_TAIL: usize = 8;
+/// How many recent scene sentences a HUD question receives.
+const SCENE_CONTEXT_TAKE: usize = 3;
+/// Character cap for the joined scene context.
+const SCENE_CONTEXT_CAP: usize = 600;
 
 /// Usage line printed on bad input.
 const USAGE: &str =
@@ -326,6 +335,122 @@ pub fn desktop_context() -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Where the last scene sentences live. Beside the config and journal; written
+/// by `stream` after a caption answer lands and read by the composer when a
+/// question needs to know what changed visually.
+fn scene_state_path() -> PathBuf {
+    crate::config::config_path().with_file_name("scenes.json")
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn scene_entries(path: &Path) -> Vec<serde_json::Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| e.get("scene").and_then(serde_json::Value::as_str).is_some())
+        .collect()
+}
+
+fn remember_scene_at(path: &Path, pid: i32, desktop: bool, scene: &str, at: u64) {
+    let scene = scene.trim();
+    if scene.is_empty() {
+        return;
+    }
+    let mut entries = scene_entries(path);
+    if entries
+        .last()
+        .and_then(|e| e.get("scene").and_then(serde_json::Value::as_str))
+        == Some(scene)
+    {
+        if let Some(last) = entries
+            .last_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            last.insert("at".into(), serde_json::json!(at));
+            last.insert("pid".into(), serde_json::json!(pid));
+            last.insert("desktop".into(), serde_json::json!(desktop));
+        }
+    } else {
+        entries.push(serde_json::json!({
+            "at": at,
+            "pid": pid,
+            "desktop": desktop,
+            "scene": scene,
+        }));
+    }
+    if entries.len() > SCENE_TAIL {
+        entries.drain(..entries.len() - SCENE_TAIL);
+    }
+    let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Array(entries)) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, format!("{text}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Remembers a successful caption answer so a later HUD question can see what
+/// recently changed visually. Failures are ignored: context is best effort.
+pub fn remember_scene(pid: i32, desktop: bool, scene: &str) {
+    remember_scene_at(&scene_state_path(), pid, desktop, scene, now_epoch());
+}
+
+/// The recent, distinct scene sentences for question context. Older than
+/// [`SCENE_CONTEXT_AGE`] is dropped so a stale caption cannot describe a screen
+/// that has moved on.
+pub fn scene_context_at(path: &Path, now: u64) -> Option<String> {
+    let entries = scene_entries(path);
+    let cutoff = now.saturating_sub(SCENE_CONTEXT_AGE.as_secs());
+    let mut picked: Vec<String> = Vec::new();
+    for entry in entries.iter().rev() {
+        let at = entry
+            .get("at")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if at < cutoff {
+            continue;
+        }
+        let Some(scene) = entry.get("scene").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let line = scene.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() || picked.iter().any(|p| p == &line) {
+            continue;
+        }
+        picked.push(line);
+        if picked.len() >= SCENE_CONTEXT_TAKE {
+            break;
+        }
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    picked.reverse();
+    let joined = capped_join(&picked, SCENE_CONTEXT_TAKE, SCENE_CONTEXT_CAP);
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// Recent scene sentences from the shared state file, for the composer.
+pub fn scene_context() -> Option<String> {
+    scene_context_at(&scene_state_path(), now_epoch())
+}
+
 // ---------------------------------------------------------------------- stream
 
 fn round1(v: f64) -> f64 {
@@ -339,6 +464,7 @@ struct SceneAsk {
     rx: Receiver<Result<(String, f64), String>>,
     asked_at_ms: u64,
     pid: i32,
+    desktop: bool,
 }
 
 fn start_scene_ask(desktop: bool, pid: i32, asked_at_ms: u64) -> Option<SceneAsk> {
@@ -370,12 +496,14 @@ fn start_scene_ask(desktop: bool, pid: i32, asked_at_ms: u64) -> Option<SceneAsk
         rx,
         asked_at_ms,
         pid,
+        desktop,
     })
 }
 
 fn emit_scene(json_out: bool, ask: &SceneAsk, outcome: &Result<(String, f64), String>) {
     match outcome {
         Ok((scene, ms)) => {
+            remember_scene(ask.pid, ask.desktop, scene);
             if json_out {
                 let doc = serde_json::json!({
                     "event": "scene",
@@ -1015,5 +1143,40 @@ mod tests {
         assert!(o.pid.is_none());
         assert!(!Options::default().desktop);
         assert!(parse_args(&strings(&["stream", "--desktop=1"])).is_err());
+    }
+
+    #[test]
+    fn scene_context_keeps_recent_distinct_sentences_and_drops_stale_ones() {
+        let path = std::env::temp_dir().join(format!(
+            "rustdive-scenes-test-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            scene_context_at(&path, 1000),
+            None,
+            "no file means no context"
+        );
+
+        remember_scene_at(&path, 42, false, "A blue circle appears", 1000);
+        remember_scene_at(&path, 42, false, "A red square appears", 1010);
+        remember_scene_at(&path, 42, false, "A blue circle appears", 1020);
+        let ctx = scene_context_at(&path, 1030).expect("recent scenes");
+        assert!(ctx.contains("A blue circle appears"), "{ctx}");
+        assert!(ctx.contains("A red square appears"), "{ctx}");
+        assert_eq!(ctx.matches("A blue circle appears").count(), 1, "{ctx}");
+
+        // The newest sentence is kept when it repeats while the older one ages out.
+        remember_scene_at(&path, 42, false, "A blue circle appears", 1100);
+        assert_eq!(
+            scene_context_at(&path, 1150).as_deref(),
+            Some("A blue circle appears")
+        );
+        assert_eq!(scene_context_at(&path, 1300), None, "stale scenes expire");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -623,3 +623,8 @@ loop held 2.0 Hz and emitted 18 change lines while the caption worker waited
 `see --pid P --goal "red square" --json` on the same fixture reported
 `"asked":"ahmadwaqar/holo-3.1:4b-q4 · ground · 4070 ms"` on a cold image and
 returned one element, with `"role":"127.0.0.1:11434 · ahmadwaqar/holo-3.1:4b-q4 · ground · config"`.
+Successful scene sentences are stored beside the config (`scenes.json`) for
+90 s; the composer joins up to three distinct recent ones with the desktop OCR
+text before fencing the whole screen context as untrusted (unit-tested in
+`stream.rs` and `hud.rs`). The workspace live panel runs `stream --json` and
+parses text, visual-only and scene rows (`live.rs` tests).

@@ -15,7 +15,10 @@ has a paid Developer ID membership.
       `vision` role never answers scene sentences. Measured on an animated
       textless canvas: 6.1 s with Holo-3.1 (`pixels.md` §8.4), then **0.67–3.25 s**
       with local `qwen3.5:4b` and three scenes in 22 s (`pixels.md` §8.5).
-      Textless shapes still need `ground` in `run --pixels`.
+      Textless shapes still need `ground` in `run --pixels`. The workspace live
+      panel now runs the pixel stream (`stream --json`) and accepts visual/scene
+      rows; the composer includes up to three recent scene sentences (90 s) in
+      question context, fenced with OCR text.
 - [x] **A2 — Pixel grounding instead of caption.** Done 2026-12-17; now the
       default vision kind (2026-12-18):
       `ahmadwaqar/holo-3.1:4b-q4` behind `--kind ground` (`see.rs`,

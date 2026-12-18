@@ -1,15 +1,15 @@
 //! The change stream of the app the picker points at.
 //!
-//! `rustdive live` reads the accessibility tree of one app continuously and
-//! prints one JSON line per change. This module carries that stream into the
-//! window: the producer runs as a child process, one thread per pipe reads it
-//! line by line, and the last lines sit in a ring the page draws.
+//! The producer is `rustdive stream --json`: capture the window, OCR its text,
+//! compare a 16×16 luminance grid for pure visual changes, and emit an optional
+//! `scene` sentence when a caption role is configured. This module carries
+//! that stream into the workspace: the producer runs as a child process, one
+//! thread per pipe reads it line by line, and the last lines sit in a ring.
 //!
-//! Why a child process and not a second AX connection in this process: the
-//! window must never wait on a tree read. Measured here on a 3000-node app, one
-//! capture is p50 529 ms, p90 576 ms — a third of a second of frozen page per
-//! frame, and the frames never stop. The producer already owns that loop, its
-//! pacing and its statistics; the window only reads a pipe.
+//! Why a child process and not a second capture loop in this process: the
+//! window must never wait on screen capture or OCR. Measured on this machine,
+//! one frame costs ~60–120 ms capture plus ~230 ms OCR, so the producer owns
+//! the pacing and its statistics; the window only reads a pipe.
 //!
 //! Termination is one-way on purpose: whoever wants a producer gone sends the
 //! signal and keeps walking. The supervisor thread may be blocked in a pipe read
@@ -28,15 +28,14 @@ use std::time::{Duration, Instant};
 /// bound in a window left open all day.
 pub const CAP: usize = 40;
 
-/// The producer's own ceiling: `live.rs` in the CLI clamps `--seconds` to 3600.
-/// Asking for more would be a number silently clamped, so the window asks for the
-/// hour and shows the stop when the hour is over.
+/// The producer's own ceiling: `stream` clamps `--seconds` to 3600. Asking for
+/// more would be a number silently clamped, so the window asks for the hour and
+/// shows the stop when the hour is over.
 pub const SECONDS: &str = "3600";
 
-/// What the producer holds on a 1000-node app, and measured at 1.9 Hz on a
-/// 3000-node one: the stream is paced by the tree read, not by this number, so a
-/// higher request would claim a rate nothing can keep.
-pub const HZ: &str = "3";
+/// What the pixel stream can hold in practice: OCR paces a frame at roughly
+/// 2–4 Hz on this machine. Asking for more would claim a rate nothing can keep.
+pub const HZ: &str = "2";
 
 /// How long a producer must have lived for its clean exit to mean "the hour is
 /// over, start the next one" rather than "it exits at once, something is wrong".
@@ -51,17 +50,36 @@ pub struct Parsed {
     pub removed: Vec<String>,
     pub nodes: u64,
     pub capture_ms: f64,
+    /// True for a visual-only change with no OCR text difference.
+    pub visual: bool,
+    /// The one-sentence caption when the producer emitted a `scene` event.
+    pub scene: Option<String>,
 }
 
 /// One stream line as the panel needs it, or nothing.
 ///
 /// Nothing means: not JSON, no `added`/`removed` pair, or a frame that carries no
-/// change on either side. The producer prints changed frames only, so such a line
-/// is a version skew or someone else's output on the pipe — both are worth
-/// dropping rather than drawing as an empty row.
+/// change on either side. A `scene` event is accepted on its own. The producer
+/// prints changed frames only, so anything else is version skew or someone
+/// else's output on the pipe — worth dropping rather than drawing as an empty
+/// row.
 pub fn parse(line: &str) -> Option<Parsed> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let object = value.as_object()?;
+    if object.get("event").and_then(|v| v.as_str()) == Some("scene") {
+        let scene = object.get("scene").and_then(|v| v.as_str())?.trim();
+        if scene.is_empty() {
+            return None;
+        }
+        return Some(Parsed {
+            added: Vec::new(),
+            removed: Vec::new(),
+            nodes: 0,
+            capture_ms: 0.0,
+            visual: false,
+            scene: Some(scene.to_string()),
+        });
+    }
     let labels = |key: &str| -> Option<Vec<String>> {
         Some(
             object
@@ -74,7 +92,11 @@ pub fn parse(line: &str) -> Option<Parsed> {
     };
     let added = labels("added")?;
     let removed = labels("removed")?;
-    if added.is_empty() && removed.is_empty() {
+    let visual = object
+        .get("visual")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if added.is_empty() && removed.is_empty() && !visual {
         return None;
     }
     Some(Parsed {
@@ -85,6 +107,8 @@ pub fn parse(line: &str) -> Option<Parsed> {
             .get("capture_ms")
             .and_then(|n| n.as_f64())
             .unwrap_or(0.0),
+        visual,
+        scene: None,
     })
 }
 
@@ -93,6 +117,9 @@ pub fn parse(line: &str) -> Option<Parsed> {
 /// Also the row's hover text, because a long label is clipped by the panel's
 /// single-line layout and the whole name must still be reachable.
 pub fn summary(parsed: &Parsed) -> String {
+    if let Some(scene) = &parsed.scene {
+        return format!("scene: {scene}");
+    }
     let mut out = String::new();
     for label in &parsed.added {
         push_tag(&mut out, '+', label);
@@ -101,7 +128,11 @@ pub fn summary(parsed: &Parsed) -> String {
         push_tag(&mut out, '-', label);
     }
     if out.is_empty() {
-        out.push_str("changed");
+        out.push_str(if parsed.visual {
+            "visual change"
+        } else {
+            "changed"
+        });
     }
     out
 }
@@ -405,13 +436,14 @@ pub fn supervise(stream: Stream) {
             };
             let spawned = Command::new(&bin)
                 .args([
-                    "live",
+                    "stream",
                     "--pid",
                     &pid.to_string(),
                     "--seconds",
                     SECONDS,
                     "--hz",
                     HZ,
+                    "--json",
                 ])
                 // A producer with the window's stdin would wait on input that
                 // never comes when something goes wrong.
@@ -658,6 +690,8 @@ mod tests {
             removed: vec!["Spinner".into()],
             nodes: 12,
             capture_ms: 3.0,
+            visual: false,
+            scene: None,
         };
         assert_eq!(summary(&parsed), "+Tooltip +Badge -Spinner");
         // A label with a line break in it must not break the row.
@@ -666,8 +700,31 @@ mod tests {
             removed: Vec::new(),
             nodes: 1,
             capture_ms: 1.0,
+            visual: false,
+            scene: None,
         };
         assert_eq!(summary(&parsed), "+two lines");
+    }
+
+    #[test]
+    fn visual_changes_and_scene_sentences_parse_as_rows() {
+        let visual = parse(
+            r#"{"changed":true,"visual":true,"added":[],"removed":[],"capture_ms":88.0,"lines":[]}"#,
+        )
+        .expect("visual-only change is a row");
+        assert!(visual.visual);
+        assert_eq!(summary(&visual), "visual change");
+
+        let scene = parse(
+            r#"{"event":"scene","pid":7,"scene":"A blue circle and a red square.","scene_ms":674.9,"t":18223}"#,
+        )
+        .expect("scene event is a row");
+        assert_eq!(
+            scene.scene.as_deref(),
+            Some("A blue circle and a red square.")
+        );
+        assert_eq!(summary(&scene), "scene: A blue circle and a red square.");
+        assert_eq!(parse(r#"{"event":"scene","scene":"  "}"#), None);
     }
 
     #[test]

@@ -235,6 +235,7 @@
   <aside class="side">
     <div class="fact"><div class="l">Ranking model</div><div class="v" id="embed">–</div><div class="s" id="embed-s"></div></div>
     <div class="fact"><div class="l">Chat model</div><div class="v" id="llm">–</div><div class="s" id="llm-s"></div></div>
+    <div class="fact"><div class="l">Live stream</div><div class="v" id="live-state">–</div></div>
     <div class="fact"><div class="l">Screen recording</div><div class="v" id="screen">–</div></div>
     <div class="fact"><div class="l">Version</div><div class="v mono" id="version">–</div></div>
     <div class="brake" id="brake-card">
@@ -445,11 +446,12 @@ function renderPermissions(p) {
 function drawStream(s) {
   if (!s || !s.stream) return;
   const st = s.stream;
-  // The side panel shows stream state only as a fact; the changes list lives in
-  // the old overview and is not part of this workspace.
+  // The side panel shows the pixel stream state and its latest row; the full
+  // change ring stays in the stream object for the workspace state.
   const el = $("live-state");
   if (el) {
-    el.textContent = st.state || "off";
+    const last = st.entries && st.entries.length ? st.entries[0].text : "";
+    el.textContent = (st.state || "off") + (last ? " · " + String(last).slice(0, 80) : "");
   }
 }
 
