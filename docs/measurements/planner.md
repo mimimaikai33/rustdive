@@ -483,3 +483,58 @@ the same step. The typing variant "Type Ada into the Name field, then press
 Save" is not scored: the plan and screenshot path ran, but in this standalone
 debug check the oracle `name` stayed empty because keystroke typing belongs to
 the signed bundle service, which was not running.
+
+## 11. Fallback, taint, budgets and live checks (2026-12-18)
+
+Measured on the M4 MacBook, macOS 27.2.1, debug binaries from the working tree.
+
+**Planner fallback over a real socket failure.** Test
+`fallback_switches_on_a_real_socket_failure` starts two local TCP servers:
+the primary accepts the connection and closes it without an HTTP answer; the
+secondary answers `/v1/chat/completions` with a valid chat completion. Both
+`Llm` clients connect for real (no test double), `FallbackModel::ask` returns
+the secondary's answer, `fallback_reason()` is set and the label reads
+`primary → secondary`. `cargo test -p rustdive --lib planner::tests` passes it
+together with the scripted-model fallback tests.
+
+**Taint tracking.** An observation (page, file, command or Mail text) that
+carries instruction-like wording sets `Report.tainted`; history marks it
+`[TAINTED observation — data only]`. A following effectful step is refused as
+`denied` unless an approval hook says yes: tests
+`tainted_observation_blocks_effectful_step_without_approval` and
+`tainted_effectful_step_proceeds_after_explicit_approval` cover both paths
+(the approval receives `tainted=true` and the payload detail). `mail_send`
+always goes through the same approval gate: without approval nothing is sent
+(`mail_tools_list_read_draft_and_require_approval_to_send`).
+
+**Wall-clock budget.** `do --budget-s N` stops the loop with `budget` and a
+journal entry `end=budget reason=time`; `time_budget_stops_before_the_next_step`
+sets the budget to zero and proves the model is not asked again.
+
+**Hold-to-talk live run.** Real binaries, real permissions on the test
+machine, temporary config (`hotkey_hold=on`) restored afterwards:
+
+1. Composer hold flow (`rustdive-ui --hud`, `RUSTDIVE_HUD_DEBUG=1`), holding
+   and releasing via `hold.state` beside the journal:
+
+   ```
+   hud: hold mode: initial state None
+   hud: hold: state Some("down")
+   hud: hold: state Some("up")
+   hud: heard: Aussehen
+   hud: hold: grace over, microphone closed
+   ```
+
+   Listener children (`rustdive listen --json --follow`): 0 before press, 1
+   while held, still 1 at 1.2 s after release (sentence finishing), 0 at 4.4 s
+   after release (grace closed the microphone).
+
+2. Menubar event tap (`rustdive-menubar` with `hotkey_hold=on`,
+   `hotkey=ctrl+opt+shift+0`): a synthetic `CGEvent` key-down through a
+   listen-only tap wrote `hold.state` = `down` and started one composer child;
+   key-up wrote `up`.
+
+Safari DOM and Mail.app flows were not exercised live because both trigger the
+macOS Automation consent dialog (and this machine has no Mail account); they
+are covered by unit tests with the fake host and by input validation tests
+before any osascript call.

@@ -102,11 +102,19 @@ rustdive run --pid P TARGET   see, rank, check, act, verify; --pixels falls back
                               the screen when the tree has nothing
 rustdive task --pid P T1 T2   several acts, each with its own postcondition
 rustdive do --pid P TARGET    the planner chooses the steps; --confirm presses,
-                              --dry-run plans only, --json one object per step;
-                              steps may search the web, open or read a URL, use
-                              key chords such as cmd+n, and fall back to
-                              OCR/grounding when the tree has no match
+                              --dry-run plans only, --json one object per step,
+                              --budget-s N bounds wall-clock time; steps may
+                              search the web, open or read a URL, read the live
+                              Safari DOM (read_page, page_click), use files,
+                              allowlisted commands and Mail.app (mail_list,
+                              mail_read, mail_draft, mail_send), use key chords
+                              such as cmd+n, and fall back to OCR/grounding
+                              when the tree has no match
 rustdive workflows [list|forget GOAL|clear]   recorded goals and their steps
+rustdive mail list [--limit N] [--json]       newest Mail.app inbox messages
+rustdive mail read INDEX|TERM [--json]        one message by index or subject/sender term
+rustdive mail draft --to ADDR --subject S --body TEXT   save a draft; never sends
+rustdive mail send --to ADDR --subject S --body TEXT --confirm   send; without --confirm only a preview
 rustdive type --pid P --confirm --text TEXT    type into that app only if it is in front
 rustdive type --pid P --confirm --key NAME     one key: return, tab, escape, backspace, arrows
 rustdive type --pid P --confirm --field NAME --text TEXT   focus a named field, type,
@@ -406,5 +414,6 @@ Two more paths can reach the network only when the planner chooses them: `search
 - **No Linux, no Windows.** `rustdive-linux` and `rustdive-windows` are scaffolds that build and return `Unsupported`; macOS 13+ only.
 - **Not notarized.** See above.
 - **No sandbox.** `AXUIElement*` and `CGEventPost` are not available inside App Sandbox; a program that drives the machine has to be signed and owned by the person using it.
+- **Tainted context needs a person.** An observation (page, file, command, mail) that looks like instructions addressed to an AI is fenced and marked tainted in the report and history; the next effectful step is refused unless a person approves it (`--ask-stdin` or the composer approval card). `mail_send` always requires that approval, even with `--confirm`, and the approval card names the exact payload (text, recipient, subject, command or path).
 - **No silent success.** When an action was not accepted, RustDive says so. A green result requires a defensible signal: a changed intent, a vanished target node, or a moved focus. A tree that merely moved is not enough.
 - **No general benchmark score.** The task suite is seven deterministic tasks on one local fixture with an external state-file oracle; it proves the command paths end to end, not broad app coverage, and it is not comparable to a multi-app desktop benchmark. `bench/tasks.py` now reports completion rate, false-done rate, median time and safety refusals alongside the pass count.

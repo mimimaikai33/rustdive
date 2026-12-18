@@ -80,6 +80,16 @@ USAGE
     rustdive jobs                Durable tasks with checkpoints: list, or show ID
                                  (running, paused, blocked, done). Resume with
                                  `rustdive do --pid P --job ID` or --resume
+    rustdive mail list [--limit N] [--json]
+                                 Newest Mail.app inbox messages through Mail's
+                                 scripting interface
+    rustdive mail read INDEX|TERM [--json]
+                                 One inbox message by index or subject/sender term
+    rustdive mail draft --to ADDR --subject S --body TEXT
+                                 Save a draft in Mail.app; never sends
+    rustdive mail send --to ADDR --subject S --body TEXT --confirm
+                                 Send through Mail.app; without --confirm only a
+                                 preview is printed and nothing leaves
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -199,6 +209,126 @@ fn workflows_cmd(args: &[String]) -> Result<(), u8> {
         other => {
             eprintln!("Unknown workflows command: {other}");
             eprintln!("    rustdive workflows [list|forget GOAL|clear]");
+            Err(64)
+        }
+    }
+}
+
+fn mail_cmd(args: &[String]) -> Result<(), u8> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let json = args.iter().any(|a| a == "--json");
+    match sub {
+        "list" => {
+            let limit = flag_value(&args[1..], "--limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(10);
+            let rows = rustdive::mail::list(limit).map_err(|e| {
+                eprintln!("{e}");
+                1
+            })?;
+            if json {
+                let items: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({
+                            "index": r.index,
+                            "subject": r.subject,
+                            "sender": r.sender,
+                            "date": r.date,
+                            "unread": r.unread,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::json!(items));
+            } else if rows.is_empty() {
+                println!("Inbox is empty.");
+            } else {
+                for r in rows {
+                    println!(
+                        "{:>2}. {}{} — {} ({})",
+                        r.index,
+                        if r.unread { "● " } else { "" },
+                        r.subject,
+                        r.sender,
+                        r.date
+                    );
+                }
+            }
+            Ok(())
+        }
+        "read" => {
+            let query = positional(&args[1..], &["--json"])
+                .next()
+                .cloned()
+                .unwrap_or_default();
+            let query = if query.trim().is_empty() {
+                eprintln!("Usage: rustdive mail read INDEX|TERM [--json]");
+                return Err(64);
+            } else {
+                query
+            };
+            let m = rustdive::mail::read(&query).map_err(|e| {
+                eprintln!("{e}");
+                1
+            })?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "subject": m.subject,
+                        "sender": m.sender,
+                        "date": m.date,
+                        "body": m.body,
+                    })
+                );
+            } else {
+                println!("Subject  {}", m.subject);
+                println!("From     {}", m.sender);
+                println!("Date     {}", m.date);
+                println!();
+                println!("{}", m.body);
+            }
+            Ok(())
+        }
+        "draft" | "send" => {
+            let to = flag_value(&args[1..], "--to").unwrap_or_default();
+            let subject = flag_value(&args[1..], "--subject").unwrap_or_default();
+            let body = flag_value(&args[1..], "--body").unwrap_or_default();
+            if sub == "send" && !args.iter().any(|a| a == "--confirm") {
+                eprintln!(
+                    "Without --confirm nothing is sent. Preview: to {to} · subject {subject:?} · {} chars",
+                    body.chars().count()
+                );
+                return Err(1);
+            }
+            let outcome = if sub == "draft" {
+                rustdive::mail::draft(&to, &subject, &body)
+            } else {
+                rustdive::mail::send(&to, &subject, &body)
+            }
+            .map_err(|e| {
+                eprintln!("{e}");
+                1
+            })?;
+            let kind = if sub == "send" {
+                rustdive_core::Kind::Act
+            } else {
+                rustdive_core::Kind::Decide
+            };
+            let _ = rustdive_core::journal::append_to(
+                &rustdive::serve::journal_path(),
+                kind,
+                format!(
+                    "mail {sub} to={to} subject={subject:?} chars={}",
+                    body.chars().count()
+                ),
+            );
+            println!("{outcome}");
+            Ok(())
+        }
+        other => {
+            eprintln!("Unknown mail command: {other}");
+            eprintln!("    rustdive mail list|read|draft|send");
             Err(64)
         }
     }
@@ -399,6 +529,9 @@ fn main() -> ExitCode {
             let max_steps = flag_value(&args, "--max-steps")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
+            let budget_s = flag_value(&args, "--budget-s")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             // One goal, glued together: `do` breaks it down itself, so the
             // words belong to the same sentence.
             let done = flag_values(&args, "--done");
@@ -411,6 +544,7 @@ fn main() -> ExitCode {
                     "--pid",
                     "--settle",
                     "--max-steps",
+                    "--budget-s",
                     "--done",
                     "--prefetch",
                     "--job",
@@ -427,6 +561,7 @@ fn main() -> ExitCode {
                         json,
                         budget_ms: settle,
                         max_steps,
+                        budget_s,
                         ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
                         done,
                         prefetch,
@@ -442,7 +577,7 @@ fn main() -> ExitCode {
                 _ => {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
-                         [--max-steps 0=auto] [--ask-stdin] [--settle 180] [--done STEP]… \
+                         [--max-steps 0=auto] [--budget-s 0=off] [--ask-stdin] [--settle 180] [--done STEP]… \
                          [--job ID | --resume]"
                     );
                     ExitCode::from(64)
@@ -1116,6 +1251,10 @@ fn main() -> ExitCode {
             Err(code) => ExitCode::from(code),
         },
         Some("jobs") => match jobs_cmd(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => ExitCode::from(code),
+        },
+        Some("mail") => match mail_cmd(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(code) => ExitCode::from(code),
         },

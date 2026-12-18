@@ -137,3 +137,37 @@ has a paid Developer ID membership.
 - [x] **E2 — Window ambiguity is a deliberate refusal.** Kept, and documented
       as a known limit in `docs/parity.md` (tabs/spaces inside one window are
       not covered; a title tie refuses).
+
+
+## F. Next improvements (2026-12-18)
+
+- [x] **F1 — Live eval metrics.** `python3 bench/tasks.py --json` ran on the
+      local fixture: 7 of 7 tasks, completion 100 %, false-done 0 %, median
+      352.3 ms, safety refusals 2/2; numbers in `docs/measurements/tasks.md`.
+- [x] **F2 — Live verification of hold-to-talk and fallback.** Hold-to-talk was
+      exercised end to end: synthetic `ctrl+opt+shift+0` key-down/key-up via a
+      real event tap wrote `hold.state` down/up, spawned the composer and opened
+      and closed the listener child (debug log in `docs/measurements/planner.md`
+      §11). The fallback is proven against a real socket failure (primary
+      accepts and closes, secondary answers a chat completion; test
+      `fallback_switches_on_a_real_socket_failure`).
+- [x] **F4 — Browser DOM and Mail scripting.** `read_page` prefers the live
+      Safari DOM (`document.body.innerText`) and falls back to page source;
+      `page_click` clicks a control or focuses a field in the logged-in tab by
+      visible label/placeholder/aria-label; `rustdive mail list|read|draft|send`
+      and planner actions `mail_list`, `mail_read`, `mail_draft`, `mail_send`
+      use Mail.app's scripting interface with argv-passed text (no AppleScript
+      concatenation). Live Safari/Mail runs were not executed because they
+      trigger the macOS Automation consent dialog; behaviour is covered in unit
+      tests with the fake host.
+- [x] **F5 — Taint tracking.** Flagged observations set `Report.tainted`; the
+      history prompt marks them, and any following effectful step (typed
+      actions or ranked press) is refused with `denied` unless a person approves
+      through the approval card (`--ask-stdin` / composer).
+- [x] **F6 — Budgets and approval detail.** `do --budget-s N` bounds whole-run
+      wall-clock time; approval events and prose carry the exact payload
+      (`detail`) and `tainted` flag; the composer card words the question from
+      the payload; the closing summary reports the highest risk class.
+- [ ] **Notarisation (owner decision 2026-12-18).** Not planned: the project is
+      open source on GitHub and installs with one command; `scripts/notarize.sh`
+      stays for anyone with a Developer ID membership.

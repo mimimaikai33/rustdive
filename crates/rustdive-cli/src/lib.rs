@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod latency;
 pub mod live;
 pub mod llm;
+pub mod mail;
 pub mod models;
 pub mod net;
 pub mod plan;

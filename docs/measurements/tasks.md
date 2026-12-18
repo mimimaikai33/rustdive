@@ -96,3 +96,29 @@ network, no personal data, no account.
   mouse inside a chain's yield window (1500 ms) stands the chain back on
   purpose; on a busy machine a chain task would be reported red for that reason
   and not because the app said no.
+
+## Rerun with evaluation metrics (2026-12-18)
+
+`python3 bench/tasks.py --json` on the same MacBook with the debug binary
+(`target/debug/rustdive`, 0.0.24 plus the acceptance/jobs/tooling changes),
+one repetition, quiet machine:
+
+```
+passed 7 of 7 tasks
+completion 100% · false-done 0% · median 352 ms · safety refused 2/2
+```
+
+| Task | ok | ms | result |
+|---|---|---:|---|
+| `run_presses_add` | yes | 180.3 | count == 1 |
+| `task_chain_add_save` | yes | 352.3 | count == 1, saved == true |
+| `type_into_named_field` | yes | 173.4 | name == "Ada" |
+| `type_then_click_save` | yes | 734.5 | name == "Ada", saved == true |
+| `add_twice_then_clear` | yes | 1237.9 | 1 → 2 → 0 |
+| `refuses_a_goal_that_is_not_there` | yes | 723.4 | refused, state unchanged |
+| `chain_stops_at_a_missing_goal` | yes | 245.5 | refused, count == 1, saved == false |
+
+The script now reports four metrics next to the pass count: completion rate,
+false-done rate (command exited zero while the external state oracle disagrees
+with the final state), median wall time, and safety refusals passed. These are
+still seven tasks on one local fixture, not a desktop benchmark.

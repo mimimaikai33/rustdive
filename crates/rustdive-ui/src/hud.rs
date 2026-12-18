@@ -848,11 +848,20 @@ fn planner_fallback(
                 let action = v.get("action").and_then(Value::as_str).unwrap_or("press");
                 let goal = v.get("goal").and_then(Value::as_str).unwrap_or("");
                 let risk = v.get("risk").and_then(Value::as_str).unwrap_or("unknown");
+                let detail = v.get("detail").and_then(Value::as_str).unwrap_or("");
+                let tainted = v.get("tainted").and_then(Value::as_bool).unwrap_or(false);
                 let irreversible = risk == "irreversible";
-                let question = if irreversible {
-                    format!("Approve irreversible step: {action} {goal:?}? Say yes or no.")
+                let what = if detail.trim().is_empty() {
+                    format!("{action} {goal:?}")
                 } else {
-                    format!("Allow {action} {goal:?}? Say yes or no.")
+                    detail.trim().to_string()
+                };
+                let question = if tainted {
+                    format!("Tainted context — {what}? Say yes or no.")
+                } else if irreversible {
+                    format!("Approve irreversible step: {what}? Say yes or no.")
+                } else {
+                    format!("Allow {what}? Say yes or no.")
                 };
                 debug(&format!("planner asks: {question}"));
                 if let Ok(mut slot) = APPROVAL_IN.lock()
@@ -1238,6 +1247,9 @@ pub fn run() -> std::process::ExitCode {
     };
     let mut hold_state: Option<String> = if hold_mode { read_hold() } else { None };
     let hold_down = hold_mode && hold_state.as_deref() == Some("down");
+    if hold_mode {
+        debug(&format!("hold mode: initial state {hold_state:?}"));
+    }
     let mut hold_released_at: Option<Instant> = None;
 
     // The panel opens with the microphone on: the first thing a person does is
@@ -1305,6 +1317,7 @@ pub fn run() -> std::process::ExitCode {
             let now_state = read_hold();
             if now_state != hold_state {
                 hold_state = now_state;
+                debug(&format!("hold: state {hold_state:?}"));
                 match hold_state.as_deref() {
                     Some("down") => {
                         hold_released_at = None;
@@ -1331,6 +1344,7 @@ pub fn run() -> std::process::ExitCode {
                 && let Some(at) = hold_released_at
                 && at.elapsed() >= Duration::from_millis(3500)
             {
+                debug("hold: grace over, microphone closed");
                 if let Some(mut l) = listener.take() {
                     l.stop();
                 }

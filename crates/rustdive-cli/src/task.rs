@@ -385,6 +385,122 @@ end tell"#;
     Ok(out)
 }
 
+/// Runs one JavaScript expression in the front Safari tab through AppleScript.
+///
+/// The script arrives as an osascript argument (`on run argv`), so user text
+/// inside the JS string cannot escape into the AppleScript layer. Safari only
+/// allows this after Develop → Allow JavaScript from Apple Events; the error
+/// names that switch instead of leaving a bare AppleScript code.
+fn safari_dom_js(js: &str) -> Result<String, String> {
+    let running = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-x", "Safari"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !running {
+        return Err("Safari is not running".into());
+    }
+    let script = r#"on run argv
+  set js to item 1 of argv
+  tell application "Safari"
+    if (count of windows) = 0 then return "NO_WINDOW"
+    with timeout of 6 seconds
+      return do JavaScript js in current tab of front window
+    end timeout
+  end tell
+end run"#;
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(js)
+        .output()
+        .map_err(|e| format!("osascript failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let low = err.to_lowercase();
+        if low.contains("javascript")
+            || low.contains("not allowed")
+            || low.contains("not authorized")
+        {
+            return Err("Safari blocked JavaScript from Apple Events — enable Develop → Allow JavaScript from Apple Events".into());
+        }
+        return Err(if err.is_empty() {
+            "Safari refused the DOM request".into()
+        } else {
+            err.chars().take(300).collect()
+        });
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw == "NO_WINDOW" {
+        return Err("Safari has no open window".into());
+    }
+    Ok(raw)
+}
+
+/// Visible text of the logged-in Safari tab read from the live DOM.
+pub fn safari_dom_text() -> Result<String, String> {
+    let raw =
+        safari_dom_js("location.href + '\\n' + (document.body ? document.body.innerText : '')")?;
+    let (url, body) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
+    let text = body.trim().to_string();
+    if text.is_empty() {
+        return Err("the current Safari tab has no readable text".into());
+    }
+    let mut out = if url.trim().is_empty() {
+        text
+    } else {
+        format!("URL: {}\n{}", url.trim(), text)
+    };
+    if out.chars().count() > 8000 {
+        out = out.chars().take(8000).collect();
+        out.push_str("\n… (truncated)");
+    }
+    Ok(out)
+}
+
+/// Clicks a visible control (or focuses a form field) in the front Safari tab
+/// by its text, aria-label, title, placeholder or name.
+pub fn safari_dom_click(text: &str) -> Result<String, String> {
+    let needle = text.trim();
+    if needle.is_empty() || needle.chars().count() > 200 || needle.chars().any(char::is_control) {
+        return Err("page_click needs a visible label (1..200 characters)".into());
+    }
+    let needle_js = serde_json::to_string(needle).map_err(|e| format!("label: {e}"))?;
+    let js = format!(
+        r#"(() => {{
+  const want = {needle_js};
+  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const labels = el => [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), el.getAttribute("name")];
+  const w = norm(want);
+  const clickable = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],input[type="checkbox"],input[type="radio"],summary,label,[onclick]')];
+  let hit = clickable.find(el => labels(el).some(l => norm(l) === w));
+  if (!hit) hit = clickable.find(el => labels(el).some(l => norm(l).includes(w)));
+  if (hit) {{
+    hit.click();
+    const name = norm(hit.innerText || hit.value || hit.getAttribute("aria-label") || "").slice(0, 60);
+    return "clicked " + hit.tagName.toLowerCase() + " " + name;
+  }}
+  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')];
+  let field = fields.find(el => labels(el).some(l => norm(l) === w));
+  if (!field) field = fields.find(el => labels(el).some(l => norm(l).includes(w)));
+  if (field) {{
+    field.focus();
+    const name = (field.getAttribute("placeholder") || field.getAttribute("name") || "").slice(0, 60);
+    return "focused " + field.tagName.toLowerCase() + " " + name;
+  }}
+  return "NOT_FOUND";
+}})()"#
+    );
+    let raw = safari_dom_js(&js)?;
+    if raw == "NOT_FOUND" {
+        return Err(format!("no element on the Safari page matches {needle:?}"));
+    }
+    if raw.is_empty() {
+        return Err("Safari returned no result for the page click".into());
+    }
+    Ok(raw)
+}
+
 pub trait Host {
     /// Reads the tree and seals it.
     fn capture(&mut self) -> Result<SceneSnapshot, String>;
@@ -526,6 +642,36 @@ pub trait Host {
     /// Reads the current Safari tab's visible text through the running app.
     fn read_page(&mut self) -> Result<String, String> {
         Err("this host cannot read a browser page".into())
+    }
+
+    /// Reads the current Safari tab from the live DOM (innerText).
+    fn page_dom(&mut self) -> Result<String, String> {
+        Err("this host cannot read a browser DOM".into())
+    }
+
+    /// Clicks a control or focuses a field in the front Safari tab by label.
+    fn page_click(&mut self, _text: &str) -> Result<String, String> {
+        Err("this host cannot click inside a browser page".into())
+    }
+
+    /// Lists the newest inbox messages through Mail.app.
+    fn mail_list(&mut self) -> Result<String, String> {
+        Err("this host cannot list mail".into())
+    }
+
+    /// Reads one inbox message by index or search term through Mail.app.
+    fn mail_read(&mut self, _query: &str) -> Result<String, String> {
+        Err("this host cannot read mail".into())
+    }
+
+    /// Saves a draft in Mail.app without sending.
+    fn mail_draft(&mut self, _to: &str, _subject: &str, _body: &str) -> Result<String, String> {
+        Err("this host cannot draft mail".into())
+    }
+
+    /// Sends a message through Mail.app; the caller confirms first.
+    fn mail_send(&mut self, _to: &str, _subject: &str, _body: &str) -> Result<String, String> {
+        Err("this host cannot send mail".into())
     }
 }
 
@@ -1057,7 +1203,52 @@ impl Host for MacHost {
     }
 
     fn read_page(&mut self) -> Result<String, String> {
-        safari_page()
+        // DOM text is cleaner than the HTML source; the source path stays as
+        // the fallback when Safari refuses JavaScript from Apple Events.
+        safari_dom_text().or_else(|_| safari_page())
+    }
+
+    fn page_dom(&mut self) -> Result<String, String> {
+        safari_dom_text()
+    }
+
+    fn page_click(&mut self, text: &str) -> Result<String, String> {
+        safari_dom_click(text)
+    }
+
+    fn mail_list(&mut self) -> Result<String, String> {
+        let rows = crate::mail::list(10)?;
+        if rows.is_empty() {
+            return Ok("inbox is empty".into());
+        }
+        let mut out = String::new();
+        for r in rows {
+            out.push_str(&format!(
+                "{}. {} — {} ({}){}\n",
+                r.index,
+                r.subject,
+                r.sender,
+                r.date,
+                if r.unread { " · unread" } else { "" }
+            ));
+        }
+        Ok(out)
+    }
+
+    fn mail_read(&mut self, query: &str) -> Result<String, String> {
+        let m = crate::mail::read(query)?;
+        Ok(format!(
+            "Subject: {}\nFrom: {}\nDate: {}\n\n{}",
+            m.subject, m.sender, m.date, m.body
+        ))
+    }
+
+    fn mail_draft(&mut self, to: &str, subject: &str, body: &str) -> Result<String, String> {
+        crate::mail::draft(to, subject, body)
+    }
+
+    fn mail_send(&mut self, to: &str, subject: &str, body: &str) -> Result<String, String> {
+        crate::mail::send(to, subject, body)
     }
 
     fn fetch_url(&mut self, url: &str) -> Result<String, String> {

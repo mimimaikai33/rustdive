@@ -21,7 +21,7 @@ Perception is the cost; doing is nearly free. A 989-element window reads in ~76 
 ~/Applications/RustDive.app/Contents/MacOS/rustdive-cli run --pid "$(pgrep -x Notes)" "New Note"
 ```
 
-Opening `RustDive.app` starts the background service, the menu bar item and the floating composer. `run` previews without `--confirm`. The planner route is `do --pid P "goal" --confirm`; `rustdive ui` opens the workspace; `rustdive bar` runs the menu bar and HUD. `⌥⌘D` stops everything, `⌥⌘R` shows or hides the composer, and `⌃Space` toggles it too (change with `config set --hotkey`, or use `--hotkey-hold on` for hold-to-talk).
+Opening `RustDive.app` starts the background service, the menu bar item and the floating composer. `run` previews without `--confirm`. The planner route is `do --pid P "goal" --confirm` (add `--budget-s N` for a wall-clock limit); `rustdive ui` opens the workspace; `rustdive bar` runs the menu bar and HUD. `⌥⌘D` stops everything, `⌥⌘R` shows or hides the composer, and `⌃Space` toggles it too (change with `config set --hotkey`, or use `--hotkey-hold on` for hold-to-talk). `rustdive mail list|read|draft|send` uses Mail.app's scripting interface, and the planner can read the live Safari DOM and click elements in a logged-in tab.
 
 Build from source:
 
@@ -66,6 +66,7 @@ Nothing is configured by default and nothing leaves the machine. The accessibili
 - **Local by default.** No telemetry, no update check, no account.
 - **Model roles are the only doors.** Each role lists exactly what would leave if you configure a remote endpoint.
 - **Fail closed.** Every press goes through a policy gate and a brake; irreversible targets need explicit confirmation; untrusted screen and page text is fenced as data.
+- **Tainted context asks a person.** Text flagged as instruction-like in a page, file, mail or command output taints the run: the next effectful step needs explicit approval, not just `--confirm`. Sending mail always asks.
 - **Verified done.** A goal ends `done` only when its acceptance criteria check out; unconfirmed effects stay `unverified`.
 - **Durable jobs and traces.** Plans checkpoint to disk, resume by `--resume` or `--job`, and every action is journaled (`rustdive replay`).
 
