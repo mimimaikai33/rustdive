@@ -8,6 +8,9 @@
 //!   checks. Small and fast is the point.
 //! * `planner` plans `do` steps. Unset, it uses `llm`. A stronger endpoint
 //!   here buys better steps without slowing the one-word classifications.
+//! * `decider` answers the quick one-word checks (intent, output safety).
+//!   Unset, it uses `llm`. A tiny model here keeps decisions under the
+//!   classifier's latency budget while the planner stays large.
 //! * `vision` reads the screen for the pixel path. `kind=ground` is the default:
 //!   one named element becomes one coordinate. `embed` compares crops, and
 //!   `caption` names elements (opt-in, because a full-window caption is slow).
@@ -66,6 +69,9 @@ pub struct Config {
     /// local model can answer classification and wording while a stronger
     /// endpoint plans. Falls back to `llm` when unset.
     pub planner: Option<Model>,
+    /// Small, fast model for one-word checks (intent, output safety). Falls
+    /// back to `llm` when unset.
+    pub decider: Option<Model>,
     pub vision: Option<Model>,
     /// Optional model for live-stream scene sentences. Separate from `vision`
     /// so the grounding model stays free for pixel targets and captioning is
@@ -99,7 +105,14 @@ pub fn setting(key: &str) -> Option<String> {
 pub fn set_setting(key: &str, value: Option<&str>) -> Result<PathBuf, String> {
     if matches!(
         key,
-        "version" | "embed" | "llm" | "planner" | "vision" | "caption" | "instructions"
+        "version"
+            | "embed"
+            | "llm"
+            | "planner"
+            | "decider"
+            | "vision"
+            | "caption"
+            | "instructions"
     ) {
         return Err(format!("{key} is not a free setting"));
     }
@@ -117,6 +130,7 @@ pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
         "speak" => Some(&["never", "asked", "always"]),
         "proactive" => Some(&["off", "card", "voice"]),
         "keep_focus" => Some(&["auto", "always", "never"]),
+        "workflow_recording" => Some(&["on", "off"]),
         _ => None,
     }
 }
@@ -166,7 +180,7 @@ pub fn canonical_hotkey(raw: &str) -> Option<String> {
 }
 
 /// Applies one preference (`instructions`, `pace`, `mode`, `speak`,
-/// `proactive`, `hotkey`) to the config file. An empty value clears it.
+/// `proactive`, `keep_focus`, `workflow_recording`, `hotkey`) to the config file. An empty value clears it.
 /// Returns the phrase the caller can show; refuses anything outside the table
 /// above.
 pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
@@ -191,7 +205,7 @@ pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
                 "instructions set".to_string()
             }
         },
-        "pace" | "mode" | "speak" | "proactive" | "keep_focus" => {
+        "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "workflow_recording" => {
             let allowed = allowed_setting_values(key).unwrap_or(&[]);
             match value {
                 None => {
@@ -320,7 +334,14 @@ impl Config {
             for (key, value) in obj {
                 if !matches!(
                     key.as_str(),
-                    "version" | "embed" | "llm" | "planner" | "vision" | "caption" | "instructions"
+                    "version"
+                        | "embed"
+                        | "llm"
+                        | "planner"
+                        | "decider"
+                        | "vision"
+                        | "caption"
+                        | "instructions"
                 ) {
                     extra.insert(key.clone(), value.clone());
                 }
@@ -335,6 +356,7 @@ impl Config {
             embed: v.get("embed").and_then(Model::from_json),
             llm: v.get("llm").and_then(Model::from_json),
             planner: v.get("planner").and_then(Model::from_json),
+            decider: v.get("decider").and_then(Model::from_json),
             vision: v.get("vision").and_then(Model::from_json),
             caption: v.get("caption").and_then(Model::from_json),
             instructions,
@@ -355,6 +377,9 @@ impl Config {
         }
         if let Some(m) = &self.planner {
             out["planner"] = m.to_json();
+        }
+        if let Some(m) = &self.decider {
+            out["decider"] = m.to_json();
         }
         if let Some(m) = &self.vision {
             out["vision"] = m.to_json();
@@ -628,6 +653,42 @@ pub fn resolve_planner() -> (Option<Model>, &'static str, Option<String>) {
     (llm, llm_source, warning)
 }
 
+/// The small decision model: the dedicated `decider` role when configured
+/// (with its own `RUSTDIVE_DECIDER_*` overrides), otherwise the `llm` role.
+pub fn resolve_decider() -> (Option<Model>, &'static str, Option<String>) {
+    let (cfg, warning) = Config::load();
+    let mut model = cfg.decider.filter(|m| m.enabled);
+    let mut source = if model.is_some() { "config" } else { "none" };
+
+    if let Ok(url) = std::env::var("RUSTDIVE_DECIDER_URL")
+        && !url.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.url = url;
+        entry.enabled = true;
+        source = "environment";
+    }
+    if let Ok(name) = std::env::var("RUSTDIVE_DECIDER_MODEL")
+        && !name.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.model = name;
+        source = "environment";
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_DECIDER_KEY")
+        && !key.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.api_key = Some(key);
+        source = "environment";
+    }
+    if model.is_some() || source == "environment" {
+        return (model, source, warning);
+    }
+    let (llm, llm_source, _) = resolve_llm();
+    (llm, llm_source, warning)
+}
+
 // ---------------------------------------------------------------- Command
 
 /// The vision role as configured. `None` means: none was set up.
@@ -725,10 +786,10 @@ pub fn cmd(args: &[String]) -> bool {
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
                  --mode fast|balanced|accurate | --speak never|asked|always | \
                  --proactive off|card|voice | --keep-focus auto|always|never | \
-                 --hotkey ctrl+space"
+                 --workflow-recording on|off | --hotkey ctrl+space"
             );
             eprintln!(
-                "    rustdive config unset --role embed|llm|planner|vision|caption|--instructions|--pace …"
+                "    rustdive config unset --role embed|llm|planner|decider|vision|caption|--instructions|--pace …"
             );
             false
         }
@@ -745,6 +806,7 @@ fn role(args: &[String]) -> Option<&'static str> {
         Some("embed") => Some("embed"),
         Some("llm") => Some("llm"),
         Some("planner") => Some("planner"),
+        Some("decider") => Some("decider"),
         Some("vision") => Some("vision"),
         Some("caption") => Some("caption"),
         _ => None,
@@ -790,6 +852,15 @@ fn show() -> bool {
         }
         (Some(_), _, _) => println!("planner   same as llm"),
         (None, _, _) => println!("planner   not configured (no llm either)"),
+    }
+
+    match resolve_decider() {
+        (Some(m), source, _) if cfg.decider.is_some() || source == "environment" => {
+            println!("decider   {} · {} · {}", m.url, m.model, source);
+            println!("          key {}", m.shown_key());
+        }
+        (Some(_), _, _) => println!("decider   same as llm"),
+        (None, _, _) => println!("decider   not configured (no llm either)"),
     }
 
     match resolve_vision() {
@@ -874,6 +945,11 @@ fn set_settings(args: &[String]) -> bool {
             "keep_focus",
             &["auto", "always", "never"][..],
         ),
+        (
+            "--workflow-recording",
+            "workflow_recording",
+            &["on", "off"][..],
+        ),
     ] {
         let Some(value) = flag(args, flag_name) else {
             continue;
@@ -905,7 +981,7 @@ fn set_settings(args: &[String]) -> bool {
     }
     if changed.is_empty() {
         eprintln!(
-            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive, --keep-focus or --hotkey."
+            "Nothing to set. Give --instructions, --pace, --mode, --speak, --proactive, --keep-focus, --workflow-recording or --hotkey."
         );
         return false;
     }
@@ -931,6 +1007,7 @@ fn set(args: &[String]) -> bool {
         "--speak",
         "--proactive",
         "--hotkey",
+        "--workflow-recording",
     ];
     if role(args).is_none() && setting_flags.iter().any(|f| args.iter().any(|a| a == f)) {
         return set_settings(args);
@@ -939,6 +1016,7 @@ fn set(args: &[String]) -> bool {
         eprintln!(
             "Which role? --role embed (ranks the tree), --role llm (chat model), \
              --role planner (plans `do` steps; falls back to llm), \
+             --role decider (one-word checks; falls back to llm), \
              --role vision (grounds/reads the screen) or --role caption (describes stream keyframes)."
         );
         return false;
@@ -950,6 +1028,7 @@ fn set(args: &[String]) -> bool {
         let slot = match role {
             "embed" => cfg.embed.get_or_insert_with(Model::default),
             "planner" => cfg.planner.get_or_insert_with(Model::default),
+            "decider" => cfg.decider.get_or_insert_with(Model::default),
             "vision" => cfg.vision.get_or_insert_with(Model::default),
             "caption" => cfg.caption.get_or_insert_with(Model::default),
             _ => cfg.llm.get_or_insert_with(Model::default),
@@ -1047,6 +1126,7 @@ fn unset(args: &[String]) -> bool {
             ("--speak", "speak"),
             ("--proactive", "proactive"),
             ("--keep-focus", "keep_focus"),
+            ("--workflow-recording", "workflow_recording"),
             ("--hotkey", "hotkey"),
         ];
         let asked: Vec<(&str, &str)> = keys
@@ -1056,7 +1136,7 @@ fn unset(args: &[String]) -> bool {
             .collect();
         if asked.is_empty() {
             eprintln!(
-                "Which role? --role embed, --role llm, --role planner, --role vision or --role caption."
+                "Which role? --role embed, --role llm, --role planner, --role decider, --role vision or --role caption."
             );
             return false;
         }
@@ -1084,7 +1164,7 @@ fn unset(args: &[String]) -> bool {
     }
     let Some(role) = role(args) else {
         eprintln!(
-            "Which role? --role embed, --role llm, --role planner, --role vision or --role caption."
+            "Which role? --role embed, --role llm, --role planner, --role decider, --role vision or --role caption."
         );
         return false;
     };
@@ -1092,6 +1172,7 @@ fn unset(args: &[String]) -> bool {
     let existed = match role {
         "embed" => cfg.embed.take().is_some(),
         "planner" => cfg.planner.take().is_some(),
+        "decider" => cfg.decider.take().is_some(),
         "vision" => cfg.vision.take().is_some(),
         "caption" => cfg.caption.take().is_some(),
         _ => cfg.llm.take().is_some(),
@@ -1207,6 +1288,25 @@ mod tests {
         assert!(v.get("planner").is_none());
         assert!(v.get("vision").is_none());
         assert!(v.get("caption").is_none());
+        assert!(v.get("decider").is_none());
+    }
+
+    #[test]
+    fn the_decider_role_round_trips_through_the_file() {
+        let decider = Model {
+            url: "127.0.0.1:11434".into(),
+            model: "qwen3:1.7b".into(),
+            ..Model::default()
+        };
+        let cfg = Config {
+            decider: Some(decider.clone()),
+            ..Config::default()
+        };
+        let back = Config::from_json(&cfg.to_json());
+        assert_eq!(back.decider, Some(decider));
+        // Older files have no decider; the role falls back to llm.
+        let older = Config::from_json(&json!({"llm": {"url": "h:1", "model": "m"}}));
+        assert!(older.decider.is_none());
     }
 
     #[test]
@@ -1275,6 +1375,7 @@ mod tests {
         assert_eq!(role(&args("planner")), Some("planner"));
         assert_eq!(role(&args("vision")), Some("vision"));
         assert_eq!(role(&args("caption")), Some("caption"));
+        assert_eq!(role(&args("decider")), Some("decider"));
         assert_eq!(role(&args("llmm")), None);
     }
 

@@ -65,7 +65,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rustdive_core::{
-    Decision, Expect, Journal, Kind, Node, NodeId, Platform, Risk, SceneSnapshot, classify,
+    Decision, Expect, Journal, Kind, Node, NodeId, Platform, Rect, Risk, SceneSnapshot, classify,
     decide_with_policy, risk_input, tree_context,
 };
 use rustdive_mac::ax::AppHandle;
@@ -91,6 +91,14 @@ pub struct Press {
 /// Four methods, because a step does exactly four things: see, decide,
 /// act, look. More interface would be a bet on a future
 /// that nobody knows yet.
+/// An annotated screenshot sent to a vision planner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub png: Vec<u8>,
+    /// Image size in pixels after the encoder's downscale.
+    pub pixels: (u32, u32),
+}
+
 pub trait Host {
     /// Reads the tree and seals it.
     fn capture(&mut self) -> Result<SceneSnapshot, String>;
@@ -162,6 +170,125 @@ pub trait Host {
     fn launch(&mut self, _app: &str) -> Result<Press, String> {
         Err("this host cannot launch apps".into())
     }
+
+    /// Open a URL in the default browser, or in the named app.
+    fn open_url(&mut self, _url: &str, _app: Option<&str>) -> Result<Press, String> {
+        Err("this host cannot open URLs".into())
+    }
+
+    /// On-device OCR lines of the window in front, for the planner prompt.
+    ///
+    /// The default is empty: a stub host and a host that cannot look invent
+    /// nothing. The real host reads the same Vision OCR `stream` uses.
+    fn screen_lines(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The window as PNG with numbered boxes at the given physical-pixel
+    /// rectangles (Set-of-Mark), for a vision planner. The default is `None`:
+    /// a host that cannot look attaches no image and the prompt stays text.
+    fn annotated_shot(&mut self, _marks: &[(usize, Rect)]) -> Option<Shot> {
+        None
+    }
+
+    /// Pixel-side candidates for a goal the tree and menu bar did not show:
+    /// OCR lines plus a vision role's grounding box.
+    fn pixel_nodes(&mut self, _goal: &str) -> Vec<Node> {
+        Vec::new()
+    }
+
+    /// Click a point given as a node rectangle in physical pixels.
+    fn click_pixels(&mut self, _bounds: Rect) -> Result<Press, String> {
+        Err("this host cannot click a pixel target".into())
+    }
+
+    /// Fetch a web page and return its visible text (bounded).
+    fn fetch_url(&mut self, _url: &str) -> Result<String, String> {
+        Err("this host cannot fetch URLs".into())
+    }
+}
+
+/// Arguments for one bounded HTTP fetch. Plain protocols only, also across
+/// redirects, and a cookie jar that survives between steps.
+fn curl_args(jar: &std::path::Path) -> Vec<String> {
+    vec![
+        "-sL".into(),
+        "--compressed".into(),
+        "--max-time".into(),
+        "8".into(),
+        "--max-filesize".into(),
+        "2000000".into(),
+        "--max-redirs".into(),
+        "5".into(),
+        "--proto".into(),
+        "=http,https".into(),
+        "--proto-redir".into(),
+        "=http,https".into(),
+        "-A".into(),
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15".into(),
+        "-H".into(),
+        "Accept-Language: de-DE,de;q=0.9,en;q=0.8".into(),
+        "-c".into(),
+        jar.display().to_string(),
+        "-b".into(),
+        jar.display().to_string(),
+    ]
+}
+
+/// Turns fetched HTML into readable text: scripts and styles dropped, tags
+/// become spaces, a handful of entities decoded, whitespace collapsed.
+pub(crate) fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(8192));
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    let mut skip_until: Option<&str> = None;
+    while i < bytes.len() {
+        if let Some(close) = skip_until {
+            if let Some(pos) = html[i..].to_ascii_lowercase().find(close) {
+                i += pos + close.len();
+                skip_until = None;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let rest = &html[i..];
+        let low = rest
+            .get(..16.min(rest.len()))
+            .unwrap_or(rest)
+            .to_ascii_lowercase();
+        if low.starts_with("<!--") {
+            skip_until = Some("-->");
+            continue;
+        }
+        if low.starts_with("<script") {
+            skip_until = Some("</script>");
+            continue;
+        }
+        if low.starts_with("<style") {
+            skip_until = Some("</style>");
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        if ch == '<' {
+            if let Some(end) = rest.find('>') {
+                out.push(' ');
+                i += end + 1;
+                continue;
+            }
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The real host: one opened connection to the app.
@@ -317,13 +444,24 @@ impl Host for MacHost {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
         }
-        let Some(k) = rustdive_mac::input::Key::from_name(key) else {
+        let chord = key.contains('+');
+        if chord {
+            if rustdive_mac::input::chord(key).is_none() {
+                return Err(format!("unknown key: {key}"));
+            }
+        } else if rustdive_mac::input::Key::from_name(key).is_none() {
             return Err(format!("unknown key: {key}"));
-        };
+        }
         if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
             return Err("target app is not frontmost — no key pressed".into());
         }
-        let ok = rustdive_mac::input::press_key(k);
+        let ok = if chord {
+            rustdive_mac::input::press_chord(key)
+        } else {
+            rustdive_mac::input::press_key(
+                rustdive_mac::input::Key::from_name(key).expect("checked above"),
+            )
+        };
         Ok(Press {
             action: format!("key {key}"),
             performed: ok,
@@ -458,6 +596,144 @@ impl Host for MacHost {
             action: format!("launch {app}"),
             performed: true,
         })
+    }
+
+    fn open_url(&mut self, url: &str, app: Option<&str>) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        let url = url.trim();
+        if url.is_empty()
+            || url.len() > 800
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return Err("open_url needs a plain http(s) URL".into());
+        }
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if let Some(app) = app.map(str::trim).filter(|a| !a.is_empty()) {
+            if app.len() > 80
+                || app.starts_with('-')
+                || app.chars().any(|c| c.is_control() || c == '/' || c == '\0')
+            {
+                return Err("invalid app name".into());
+            }
+            let target = crate::intent::resolve_app(app).unwrap_or_else(|| app.to_string());
+            cmd.arg("-a").arg(target);
+        }
+        let status = cmd
+            .arg(url)
+            .status()
+            .map_err(|e| format!("open failed: {e}"))?;
+        Ok(Press {
+            action: format!("open {url}"),
+            performed: status.success(),
+        })
+    }
+
+    fn screen_lines(&mut self) -> Vec<String> {
+        crate::stream::snapshot(self.pid)
+            .map(|s| s.lines)
+            .unwrap_or_default()
+    }
+
+    fn annotated_shot(&mut self, marks: &[(usize, Rect)]) -> Option<Shot> {
+        let cap = rustdive_mac::screen::capture(self.pid).ok()?;
+        let frame = crate::see::Frame::from_capture(&cap);
+        let (pw, ph) = (frame.pixels.0 as f64, frame.pixels.1 as f64);
+        let local: Vec<(usize, Rect)> = marks
+            .iter()
+            .filter_map(|(number, r)| {
+                // Node bounds are physical screen pixels; the capture is the
+                // window's image, so subtract the window origin and keep only
+                // what lies inside the picture.
+                let x = r.x - frame.origin.x * frame.ratio;
+                let y = r.y - frame.origin.y * frame.ratio;
+                if r.w <= 0.0 || r.h <= 0.0 || x + r.w <= 0.0 || y + r.h <= 0.0 || x >= pw || y >= ph {
+                    None
+                } else {
+                    Some((*number, Rect::new(x, y, r.w, r.h)))
+                }
+            })
+            .collect();
+        if local.is_empty() {
+            return None;
+        }
+        let png = cap.annotated_png(&local).ok()?;
+        let pixels = cap.pixels;
+        Some(Shot { png, pixels })
+    }
+
+    fn pixel_nodes(&mut self, goal: &str) -> Vec<Node> {
+        match crate::see::look(self.pid, Some(goal), true) {
+            Ok(look) => look.nodes,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn click_pixels(&mut self, bounds: Rect) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        if !bounds.area().is_finite() || bounds.area() <= 0.0 {
+            return Err("pixel node has no clickable frame".into());
+        }
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — nothing clicked".into());
+        }
+        let factor = if self.scale.factor > 0.0 {
+            self.scale.factor
+        } else {
+            1.0
+        };
+        let c = bounds.center();
+        let (x, y) = (c.x / factor, c.y / factor);
+        let ok = rustdive_mac::input::click_at(x, y);
+        Ok(Press {
+            action: format!("pixel click {x:.0},{y:.0} pt"),
+            performed: ok,
+        })
+    }
+
+    fn fetch_url(&mut self, url: &str) -> Result<String, String> {
+        let url = url.trim();
+        if url.is_empty()
+            || url.len() > 800
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return Err("fetch_url needs a plain http(s) URL".into());
+        }
+        // Cookies from earlier fetches persist in a private jar beside the
+        // journal, so a site that sets a session cookie (consent, locale,
+        // paywall preview) stays usable across read_url steps. This is not
+        // the Safari browser session; logged-in pages still need open_url.
+        let jar = crate::serve::journal_path().with_file_name("http_cookies.txt");
+        if let Some(dir) = jar.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let out = std::process::Command::new("/usr/bin/curl")
+            .args(curl_args(&jar))
+            .arg(url)
+            .output()
+            .map_err(|e| format!("curl failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600));
+        }
+        if !out.status.success() {
+            return Err(format!(
+                "fetch failed ({})",
+                out.status.code().unwrap_or(-1)
+            ));
+        }
+        let html = String::from_utf8_lossy(&out.stdout);
+        let text = html_to_text(&html);
+        if text.is_empty() {
+            return Err("page had no readable text".into());
+        }
+        Ok(text.chars().take(4000).collect())
     }
 }
 
@@ -3332,4 +3608,17 @@ mod tests {
         assert!(!same_app("Notes", "Finder"));
         assert!(!same_app("", "Finder"));
     }
+
+    #[test]
+    fn curl_args_bound_protocols_and_share_a_cookie_jar() {
+        let jar = std::path::Path::new("/tmp/x/http_cookies.txt");
+        let args = curl_args(jar);
+        let has = |pair: &[&str]| args.windows(pair.len()).any(|w| w.iter().zip(pair).all(|(a, b)| a == b));
+        assert!(has(&["--proto", "=http,https"]));
+        assert!(has(&["--proto-redir", "=http,https"]));
+        assert!(has(&["--max-redirs", "5"]));
+        assert!(has(&["-c", "/tmp/x/http_cookies.txt"]));
+        assert!(has(&["-b", "/tmp/x/http_cookies.txt"]));
+    }
+
 }

@@ -40,3 +40,4 @@ pub mod task;
 pub mod text;
 pub mod voice;
 pub mod watch;
+pub mod workflows;

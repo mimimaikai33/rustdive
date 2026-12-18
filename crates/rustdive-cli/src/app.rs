@@ -1,24 +1,39 @@
-//! `RustDive` — das Programm im App-Bundle.
+//! `RustDive` — the program inside the app bundle.
 //!
-//! Es tut genau eine Sache: es laeuft als Dienst. Das ist Absicht. Eine
-//! Menueleiste kommt spaeter oben drauf, aber der Grund fuer dieses Bundle ist
-//! ein anderer, und er ist unangenehm:
-//!
-//! **Zwei Messungen sind daran gescheitert, dass es dieses Bundle nicht gab.**
-//! Apple Speech verlangt eine Nutzungsbeschreibung, die nur in einem Bundle
-//! steht — ein reines Kommandozeilenprogramm stirbt in der Freigabeabfrage.
-//! Und die Latenz der Accessibility-Benachrichtigungen laesst sich nur messen,
-//! wenn der Beobachter ein eigenes, signiertes Programm mit eigenem
-//! Bedienungshilfen-Recht ist; aus dem Terminal erbt es das Recht des
-//! Terminals, und das ist ein anderes Programm.
-//!
-//! Beides ist keine Frage von Rechenzeit, sondern von Identitaet. Deshalb
-//! dieses Bundle, bevor irgendetwas anderes gebaut wird — nicht als
-//! Verpackung fuer die Oberflaeche, sondern als Voraussetzung fuer die Zahlen.
+//! A double-click starts the session without showing a blank window: ensure the
+//! background service, the menu bar item and the floating composer/orb are
+//! running, then exit. The service is the bundle's TCC identity; the menu bar
+//! and composer are sibling programs inside the same signed bundle, and the
+//! workspace opens from the menu bar item when the person asks for it.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn spawn_next_to(dir: &Path, program: &str, args: &[&str]) {
+    let path = dir.join(program);
+    if !path.is_file() {
+        return;
+    }
+    let _ = Command::new(&path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
 
 fn main() -> std::process::ExitCode {
-    if !rustdive::serve::serve() {
+    let Ok(exe) = std::env::current_exe() else {
         return std::process::ExitCode::from(1);
-    }
+    };
+    let Some(dir) = exe.parent() else {
+        return std::process::ExitCode::from(1);
+    };
+
+    // The CLI service exits at once when one is already listening, so always
+    // asking for it is safe and also covers a service that died earlier.
+    spawn_next_to(dir, "rustdive-cli", &["serve"]);
+    spawn_next_to(dir, "rustdive-bar", &[]);
+    spawn_next_to(dir, "rustdive-ui", &["--hud"]);
     std::process::ExitCode::SUCCESS
 }

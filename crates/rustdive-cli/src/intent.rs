@@ -839,6 +839,75 @@ fn clean_app_name(raw: &str) -> String {
     words.join(" ")
 }
 
+/// Does the rest of "öffne …" / "mach … auf" name an app, or a sentence?
+///
+/// The fast path turns the words between the verb and the end into a launch.
+/// That works for "öffne Safari" and fails for "öffne mir mal aktuelle
+/// Fußball Nachrichten in Safari": `open -a` receives a sentence. A plausible
+/// app name is short and carries no filler, preposition or verb that belongs
+/// to a request; anything else is a sentence and belongs to the planner.
+fn plausible_app_name(name: &str) -> bool {
+    let cleaned = clean_app_name(name);
+    if cleaned.is_empty() || cleaned.chars().count() > 40 {
+        return false;
+    }
+    let words: Vec<String> = cleaned
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .collect();
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    const STOP: &[&str] = &[
+        "mir",
+        "mich",
+        "mal",
+        "bitte",
+        "doch",
+        "schnell",
+        "kurz",
+        "ne",
+        "neue",
+        "neuen",
+        "neues",
+        "neuer",
+        "aktuelle",
+        "aktuellen",
+        "aktueller",
+        "fußball",
+        "fussball",
+        "in",
+        "im",
+        "ins",
+        "nach",
+        "über",
+        "ueber",
+        "für",
+        "fuer",
+        "auf",
+        "von",
+        "mit",
+        "und",
+        "oder",
+        "ein",
+        "eine",
+        "einen",
+        "einem",
+        "einer",
+        "das",
+        "der",
+        "die",
+        "den",
+        "dem",
+        "des",
+        "new",
+        "write",
+        "schreib",
+        "schreibe",
+    ];
+    !words.iter().any(|w| STOP.contains(&w.as_str()))
+}
+
 /// German display names to the canonical names LaunchServices answers to.
 /// `open -Ra "Notizen"` fails on this system; `open -Ra "Notes"` works.
 pub(crate) fn app_alias(name: &str) -> Option<&'static str> {
@@ -1216,11 +1285,15 @@ fn single_step(part: &str) -> Option<Plan> {
             steps: vec![Step::Run {
                 goal: trimmed.to_string(),
             }],
-            summary: "Action".into(),
+            // Named apart from a planner goal: a single-target click that
+            // misses is reported, not handed to the multi-step planner.
+            summary: "Click".into(),
         });
     }
 
-    // Launch an installed app.
+    // Launch an installed app. The rest after the verb must look like an app
+    // name; a full request ("öffne mir mal aktuelle Fußball Nachrichten in
+    // Safari") falls through to the planner instead of being passed to `open -a`.
     for prefix in ["öffne ", "oeffne ", "open ", "launch ", "starte ", "start "] {
         if let Some(rest) = low.strip_prefix(prefix) {
             if [
@@ -1233,12 +1306,16 @@ fn single_step(part: &str) -> Option<Plan> {
             {
                 break;
             }
+            let name = clean_app_name(rest);
+            if !plausible_app_name(&name) {
+                break;
+            }
             return Some(Plan {
                 steps: vec![Step::Launch {
-                    app: rest.to_string(),
+                    app: name.clone(),
                     goal: trimmed.to_string(),
                 }],
-                summary: format!("Open {}", clean_app_name(rest)),
+                summary: format!("Open {name}"),
             });
         }
     }
@@ -1247,7 +1324,7 @@ fn single_step(part: &str) -> Option<Plan> {
         .and_then(|r| r.strip_suffix(" auf"))
     {
         let name = clean_app_name(rest);
-        if !name.is_empty() {
+        if plausible_app_name(&name) {
             return Some(Plan {
                 steps: vec![Step::Launch {
                     app: name.clone(),
@@ -1262,7 +1339,7 @@ fn single_step(part: &str) -> Option<Plan> {
         .or_else(|| low.strip_suffix(" starten"))
     {
         let name = clean_app_name(app);
-        if !name.is_empty() {
+        if plausible_app_name(&name) {
             return Some(Plan {
                 steps: vec![Step::Launch {
                     app: name.clone(),
@@ -1292,6 +1369,14 @@ fn web_site(url: &str) -> String {
 }
 
 /// Percent-encodes a search query for a URL (`+` for spaces).
+/// A Google search URL for a query, for the planner's `search` action.
+pub(crate) fn search_url(query: &str) -> String {
+    format!(
+        "https://www.google.com/search?q={}",
+        url_encode(query.trim())
+    )
+}
+
 fn url_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.as_bytes() {
@@ -2253,13 +2338,24 @@ pub fn route(text: &str) -> Route {
 
     // A sentence with "und"/"dann": all parts must be commands, otherwise the
     // whole thing goes down the single path (a question containing "und").
+    // When at least two clauses were split and the sentence reads as a command,
+    // a failed clause is no longer a reason to guess one step out of the whole
+    // sentence: it is a multi-part request that belongs to the planner.
+    let mut split_failed = false;
     if let Some(parts) = split_parts(strip_wake(trimmed)) {
         let mut steps = Vec::new();
         let mut summaries = Vec::new();
         let mut all = true;
         for p in &parts {
             match single_step(p) {
-                Some(plan) if !plan.steps.is_empty() => {
+                // A plan that already falls back to an open-ended `Run` goal is
+                // not a fast command: chaining it would cut the sentence into
+                // pieces the planner never sees together. The whole sentence
+                // goes to the planner instead.
+                Some(plan)
+                    if !plan.steps.is_empty()
+                        && !plan.steps.iter().any(|s| matches!(s, Step::Run { .. })) =>
+                {
                     steps.extend(plan.steps);
                     summaries.push(plan.summary);
                 }
@@ -2275,6 +2371,15 @@ pub fn route(text: &str) -> Route {
                 summary: summaries.join(" · "),
             });
         }
+        split_failed = parts.len() >= 2;
+    }
+    if split_failed && looks_like_command(&low) {
+        return Route::Act(Plan {
+            steps: vec![Step::Run {
+                goal: trimmed.to_string(),
+            }],
+            summary: "Action".into(),
+        });
     }
 
     if let Some(plan) = single_step(trimmed) {
@@ -2324,6 +2429,13 @@ fn draft_request(body: &str) -> bool {
         "lied",
         "tweet",
         "absatz",
+        "satz",
+        "sätze",
+        "zeile",
+        "überschrift",
+        "ueberschrift",
+        "reim",
+        "vers",
         "eintrag",
         "beitrag",
         "text über",
@@ -2340,6 +2452,10 @@ fn draft_request(body: &str) -> bool {
         "essay",
         "list of",
         "text about",
+        "sentence",
+        "headline",
+        "paragraph",
+        "verse",
     ];
     CONTENT.iter().any(|c| low.contains(c))
 }
@@ -3045,6 +3161,49 @@ mod tests {
         );
         // A draft needs a model round trip: never an early plan.
         assert!(early_plan("schreib ein Gedicht über Paris").is_none());
+    }
+
+    #[test]
+    fn sentence_with_a_failed_clause_goes_to_the_planner() {
+        for phrase in [
+            "mach mir ne neue Notiz auf und schreib mir einen Satz oder ein Gedicht über Katzen",
+            "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen",
+            "mach mir ne neue Notiz auf",
+            "öffne mir mal aktuelle Fußball Nachrichten in Safari",
+            "open a new note in Notes and write a poem about cats",
+        ] {
+            match route(phrase) {
+                Route::Act(p) => assert!(
+                    matches!(p.steps.as_slice(), [Step::Run { .. }]),
+                    "{phrase}: expected planner goal, got {:?}",
+                    p.steps
+                ),
+                other => panic!("{phrase}: expected an action, got {other:?}"),
+            }
+        }
+        // A single sentence that asks for a sentence/poem is drafted, not typed
+        // as an instruction, and not sent to the planner.
+        match route("schreib mir einen Satz über Katzen") {
+            Route::Act(p) => assert!(
+                matches!(&p.steps[0], Step::Draft { prompt } if prompt.contains("Satz")),
+                "expected a draft, got {:?}",
+                p.steps
+            ),
+            other => panic!("expected a draft, got {other:?}"),
+        }
+        // A real chain of recognised commands still runs without a model.
+        assert_eq!(
+            steps("Öffne Safari und mach einen neuen Tab"),
+            vec![
+                Step::Launch {
+                    app: "safari".into(),
+                    goal: "Öffne Safari".into()
+                },
+                Step::Key {
+                    combo: "cmd+t".into()
+                }
+            ]
+        );
     }
 
     #[test]

@@ -961,7 +961,7 @@ fn connection(model: &Model) -> Result<Conn, String> {
     Ok(conn)
 }
 
-fn data_uri(png: &[u8]) -> String {
+pub(crate) fn data_uri(png: &[u8]) -> String {
     format!("data:image/png;base64,{}", base64::encode(png))
 }
 

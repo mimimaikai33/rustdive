@@ -112,6 +112,7 @@
       <button data-view="plan">Plan</button>
       <button data-view="approvals">Approvals <span class="badge" id="approval-badge" style="display:none">0</span></button>
       <button data-view="history">History</button>
+      <button data-view="workflows">Workflows</button>
       <button data-view="settings">Settings</button>
       <button data-view="permissions">Permissions</button>
     </nav>
@@ -159,6 +160,21 @@
       <section class="view" data-view="history">
         <h2>History</h2>
         <div class="card log" id="log"><div class="empty">Reading the journal…</div></div>
+      </section>
+
+      <section class="view" data-view="workflows">
+        <h2>Workflows</h2>
+        <div class="card settings">
+          <div class="hint">A finished goal is recorded with its steps. Next time the same request is spoken, those steps run again without asking the model for each one; if a recorded step no longer matches the screen, the planner takes over. Workflows stay on this Mac.</div>
+          <div class="row">
+            <label class="hint" for="workflow-recording" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+              <input type="checkbox" id="workflow-recording" checked> Record successful runs
+            </label>
+            <span class="spacer"></span>
+            <button class="btn" id="workflow-clear">Forget all</button>
+          </div>
+          <div id="workflows"></div>
+        </div>
       </section>
 
       <section class="view" data-view="settings">
@@ -404,6 +420,8 @@ function renderSettings(s) {
   const model = (m, resolved) => m ? `${m.url || (resolved ? resolved.host + ":" + resolved.port : "")} · ${m.model || (resolved ? resolved.model : "")}\n${m.enabled === false ? "disabled" : "enabled"} · key ${m.has_key ? "present" : "none"}${m.error ? "\n" + m.error : ""}` : (resolved ? `${resolved.url || resolved.host + ":" + resolved.port} · ${resolved.model}` : "not configured");
   add("Ranking model", model(s.embed, s.resolved_embed), true);
   add("Chat model", model(s.llm, s.resolved_llm), true);
+  add("Planner model", model(s.planner, s.resolved_planner), true);
+  add("Decider model", model(s.decider, s.resolved_decider), true);
   add("Vision model", model(s.vision, null), true);
   add("Caption model", model(s.caption, null), true);
   if (s.error) add("Configuration warning", s.error, true);
@@ -422,6 +440,34 @@ function renderPrefs(p) {
   }
   const hot = $("pref-hotkey");
   if (hot && document.activeElement !== hot && p.hotkey) hot.value = p.hotkey;
+}
+
+function renderWorkflows(ws) {
+  const box = $("workflows");
+  if (!box) return;
+  const recording = ws && ws.settings && ws.settings.prefs ? ws.settings.prefs.workflow_recording !== "off" : true;
+  const check = $("workflow-recording");
+  if (check && document.activeElement !== check) check.checked = recording;
+  const list = (ws && ws.workflows) || [];
+  box.textContent = "";
+  if (!list.length) {
+    const e = document.createElement("div"); e.className = "empty"; e.textContent = "No recorded workflows yet. Finish a goal once and it appears here.";
+    box.appendChild(e);
+    return;
+  }
+  list.forEach((w) => {
+    const card = document.createElement("div"); card.className = "plan-step";
+    const idx = document.createElement("div"); idx.className = "role"; idx.textContent = String((w.steps || []).length) + " steps";
+    const body = document.createElement("div");
+    const g = document.createElement("div"); g.className = "name"; g.textContent = w.goal || "(no goal)";
+    const steps = document.createElement("div"); steps.className = "val";
+    steps.textContent = (w.steps || []).map(s => s.action + " " + s.goal).join(" · ");
+    body.appendChild(g); body.appendChild(steps);
+    const btn = document.createElement("button"); btn.className = "btn"; btn.textContent = "Forget";
+    btn.onclick = () => sendCmd({op: "workflow_delete", goal: w.goal || ""});
+    card.appendChild(idx); card.appendChild(body); card.appendChild(btn);
+    box.appendChild(card);
+  });
 }
 
 function renderPermissions(p) {
@@ -499,6 +545,7 @@ window.rd = {
     renderApprovals(ws);
     renderHistory(s.journal || []);
     renderSettings(ws.settings);
+    renderWorkflows(ws);
     renderPermissions(s.permissions);
     const pending = ws.pending || [];
     $("approval-badge").textContent = String(pending.length);
@@ -554,6 +601,8 @@ $("pref-hotkey-save").addEventListener("click", () => {
 $("pref-hotkey").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); $("pref-hotkey-save").click(); }
 });
+$("workflow-recording").addEventListener("change", (e) => sendCmd({op: "setting", key: "workflow_recording", value: e.target.checked ? "on" : "off"}));
+$("workflow-clear").addEventListener("click", () => sendCmd({op: "workflow_clear"}));
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
 </script>

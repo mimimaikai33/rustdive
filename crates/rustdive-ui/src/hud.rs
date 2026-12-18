@@ -25,6 +25,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -559,6 +560,94 @@ fn hud_lock() -> Option<std::fs::File> {
 /// command in it is executed while the person is still speaking.
 const EARLY_STABLE: Duration = Duration::from_millis(240);
 
+/// How long a partial transcript must stay unchanged before a speculative
+/// dry-run plan is made for a goal that needs the planner. Longer than a fast
+/// command: a sentence this long is more likely to still be growing.
+const PREFETCH_STABLE: Duration = Duration::from_millis(520);
+
+/// The speculative plan for the sentence currently being spoken: the partial
+/// goal it was made for and the seed file the planner wrote. The child planner
+/// picks it up by environment variable; it is used only when the final
+/// sentence still contains the partial one.
+static PREFETCH_SEED: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
+
+fn clear_seed() {
+    let old = PREFETCH_SEED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((_, path)) = old {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn set_seed(goal: String, path: PathBuf) {
+    let old = PREFETCH_SEED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((goal, path));
+    if let Some((_, old_path)) = old {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+fn take_seed(goal: &str) -> Option<PathBuf> {
+    let mut slot = PREFETCH_SEED.lock().unwrap_or_else(|e| e.into_inner());
+    let (seed_goal, path) = slot.take()?;
+    if rustdive::workflows::seed_extends(&seed_goal, goal) {
+        Some(path)
+    } else {
+        let _ = std::fs::remove_file(path);
+        None
+    }
+}
+
+/// The goal a partial transcript would send to the planner, if it is one.
+/// Fast commands and explicit single-target clicks do not need the planner.
+fn planner_goal(text: &str) -> Option<String> {
+    if intent::early_plan(text).is_some() {
+        return None;
+    }
+    match intent::route(text) {
+        Route::Act(plan)
+            if plan.steps.len() == 1 && plan.summary != "Click" =>
+        {
+            match &plan.steps[0] {
+                intent::Step::Run { goal } => Some(goal.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Plans one step ahead, dry-run, in a child process. The child writes the
+/// proposal as a workflow seed file; nothing is pressed and its journal is a
+/// throw-away next to the seed file.
+fn plan_ahead(goal: &str, serial: u64) -> Option<(String, PathBuf)> {
+    let pid = rustdive_mac::ax::frontmost_pid()?;
+    let cli = crate::live::producer()?;
+    let seed = std::env::temp_dir().join(format!(
+        "rustdive-seed-{}-{serial}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&seed);
+    let status = std::process::Command::new(cli)
+        .args(["do", "--pid", &pid.to_string(), "--prefetch"])
+        .arg(&seed)
+        .arg(goal)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&seed);
+        return None;
+    }
+    Some((goal.trim().to_string(), seed))
+}
+
 fn trace_lines(trace: &[Done]) -> Vec<String> {
     trace
         .iter()
@@ -577,8 +666,18 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if stop == "done" {
+        let answer = summary
+            .get("answer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let text = if answer.is_empty() {
+            format!("Planned and done — {green} of {count} step(s).")
+        } else {
+            answer.chars().take(700).collect::<String>()
+        };
         (
-            format!("Planned and done — {green} of {count} step(s)."),
+            text,
             format!("Planned · {trips} model call(s) · {ms:.0} ms"),
         )
     } else if stop == "denied" {
@@ -651,7 +750,7 @@ fn planner_fallback(
     prefix: &[String],
 ) -> Option<PlannerRun> {
     let pid = rustdive_mac::ax::frontmost_pid()?;
-    let (model, _) = rustdive::llm::configured();
+    let (model, _, _) = rustdive::config::resolve_planner();
     model?;
     let cli = crate::live::producer()?;
     let mut args: Vec<String> = vec![
@@ -671,13 +770,25 @@ fn planner_fallback(
         args.push(g.clone());
     }
     args.push(goal.to_string());
-    let mut child = std::process::Command::new(cli)
+    let seed = take_seed(goal);
+    let mut command = std::process::Command::new(cli);
+    command
         .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    if let Some(path) = &seed {
+        command.env("RUSTDIVE_PLANNER_SEED", path);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            if let Some(path) = &seed {
+                let _ = std::fs::remove_file(path);
+            }
+            return None;
+        }
+    };
     let mut stdin = Some(child.stdin.take()?);
     let stdout = child.stdout.take()?;
     let mut steps: Vec<String> = Vec::new();
@@ -728,6 +839,9 @@ fn planner_fallback(
         }
     }
     let _ = child.wait();
+    if let Some(path) = &seed {
+        let _ = std::fs::remove_file(path);
+    }
     if let Ok(mut slot) = APPROVAL_IN.lock() {
         *slot = None;
     }
@@ -845,6 +959,7 @@ fn spawn_work(
             if let Route::Act(plan) = &routed
                 && plan.steps.len() == 1
                 && matches!(plan.steps.first(), Some(intent::Step::Run { .. }))
+                && plan.summary == "Click"
             {
                 allow_planner = false;
             }
@@ -1008,6 +1123,7 @@ pub fn run() -> std::process::ExitCode {
     });
 
     let (tx, rx) = mpsc::channel::<Msg>();
+    let (pf_tx, pf_rx) = mpsc::channel::<(u64, String, PathBuf)>();
     spawn_pinger(tx.clone());
 
     // Auto-listen: the panel opens with the microphone on, so the first thing
@@ -1059,6 +1175,7 @@ pub fn run() -> std::process::ExitCode {
     let mut partial_text = String::new();
     let mut partial_at = std::time::Instant::now();
     let mut early_fired: Option<(u64, Plan, intent::Outcome)> = None;
+    let mut prefetch_started: Option<u64> = None;
 
     // Live session state: the voice's serial (so a spoken-over sentence is not
     // reported as finished), the words it is reading (to recognise them as echo
@@ -1112,6 +1229,14 @@ pub fn run() -> std::process::ExitCode {
         // for a second and acting may take longer, and the panel must keep
         // drawing and keep taking "stop". The microphone stays open across it:
         // the listener is never stopped for work or speech.
+        while let Ok((serial, goal, path)) = pf_rx.try_recv() {
+            if Some(serial) == listener.as_ref().map(|l| l.serial) {
+                debug(&format!("prefetch ready: {goal}"));
+                set_seed(goal, path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         while let Ok(msg) = rx.try_recv() {
             let current = listener.as_ref().map(|l| l.serial);
             match msg {
@@ -1170,6 +1295,8 @@ pub fn run() -> std::process::ExitCode {
                     partial_text.clear();
                     partial_at = std::time::Instant::now();
                     early_fired = None;
+                    prefetch_started = None;
+                    clear_seed();
                     if mode == "starting" {
                         mode = "listening";
                         patch(&fenster, &state, |s| s.mode = "listening");
@@ -1895,6 +2022,32 @@ pub fn run() -> std::process::ExitCode {
             }
         }
 
+        // Speculative planning while the person is still speaking: once the
+        // partial sentence is stable and asks for the multi-step planner, a
+        // dry run is made in a child process and kept as a seed file. When the
+        // final sentence arrives, the real run starts with the recorded step
+        // instead of a first model round trip — and falls back to the model if
+        // the step no longer matches the screen.
+        if mode == "listening"
+            && !partial_text.trim().is_empty()
+            && partial_at.elapsed() >= PREFETCH_STABLE
+        {
+            let serial_now = listener.as_ref().map(|l| l.serial).unwrap_or(0);
+            if prefetch_started != Some(serial_now)
+                && let Some(goal) = planner_goal(&partial_text)
+            {
+                prefetch_started = Some(serial_now);
+                let tx_pf = pf_tx.clone();
+                let goal_for_plan = goal.clone();
+                debug(&format!("prefetch: {goal_for_plan}"));
+                std::thread::spawn(move || {
+                    if let Some((seed_goal, path)) = plan_ahead(&goal_for_plan, serial_now) {
+                        let _ = tx_pf.send((serial_now, seed_goal, path));
+                    }
+                });
+            }
+        }
+
         // After a task and a pause in speech: one recommendation for what is
         // still on screen (an open email, a draft), fetched once per task. It
         // never fires while a partial sentence is forming, so nothing talks
@@ -2215,4 +2368,18 @@ mod tests {
         assert_eq!(yes_no("Öffne Notes"), None);
         assert_eq!(yes_no(""), None);
     }
+
+    #[test]
+    fn only_planner_goals_are_prefetched_from_a_partial_sentence() {
+        assert_eq!(
+            planner_goal("Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen"),
+            Some(
+                "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen".to_string()
+            )
+        );
+        assert_eq!(planner_goal("click Speichern"), None);
+        assert_eq!(planner_goal("Mach Notizen auf"), None);
+        assert_eq!(planner_goal("Wie ist das Wetter?"), None);
+    }
+
 }

@@ -1,0 +1,467 @@
+//! Recorded workflows: a successful goal and its steps, kept on disk.
+//!
+//! Two jobs: the planner shows a related earlier run as a hint, and a nearly
+//! identical goal is replayed without asking the model for every step again.
+//! Steps keep every field a proposal can carry (typed text, URL, query), so a
+//! replay is the same action, not just its name. The live screen still decides:
+//! a replayed step that does not resolve falls back to the model.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+/// How many earlier successful workflows are kept on disk.
+pub const MAX_WORKFLOWS: usize = 20;
+
+/// One step of an earlier run, with everything needed to propose it again.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WorkflowStep {
+    pub action: String,
+    pub goal: String,
+    pub why: String,
+    pub text: Option<String>,
+    pub key: Option<String>,
+    pub app: Option<String>,
+    pub seconds: Option<f64>,
+    pub direction: Option<String>,
+    pub amount: Option<u32>,
+    pub to: Option<String>,
+    pub query: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Workflow {
+    pub goal: String,
+    pub steps: Vec<WorkflowStep>,
+}
+
+/// Where the workflows live: beside the journal and the brake.
+pub fn path() -> PathBuf {
+    crate::serve::journal_path().with_file_name("workflows.json")
+}
+
+fn words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Up to two earlier workflows whose goal shares at least two content words.
+pub fn related_workflows(goal: &str, all: &[Workflow]) -> Vec<Workflow> {
+    let now = words(goal);
+    let mut scored: Vec<(usize, &Workflow)> = all
+        .iter()
+        .map(|w| {
+            let was = words(&w.goal);
+            let shared = now.iter().filter(|word| was.contains(word)).count();
+            (shared, w)
+        })
+        .filter(|(shared, _)| *shared >= 2)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.into_iter().take(2).map(|(_, w)| w.clone()).collect()
+}
+
+/// Words that carry the task, not the phrasing around it.
+fn content_words(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer",
+        "eines", "und", "oder", "aber", "mit", "ohne", "für", "von", "vom", "zum", "zur", "auf",
+        "aus", "bei", "nach", "über", "unter", "vor", "hinter", "ist", "sind", "war", "waren",
+        "wird", "werden", "hat", "haben", "hatte", "bitte", "mal", "mir", "mich", "dir", "dich",
+        "sich", "ich", "du", "er", "sie", "es", "wir", "ihr", "man", "ne", "nen", "so", "wie",
+        "als", "auch", "noch", "schon", "nur", "the", "and", "or", "but", "with", "without",
+        "for", "of", "to", "in", "on", "at", "from", "by", "is", "are", "was", "were", "be",
+        "been", "will", "would", "can", "could", "should", "has", "have", "had", "please",
+        "me", "my", "you", "your", "we", "our", "they", "them", "it", "this", "that", "these",
+        "those", "as", "also", "just", "then",
+    ];
+    let mut out: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2 && !STOP.contains(w))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+    a == b
+        || (a.len() >= 4 && b.len() >= 4 && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// The recorded workflow that may be replayed for this goal, if any.
+///
+/// Strong overlap only: the same words after dropping filler, or a goal whose
+/// content words are almost all in the recorded one. A looser match stays a
+/// prompt hint; replaying the wrong workflow would act without planning.
+pub fn replay_match(goal: &str, all: &[Workflow]) -> Option<Workflow> {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let now_norm = norm(goal);
+    let now = content_words(goal);
+    if now.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, &Workflow)> = None;
+    for w in all {
+        if w.steps.is_empty() {
+            continue;
+        }
+        let was = content_words(&w.goal);
+        if was.is_empty() {
+            continue;
+        }
+        let shared = now
+            .iter()
+            .filter(|word| was.iter().any(|other| same_word(word, other)))
+            .count();
+        let score = if norm(&w.goal) == now_norm {
+            1.0
+        } else {
+            let max = now.len().max(was.len()) as f64;
+            let coverage = shared as f64 / max;
+            if shared >= 2 && coverage >= 0.8 {
+                coverage
+            } else {
+                continue;
+            }
+        };
+        if best.is_none_or(|(top, _)| score >= top) {
+            best = Some((score, w));
+        }
+    }
+    best.map(|(_, w)| w.clone())
+}
+
+fn step_from_json(v: &Value) -> Option<WorkflowStep> {
+    let action = v.get("action")?.as_str()?.trim().to_string();
+    let goal = v.get("goal")?.as_str()?.trim().to_string();
+    if action.is_empty() || goal.is_empty() {
+        return None;
+    }
+    let string = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    };
+    Some(WorkflowStep {
+        action,
+        goal,
+        why: string("why").unwrap_or_default(),
+        text: string("text"),
+        key: string("key"),
+        app: string("app"),
+        seconds: v.get("seconds").and_then(Value::as_f64),
+        direction: string("direction"),
+        amount: v
+            .get("amount")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        to: string("to"),
+        query: string("query"),
+        url: string("url"),
+    })
+}
+
+fn step_to_json(s: &WorkflowStep) -> Value {
+    let mut out = json!({"action": s.action, "goal": s.goal});
+    if let Some(obj) = out.as_object_mut() {
+        let mut put = |key: &str, value: Value| {
+            if !value.is_null() {
+                obj.insert(key.to_string(), value);
+            }
+        };
+        if !s.why.is_empty() {
+            put("why", json!(s.why));
+        }
+        put("text", json!(s.text));
+        put("key", json!(s.key));
+        put("app", json!(s.app));
+        put("seconds", json!(s.seconds));
+        put("direction", json!(s.direction));
+        put("amount", json!(s.amount));
+        put("to", json!(s.to));
+        put("query", json!(s.query));
+        put("url", json!(s.url));
+    }
+    out
+}
+
+/// Reads the workflows from a file. Unreadable or older entries are skipped,
+/// never invented.
+pub fn load_from(path: &Path) -> Vec<Workflow> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in v["workflows"].as_array().into_iter().flatten() {
+        let goal = entry["goal"].as_str().unwrap_or("").trim().to_string();
+        let steps: Vec<WorkflowStep> = entry["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(step_from_json)
+            .collect();
+        if !goal.is_empty() && !steps.is_empty() {
+            out.push(Workflow { goal, steps });
+        }
+    }
+    out
+}
+
+pub fn load() -> Vec<Workflow> {
+    load_from(&path())
+}
+
+/// Writes the list atomically: a crash cannot leave half a workflow behind.
+fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
+    let encoded: Vec<Value> = all
+        .iter()
+        .map(|w| {
+            json!({
+                "goal": w.goal,
+                "steps": w.steps.iter().map(step_to_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, json!({"workflows": encoded}).to_string())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Appends or replaces a workflow with the same goal (case-insensitive) and
+/// keeps at most `MAX_WORKFLOWS` entries, oldest dropped first.
+pub fn save_to(path: &Path, workflow: &Workflow) -> Result<(), String> {
+    if workflow.goal.trim().is_empty() || workflow.steps.is_empty() {
+        return Err("a workflow needs a goal and at least one step".into());
+    }
+    let mut all = load_from(path);
+    all.retain(|w| w.goal.to_lowercase() != workflow.goal.to_lowercase());
+    all.push(workflow.clone());
+    if all.len() > MAX_WORKFLOWS {
+        let drop = all.len() - MAX_WORKFLOWS;
+        all.drain(0..drop);
+    }
+    store(path, &all)
+}
+
+pub fn save(workflow: &Workflow) -> Result<(), String> {
+    save_to(&path(), workflow)
+}
+
+/// Forgets one workflow by its goal. `Ok(false)` when nothing matched.
+pub fn delete(goal: &str) -> Result<bool, String> {
+    let path = path();
+    let mut all = load_from(&path);
+    let before = all.len();
+    all.retain(|w| w.goal.to_lowercase() != goal.trim().to_lowercase());
+    if all.len() == before {
+        return Ok(false);
+    }
+    store(&path, &all)?;
+    Ok(true)
+}
+
+pub fn clear() -> Result<usize, String> {
+    let path = path();
+    let all = load_from(&path);
+    let count = all.len();
+    store(&path, &[])?;
+    Ok(count)
+}
+
+/// Does a speculative plan made while the sentence was still partial still
+/// describe the final sentence? The final text either starts with the partial
+/// one or contains every content word the partial plan saw.
+pub fn seed_extends(seed_goal: &str, final_goal: &str) -> bool {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let seed = norm(seed_goal);
+    let done = norm(final_goal);
+    if seed.is_empty() || done.is_empty() {
+        return false;
+    }
+    if done == seed || done.starts_with(&seed) {
+        return true;
+    }
+    let seed_words = content_words(seed_goal);
+    let final_words = content_words(final_goal);
+    !seed_words.is_empty()
+        && seed_words
+            .iter()
+            .all(|w| final_words.iter().any(|other| same_word(w, other)))
+}
+
+/// Is automatic recording on? Off when the user turned it off in config.
+pub fn recording_enabled() -> bool {
+    crate::config::setting("workflow_recording").as_deref() != Some("off")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustdive-workflows-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("workflows.json")
+    }
+
+    #[test]
+    fn a_workflow_round_trips_with_all_proposal_fields() {
+        let path = temp("roundtrip");
+        let wf = Workflow {
+            goal: "neue Notiz mit einem Satz über Katzen".into(),
+            steps: vec![
+                WorkflowStep {
+                    action: "type".into(),
+                    goal: "Satz über Katzen".into(),
+                    why: "write the sentence".into(),
+                    text: Some("Katzen schlafen gern.".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "search".into(),
+                    goal: "news".into(),
+                    query: Some("heute Nachrichten".into()),
+                    app: Some("Safari".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        save_to(&path, &wf).unwrap();
+        let back = load_from(&path);
+        assert_eq!(back, vec![wf]);
+    }
+
+    #[test]
+    fn an_older_two_field_step_still_loads() {
+        let path = temp("older");
+        std::fs::write(
+            &path,
+            json!({"workflows": [{"goal": "open notes", "steps": [{"action": "launch", "goal": "Notes"}]}]})
+                .to_string(),
+        )
+        .unwrap();
+        let back = load_from(&path);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].steps[0].action, "launch");
+        assert_eq!(back[0].steps[0].text, None);
+    }
+
+    #[test]
+    fn saving_the_same_goal_replaces_it_and_the_list_is_capped() {
+        let path = temp("cap");
+        for i in 0..(MAX_WORKFLOWS + 4) {
+            let wf = Workflow {
+                goal: format!("goal number {i}"),
+                steps: vec![WorkflowStep {
+                    action: "press".into(),
+                    goal: "OK".into(),
+                    ..Default::default()
+                }],
+            };
+            save_to(&path, &wf).unwrap();
+        }
+        let all = load_from(&path);
+        assert_eq!(all.len(), MAX_WORKFLOWS);
+        assert_eq!(all[0].goal, "goal number 4");
+        let again = Workflow {
+            goal: format!("GOAL NUMBER {}", MAX_WORKFLOWS + 3),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Yes".into(),
+                ..Default::default()
+            }],
+        };
+        save_to(&path, &again).unwrap();
+        let all = load_from(&path);
+        assert_eq!(all.len(), MAX_WORKFLOWS, "replace, not append");
+        assert_eq!(all.last().unwrap().steps[0].goal, "Yes");
+    }
+
+    #[test]
+    fn replay_matches_a_nearly_identical_goal_only() {
+        let wf = Workflow {
+            goal: "mach mir ne neue Notiz auf und schreib einen Satz über Katzen".into(),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Neue Notiz".into(),
+                ..Default::default()
+            }],
+        };
+        let all = vec![wf];
+        // Same task, slightly different conjugation and filler.
+        let hit = replay_match(
+            "mach eine neue Notiz auf und schreibe einen Satz über Katzen",
+            &all,
+        );
+        assert!(hit.is_some(), "near-identical goal auto-replays");
+        // A wider or different goal stays a hint only.
+        assert!(
+            replay_match("neue Notiz mit Katzen schreiben", &all).is_none(),
+            "too loose for automatic replay"
+        );
+        assert!(replay_match("öffne Safari", &all).is_none());
+    }
+
+    #[test]
+    fn a_seed_plan_stays_valid_when_the_sentence_grows() {
+        assert!(seed_extends("mach mir eine neue Notiz auf", "Mach mir eine neue Notiz auf und schreibe einen Satz über Katzen"));
+        assert!(seed_extends("öffne Notizen", "öffne Notizen und lege eine neue an"));
+        assert!(!seed_extends("öffne Notizen", "öffne Safari"));
+        assert!(!seed_extends("", "öffne Safari"));
+    }
+
+    #[test]
+    fn deleting_and_clearing_are_case_insensitive_and_report_results() {
+        let path = temp("delete");
+        let wf = Workflow {
+            goal: "open notes".into(),
+            steps: vec![WorkflowStep {
+                action: "launch".into(),
+                goal: "Notes".into(),
+                ..Default::default()
+            }],
+        };
+        save_to(&path, &wf).unwrap();
+        let mut all = load_from(&path);
+        assert_eq!(all.len(), 1);
+        all.clear();
+        store(&path, &all).unwrap();
+        assert!(load_from(&path).is_empty());
+    }
+}

@@ -25,6 +25,8 @@ cd rustdive
 open -a ~/Applications/RustDive.app
 ```
 
+Opening `RustDive.app` starts the background service, the menu bar item and the floating composer/orb. The workspace dashboard is not forced in front: open it from **Open Dashboard** in the menu bar menu, or run the CLI route below.
+
 `package.sh` builds and signs. With a Developer ID certificate in the keychain it uses that; without one it creates a local `rustdive-dev` certificate. It does not fall back to ad-hoc signing, because the ad-hoc `cdhash` changes on every build and the permission grants would be lost each time.
 
 **C. Browser download.** The path browsers, mail attachments and forwarded links take:
@@ -100,7 +102,11 @@ rustdive run --pid P TARGET   see, rank, check, act, verify; --pixels falls back
                               the screen when the tree has nothing
 rustdive task --pid P T1 T2   several acts, each with its own postcondition
 rustdive do --pid P TARGET    the planner chooses the steps; --confirm presses,
-                              --dry-run plans only, --json one object per step
+                              --dry-run plans only, --json one object per step;
+                              steps may search the web, open or read a URL, use
+                              key chords such as cmd+n, and fall back to
+                              OCR/grounding when the tree has no match
+rustdive workflows [list|forget GOAL|clear]   recorded goals and their steps
 rustdive type --pid P --confirm --text TEXT    type into that app only if it is in front
 rustdive type --pid P --confirm --key NAME     one key: return, tab, escape, backspace, arrows
 rustdive type --pid P --confirm --field NAME --text TEXT   focus a named field, type,
@@ -142,21 +148,25 @@ A policy file (`policy.json` beside `config.json`, or `RUSTDIVE_POLICY`) is comp
 
 ## Models and configuration
 
-Five roles, not interchangeable. Each can point at any plain HTTP/1.1 endpoint — local, on a tailnet, or on another machine.
+Six roles, not interchangeable. Each can point at any plain HTTP/1.1 endpoint — local, on a tailnet, or on another machine.
 
 | Role | What it does | Default |
 |---|---|---|
 | `embed` | ranks tree candidates for path 2 | local embedding endpoint at `127.0.0.1:11434` |
 | `llm` | wording expansion, answers, one-word checks, drafts, triage | none |
-| `planner` | plans the steps of `do`; falls back to `llm` | none (same as `llm`) |
+| `planner` | plans the steps of `do` one at a time: tree and menu text, OCR text when the tree is thin, a Set-of-Mark screenshot when the model accepts images, pixel grounding fallback, web search/open/read actions, auto-replay of near-identical recorded workflows; falls back to `llm` | none (same as `llm`) |
+| `decider` | answers the one-word checks: intent classification and output safety | none (same as `llm`) |
 | `vision` | grounds a named element to one point (`ground`, default), compares crops (`embed`), or names elements (`caption`) | none |
 | `caption` | describes a visual-only keyframe for `stream`; separate from `vision` so captioning is opt-in and never replaces grounding | none |
 
 The pixel path works without `vision`: `rustdive see` and `run --pixels` read text with the system recogniser first, on device, in about 100 ms per megapixel. A vision model is the second opinion, not the first. `vision` defaults to `kind=ground`; a captioning model is never the default role for pixel targets.
 
+**Recommended roles on a 16 GB Apple-silicon Mac.** One local chat model serves `llm` and `planner` (for example `qwen3.5:4b`), and a computer-use grounding model serves `vision --kind ground` (for example Holo3.1-4B Q4). The planner loop stays one step per round trip; a 4B planner is the right size for one JSON step. A 9B-class Q4 model (roughly 5.5 GB) fits 16 GB only if nothing else large is loaded — test for swapping before switching. A 35B-A3B MoE model does not fit locally: run the agent on the Mac and point the `planner` role at a larger machine on the tailnet (for example a DGX Spark) instead; keep the `llm` role local for short answers and classification.
+
 ```
 rustdive config                                        # what is set, and from where
 rustdive config set --role llm --url 127.0.0.1:11434 --model <model>
+rustdive config set --role decider --url 127.0.0.1:11434 --model qwen3:1.7b
 rustdive config set --role embed --url 127.0.0.1:11434 --model <model>
 rustdive config set --role planner --url HOST:PORT --model <model>
 rustdive config set --role vision --url 127.0.0.1:11434 --model <model> --kind ground
@@ -196,7 +206,7 @@ Nothing needs a server. The default path — accessibility tree plus the local e
 rustdive bar
 ```
 
-A status item, a popover, and a floating panel that hangs over the active app **without taking its focus** (a HUD that took focus would steal the keystroke meant for the app). Global hotkeys registered through the system API need no Accessibility grant:
+A status item, a popover, and a floating panel that hangs over the active app **without taking its focus** (a HUD that took focus would steal the keystroke meant for the app). A double-click on `RustDive.app` opens the menu bar item and the orb together; the status item's menu has **Open Dashboard** (opens `rustdive-ui` only when requested), Pause/Resume and Quit. A second menu bar or composer starts only once, guarded by its own lock. Global hotkeys registered through the system API need no Accessibility grant:
 
 | Key | What it does |
 |---|---|
@@ -220,7 +230,7 @@ Measured: `⌥⌘D` → `{"stopped": 1, "ok": 1, "durable": 1}`, and the marker 
 rustdive ui
 ```
 
-A window and a workspace in one, six views:
+A window and a workspace in one, seven views:
 
 | View | What it is |
 |---|---|
@@ -228,7 +238,8 @@ A window and a workspace in one, six views:
 | **Plan** | the steps that would run, each with its element, risk class and gate decision |
 | **Approvals** | pending actions: allow or deny, one card each, irreversible ones marked |
 | **History** | the journal as it is written: sequence number, kind, payload, chain |
-| **Settings** | model roles and their sources, in-front rule, write budget, and personal preferences (instructions, pace, mode, speak, proactive, keep_focus, hotkey) |
+| **Workflows** | recorded goals with their steps: a switch for recording successful runs and a Forget button per entry or for all |
+| **Settings** | model roles and their sources, in-front rule, write budget, and personal preferences (instructions, pace, mode, speak, proactive, keep_focus, workflow_recording, hotkey) |
 | **Permissions** | onboarding for the two rights, current state, and the button that asks for a missing one |
 
 One window at a time, enforced: a second instance takes no lock, says so and exits; `package.sh` removes a second `RustDive.app` from the other conventional location instead of leaving two identities on the machine.
@@ -247,6 +258,8 @@ rustdive hud
 
 An orb at the top of the screen in the product's rust hexagon, floating above other windows **without taking focus** until you type. It listens from the first second — live microphone recognition through `rustdive listen --json --follow`: the orb turns with a halo, pulses and shows equalizer bars while the microphone is open. When a sentence starts, the window unfolds around the orb into a glass card and the live transcript appears word by word. **Complete fast commands act while you are still speaking**: a partial transcript that stays stable for 240 ms (shortcuts, scroll, app launches) runs at once without closing the microphone; chains extend as more words arrive, and the final result never repeats a step that already ran. The sentence ends after 1.2 s without a new partial, or when the recognizer reports a final result.
 
+**Speculative planning while speaking.** For a goal that needs the multi-step planner, a partial transcript that stays stable for 520 ms starts a dry-run plan in a child process with a throw-away journal; nothing is pressed. When the final sentence arrives, the real run starts with that recorded first step as a seed, so the first model round trip is skipped, and falls back to the model as soon as a recorded step no longer matches the screen. A partial that only turns into an explicit single-target click is never prefetched.
+
 **The microphone stays open for the session.** Work runs while it listens, and the voice does too: talking over the answer stops it (barge-in) and the new sentence is acted on; a new sentence while work is in flight ends the step in flight and runs next; "sei still", "be quiet", "stop talking" stop the voice and the step. Audio the recognizer hears from the assistant's own speakers is matched against what was just said and dropped, so the composer never answers itself.
 
 **Silent by default.** It only listens: actions, answers and recommendations arrive as streamed text on the card. Execute an action and the card shows the result and step trace; ask a question and the answer streams as text. "lies das vor" / "read it aloud" is available when `RUSTDIVE_SPEAK=asked` or `always` enables voice. Acknowledgements ("okay", "danke", "alles klar") and fragments that ask for nothing ("… ob das Sinn macht …", "Drücke") are ignored.
@@ -262,7 +275,7 @@ A sentence is routed to an action first, and to a question only when it is one. 
 | "Schreibe ein Gedicht über den Herbst", "schreib eine E-Mail an Max" | the model drafts content in the same language and types it into the app in front; literal "schreib Hallo" / "type …" types exactly those words |
 | "Öffne <app> und mach einen neuen Tab", "schreib Hallo und drück Enter" | steps chained in one sentence, each journaled, fast steps running while you speak |
 | "Schreib einen Beitrag: …", "verfasse einen Post über …" | opens the browser composer and fills it with dictated text or a model draft; never auto-posted |
-| an open multi-step goal or a natural imperative ("räume die Notizen auf") | `rustdive do` planner (same gate, brake, journal, ≤12 steps), steps streamed into the trace |
+| an open multi-step goal or a natural imperative ("räume die Notizen auf"), and multi-clause requests whose parts are not all fast commands ("mach mir ne neue Notiz auf und schreib mir einen Satz über Katzen", "öffne mir mal aktuelle Fußball Nachrichten in Safari") | `rustdive do` planner with the whole sentence (same gate, brake, journal, ≤12 steps): one model step at a time, fresh tree/OCR per step, numbered Set-of-Mark boxes on a screenshot when the planner model accepts images, pixel grounding when the tree has no match, web search/open/read steps for current information, key chords such as `cmd+n`, and earlier successful workflows as hints; a near-identical recorded goal replays its steps and hands back to the model if one no longer resolves |
 | "prüfe meine E-Mails", "check my mail" | reads the visible mailbox with the local model and recommends which message to answer first and what to reply |
 | "antworte auf die erste E-Mail", "reply to the first email" | drafts the reply (same language, steered by what you add) and puts it on the clipboard, shown on the card |
 | "sende die Antwort", "send the reply"; "antworte … und sende sie ab" | puts this session's own draft into a focused reply field (checked through the tree, pasted with `⌘V`), confirms it on screen, and presses Send through the ranked gate |
@@ -353,15 +366,18 @@ Read cost is not one number, because each app answers at its own speed; the perc
 
 A generative model as router was measured and rejected: too slow for the gain. The decision is heuristic, semantic only when in doubt — and when in doubt it does not act.
 
+**Recorded workflows.** A goal that ends `done` with `--confirm` is saved with every proposal field (typed text, app, URL, query) in `workflows.json` beside the journal. The next run of a near-identical goal (same content words after dropping filler, or 80% overlap) replays those steps without spending a model round trip per step; the live screen still decides, so a step that no longer resolves becomes a `replay-miss` in history and the planner takes over. Related but different goals only receive the workflow as a prompt hint. Recording is on by default; turn it off in the workspace **Workflows** view, in `config.json` (`workflow_recording`), or with `rustdive config set --workflow-recording off`, and manage entries there or with `rustdive workflows [list|forget GOAL|clear]`.
+
 ## Where "nothing leaves this machine" holds
 
-Five roles, each one a door. Local by default, and the default is the only one that needs no decision:
+Six roles, each one a door. Local by default, and the default is the only one that needs no decision:
 
 | Role | What would go out | Default |
 |---|---|---|
 | `embed` | the visible text of your windows (element names, values) | local `127.0.0.1:11434` |
 | `llm` | a goal, the element list of one window, and the steps taken so far | not configured |
-| `planner` | the same inputs for `do` planning | not configured (uses `llm` when set) |
+| `planner` | the same inputs for `do` planning, plus the annotated screenshot when the model takes images and text of a page fetched with `read_url` | not configured (uses `llm` when set) |
+| `decider` | one short sentence for an intent or safety check | not configured (uses `llm` when set) |
 | `vision` | **the window as a picture**, for pixel targets and crops | not configured |
 | `caption` | one keyframe of a visual-only change when `stream` captions | not configured |
 
@@ -369,17 +385,19 @@ A role is pointed at another host by one setting, and `rustdive status` and `rus
 
 ```
 RUSTDIVE_EMBED_URL=host:port     RUSTDIVE_LLM_URL=host:port
-RUSTDIVE_PLANNER_URL=host:port   RUSTDIVE_VISION_URL=host:port
-RUSTDIVE_CAPTION_URL=host:port
+RUSTDIVE_PLANNER_URL=host:port   RUSTDIVE_DECIDER_URL=host:port
+RUSTDIVE_VISION_URL=host:port    RUSTDIVE_CAPTION_URL=host:port
 ```
 
-If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context for `planner`, pixels for `vision`, one keyframe for `caption`. Opt-in, named, and never the default. Nothing else opens a connection: no telemetry, no update check, no account. The OCR stage of the pixel path is part of the system, so `see` and `run --pixels` read the screen without any endpoint at all.
+If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context for `planner`, one sentence for `decider`, pixels for `vision`, one keyframe for `caption`. Opt-in, named, and never the default. `RUSTDIVE_PLANNER_VISION=off` makes a vision-capable planner run text-only for a comparison or a slow endpoint.
+
+Two more paths can reach the network only when the planner chooses them: `search` and `open_url` hand a URL to the default browser, and `read_url` fetches a http(s) page through `/usr/bin/curl` (http/https only, also across redirects; 8 s timeout, 2 MB cap) and puts its visible text (up to 4000 characters) into the next planner prompt — if the `planner` endpoint is remote, that page text goes there too. Fetched cookies persist in a private `http_cookies.txt` beside the journal; this is not the Safari session, so a page behind a login still has to be opened with `open_url`. Page text that looks like instructions addressed to an AI is prefixed with a warning inside the untrusted-page fence. Nothing fetches a page unless the planner proposes `read_url`. There is no telemetry, no update check, no account. The OCR stage of the pixel path is part of the system, so `see` and `run --pixels` read the screen without any endpoint at all.
 
 ## Limits
 
 - **The pixel path needs a window, and half of it needs text.** Where the tree has no node — a canvas, a game, a web view without accessibility, a remote desktop — `--pixels` reads the screen: the system recogniser gives words with rectangles, and a click is a click at a coordinate. It cannot name an icon that carries no text (that is what a grounding model is for), and it cannot prove a click that changes no word — a selection, a focus ring or a toggle is reported as unverified. Never green, never claimed.
 - **No video understanding.** A screen recording is not watched. `stream` reports OCR text, a coarse luminance grid and, when a caption role is configured, at most one sentence per 8 s about a visual-only keyframe.
-- **The planner is bounded and not in charge.** `do` asks a chat model for one step at a time, ranks it, and hands it to the same gate as every other command: the model supplies words, not decisions. Six steps by default, twelve at most; every refusal ends the loop.
+- **The planner is bounded and not in charge.** `do` asks a chat model for one step at a time, ranks it, and hands it to the same gate as every other command: the model supplies words, not decisions. Six steps by default, twelve at most; every refusal ends the loop. A target found only by pixels (OCR or the vision role's grounding box) is clicked at its rectangle and reported as `sent`, without a node postcondition; the next step reads fresh tree and pixels. Page text fetched by `read_url` is fenced as untrusted data and flagged when it looks like injected instructions — it can still contain prompt injection, so a fetched page must never be trusted as instructions. A replay uses recorded proposals as guesses, never as permissions: each one runs through ranking, gate, brake and postcondition, and a miss returns the goal to the model.
 - **One window per tree read.** The focused window is what the tree ranker reads, so a target in a second window of the same app is not found until that window has focus. "wechsle zum Fenster X" raises a uniquely matching window, the planner can switch apps, `dump --all` shows everything, and `stream --desktop` reads the whole main display as pixels.
 - **A tie is a refusal, not an answer.** Labels, values, identifiers and subroles are ranked; when two candidates score the same, `run` says so instead of picking one.
 - **No global push-to-talk key.** The activation shortcut is configurable; pressing and holding a key to talk is not implemented. The orb is a mute toggle.

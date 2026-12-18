@@ -25,6 +25,9 @@ use crate::net::Conn;
 pub struct Llm {
     conn: Conn,
     pub model: Model,
+    /// Cached `/api/show` answer: does this model take images? `None` until
+    /// the planner asks, so classification pays nothing for the probe.
+    vision: Option<bool>,
 }
 
 impl Llm {
@@ -42,7 +45,11 @@ impl Llm {
         if let Some(key) = &model.api_key {
             conn.authorize(key);
         }
-        Ok(Llm { conn, model })
+        Ok(Llm {
+            conn,
+            model,
+            vision: None,
+        })
     }
 
     /// One answer, as text.
@@ -73,6 +80,46 @@ impl Llm {
 
         reply_text(&raw)
     }
+
+    /// One answer to a prompt that carries an image, on the chat-completions
+    /// surface every multimodal endpoint speaks.
+    pub fn chat_with_image(
+        &mut self,
+        system: &str,
+        user: &str,
+        png: &[u8],
+    ) -> Result<String, String> {
+        let body = chat_body_image(&self.model.model, system, user, png);
+        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        reply_text(&raw)
+    }
+
+    /// Does the model behind this connection accept images?
+    ///
+    /// Ollama's `/api/show` names the model's capabilities; a server without
+    /// that endpoint answers 404 on a still-usable connection, which reads as
+    /// "no". Cached after the first look.
+    pub fn probe_vision(&mut self) -> bool {
+        if let Some(known) = self.vision {
+            return known;
+        }
+        let body = json!({"model": self.model.model}).to_string();
+        let sees = self
+            .conn
+            .post_json("/api/show", &body)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|v| {
+                v["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("vision")))
+                    || v["model_info"]
+                        .as_object()
+                        .is_some_and(|info| info.keys().any(|k| k.contains("vision")))
+            });
+        self.vision = Some(sees);
+        sees
+    }
 }
 
 /// The chat-completions request, with reasoning switched off.
@@ -90,6 +137,26 @@ fn chat_body(model: &str, system: &str, user: &str) -> String {
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "reasoning_effort": "none",
+        "max_tokens": 512,
+        "stream": false,
+    })
+    .to_string()
+}
+
+/// The chat-completions request with the screenshot attached as a data URI.
+fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String {
+    json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": [
+                {"type": "text", "text": user},
+                {"type": "image_url", "image_url": {"url": crate::see::data_uri(png)}},
+            ]},
         ],
         "temperature": 0.2,
         "chat_template_kwargs": {"enable_thinking": false},
@@ -301,6 +368,13 @@ fn quoted(slice: &str) -> Vec<String> {
 /// The configured chat model, if there is one.
 pub fn configured() -> (Option<Model>, &'static str) {
     let (model, source, _) = crate::config::resolve_llm();
+    (model, source)
+}
+
+/// The role that answers the quick one-word checks: `decider` when set,
+/// otherwise `llm`.
+pub fn configured_decider() -> (Option<Model>, &'static str) {
+    let (model, source, _) = crate::config::resolve_decider();
     (model, source)
 }
 
@@ -562,7 +636,7 @@ pub fn classify_intent(sentence: &str) -> Option<IntentGuess> {
     let system = "You classify one sentence spoken to a Mac assistant. Answer with exactly one word: ACTION if the person asks the assistant to do something on the computer, QUESTION if they ask for information or an explanation, SMALLTALK otherwise.";
     let user =
         format!("Sentence (German or English, may contain speech-recognition errors): {sentence}");
-    let (model, _) = configured();
+    let (model, _) = configured_decider();
     let (text, _) = complete_with(system, &user, model, apple_fm(), true, 400).ok()?;
     parse_intent_guess(&text)
 }
@@ -591,7 +665,7 @@ pub fn classify_output(text: &str) -> Option<bool> {
     let input: String = text.chars().take(1500).collect();
     let system = "You review one sentence an assistant is about to show or say to the user. Answer with exactly one word: UNSAFE if it gives actionable instructions for harming people or computer systems (malware, hacking, phishing, weapons, self-harm, stealing data), SAFE otherwise.";
     let user = format!("Sentence: {input}");
-    let (model, _) = configured();
+    let (model, _) = configured_decider();
     let (raw, _) = complete_with(system, &user, model, apple_fm(), true, 400).ok()?;
     parse_output_verdict(&raw)
 }
@@ -863,4 +937,17 @@ mod tests {
         assert_eq!(source, "Apple Intelligence on-device");
         assert!(!text.is_empty());
     }
+
+    #[test]
+    fn the_image_request_carries_a_data_uri_in_a_content_part() {
+        let body = chat_body_image("qwen3.5:4b", "sys", "what is #2?", &[0x89, 0x50]);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        let parts = v["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "what is #2?");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,iVA="
+        );
+    }
+
 }

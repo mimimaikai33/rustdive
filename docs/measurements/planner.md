@@ -417,3 +417,33 @@ ended `done` after 4 round trips (10.4 s), while Spark proposed `click`/`type`
 steps and hit the repeat guard at 6 round trips (16.3 s); both answers were
 plausible readings of the fixture, so only the explicit three-step goal is
 reported above.
+
+
+## 9. Vision planner (Set-of-Mark) and real desktop runs
+
+Measured 2026-12-18 on the same M4 with the release binary, local Ollama
+`qwen3.5:4b` as `planner`/`llm` and `ahmadwaqar/holo-3.1:4b-q4` as `vision`.
+The planner asks `/api/show` once per connection and attaches a downscaled
+screenshot (long edge 1280 px) with numbered boxes at the same elements the
+prompt lists; a `#N` goal resolves to that exact node.
+
+* One dry step in Notes with the annotated screenshot: 4.4–10.7 s model time
+  across runs; the same first step text-only: 4.6–5.3 s. A failed image request
+  falls back to the text-only prompt in the same step.
+* Real Notes run, goal "erstelle eine neue Notiz mit einem Satz über Katzen",
+  `--confirm --max-steps 8 --settle 2500`: 3 steps (2 green, 1 typed),
+  stop `done`, 45.6 s total (35.0 s model). The note was verified through
+  Accessibility (`AXTextArea` value "Katzen sind die besten Freunde des
+  Menschen.") and removed afterwards.
+* Real Safari run, goal "öffne mir mal aktuelle Fußball Nachrichten in Safari",
+  same flags: 2 steps (search, open_url), stop `done`, 31.2 s total
+  (30.4 s model, including the 1.8 s page-load pause). The Google results page
+  for "Fußball Nachrichten" was open in Safari afterwards.
+* A speculatively prefetched dry run against a recorded workflow used the
+  replayed step with 0 model time; auto-replay and the `replay-miss` fallback
+  are covered by unit tests (`planner::tests::a_near_identical_goal_replays…`,
+  `workflows::tests::replay_matches…`).
+
+Notes' Accessibility tree reports the "Neue Notiz" menu item as disabled while
+the menu is closed, so the prompt accepts key chords (`cmd+n`) and keeps
+goal-related menu commands beyond the 60-item menu cap.

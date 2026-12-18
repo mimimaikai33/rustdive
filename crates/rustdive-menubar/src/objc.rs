@@ -47,6 +47,9 @@ const QUADRAT: f64 = -2.0;
 /// is cheaper to read than to lock.
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Was "Open Dashboard" pressed?
+static DASHBOARD: AtomicBool = AtomicBool::new(false);
+
 /// Was the user sent to the settings because of screen recording? Only after
 /// that is "restart" a reasoned guess.
 static GEBETEN: AtomicBool = AtomicBool::new(false);
@@ -165,6 +168,11 @@ unsafe extern "C" fn stoppe(_selbst: Id, _cmd: Sel, _sender: Id) {
     STOP.store(true, Ordering::Release);
 }
 
+/// The handler for "Open Dashboard". Sets a flag only, like Pause.
+unsafe extern "C" fn dashboard(_selbst: Id, _cmd: Sel, _sender: Id) {
+    DASHBOARD.store(true, Ordering::Release);
+}
+
 /// The target class. Created once and kept for the rest of the process: a
 /// second `objc_registerClassPair` with the same name is an error, hence the
 /// lookup before it.
@@ -192,6 +200,12 @@ unsafe fn zielklasse() -> Id {
             stoppe as *const () as *const c_void,
             c"v@:@".as_ptr(),
         );
+        class_addMethod(
+            k,
+            sel("dashboard:"),
+            dashboard as *const () as *const c_void,
+            c"v@:@".as_ptr(),
+        );
         objc_registerClassPair(k);
         k
     }
@@ -200,6 +214,11 @@ unsafe fn zielklasse() -> Id {
 /// Was "Pause" pressed? Takes the flag and clears it.
 pub fn nimm_stop() -> bool {
     STOP.swap(false, Ordering::AcqRel)
+}
+
+/// Was "Open Dashboard" pressed? Takes the flag and clears it.
+pub fn nimm_dashboard() -> bool {
+    DASHBOARD.swap(false, Ordering::AcqRel)
 }
 
 /// Was the user sent away because of screen recording?
@@ -325,6 +344,7 @@ impl Menubar {
                 Zeile::Text(t) => format!("t{t}"),
                 Zeile::Freigabe { name, .. } => format!("f{name}"),
                 Zeile::Stop(t) => format!("s{t}"),
+                Zeile::Dashboard => "o".to_string(),
                 Zeile::Beenden => "b".to_string(),
                 Zeile::Trenner => "-".to_string(),
             })
@@ -403,6 +423,22 @@ impl Menubar {
                             "initWithTitle:action:keyEquivalent:",
                             titel.0,
                             sel("stopp:"),
+                            leer.0,
+                        )
+                    };
+                    if !eintrag.is_null() {
+                        unsafe { s_void_id(eintrag, "setTarget:", self.ziel) };
+                    }
+                    (eintrag, true)
+                }
+                Zeile::Dashboard => {
+                    let titel = text("Open Dashboard");
+                    let eintrag = unsafe {
+                        s_id_id_sel_id(
+                            s_id(klasse("NSMenuItem"), "alloc"),
+                            "initWithTitle:action:keyEquivalent:",
+                            titel.0,
+                            sel("dashboard:"),
                             leer.0,
                         )
                     };

@@ -72,8 +72,27 @@ fn zeichne(bar: &mut objc::Menubar, b: &status::Snapshot) {
     }
 }
 
+/// One menu bar, ever. A second launch exits quietly instead of stacking two
+/// status items and two overlays on the screen.
+#[cfg(target_os = "macos")]
+fn bar_lock() -> Option<std::fs::File> {
+    let path = rustdive::serve::journal_path().with_file_name("bar.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    let Some(_only_one) = bar_lock() else {
+        return ExitCode::SUCCESS;
+    };
     let ort = rustdive::serve::socket_path().display().to_string();
 
     let mut blick = status::Snapshot {
@@ -128,6 +147,9 @@ fn main() -> ExitCode {
             blick.angehalten = !blick.angehalten;
             zeichne(&mut bar, &blick);
         }
+        if objc::nimm_dashboard() {
+            open_dashboard();
+        }
         if objc::nimm_gebeten() {
             blick.gebeten = true;
             zeichne(&mut bar, &blick);
@@ -179,6 +201,24 @@ fn main() -> ExitCode {
 
         // SAFETY: main thread. Blocks for up to TAKT seconds.
         unsafe { bar.takt(TAKT) };
+    }
+}
+
+/// Opens the workspace window beside the menu bar. The window has its own
+/// single-instance lock, so a second request exits instead of stacking.
+#[cfg(target_os = "macos")]
+fn open_dashboard() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let ui = dir.join("rustdive-ui");
+        if ui.exists() {
+            let _ = std::process::Command::new(&ui)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
     }
 }
 

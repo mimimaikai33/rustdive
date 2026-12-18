@@ -31,6 +31,8 @@ pub enum Zeile {
     },
     /// Pause or resume. The word comes from here, not from the renderer.
     Stop(String),
+    /// Opens the workspace window on request.
+    Dashboard,
     Beenden,
 }
 
@@ -255,6 +257,7 @@ pub fn menue(b: &Snapshot) -> Vec<Zeile> {
         zeilen.push(Zeile::Text(b.ort.clone()));
         zeilen.push(Zeile::Text("Start it with: rustdive serve".into()));
         zeilen.push(Zeile::Trenner);
+        zeilen.push(Zeile::Dashboard);
         zeilen.push(stop_zeile(b));
         zeilen.push(Zeile::Trenner);
         zeilen.push(Zeile::Beenden);
@@ -306,6 +309,7 @@ pub fn menue(b: &Snapshot) -> Vec<Zeile> {
     }
 
     zeilen.push(Zeile::Trenner);
+    zeilen.push(Zeile::Dashboard);
     zeilen.push(stop_zeile(b));
     zeilen.push(Zeile::Trenner);
     zeilen.push(Zeile::Beenden);
@@ -327,6 +331,7 @@ fn flach(z: &[Zeile]) -> Vec<Option<String>> {
             Zeile::Text(s) => Some(s.clone()),
             Zeile::Freigabe { name, .. } => Some(format!("Grant {name}…")),
             Zeile::Stop(t) => Some(t.clone()),
+            Zeile::Dashboard => Some("Open Dashboard".to_string()),
             Zeile::Beenden => Some("Quit".to_string()),
             Zeile::Trenner => None,
         })
@@ -482,6 +487,17 @@ mod tests {
         let ende = z.iter().position(|x| *x == Zeile::Beenden).unwrap();
         assert!(stop < ende);
         assert_eq!(z.last(), Some(&Zeile::Beenden));
+    }
+
+    #[test]
+    fn dashboard_is_available_with_and_without_a_service() {
+        let f = flach(&menue(&laeuft()));
+        assert!(hat(&f, "Open Dashboard"));
+        let mut b = laeuft();
+        b.erreichbar = false;
+        b.ping = None;
+        b.freigabe = None;
+        assert!(hat(&flach(&menue(&b)), "Open Dashboard"));
     }
 
     #[test]

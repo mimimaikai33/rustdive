@@ -72,9 +72,11 @@ USAGE
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
-    rustdive config set --role embed|llm|planner|vision|caption --url HOST:PORT --model NAME \
+    rustdive config set --role embed|llm|planner|decider|vision|caption --url HOST:PORT --model NAME \
                                  [--key K] [--kind ground|embed|caption]
-    rustdive config unset --role embed|llm|planner|vision|caption
+    rustdive config unset --role embed|llm|planner|decider|vision|caption
+    rustdive workflows           Recorded goals and their steps: list, forget GOAL,
+                                 clear
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -98,9 +100,12 @@ USAGE
                                  ends the chain. --yield-ms MS (or --yield-ms=MS)
                                  is how recent a human keystroke has to be for the
                                  chain to stand back (default 1500)
-    rustdive do --pid P GOAL     The chat model plans the steps; --confirm presses,
-                                 --dry-run plans only, --json one object per step.
-                                 A step whose goal names several elements is
+    rustdive do --pid P GOAL     The chat model plans one step per round trip;
+                                 --confirm presses, --dry-run plans only, --json
+                                 one object per step. Steps may search the web,
+                                 open or read a URL, and fall back to OCR and a
+                                 grounding model when the tree has no match. A
+                                 step whose goal names several elements is
                                  refused, not guessed
     rustdive rate --pid P GOAL   Clicks per minute: resolve, press, verdict, with
                                  per-stage percentiles. --cold is the control that
@@ -118,23 +123,82 @@ LANGUAGE
     or --locale overrides it, and without either the fallback is en-US.
 
 MODELS
-    Five roles, all configurable: `embed` ranks the tree (default: local Ollama
+    Six roles, all configurable: `embed` ranks the tree (default: local Ollama
     with embeddinggemma), `llm` is a chat model for wording, questions and
     one-word checks (default: none), `planner` plans `do` steps (falls back to
-    `llm`), `vision` reads the screen for the pixel path (default: none, and no
-    default endpoint on purpose; kind defaults to `ground`), `caption` describes
-    a visual-only keyframe for `stream` (default: none, so captioning is opt-in).
+    `llm`), `decider` answers the one-word intent and safety checks (falls back
+    to `llm`), `vision` reads the screen for the pixel path (default: none, and
+    no default endpoint on purpose; kind defaults to `ground`), `caption`
+    describes a visual-only keyframe for `stream` (default: none, so captioning
+    is opt-in). On a 16 GB Mac one 4B chat model for `llm`/`planner` plus a 4B
+    grounding `vision` model is the intended local setup; point `planner` at a
+    larger host for heavy plans instead of loading a larger model locally.
     Order: environment, then ~/Library/Application Support/rustdive/config.json,
     then local. RUSTDIVE_EMBED_URL / _MODEL / _KEY,
     RUSTDIVE_LLM_URL / _MODEL / _KEY, RUSTDIVE_PLANNER_URL / _MODEL / _KEY,
-    RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND and
-    RUSTDIVE_CAPTION_URL / _MODEL / _KEY.
+    RUSTDIVE_DECIDER_URL / _MODEL / _KEY, RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND
+    and RUSTDIVE_CAPTION_URL / _MODEL / _KEY.
 
 POLICY
     A policy file tightens the gate: ~/Library/Application Support/rustdive/policy.json
     or RUSTDIVE_POLICY, with allow/ask/deny rules; it can only make the gate
     stricter, and an unreadable policy fails closed.
 ";
+
+fn workflows_cmd(args: &[String]) -> Result<(), u8> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" | "" => {
+            let all = rustdive::workflows::load();
+            if all.is_empty() {
+                println!("No recorded workflows.");
+                return Ok(());
+            }
+            for (i, w) in all.iter().enumerate() {
+                println!("{}. {}", i + 1, w.goal);
+                for (j, s) in w.steps.iter().enumerate() {
+                    println!("   {}. {} -> {}", j + 1, s.action, s.goal);
+                }
+            }
+            Ok(())
+        }
+        "forget" | "delete" => {
+            let goal = args[1..].join(" ");
+            if goal.trim().is_empty() {
+                eprintln!("Usage: rustdive workflows forget GOAL");
+                return Err(64);
+            }
+            match rustdive::workflows::delete(&goal) {
+                Ok(true) => {
+                    println!("Forgot: {goal}");
+                    Ok(())
+                }
+                Ok(false) => {
+                    eprintln!("No recorded workflow with that goal.");
+                    Err(1)
+                }
+                Err(e) => {
+                    eprintln!("Not forgotten: {e}");
+                    Err(1)
+                }
+            }
+        }
+        "clear" => match rustdive::workflows::clear() {
+            Ok(n) => {
+                println!("Forgot {n} recorded workflow(s).");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("Not cleared: {e}");
+                Err(1)
+            }
+        },
+        other => {
+            eprintln!("Unknown workflows command: {other}");
+            eprintln!("    rustdive workflows [list|forget GOAL|clear]");
+            Err(64)
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -262,10 +326,14 @@ fn main() -> ExitCode {
             // One goal, glued together: `do` breaks it down itself, so the
             // words belong to the same sentence.
             let done = flag_values(&args, "--done");
-            let goal = positional(&args, &["--pid", "--settle", "--max-steps", "--done"])
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let prefetch = flag_value(&args, "--prefetch");
+            let goal = positional(
+                &args,
+                &["--pid", "--settle", "--max-steps", "--done", "--prefetch"],
+            )
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
             match pid {
                 Some(p) if !goal.trim().is_empty() => {
                     let options = rustdive::planner::Options {
@@ -276,6 +344,7 @@ fn main() -> ExitCode {
                         max_steps,
                         ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
                         done,
+                        prefetch,
                     };
                     if rustdive::planner::run(p, goal.trim(), &options) {
                         ExitCode::SUCCESS
@@ -954,6 +1023,10 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("workflows") => match workflows_cmd(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => ExitCode::from(code),
+        },
         Some("config") => {
             if config::cmd(&args[1..]) {
                 ExitCode::SUCCESS

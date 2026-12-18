@@ -157,6 +157,26 @@ impl Capture {
         }
     }
 
+    /// The window as PNG with numbered boxes drawn on it (Set-of-Mark).
+    ///
+    /// `marks` are rectangles in image pixels relative to the window, with the
+    /// number 1..n that the prompt lists for that element. The image is scaled
+    /// down to at most `MAX_SIDE` on its long edge so a screenshot stays small
+    /// on the wire; the drawn badges keep a fixed readable size in the output.
+    pub fn annotated_png(&self, marks: &[(usize, Rect)]) -> Result<Vec<u8>, SourceError> {
+        #[cfg(target_os = "macos")]
+        {
+            imp::annotated_png(self.image.0, self.pixels, marks)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = marks;
+            Err(SourceError::Unsupported(
+                "image annotation exists only on macOS",
+            ))
+        }
+    }
+
     /// A 16x16 luminance grid (256 bytes, row-major) of the captured image.
     ///
     /// Cheap perceptual signature for the live stream: a pure visual change
@@ -440,6 +460,24 @@ mod imp {
         ) -> *mut std::ffi::c_void;
         fn CGContextDrawImage(context: *mut std::ffi::c_void, rect: CGRect, image: CGImageRef);
         fn CGContextRelease(context: *mut std::ffi::c_void);
+        fn CGContextSetRGBFillColor(
+            context: *mut std::ffi::c_void,
+            r: f64,
+            g: f64,
+            b: f64,
+            a: f64,
+        );
+        fn CGContextSetRGBStrokeColor(
+            context: *mut std::ffi::c_void,
+            r: f64,
+            g: f64,
+            b: f64,
+            a: f64,
+        );
+        fn CGContextFillRect(context: *mut std::ffi::c_void, rect: CGRect);
+        fn CGContextStrokeRect(context: *mut std::ffi::c_void, rect: CGRect);
+        fn CGContextSetLineWidth(context: *mut std::ffi::c_void, width: f64);
+        fn CGBitmapContextCreateImage(context: *mut std::ffi::c_void) -> CGImageRef;
         fn CGColorSpaceCreateDeviceRGB() -> *mut std::ffi::c_void;
         fn CGColorSpaceRelease(space: *mut std::ffi::c_void);
     }
@@ -912,6 +950,142 @@ mod imp {
             grid.push(lum);
         }
         Ok(grid)
+    }
+
+    /// 3x5 bitmap font for 0-9: five rows, three bits each (MSB = left).
+    const DIGITS: [[u8; 5]; 10] = [
+        [0b111, 0b101, 0b101, 0b101, 0b111],
+        [0b010, 0b110, 0b010, 0b010, 0b111],
+        [0b111, 0b001, 0b111, 0b100, 0b111],
+        [0b111, 0b001, 0b111, 0b001, 0b111],
+        [0b101, 0b101, 0b111, 0b001, 0b001],
+        [0b111, 0b100, 0b111, 0b001, 0b111],
+        [0b111, 0b100, 0b111, 0b101, 0b111],
+        [0b111, 0b001, 0b010, 0b010, 0b010],
+        [0b111, 0b101, 0b111, 0b101, 0b111],
+        [0b111, 0b101, 0b111, 0b001, 0b111],
+    ];
+
+    /// Longest output edge of an annotated screenshot.
+    const MAX_SIDE: usize = 1280;
+
+    /// Draws numbered boxes onto a copy of `image` and returns it as PNG.
+    ///
+    /// Rects arrived in the source image's pixel space. The output is scaled to
+    /// at most `MAX_SIDE`, and the marks are scaled with it; badges and outlines
+    /// are drawn after scaling so the numbers stay readable.
+    pub fn annotated_png(
+        image: CGImageRef,
+        pixels: (u32, u32),
+        marks: &[(usize, Rect)],
+    ) -> Result<Vec<u8>, SourceError> {
+        let (w, h) = (pixels.0 as usize, pixels.1 as usize);
+        if w == 0 || h == 0 {
+            return Err(SourceError::Os("capture has no pixels".into()));
+        }
+        let scale = (MAX_SIDE as f64 / w as f64).min(MAX_SIDE as f64 / h as f64).min(1.0);
+        let out_w = ((w as f64 * scale).round() as usize).max(1);
+        let out_h = ((h as f64 * scale).round() as usize).max(1);
+        let mut buffer = vec![0u8; out_w * out_h * 4];
+        // SAFETY: the buffer lives for the whole call; every created object is
+        // released before returning or on the error path.
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            if space.is_null() {
+                return Err(SourceError::Os("no RGB colour space".into()));
+            }
+            let ctx = CGBitmapContextCreate(
+                buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                out_w,
+                out_h,
+                8,
+                out_w * 4,
+                space,
+                (4 << 12) | 1,
+            );
+            if ctx.is_null() {
+                CGColorSpaceRelease(space);
+                return Err(SourceError::Os("no bitmap context for annotation".into()));
+            }
+            let full = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: out_w as f64,
+                    height: out_h as f64,
+                },
+            };
+            CGContextDrawImage(ctx, full, image);
+
+            // Bitmap context coordinates start at the bottom-left; marks are
+            // measured from the top-left like the image pixels are.
+            let rect_of = |x: f64, y: f64, rw: f64, rh: f64| -> CGRect {
+                let x = x.max(0.0).min(out_w as f64 - 1.0);
+                let y = y.max(0.0).min(out_h as f64 - 1.0);
+                let rw = rw.max(1.0).min(out_w as f64 - x);
+                let rh = rh.max(1.0).min(out_h as f64 - y);
+                CGRect {
+                    origin: CGPoint {
+                        x,
+                        y: out_h as f64 - y - rh,
+                    },
+                    size: CGSize { width: rw, height: rh },
+                }
+            };
+            for (number, rect) in marks {
+                if *number == 0 || !rect.area().is_finite() || rect.area() <= 0.0 {
+                    continue;
+                }
+                let x = rect.x as f64 * scale;
+                let y = rect.y as f64 * scale;
+                let rw = rect.w as f64 * scale;
+                let rh = rect.h as f64 * scale;
+                // Outline the element so the badge is visibly attached to it.
+                CGContextSetRGBStrokeColor(ctx, 0.92, 0.12, 0.12, 1.0);
+                CGContextSetLineWidth(ctx, 2.0);
+                CGContextStrokeRect(ctx, rect_of(x, y, rw, rh));
+
+                // A white badge with a dark border and a black number at the
+                // top-left corner of the element, clamped inside the image.
+                let digits: Vec<u8> = number.to_string().bytes().map(|b| b - b'0').collect();
+                let cell = 3usize;
+                let pad = 4usize;
+                let glyph_w = digits.len() * (3 * cell + 2) - 2;
+                let bw = (glyph_w + pad * 2) as f64;
+                let bh = (5 * cell + pad * 2) as f64;
+                let bx = x.max(0.0).min((out_w as f64 - bw).max(0.0));
+                let by = y.max(0.0).min((out_h as f64 - bh).max(0.0));
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                CGContextFillRect(ctx, rect_of(bx, by, bw, bh));
+                CGContextSetRGBStrokeColor(ctx, 0.08, 0.08, 0.08, 1.0);
+                CGContextSetLineWidth(ctx, 1.5);
+                CGContextStrokeRect(ctx, rect_of(bx, by, bw, bh));
+                CGContextSetRGBFillColor(ctx, 0.05, 0.05, 0.05, 1.0);
+                let mut gx = bx + pad as f64;
+                for digit in digits {
+                    let rows = DIGITS[digit as usize];
+                    for (row, bits) in rows.iter().enumerate() {
+                        for col in 0..3 {
+                            if bits & (1 << (2 - col)) != 0 {
+                                let px = gx + (col * cell) as f64;
+                                let py = by + pad as f64 + (row * cell) as f64;
+                                CGContextFillRect(ctx, rect_of(px, py, cell as f64, cell as f64));
+                            }
+                        }
+                    }
+                    gx += (3 * cell + 2) as f64;
+                }
+            }
+
+            let annotated = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(space);
+            if annotated.is_null() {
+                return Err(SourceError::Os("annotated image could not be created".into()));
+            }
+            let out = png(annotated);
+            super::CGImageRelease(annotated);
+            out
+        }
     }
 
     pub fn png(image: CGImageRef) -> Result<Vec<u8>, SourceError> {

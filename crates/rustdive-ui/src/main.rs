@@ -335,6 +335,25 @@ fn main() -> std::process::ExitCode {
                             }
                         }
                     }
+                    Cmd::WorkflowDelete { goal } => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        let msg = match rustdive::workflows::delete(&goal) {
+                            Ok(true) => format!("Workflow forgotten · {goal}"),
+                            Ok(false) => format!("No recorded workflow · {goal}"),
+                            Err(e) => format!("Not forgotten: {e}"),
+                        };
+                        ws.note = msg.clone();
+                        ws.push("system", &msg, "workflow");
+                    }
+                    Cmd::WorkflowClear => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        let msg = match rustdive::workflows::clear() {
+                            Ok(n) => format!("Forgot {n} recorded workflow(s)."),
+                            Err(e) => format!("Not cleared: {e}"),
+                        };
+                        ws.note = msg.clone();
+                        ws.push("system", &msg, "workflow");
+                    }
                     Cmd::Refresh => {}
                 }
             } else if let Some((pid, goal)) = auftrag(&url) {
@@ -401,13 +420,19 @@ fn settings_json() -> serde_json::Value {
     };
     let (embed, _, _) = rustdive::config::resolve_embed();
     let (llm, _, _) = rustdive::config::resolve_llm();
+    let (planner, _, _) = rustdive::config::resolve_planner();
+    let (decider, _, _) = rustdive::config::resolve_decider();
     serde_json::json!({
         "embed": mask(&cfg.embed),
         "llm": mask(&cfg.llm),
+        "planner": mask(&cfg.planner),
+        "decider": mask(&cfg.decider),
         "vision": mask(&cfg.vision),
         "caption": mask(&cfg.caption),
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
         "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "resolved_planner": planner.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "resolved_decider": decider.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
         "prefs": {
             "instructions": rustdive::config::instructions().unwrap_or_default(),
             "pace": rustdive::config::setting("pace").unwrap_or_else(|| "normal".into()),
@@ -415,6 +440,7 @@ fn settings_json() -> serde_json::Value {
             "speak": rustdive::config::setting("speak").unwrap_or_else(|| "never".into()),
             "proactive": rustdive::config::setting("proactive").unwrap_or_else(|| "card".into()),
             "keep_focus": rustdive::config::setting("keep_focus").unwrap_or_else(|| "auto".into()),
+            "workflow_recording": rustdive::config::setting("workflow_recording").unwrap_or_else(|| "on".into()),
             "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
         },
         "error": err,
@@ -498,6 +524,10 @@ enum Cmd {
     },
     /// Clear the composer's session memory from the Settings view.
     ResetMemory,
+    /// Forget one recorded workflow (by its goal).
+    WorkflowDelete { goal: String },
+    /// Forget every recorded workflow.
+    WorkflowClear,
     Refresh,
 }
 
@@ -556,7 +586,14 @@ fn cmd(url: &str) -> Option<Cmd> {
             let key = json.get("key")?.as_str()?.trim().to_string();
             let known = matches!(
                 key.as_str(),
-                "instructions" | "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "hotkey"
+                "instructions"
+                    | "pace"
+                    | "mode"
+                    | "speak"
+                    | "proactive"
+                    | "keep_focus"
+                    | "workflow_recording"
+                    | "hotkey"
             );
             if !known {
                 return None;
@@ -567,6 +604,14 @@ fn cmd(url: &str) -> Option<Cmd> {
             };
             Some(Cmd::Setting { key, value })
         }
+        "workflow_delete" => {
+            let goal = json.get("goal")?.as_str()?.trim().to_string();
+            if goal.is_empty() || goal.chars().count() > 400 {
+                return None;
+            }
+            Some(Cmd::WorkflowDelete { goal })
+        }
+        "workflow_clear" => Some(Cmd::WorkflowClear),
         "reset_memory" => Some(Cmd::ResetMemory),
         "refresh" => Some(Cmd::Refresh),
         _ => None,
@@ -635,6 +680,18 @@ impl Workspace {
         journal: &[serde_json::Value],
         settings: &serde_json::Value,
     ) -> serde_json::Value {
+        let workflows: Vec<serde_json::Value> = rustdive::workflows::load()
+            .into_iter()
+            .map(|w| {
+                serde_json::json!({
+                    "goal": w.goal,
+                    "steps": w.steps.iter().map(|s| serde_json::json!({
+                        "action": s.action,
+                        "goal": s.goal,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
         serde_json::json!({
             "messages": self.messages,
             "pending": self.pending,
@@ -643,6 +700,7 @@ impl Workspace {
             "note": self.note,
             "history": journal,
             "settings": settings,
+            "workflows": workflows,
         })
     }
 }
@@ -902,6 +960,15 @@ mod tests {
             ),
             None
         );
+        let del = "file:///x#rd-cmd:%7B%22op%22%3A%22workflow_delete%22%2C%22goal%22%3A%22open%20notes%22%7D";
+        assert_eq!(
+            cmd(del),
+            Some(Cmd::WorkflowDelete {
+                goal: "open notes".into()
+            })
+        );
+        let clear = "file:///x#rd-cmd:%7B%22op%22%3A%22workflow_clear%22%7D";
+        assert_eq!(cmd(clear), Some(Cmd::WorkflowClear));
         // A question has no pid: the picker can be empty and the sentence still
         // reaches the classifier. Only a negative pid is malformed.
         assert_eq!(
