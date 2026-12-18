@@ -116,10 +116,13 @@ label, role or position does, and it can never collide with a tree id. Tested.
 
 The role is configurable like the other two, with no default endpoint on purpose
 — a screenshot of someone's screen must not go to whatever is listening on a
-port:
+port. `kind` defaults to `ground`; caption is opt-in, and live-stream scene
+sentences use the separate `caption` role:
 
-    rustdive config set --role vision --url HOST:PORT --model NAME [--kind caption|embed]
+    rustdive config set --role vision --url HOST:PORT --model NAME [--kind ground|embed|caption]
+    rustdive config set --role caption --url HOST:PORT --model NAME
     RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND
+    RUSTDIVE_CAPTION_URL / _MODEL / _KEY
 
 ### caption mode: a vision-language model names elements
 
@@ -160,7 +163,7 @@ answer`. `qwen3-vl:2b-instruct` (1.9 GB) or `qwen3-vl:4b-instruct` (3.3 GB) is
 the non-thinking variant and is the one to pull. With llama.cpp instead:
 
     llama-server -m Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf --mmproj mmproj-Qwen2.5-VL-7B-f16.gguf --port 8080
-    rustdive config set --role vision --url 127.0.0.1:8080 --model qwen2.5vl
+    rustdive config set --role vision --url 127.0.0.1:8080 --model qwen2.5vl --kind caption
 
 A box the model places on top of a line OCR already read is dropped, by geometry
 and not by label: the model's spelling drifts, and a string comparison would let
@@ -569,9 +572,54 @@ Stream   9 frame(s) in 9.0 s · 1.0 Hz held · 8 change(s)
 One scene question was asked at the first visual-only change (`t=1057 ms`), the
 answer arrived **6084.5 ms** later (capture + PNG + the 4B vision model on the
 warm Ollama), and the stream kept emitting frames while it waited — the scene is
-a separate `scene` line, not a stall in the frame loop. Budget: at most one
-question per 8 s and at most 3 per run; the model was the local `holo-3.1:4b`
-(one-sentence description; a standalone warm call on the same image took 2.87 s,
-the difference being the in-stream capture/PNG stack and cache state). A
-configured `qwen3-vl:2b-instruct` caption call on the same image took **18.6 s**,
-which is why the keyframe question runs on its own thread and is budgeted.
+a separate `scene` line, not a stall in the frame loop. At that measurement the
+keyframe used the `vision` role and was capped at 3 per run; the 2026-12-18
+change below moves it to an explicit `caption` role and removes the per-run cap
+(one question in flight, at most one per 8 s). The model was the local
+`holo-3.1:4b` (one-sentence description; a standalone warm call on the same image
+took 2.87 s, the difference being the in-stream capture/PNG stack and cache
+state). A configured `qwen3-vl:2b-instruct` caption call on the same image took
+**18.6 s**, which is why the keyframe question runs on its own thread and is
+rate-limited.
+
+### 8.5 Separate caption role and default grounding (2026-12-18)
+
+Role split on this MacBook:
+
+```
+rustdive config set --role vision  --url 127.0.0.1:11434 --model ahmadwaqar/holo-3.1:4b-q4 --kind ground
+rustdive config set --role caption --url 127.0.0.1:11434 --model qwen3.5:4b
+```
+
+`vision` now defaults to `ground` when `kind` is omitted; the explicit `caption`
+role is off by default and is the only role `stream` uses for `scene` sentences.
+A grounding `vision` role never answers a scene description, and a legacy
+`vision --kind caption` still works for element lists.
+
+Standalone one-sentence description probe on a synthetic 640×480 PNG (blue bar,
+green circle, red square, blue rectangle; Ollama `/v1/chat/completions`,
+thinking off, same prompt as `Vision::describe`):
+
+| Model | Cold | Warm | Answer |
+|---|---|---|---|
+| `qwen3.5:4b` | 5.15 s | **1.32 s** | "A dark blue bar at the top, a green circle on the left, a red square below it, and a blue rectangle at the bottom." |
+| `qwen3-vl:2b-instruct` | 20.03 s | 1.55 s | "A dark blue bar at the top, a green circle, a red square, and a blue bar are visible on a light gray background." |
+| `ahmadwaqar/holo-3.1:4b-q4` | 5.66 s | 0.97 s | "A green circle, red square, and blue rectangle are on a white background with a dark blue bar at the top." |
+
+Live stream on the animated textless canvas (`CANVAS_FLASH=1`, circle toggles
+green/blue every 1.2 s), `stream --pid P --seconds 22 --hz 2 --json` with the
+role split above:
+
+```
+Stream   44 frame(s) in 22.2 s · 2.0 Hz held · 18 change(s)
+{"event":"scene","pid":8997,"scene":"A green circle and a red square sit on a white background.","scene_ms":3249.5,"t":1564}
+{"event":"scene","pid":8997,"scene":"A blue circle and a red square sit on a white background.","scene_ms":2717.3,"t":10155}
+{"event":"scene","pid":8997,"scene":"A green circle and a red square sit on a white background.","scene_ms":674.9,"t":18223}
+```
+
+Three scene lines in 22 s, spaced by the 8 s gap, with no per-run cap; the frame
+loop held 2.0 Hz and emitted 18 change lines while the caption worker waited
+(3.25 s, 2.72 s, then **674.9 ms** warm). The `vision` role stayed on `ground`:
+`see --pid P --goal "red square" --json` on the same fixture reported
+`"asked":"ahmadwaqar/holo-3.1:4b-q4 · ground · 4070 ms"` on a cold image and
+returned one element, with `"role":"127.0.0.1:11434 · ahmadwaqar/holo-3.1:4b-q4 · ground · config"`.

@@ -7,14 +7,17 @@ has a paid Developer ID membership.
 
 ## A. Perception and computer-use quality
 
-- [x] **A1 — No video/motion understanding.** Done 2026-12-17: on a
-      visual-only change `stream` / `stream --desktop` hand one keyframe to the
-      configured vision role on a worker thread and emit a separate `scene`
-      line, budgeted at one question per 8 s and at most 3 per run; measured on
-      an animated textless canvas: description in 6.1 s, frame loop not stalled
-      (`pixels.md` §8.4). Requires a vision role; textless shapes need a
-      `ground` role in `run --pixels` (caption returns no element).
-- [x] **A2 — Pixel grounding instead of caption.** Done 2026-12-17:
+- [x] **A1 — No video/motion understanding.** Done 2026-12-17; tightened
+      2026-12-18: on a visual-only change `stream` / `stream --desktop` hand one
+      keyframe to an explicit `caption` role on a worker thread and emit a
+      separate `scene` line (one in flight, at most one per 8 s, no per-run cap).
+      Captioning is off by default and separate from `vision`; a grounding
+      `vision` role never answers scene sentences. Measured on an animated
+      textless canvas: 6.1 s with Holo-3.1 (`pixels.md` §8.4), then **0.67–3.25 s**
+      with local `qwen3.5:4b` and three scenes in 22 s (`pixels.md` §8.5).
+      Textless shapes still need `ground` in `run --pixels`.
+- [x] **A2 — Pixel grounding instead of caption.** Done 2026-12-17; now the
+      default vision kind (2026-12-18):
       `ahmadwaqar/holo-3.1:4b-q4` behind `--kind ground` (`see.rs`,
       `config.rs`) answers one point in `[0,1000]`: **15/15** hits inside the
       element's AX rectangle on the fixture, **0.74–0.76 s** warm (4.2–4.4 s

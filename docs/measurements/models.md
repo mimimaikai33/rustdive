@@ -5,14 +5,16 @@ power, on 2026-12-16. Every one of them came out of `bench/models.py` or
 `bench/ocr_lines.swift`, both of which are in this repository and can be re-run.
 Where a number is quoted from someone else, the source stands next to it.
 
-Three roles, and the third one is new:
+The model roles, and what fills them (2026-12-18: `caption` is a separate
+stream role, off by default; `vision` defaults to `ground`):
 
 | Role | Question | Default today |
 |---|---|---|
 | `embed` | which candidate label matches the goal | `embeddinggemma:300m`, 768 dims |
-| `vision.caption` | where is the element in these pixels | being added |
-| `vision.ground` | where is the named element in these pixels | `ahmadwaqar/holo-3.1:4b-q4` on this Mac, measured §11 |
-| `vision.embed` | which crop matches the goal, without generating | none |
+| `vision` (`ground`, default) | where is the named element in these pixels | `ahmadwaqar/holo-3.1:4b-q4` on this Mac, measured §11 |
+| `vision` (`embed`) | which crop matches the goal, without generating | none |
+| `vision` (`caption`) | element-list caption, legacy opt-in | none |
+| `caption` (stream) | what is visibly on this visual-only keyframe | none; local `qwen3.5:4b` measured in `pixels.md` §8.5 |
 
 Path 2 costs a ranking decision in the low tens of milliseconds. That is the bar
 every candidate below is held to. A ranking is not a caption: it has to be
@@ -303,15 +305,19 @@ architecture.
   none wrong, 10.7 ms warm, 622 MB on disk. `embeddinggemma-2:440m` is not
   better at text on this fixture (7/9, two acts) and costs 200 MB more resident.
   Revisit when the candidate pool grows past a few dozen labels.
-* **`vision.caption` — not on the laptop by default.** The laptop's only
-  affordable option is
-  `qwen3-vl:2b-instruct-q4_K_M` at 1.93 GB, and nothing measured here justifies
-  paying 1.9 GB of disk and 3–4 s per question on the common path. Where a
-  captioning model is genuinely needed, run a grounding-trained 4B (Holo2-4B,
-  57.2 ScreenSpot-Pro) instead of a general model of the same size, on whichever
-  machine can hold it: `qwen3-vl:4b` where Ollama runs, a Holo2 GGUF under
-  llama.cpp on the Spark. The 56B general model that is there now answered one
-  of two questions correctly in the same latency class as a 4B would.
+* **`vision` (`ground`) — keep `ahmadwaqar/holo-3.1:4b-q4` as the default
+  pixel-target model.** 15/15 hits on the fixture, 0.74–0.76 s warm; captioning
+  is not the default and a grounding role never answers scene descriptions
+  (2026-12-18).
+* **`caption` (stream) — off by default; reuse a local vision-capable chat
+  model when wanted.** On 2026-12-18 `qwen3.5:4b` (already the `llm` role)
+  described a 640×480 test image in **1.32 s warm** (5.15 s cold) and answered
+  an animated stream fixture in 0.67–3.25 s; `qwen3-vl:2b-instruct` took 20.03 s
+  cold / 1.55 s warm and `holo-3.1:4b` 0.97 s warm. The separate `caption` role
+  therefore costs no extra disk when it points at `qwen3.5:4b`, and never
+  competes with `vision` grounding. Legacy `vision --kind caption` element-list
+  mode stays available for compatibility but is not the default: a 20–50 s
+  element-list round trip is not a live step.
 * **`vision.embed` — install `embeddinggemma-2:440m`, use it for at most a
   handful of crops.** 671 MB on disk, 924 MB resident, 534 ms per crop and no
   cheaper per crop no matter the size or the batching. It cannot carry the pixel
@@ -333,8 +339,8 @@ What that means in commands, and what each one costs:
 |---|---|---|---|
 | path 2, unchanged | `ollama pull embeddinggemma:300m` | 622 MB | 737 MB |
 | crops, when needed | `ollama pull embeddinggemma-2:440m` | 671 MB | 924 MB |
-| caption, laptop, opt-in | `ollama pull qwen3-vl:2b-instruct-q4_K_M` | 1.93 GB | not measured |
-| caption, bigger machine | `ollama pull qwen3-vl:4b` | 3.34 GB | not measured |
+| stream caption, local | reuse `qwen3.5:4b` as `--role caption` | 0 extra (already `llm`) | measured in `pixels.md` §8.5 |
+| legacy element-list caption, opt-in | `ollama pull qwen3-vl:2b-instruct` | 1.93 GB | 1.55 s warm on a test image |
 
 Nothing else is needed. The initial state of this repository already has the
 first row installed, so the recommendation for today is: change nothing, and
@@ -365,10 +371,12 @@ add 671 MB only when a screen has an icon that OCR cannot read.
 
 ## 10. What could not be tested here
 
-* **`qwen3-vl:2b` / `4b` on this Mac.** Not pulled: 1.93 GB and 3.34 GB at
-  2.0 MB/s, beyond the download budget for this document. Their disk sizes come
-  from the Ollama registry, their grounding numbers from the sources above. No
-  latency was measured for them on the laptop or on the Spark.
+* **`qwen3-vl:2b` / `4b` on this Mac.** Not pulled when this section was
+  written: 1.93 GB and 3.34 GB at 2.0 MB/s, beyond the download budget for this
+  document. Their disk sizes come from the Ollama registry, their grounding
+  numbers from the sources above. Update 2026-12-18: `qwen3-vl:2b-instruct` was
+  later installed and measured as a description model (`pixels.md` §8.5); `4b`
+  remains unmeasured here.
 * **Qwen3-VL-Embedding-2B.** Not in Ollama's library and there is no first-party
   GGUF, so it would need transformers or a third-party conversion. Not run.
   Its reported MMEB numbers are quoted, not reproduced.

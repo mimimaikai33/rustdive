@@ -404,6 +404,7 @@ function renderSettings(s) {
   add("Ranking model", model(s.embed, s.resolved_embed), true);
   add("Chat model", model(s.llm, s.resolved_llm), true);
   add("Vision model", model(s.vision, null), true);
+  add("Caption model", model(s.caption, null), true);
   if (s.error) add("Configuration warning", s.error, true);
   renderPrefs(s.prefs);
 }

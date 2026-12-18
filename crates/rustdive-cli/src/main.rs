@@ -72,9 +72,9 @@ USAGE
     rustdive bar                 Menu bar and HUD; ⌥⌘D stops, ⌥⌘R shows it
     rustdive autostart [--off]   Start menu bar and HUD at login, or stop doing that
     rustdive config              Which model endpoint is set, and where it comes from
-    rustdive config set --role embed|llm|planner|vision --url HOST:PORT --model NAME \
-                                 [--key K] [--kind caption|embed|ground]
-    rustdive config unset --role embed|llm|planner|vision
+    rustdive config set --role embed|llm|planner|vision|caption --url HOST:PORT --model NAME \
+                                 [--key K] [--kind ground|embed|caption]
+    rustdive config unset --role embed|llm|planner|vision|caption
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -118,15 +118,17 @@ LANGUAGE
     or --locale overrides it, and without either the fallback is en-US.
 
 MODELS
-    Four roles, all configurable: `embed` ranks the tree (default: local Ollama
+    Five roles, all configurable: `embed` ranks the tree (default: local Ollama
     with embeddinggemma), `llm` is a chat model for wording, questions and
     one-word checks (default: none), `planner` plans `do` steps (falls back to
     `llm`), `vision` reads the screen for the pixel path (default: none, and no
-    default endpoint on purpose). Order: environment, then
-    ~/Library/Application Support/rustdive/config.json, then local.
-    RUSTDIVE_EMBED_URL / _MODEL / _KEY, RUSTDIVE_LLM_URL / _MODEL / _KEY,
-    RUSTDIVE_PLANNER_URL / _MODEL / _KEY and
-    RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND.
+    default endpoint on purpose; kind defaults to `ground`), `caption` describes
+    a visual-only keyframe for `stream` (default: none, so captioning is opt-in).
+    Order: environment, then ~/Library/Application Support/rustdive/config.json,
+    then local. RUSTDIVE_EMBED_URL / _MODEL / _KEY,
+    RUSTDIVE_LLM_URL / _MODEL / _KEY, RUSTDIVE_PLANNER_URL / _MODEL / _KEY,
+    RUSTDIVE_VISION_URL / _MODEL / _KEY / _KIND and
+    RUSTDIVE_CAPTION_URL / _MODEL / _KEY.
 
 POLICY
     A policy file tightens the gate: ~/Library/Application Support/rustdive/policy.json

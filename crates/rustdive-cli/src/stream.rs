@@ -1,23 +1,22 @@
-//! `rustdive stream` — the screen as a live stream, without video and without a model.
+//! `rustdive stream` — the screen as a cheap continuous change stream.
 //!
-//! The reference product streams pixels as video to a model. This module streams
-//! what the pixels *say* and how they *look*, cheaply: capture the front window,
-//! run on-device OCR, hash the text, and keep a 16x16 luminance grid of the
-//! image. No frame goes to a model, nothing goes over the network, and pixels
-//! never leave the machine.
+//! Every frame is read locally: capture the front window, run on-device OCR,
+//! hash the text, and keep a 16x16 luminance grid of the image. Text changes and
+//! pure visual changes each emit one line; unchanged frames emit nothing. Cost
+//! per frame is one capture (~60–120 ms) plus one OCR pass (~230 ms warm on an
+//! M4), so the honest rate is a few frames per second at most; `--hz` is a
+//! ceiling, not a promise.
 //!
-//! Cost per frame is one capture (~60–120 ms) plus one OCR pass (~230 ms warm on
-//! an M4), so the honest rate is a few frames per second at most; `--hz` is a
-//! ceiling, not a promise. Unchanged frames emit nothing.
-//!
-//! Two kinds of change count: text changes (OCR lines or window size) and pure
-//! visual changes (chart redrawn, image swapped, a colour or layout shift with
-//! the same words). The visual side is the mean absolute luminance difference
-//! between two 16x16 grids, thresholded so cursor movement and compression
-//! noise do not fire. A frame that changed only visually is emitted with empty
-//! `added`/`removed` and `"visual": true`. `rustdive see` remains the on-demand
-//! deep look (PNG, full-resolution OCR, optional vision model) for anything
-//! that needs to be read rather than noticed.
+//! The visual side is the mean absolute luminance difference between two 16x16
+//! grids, thresholded so cursor movement and compression noise do not fire. A
+//! frame that changed only visually is emitted with empty `added`/`removed` and
+//! `"visual": true`. When an explicit `caption` role is configured, one keyframe
+//! of a visual-only change goes to it on a worker thread and the one-sentence
+//! answer is emitted as a `scene` line while the frame loop keeps running. With
+//! no caption role (the default), no frame goes to a model and pixels never
+//! leave the machine. `rustdive see` remains the on-demand deep look (PNG,
+//! full-resolution OCR, optional vision role) for anything that needs to be read
+//! rather than noticed.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -46,12 +45,11 @@ const MIN_CONFIDENCE: f64 = 0.5;
 /// a frame counts as visually changed. Cursor motion stays well below 0.2;
 /// a swapped image or a redrawn chart lands in the tens.
 pub const VISUAL_DIFF_MIN: f64 = 1.2;
-/// A visual-only change asks the configured vision role for a keyframe
-/// description at most this often, and at most this many times per run.
-/// One model call is seconds (measured 0.8–2.9 s for local Holo 3.1 on a
-/// small window); an unbudgeted call per changed frame would stall the stream.
+/// A visual-only change asks the configured caption role for a keyframe
+/// description at most this often. Only one question is in flight at a time:
+/// one model call is 1–6 s on a local model, so an unbudgeted call per changed
+/// frame would queue work faster than the model can answer.
 pub const SCENE_GAP: Duration = Duration::from_secs(8);
-pub const SCENE_BUDGET: usize = 3;
 
 /// Usage line printed on bad input.
 const USAGE: &str =
@@ -334,7 +332,7 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-/// One in-flight keyframe question for the vision role. The stream keeps
+/// One in-flight keyframe question for the caption role. The stream keeps
 /// running while the model looks; the answer is emitted as its own `scene`
 /// line as soon as it lands.
 struct SceneAsk {
@@ -344,7 +342,7 @@ struct SceneAsk {
 }
 
 fn start_scene_ask(desktop: bool, pid: i32, asked_at_ms: u64) -> Option<SceneAsk> {
-    let (model, _) = see::configured();
+    let (model, _) = see::configured_caption();
     let model = model?;
     let question = if desktop {
         "The whole desktop changed visually and its text did not. Say what is visibly on screen now."
@@ -530,10 +528,10 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
                     None => "frontmost app".to_string(),
                 }
             },
-            if see::configured().0.is_some() {
-                " · budgeted keyframe to the vision role on visual-only changes"
+            if see::configured_caption().0.is_some() {
+                " · keyframe to the caption role on visual-only changes"
             } else {
-                " · pixels stay local (no vision role)"
+                " · pixels stay local (no caption role)"
             }
         );
     }
@@ -546,7 +544,6 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
     let mut changes = 0usize;
     let mut last_emit = Instant::now();
     let mut scene_ask: Option<SceneAsk> = None;
-    let mut scene_calls = 0usize;
     let mut scene_last: Option<Instant> = None;
 
     while Instant::now() < deadline {
@@ -634,15 +631,11 @@ pub fn run(pid: Option<i32>, seconds: f64, hz: f64, json: bool, once: bool, desk
                 }
             }
         }
-        if visual_only
-            && scene_ask.is_none()
-            && scene_calls < SCENE_BUDGET
-            && scene_last.is_none_or(|t| t.elapsed() >= SCENE_GAP)
+        if visual_only && scene_ask.is_none() && scene_last.is_none_or(|t| t.elapsed() >= SCENE_GAP)
         {
             let asked_at_ms = (started.elapsed().as_secs_f64() * 1000.0).round() as u64;
             if let Some(ask) = start_scene_ask(desktop, target, asked_at_ms) {
                 scene_ask = Some(ask);
-                scene_calls += 1;
                 scene_last = Some(Instant::now());
             }
         }

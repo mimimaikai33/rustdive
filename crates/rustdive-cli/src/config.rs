@@ -1,6 +1,6 @@
 //! Where the models come from.
 //!
-//! Four roles, and they are not interchangeable:
+//! Five roles, and they are not interchangeable:
 //!
 //! * `embed` ranks the tree. It is the ranking itself — path 2 in `task`.
 //! * `llm` is a chat model. It is asked for words, not for a decision: which
@@ -8,9 +8,12 @@
 //!   checks. Small and fast is the point.
 //! * `planner` plans `do` steps. Unset, it uses `llm`. A stronger endpoint
 //!   here buys better steps without slowing the one-word classifications.
-//! * `vision` reads the screen when the tree has nothing to rank: a
-//!   vision-language model that names elements, or a multimodal embedder that
-//!   compares a crop against the goal. `kind` says which of the two answers.
+//! * `vision` reads the screen for the pixel path. `kind=ground` is the default:
+//!   one named element becomes one coordinate. `embed` compares crops, and
+//!   `caption` names elements (opt-in, because a full-window caption is slow).
+//! * `caption` describes a visual-only keyframe for `rustdive stream`. Unset by
+//!   default; it can point at the same local vision model while `vision` stays
+//!   on its grounding model.
 //!
 //! Configuration is a file, so it survives a restart and needs no shell
 //! profile, plus environment variables for the cases where a file is in the way
@@ -38,10 +41,12 @@ pub struct Model {
     /// May this role be used at all? A configured endpoint that is unplugged
     /// should not slow every command down.
     pub enabled: bool,
-    /// What the endpoint answers: `caption` (a vision-language model that names
-    /// elements) or `embed` (a multimodal embedder that compares crops).
+    /// What the endpoint answers: `ground` (one named element to one point),
+    /// `embed` (a multimodal embedder that compares crops), or `caption` (a
+    /// vision-language model that names elements).
     ///
-    /// Empty means `caption` — the mode that needs nothing but a chat model.
+    /// Empty means `ground` for the vision role; older files with an explicit
+    /// `caption` kind keep their captioner.
     pub kind: String,
 }
 
@@ -62,6 +67,10 @@ pub struct Config {
     /// endpoint plans. Falls back to `llm` when unset.
     pub planner: Option<Model>,
     pub vision: Option<Model>,
+    /// Optional model for live-stream scene sentences. Separate from `vision`
+    /// so the grounding model stays free for pixel targets and captioning is
+    /// never the default.
+    pub caption: Option<Model>,
     /// Standing preferences the user wrote down ("custom instructions"), added
     /// to the prompts that shape text and plans.
     pub instructions: Option<String>,
@@ -90,7 +99,7 @@ pub fn setting(key: &str) -> Option<String> {
 pub fn set_setting(key: &str, value: Option<&str>) -> Result<PathBuf, String> {
     if matches!(
         key,
-        "version" | "embed" | "llm" | "planner" | "vision" | "instructions"
+        "version" | "embed" | "llm" | "planner" | "vision" | "caption" | "instructions"
     ) {
         return Err(format!("{key} is not a free setting"));
     }
@@ -311,7 +320,7 @@ impl Config {
             for (key, value) in obj {
                 if !matches!(
                     key.as_str(),
-                    "version" | "embed" | "llm" | "planner" | "vision" | "instructions"
+                    "version" | "embed" | "llm" | "planner" | "vision" | "caption" | "instructions"
                 ) {
                     extra.insert(key.clone(), value.clone());
                 }
@@ -327,6 +336,7 @@ impl Config {
             llm: v.get("llm").and_then(Model::from_json),
             planner: v.get("planner").and_then(Model::from_json),
             vision: v.get("vision").and_then(Model::from_json),
+            caption: v.get("caption").and_then(Model::from_json),
             instructions,
             extra,
         }
@@ -348,6 +358,9 @@ impl Config {
         }
         if let Some(m) = &self.vision {
             out["vision"] = m.to_json();
+        }
+        if let Some(m) = &self.caption {
+            out["caption"] = m.to_json();
         }
         if let Some(text) = &self.instructions {
             out["instructions"] = json!(text);
@@ -659,6 +672,42 @@ pub fn resolve_vision() -> (Option<Model>, &'static str, Option<String>) {
     (model, source, warning)
 }
 
+/// The caption role for `stream` scene sentences. Unset by default; env
+/// overrides use `RUSTDIVE_CAPTION_*`. Unlike `vision`, it has no fallback to
+/// another role, so grounding a click never turns into captioning the desktop.
+pub fn resolve_caption() -> (Option<Model>, &'static str, Option<String>) {
+    let (cfg, warning) = Config::load();
+    let mut model = cfg.caption.filter(|m| m.enabled);
+    let mut source = if model.is_some() { "config" } else { "none" };
+
+    if let Ok(url) = std::env::var("RUSTDIVE_CAPTION_URL")
+        && !url.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.url = url;
+        entry.enabled = true;
+        source = "environment";
+    }
+    if let Ok(name) = std::env::var("RUSTDIVE_CAPTION_MODEL")
+        && !name.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.model = name;
+        source = "environment";
+    }
+    if let Ok(key) = std::env::var("RUSTDIVE_CAPTION_KEY")
+        && !key.trim().is_empty()
+    {
+        let entry = model.get_or_insert_with(Model::default);
+        entry.api_key = Some(key);
+        source = "environment";
+    }
+    if let Some(m) = &mut model {
+        m.kind = "caption".into();
+    }
+    (model, source, warning)
+}
+
 /// `rustdive config` — show what is set, set it, unset it.
 pub fn cmd(args: &[String]) -> bool {
     match args.first().map(String::as_str).unwrap_or("show") {
@@ -669,8 +718,8 @@ pub fn cmd(args: &[String]) -> bool {
             eprintln!("unknown: rustdive config {other}");
             eprintln!("    rustdive config [show]");
             eprintln!(
-                "    rustdive config set --role embed|llm|planner|vision --url HOST:PORT --model NAME \
-                 [--key K] [--kind caption|embed|ground]"
+                "    rustdive config set --role embed|llm|planner|vision|caption --url HOST:PORT --model NAME \
+                 [--key K] [--kind ground|embed|caption]"
             );
             eprintln!(
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \
@@ -679,7 +728,7 @@ pub fn cmd(args: &[String]) -> bool {
                  --hotkey ctrl+space"
             );
             eprintln!(
-                "    rustdive config unset --role embed|llm|planner|vision|--instructions|--pace …"
+                "    rustdive config unset --role embed|llm|planner|vision|caption|--instructions|--pace …"
             );
             false
         }
@@ -697,6 +746,7 @@ fn role(args: &[String]) -> Option<&'static str> {
         Some("llm") => Some("llm"),
         Some("planner") => Some("planner"),
         Some("vision") => Some("vision"),
+        Some("caption") => Some("caption"),
         _ => None,
     }
 }
@@ -760,6 +810,19 @@ fn show() -> bool {
             println!("vision    not configured");
             println!("          Only the pixel path needs one: `rustdive see`, `run --pixels`.");
             println!("          {}", crate::see::CONFIG_LINE);
+        }
+    }
+    match resolve_caption() {
+        (Some(m), source, _) => {
+            println!("caption   {} · {} · caption · {}", m.url, m.model, source);
+            println!("          key {}", m.shown_key());
+            if let Err(e) = m.check() {
+                eprintln!("Warning   caption: {e}");
+            }
+        }
+        (None, _, _) => {
+            println!("caption   not configured");
+            println!("          Live-stream scene sentences are off until --role caption is set.");
         }
     }
     if !cfg.extra.is_empty() || cfg.instructions.is_some() {
@@ -875,8 +938,8 @@ fn set(args: &[String]) -> bool {
     let Some(role) = role(args) else {
         eprintln!(
             "Which role? --role embed (ranks the tree), --role llm (chat model), \
-             --role planner (plans `do` steps; falls back to llm) or \
-             --role vision (reads the screen)."
+             --role planner (plans `do` steps; falls back to llm), \
+             --role vision (grounds/reads the screen) or --role caption (describes stream keyframes)."
         );
         return false;
     };
@@ -888,6 +951,7 @@ fn set(args: &[String]) -> bool {
             "embed" => cfg.embed.get_or_insert_with(Model::default),
             "planner" => cfg.planner.get_or_insert_with(Model::default),
             "vision" => cfg.vision.get_or_insert_with(Model::default),
+            "caption" => cfg.caption.get_or_insert_with(Model::default),
             _ => cfg.llm.get_or_insert_with(Model::default),
         };
 
@@ -905,12 +969,25 @@ fn set(args: &[String]) -> bool {
         if let Some(kind) = flag(args, "--kind") {
             if !matches!(kind.as_str(), "caption" | "embed" | "ground") {
                 eprintln!(
-                    "--kind is caption (a vision-language model), embed (a multimodal one) \
-                     or ground (a grounding model that returns one click point)."
+                    "--kind is ground (a grounding model that returns one click point), \
+                     embed (a multimodal one) or caption (a vision-language model that names elements)."
                 );
                 return false;
             }
             slot.kind = kind;
+        }
+        if role == "caption" {
+            if !slot.kind.is_empty() && slot.kind != "caption" {
+                eprintln!(
+                    "--role caption only describes keyframes (--kind caption). \
+                     Use --role vision for embed or ground."
+                );
+                return false;
+            }
+            slot.kind = "caption".into();
+        }
+        if role == "vision" && slot.kind.trim().is_empty() {
+            slot.kind = "ground".into();
         }
         slot.enabled = true;
 
@@ -921,8 +998,13 @@ fn set(args: &[String]) -> bool {
             );
             if role == "vision" {
                 eprintln!(
-                    "         rustdive config set --role vision --url 127.0.0.1:8080 \
-                     --model qwen2.5vl:7b --kind caption"
+                    "         rustdive config set --role vision --url 127.0.0.1:11434 \
+                     --model ahmadwaqar/holo-3.1:4b-q4 --kind ground"
+                );
+            } else if role == "caption" {
+                eprintln!(
+                    "         rustdive config set --role caption --url 127.0.0.1:11434 \
+                     --model qwen3.5:4b"
                 );
             }
             return false;
@@ -973,7 +1055,9 @@ fn unset(args: &[String]) -> bool {
             .filter(|(f, _)| args.iter().any(|a| a == f))
             .collect();
         if asked.is_empty() {
-            eprintln!("Which role? --role embed, --role llm, --role planner or --role vision.");
+            eprintln!(
+                "Which role? --role embed, --role llm, --role planner, --role vision or --role caption."
+            );
             return false;
         }
         let (mut cfg, _) = Config::load();
@@ -999,7 +1083,9 @@ fn unset(args: &[String]) -> bool {
         };
     }
     let Some(role) = role(args) else {
-        eprintln!("Which role? --role embed, --role llm, --role planner or --role vision.");
+        eprintln!(
+            "Which role? --role embed, --role llm, --role planner, --role vision or --role caption."
+        );
         return false;
     };
     let (mut cfg, _) = Config::load();
@@ -1007,6 +1093,7 @@ fn unset(args: &[String]) -> bool {
         "embed" => cfg.embed.take().is_some(),
         "planner" => cfg.planner.take().is_some(),
         "vision" => cfg.vision.take().is_some(),
+        "caption" => cfg.caption.take().is_some(),
         _ => cfg.llm.take().is_some(),
     };
     match cfg.save() {
@@ -1119,6 +1206,26 @@ mod tests {
         assert!(v.get("llm").is_none());
         assert!(v.get("planner").is_none());
         assert!(v.get("vision").is_none());
+        assert!(v.get("caption").is_none());
+    }
+
+    #[test]
+    fn the_caption_role_round_trips_through_the_file() {
+        let caption = Model {
+            url: "127.0.0.1:11434".into(),
+            model: "qwen3.5:4b".into(),
+            kind: "caption".into(),
+            enabled: true,
+            ..Model::default()
+        };
+        let cfg = Config {
+            caption: Some(caption.clone()),
+            ..Config::default()
+        };
+        let back = Config::from_json(&cfg.to_json());
+        assert_eq!(back.caption, Some(caption));
+        let older = Config::from_json(&json!({"vision": {"url": "h:1", "model": "m"}}));
+        assert!(older.caption.is_none());
     }
 
     #[test]
@@ -1167,6 +1274,7 @@ mod tests {
         assert_eq!(role(&args("llm")), Some("llm"));
         assert_eq!(role(&args("planner")), Some("planner"));
         assert_eq!(role(&args("vision")), Some("vision"));
+        assert_eq!(role(&args("caption")), Some("caption"));
         assert_eq!(role(&args("llmm")), None);
     }
 

@@ -2,7 +2,7 @@
 
 Local computer use for macOS, written in Rust. RustDive reads the accessibility tree the operating system already keeps, chooses the element a goal names, acts with `AXPress` or an input event, and checks whether the action landed. It needs no account, key, or network unless a model role is pointed at another host on purpose.
 
-The design follows from two measurements. Reading a window's tree — roles, labels, rectangles, available actions — takes tens of milliseconds and is exact; acting on an element takes half a millisecond. Perception is the cost, doing is nearly free. A 989-element window reads in 75.7 ms; the focused window with 188 elements reads in 37.2 ms. Where the tree cannot help — a canvas, a game, a remote desktop — `run --pixels` captures the window and reads its text with the system recogniser. A configured vision role fills in what OCR cannot read.
+The design follows from two measurements. Reading a window's tree — roles, labels, rectangles, available actions — takes tens of milliseconds and is exact; acting on an element takes half a millisecond. Perception is the cost, doing is nearly free. A 989-element window reads in 75.7 ms; the focused window with 188 elements reads in 37.2 ms. Where the tree cannot help — a canvas, a game, a remote desktop — `run --pixels` captures the window and reads its text with the system recogniser. A configured vision role grounds what OCR cannot name.
 
 ## Install
 
@@ -90,7 +90,7 @@ rustdive live --pid P         tree as a stream: one JSON line per change (--seco
 rustdive stream [--pid P]     window or --desktop as a live pixel stream: OCR + 16×16
                               luminance grid, one JSON line per text or visual change
                               (--once, --seconds, --hz, --json); pixels stay local unless
-                              a vision role answers budgeted scene keyframes
+                              a caption role answers scene keyframes
 rustdive text [--pid P]       what the window says, one line per readable thing;
                               --focus names the element that takes the next keystroke
 rustdive plan --pid P TARGET  rank candidates; --semantic uses path 2
@@ -142,24 +142,26 @@ A policy file (`policy.json` beside `config.json`, or `RUSTDIVE_POLICY`) is comp
 
 ## Models and configuration
 
-Four roles, not interchangeable. Each can point at any plain HTTP/1.1 endpoint — local, on a tailnet, or on another machine.
+Five roles, not interchangeable. Each can point at any plain HTTP/1.1 endpoint — local, on a tailnet, or on another machine.
 
 | Role | What it does | Default |
 |---|---|---|
 | `embed` | ranks tree candidates for path 2 | local embedding endpoint at `127.0.0.1:11434` |
 | `llm` | wording expansion, answers, one-word checks, drafts, triage | none |
 | `planner` | plans the steps of `do`; falls back to `llm` | none (same as `llm`) |
-| `vision` | names or grounds what OCR and tree miss; `--kind caption`, `embed` or `ground` | none |
+| `vision` | grounds a named element to one point (`ground`, default), compares crops (`embed`), or names elements (`caption`) | none |
+| `caption` | describes a visual-only keyframe for `stream`; separate from `vision` so captioning is opt-in and never replaces grounding | none |
 
-The pixel path works without `vision`: `rustdive see` and `run --pixels` read text with the system recogniser first, on device, in about 100 ms per megapixel. A vision model is the second opinion, not the first.
+The pixel path works without `vision`: `rustdive see` and `run --pixels` read text with the system recogniser first, on device, in about 100 ms per megapixel. A vision model is the second opinion, not the first. `vision` defaults to `kind=ground`; a captioning model is never the default role for pixel targets.
 
 ```
 rustdive config                                        # what is set, and from where
 rustdive config set --role llm --url 127.0.0.1:11434 --model <model>
 rustdive config set --role embed --url 127.0.0.1:11434 --model <model>
 rustdive config set --role planner --url HOST:PORT --model <model>
-rustdive config set --role vision --url 127.0.0.1:11434 --model <model> --kind caption
 rustdive config set --role vision --url 127.0.0.1:11434 --model <model> --kind ground
+rustdive config set --role vision --url 127.0.0.1:11434 --model <model> --kind embed|caption
+rustdive config set --role caption --url 127.0.0.1:11434 --model <model>  # stream scene sentences, off by default
 rustdive config set --role llm --key <token>            # bearer token, file is 0600
 rustdive config unset --role llm                        # back to the default
 
@@ -175,7 +177,7 @@ rustdive config unset --instructions                   # or --pace, --mode, …
 
 The same preferences are editable in the `rustdive ui` window under **Settings**: standing instructions (max 600 characters, never mixed into untrusted screen text), selects for `pace`, `mode`, `speak`, `proactive` and `keep_focus`, an activation shortcut field, and a Reset memory button. Both paths write the same local `config.json` through the same validation. Card colours set by voice (`hud_bg`/`hud_fg`) persist there too.
 
-Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with `LLM`, `PLANNER` and `VISION`), then `~/Library/Application Support/rustdive/config.json`, then the local default. `rustdive models` prints the endpoint, which source won, and whether the chat role answers.
+Order: environment (`RUSTDIVE_EMBED_URL`, `_MODEL`, `_KEY` and the same with `LLM`, `PLANNER`, `VISION` and `CAPTION`), then `~/Library/Application Support/rustdive/config.json`, then the local default. `rustdive models` prints the endpoint, which source won, and whether the chat role answers.
 
 Limits: plain HTTP/1.1 only — no TLS, so use a local or tailnet address, or put a TLS proxy in front. Chat requests send `chat_template_kwargs.enable_thinking=false` and `reasoning_effort=none`; on a 35B model the pair took an answer from 5.2 s to 1.2 s, and some reasoning models otherwise leave `content` empty and answer only into `reasoning`. The caption request sends the same pair.
 
@@ -185,8 +187,8 @@ Nothing needs a server. The default path — accessibility tree plus the local e
 
 - **System on-device model (macOS 26+), zero setup.** With no `llm` configured, a question in the Chat view and a wording miss in `expand` go to the system on-device model through `/usr/bin/fm` — no endpoint, no key, no network. Measured on the test machine: 1.6 s for an answer, 1.5 s for three labels. It also accepts an image and returned a colour name for a red test image. It has no action or coordinate surface: it supplies words; the ranker and gate decide as always.
 - **A small local chat model for phrasing, answers and `do` plans.** With thinking off on the test MacBook it classifies an intent in 0.14–0.20 s, answers a two-sentence question in about 2.5 s, and plans one `do` step in 0.74–1.28 s warm. A separate `planner` role can point at a stronger endpoint while a compact model handles classification.
-- **A vision model, optional.** A captioning model measured 20.3 s cold (model load) and 6.7 s warm on a text window; it named the red close button (37×37 pt) the accessibility tree leaves unlabelled. Thinking variants can spend their budget in reasoning and return empty content, so use a non-thinking tag. The pixel path still reads OCR first.
-- **A grounding model, optional.** Ask it for one named element and it returns one point in `[0,1000]` image space. Measured on the fixture: 15 of 15 points inside the element rectangle, 0.74–0.76 s warm, 4.2–4.4 s on a new image while the image prefix is cold. `see --goal` returns a 24×24 px box around that point; `run --pixels` asks a `ground` model when OCR text exists but names no match. A caption's 20–50 s is not a live step; grounding is.
+- **A grounding model, optional.** Ask it for one named element and it returns one point in `[0,1000]` image space. Measured on the fixture: 15 of 15 points inside the element rectangle, 0.74–0.76 s warm, 4.2–4.4 s on a new image while the image prefix is cold. `see --goal` returns a 24×24 px box around that point; `run --pixels` asks a `ground` model when OCR text exists but names no match. Grounding is the default `vision` kind and the live pixel-target path.
+- **A caption model, optional.** `caption` is a separate role, off by default; it only answers `stream` scene sentences. On the test MacBook `qwen3.5:4b` describes a 640×480 test image in **1.32 s warm** (1.55 s for `qwen3-vl:2b-instruct` after a 20.0 s cold load, 0.97 s for `holo-3.1:4b`). On an animated textless fixture, `stream` emitted three scene lines in 22 s (one per 8 s gap, one in flight): 3.25 s, 2.72 s, then **0.67 s** warm while the frame loop kept running at 2.0 Hz. Thinking variants can spend their budget in reasoning and return empty content, so use a non-thinking tag. A legacy `vision --kind caption` element-list mode exists for compatibility and measured 20.3 s cold / 6.7 s warm on a text window; it is not the default.
 
 ## Menu bar and HUD
 
@@ -282,7 +284,7 @@ While the card is open it suggests what makes sense in the app in front ("New ta
 
 **Natural local voice.** When local natural-voice workers are installed and pre-warmed, English runs at about 0.25 s warm and German at about 0.8–1.1 s warm; otherwise it falls back to the system voice. `RUSTDIVE_TTS`, `RUSTDIVE_TTS_VOICE` and `RUSTDIVE_VOICE` override the choice.
 
-**Live visual stream.** `rustdive stream` captures the front window (`--desktop` covers the whole main display), reads text with system OCR, hashes it, and keeps a 16×16 luminance grid, emitting one JSON line per text **or pure visual** change (`"visual": true` for chart redraws, swapped images, colour or layout shifts). No model is called per frame. When a change is visual-only and a `vision` role is configured, one keyframe goes to it on a worker thread — at most one question per 8 s and three per run — and its one-sentence description arrives as `{"event":"scene",…}` while the frame loop keeps running. Without a vision role, pixels stay on the machine. `--once` gives one snapshot. The composer uses the whole desktop first for questions about the screen (front window as fallback); `rustdive see` remains the on-demand deep look with PNG and optional vision model.
+**Live visual stream.** `rustdive stream` captures the front window (`--desktop` covers the whole main display), reads text with system OCR, hashes it, and keeps a 16×16 luminance grid, emitting one JSON line per text **or pure visual** change (`"visual": true` for chart redraws, swapped images, colour or layout shifts). No model is called per frame. When a change is visual-only and a `caption` role is configured, one keyframe goes to it on a worker thread — one question in flight, at most one per 8 s, with no per-run cap — and its one-sentence description arrives as `{"event":"scene",…}` while the frame loop keeps running. The `caption` role is off by default and never uses the `vision` grounding model. Without it, pixels stay on the machine. `--once` gives one snapshot. The composer uses the whole desktop first for questions about the screen (front window as fallback); `rustdive see` remains the on-demand deep look with PNG and optional vision model.
 
 **Typing, focus and mute.** The keyboard chip beside the orb opens the same card with a text field; the panel only becomes active and takes the keyboard while that field is open, then hands focus back to the app you came from. With `keep_focus` (`auto` default, `always`, `never`): `auto` returns the keyboard to the composer after a typed turn while you stay in the app it acted on, `always` returns it after any finished turn, `never` leaves it where work ended. Clicking the orb is a mute toggle: while listening it stops the recognizer and shows "Muted — click the orb to listen again."; clicking again reopens the microphone. Closing the composer (✕ or quit) stops the listener and the voice; the service ends the speech helper and its per-language recognizer children (own process group, group stop) as soon as the listener socket closes, releasing the microphone. The square button stops the step in flight. One composer at a time, enforced by the same lock as the window.
 
@@ -337,7 +339,8 @@ Numbers from one test MacBook. Where a number is missing, it was not measured, a
 | Speech, 1.4 s English audio | 353 ms (first call for that language) |
 | Stream of changes, one window | 2.5–11.4 Hz held, app-dependent |
 | Stream of changes, whole main display (`--desktop`) | 3.9 Hz held (24 frames over 6.1 s, three runs) |
-| Scene sentence for a visual-only change | 6.1 s on a worker thread; at most one per 8 s and three per run |
+| Scene sentence for a visual-only change | 0.67–3.25 s on a worker thread (`qwen3.5:4b`, animated fixture); 6.1 s earlier (`holo-3.1:4b`); one in flight, at most one per 8 s |
+| Caption probe, 640×480 test image, warm | `qwen3.5:4b` 1.32 s · `qwen3-vl:2b-instruct` 1.55 s (20.03 s cold) · `holo-3.1:4b` 0.97 s |
 | Interrupt the step in flight | p50 291 ms, max 496 ms |
 | Ask whether a person is at the keyboard | 0.08 µs |
 | One journal append | 192 µs empty, 8.3 ms at 5000 entries |
@@ -352,28 +355,30 @@ A generative model as router was measured and rejected: too slow for the gain. T
 
 ## Where "nothing leaves this machine" holds
 
-Four roles, each one a door. Local by default, and the default is the only one that needs no decision:
+Five roles, each one a door. Local by default, and the default is the only one that needs no decision:
 
 | Role | What would go out | Default |
 |---|---|---|
 | `embed` | the visible text of your windows (element names, values) | local `127.0.0.1:11434` |
 | `llm` | a goal, the element list of one window, and the steps taken so far | not configured |
 | `planner` | the same inputs for `do` planning | not configured (uses `llm` when set) |
-| `vision` | **the window as a picture**, or one budgeted scene keyframe when `stream` sees a visual-only change | not configured |
+| `vision` | **the window as a picture**, for pixel targets and crops | not configured |
+| `caption` | one keyframe of a visual-only change when `stream` captions | not configured |
 
 A role is pointed at another host by one setting, and `rustdive status` and `rustdive models` name every endpoint once it is used:
 
 ```
 RUSTDIVE_EMBED_URL=host:port     RUSTDIVE_LLM_URL=host:port
 RUSTDIVE_PLANNER_URL=host:port   RUSTDIVE_VISION_URL=host:port
+RUSTDIVE_CAPTION_URL=host:port
 ```
 
-If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context for `planner`, pixels for `vision`. Opt-in, named, and never the default. Nothing else opens a connection: no telemetry, no update check, no account. The OCR stage of the pixel path is part of the system, so `see` and `run --pixels` read the screen without any endpoint at all.
+If you set one, that is what leaves: labels for `embed`, words for `llm`, plan context for `planner`, pixels for `vision`, one keyframe for `caption`. Opt-in, named, and never the default. Nothing else opens a connection: no telemetry, no update check, no account. The OCR stage of the pixel path is part of the system, so `see` and `run --pixels` read the screen without any endpoint at all.
 
 ## Limits
 
 - **The pixel path needs a window, and half of it needs text.** Where the tree has no node — a canvas, a game, a web view without accessibility, a remote desktop — `--pixels` reads the screen: the system recogniser gives words with rectangles, and a click is a click at a coordinate. It cannot name an icon that carries no text (that is what a grounding model is for), and it cannot prove a click that changes no word — a selection, a focus ring or a toggle is reported as unverified. Never green, never claimed.
-- **No video understanding.** A screen recording is not watched. `stream` reports OCR text, a coarse luminance grid and, when a vision role is configured, at most one sentence per 8 s about a visual-only keyframe.
+- **No video understanding.** A screen recording is not watched. `stream` reports OCR text, a coarse luminance grid and, when a caption role is configured, at most one sentence per 8 s about a visual-only keyframe.
 - **The planner is bounded and not in charge.** `do` asks a chat model for one step at a time, ranks it, and hands it to the same gate as every other command: the model supplies words, not decisions. Six steps by default, twelve at most; every refusal ends the loop.
 - **One window per tree read.** The focused window is what the tree ranker reads, so a target in a second window of the same app is not found until that window has focus. "wechsle zum Fenster X" raises a uniquely matching window, the planner can switch apps, `dump --all` shows everything, and `stream --desktop` reads the whole main display as pixels.
 - **A tie is a refusal, not an answer.** Labels, values, identifiers and subroles are ranked; when two candidates score the same, `run` says so instead of picking one.

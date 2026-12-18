@@ -405,6 +405,7 @@ fn settings_json() -> serde_json::Value {
         "embed": mask(&cfg.embed),
         "llm": mask(&cfg.llm),
         "vision": mask(&cfg.vision),
+        "caption": mask(&cfg.caption),
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
         "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
         "prefs": {

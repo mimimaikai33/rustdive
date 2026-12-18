@@ -9,11 +9,12 @@
 //! 1. **OCR** (`rustdive_mac::screen`, on device, no model). One rectangle per
 //!    text line, 230 ms for a full window. This is the stage that carries the
 //!    text-heavy pixel world, and it needs no endpoint at all.
-//! 2. **A vision role in `caption` mode** — a vision-language model asked for a
-//!    JSON array of interactive elements. The only stage that can name an icon
-//!    or a button without text. It also invents rectangles, which is why stage 1
-//!    runs first and its rectangles win: an element the model places on top of a
-//!    line OCR already read is dropped, not merged.
+//! 2. **The vision role, `ground` by default** — one named element to one
+//!    coordinate (`ground`), or a JSON array of interactive elements
+//!    (`caption`, opt-in and slow on a full window). The only stage that can
+//!    name an icon or a button without text. A caption also invents rectangles,
+//!    which is why stage 1 runs first and its rectangles win: an element the
+//!    model places on top of a line OCR already read is dropped, not merged.
 //! 3. **The same role in `embed` mode** — a multimodal embedding model. It
 //!    proposes nothing; it re-ranks the candidates OCR found by comparing a crop
 //!    of each against the goal, through the same `vector::rank`/`assess` the
@@ -477,8 +478,8 @@ impl Kind {
     pub fn of(model: &Model) -> Kind {
         match model.kind.trim().to_ascii_lowercase().as_str() {
             "embed" | "embedding" => Kind::Embed,
-            "ground" | "grounding" => Kind::Ground,
-            _ => Kind::Caption,
+            "caption" => Kind::Caption,
+            _ => Kind::Ground,
         }
     }
 
@@ -496,6 +497,30 @@ impl Kind {
 pub fn configured() -> (Option<Model>, &'static str) {
     let (model, source, _) = crate::config::resolve_vision();
     (model, source)
+}
+
+/// The model an explicit `caption` role provides, or a legacy `vision` role
+/// that was configured with `kind=caption`. A grounding or embedding `vision`
+/// model never answers a scene description.
+pub fn caption_role(caption: Option<Model>, vision: Option<Model>) -> Option<Model> {
+    if let Some(mut model) = caption.filter(|m| m.enabled) {
+        model.kind = Kind::Caption.tag().into();
+        return Some(model);
+    }
+    vision.filter(|m| m.enabled && Kind::of(m) == Kind::Caption)
+}
+
+/// The caption role as configured for live-stream scene sentences.
+pub fn configured_caption() -> (Option<Model>, &'static str) {
+    let (caption, csource, _) = crate::config::resolve_caption();
+    if let Some(model) = caption_role(caption, None) {
+        return (Some(model), csource);
+    }
+    let (vision, vsource) = configured();
+    if let Some(model) = caption_role(None, vision) {
+        return (Some(model), vsource);
+    }
+    (None, "none")
 }
 
 /// The caption request body: the prompt and the screenshot as a data URI.
@@ -740,7 +765,7 @@ impl Vision {
 
     /// One short sentence about what is visibly on the image. Used by the
     /// live stream when pixels changed and no text did: the grid says that
-    /// something moved, the vision role says what.
+    /// something moved, the caption role says what.
     pub fn describe(
         &mut self,
         png: &[u8],
@@ -1482,7 +1507,7 @@ pub fn stage(ocr_found: usize, role: Option<&Model>) -> Stage {
 /// The line that configures a vision role — printed where a pixel press is
 /// refused, because a refusal without the next step is a dead end.
 pub const CONFIG_LINE: &str = "rustdive config set --role vision --url HOST:PORT --model NAME \
-                               [--kind caption|embed|ground]";
+                               --kind ground|embed|caption (default ground)";
 
 // ---------------------------------------------------------------------- cli
 
@@ -1694,6 +1719,39 @@ mod tests {
         assert_eq!(Kind::Ground.tag(), "ground");
         m.kind = "grounding".into();
         assert_eq!(Kind::of(&m), Kind::Ground);
+        m.kind.clear();
+        assert_eq!(Kind::of(&m), Kind::Ground, "empty kind defaults to ground");
+        m.kind = "caption".into();
+        assert_eq!(Kind::of(&m), Kind::Caption);
+    }
+
+    #[test]
+    fn an_explicit_caption_role_wins_and_grounding_never_captions() {
+        let caption = Model {
+            url: "127.0.0.1:11434".into(),
+            model: "qwen3.5:4b".into(),
+            enabled: true,
+            ..Model::default()
+        };
+        let ground = Model {
+            url: "127.0.0.1:11434".into(),
+            model: "holo".into(),
+            kind: "ground".into(),
+            enabled: true,
+            ..Model::default()
+        };
+        let picked = caption_role(Some(caption.clone()), Some(ground.clone())).expect("caption");
+        assert_eq!(picked.kind, "caption");
+        assert_eq!(picked.model, "qwen3.5:4b");
+        assert!(
+            caption_role(None, Some(ground)).is_none(),
+            "a grounding vision role must not answer scene captions"
+        );
+        let legacy = Model {
+            kind: "caption".into(),
+            ..caption
+        };
+        assert!(caption_role(None, Some(legacy)).is_some());
     }
 
     #[test]
