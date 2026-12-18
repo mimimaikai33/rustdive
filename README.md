@@ -1,4 +1,4 @@
-# RustDive
+![RustDive — local computer use for macOS](docs/assets/readme-banner.png)
 
 Local computer use for macOS, written in Rust. RustDive reads the accessibility tree the system already keeps, finds the control your goal names, acts on it, and checks that the action landed — no account, no key, and no network unless you point a model role at another host on purpose.
 
@@ -56,6 +56,8 @@ rustdive config show
 Nothing is configured by default and nothing leaves the machine. The accessibility path works with no chat model; macOS 26+ can use the system on-device model. Whatever you point at another host is what leaves — the role table above is the whole list. Environment overrides (`RUSTDIVE_<ROLE>_URL/_MODEL/_KEY`) win over `~/Library/Application Support/rustdive/config.json`; `rustdive config` shows what is active.
 
 ## Voice and composer
+
+<p align="center"><img src="docs/assets/orb.gif" width="300" alt="RustDive composer orb listening"></p>
 
 `rustdive hud` listens through on-device speech recognition in German and English, executes fast commands while you are still speaking, and plans multi-step goals with the same gate, brake and journal as the CLI. It stays silent by default; enable speech with `config set --speak asked|always`. Close the orb or press `⌥⌘D` to stop. Typing, focus return and all routing rules are documented in the manual.
 

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1280px; height: 420px; overflow: hidden; }
+  body {
+    position: relative;
+    background:
+      radial-gradient(620px 420px at 20% 52%, rgba(228, 104, 58, .20), transparent 68%),
+      radial-gradient(520px 340px at 86% 12%, rgba(74, 116, 168, .16), transparent 70%),
+      linear-gradient(135deg, #0a1019 0%, #0d1522 46%, #0a111c 100%);
+    font-family: -apple-system, "SF Pro Display", "Helvetica Neue", sans-serif;
+    color: #eef2f7;
+    display: flex;
+    align-items: center;
+    padding: 0 108px;
+    gap: 62px;
+  }
+  .grid {
+    position: absolute; inset: 0;
+    opacity: .5;
+  }
+  .glow {
+    position: absolute; left: 54px; top: 45px; width: 330px; height: 330px;
+    background: radial-gradient(closest-side, rgba(255, 138, 84, .42), rgba(228, 104, 58, .14) 52%, transparent 76%);
+    filter: blur(10px);
+  }
+  .mark {
+    position: relative; width: 226px; height: 226px; flex: none;
+    filter: drop-shadow(0 24px 34px rgba(0, 0, 0, .55)) drop-shadow(0 0 26px rgba(232, 112, 66, .30));
+  }
+  .mark img { width: 100%; height: 100%; display: block; }
+  .copy { position: relative; display: flex; flex-direction: column; }
+  .eyebrow {
+    font-size: 15px; font-weight: 600; letter-spacing: .24em; text-transform: uppercase;
+    color: #ffb083; margin-bottom: 14px;
+  }
+  .word {
+    font-size: 170px; font-weight: 700; letter-spacing: -.035em; line-height: .95;
+    display: flex; align-items: baseline;
+  }
+  .word .rust {
+    background: linear-gradient(100deg, #ffc09a 0%, #ff8a54 38%, #e4683a 72%, #c2522c 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .tag {
+    margin-top: 22px; font-size: 27px; font-weight: 500; letter-spacing: .002em;
+    color: rgba(226, 234, 244, .72);
+  }
+  .tag b { color: #eef2f7; font-weight: 600; }
+  .edge {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(255, 160, 115, .35) 22%, rgba(255, 255, 255, .12) 60%, transparent);
+  }
+</style>
+</head>
+<body>
+  <svg class="grid" xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420">
+    <defs>
+      <pattern id="hex" width="56" height="48.5" patternUnits="userSpaceOnUse" patternTransform="rotate(8 640 210)">
+        <path d="M14 0 42 0 56 24.25 42 48.5 14 48.5 0 24.25Z" fill="none" stroke="#9fb6c9" stroke-opacity=".055" stroke-width="1"/>
+      </pattern>
+    </defs>
+    <rect width="1280" height="420" fill="url(#hex)"/>
+  </svg>
+  <div class="glow"></div>
+  <div class="mark"><img src="rustdive-mark.png" alt=""></div>
+  <div class="copy">
+    <div class="eyebrow">Local computer use for macOS</div>
+    <div class="word">Rust<span class="rust">Dive</span></div>
+    <div class="tag"><b>Reads the screen, acts, verifies.</b> Local-first, no account.</div>
+  </div>
+  <div class="edge"></div>
+</body>
+</html>

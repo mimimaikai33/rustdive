@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>RustDive composer orb</title>
+<style>
+  :root {
+    --bg: #0b111b;
+    --fg: #eef2f7;
+    --dim: rgba(238, 242, 247, .55);
+    --rust: #d06645;
+    --rust-hot: #ff9966;
+    --rust-deep: #8f2f17;
+    --line: rgba(255, 255, 255, .1);
+    --ok: #5ec27d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 420px; height: 420px; overflow: hidden; background: transparent; }
+  body {
+    font-family: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+    color: var(--fg); -webkit-font-smoothing: antialiased; user-select: none;
+  }
+  .frame {
+    position: relative; width: 420px; height: 420px; overflow: hidden;
+    background:
+      radial-gradient(240px 200px at 50% 30%, rgba(208, 102, 69, .16), transparent 72%),
+      radial-gradient(300px 240px at 84% 88%, rgba(74, 116, 168, .12), transparent 70%),
+      linear-gradient(160deg, #0e1522 0%, #0a1019 58%, #0b1220 100%);
+  }
+  .frame::after {
+    content: ""; position: absolute; inset: 0;
+    background: radial-gradient(closest-side, transparent 62%, rgba(0, 0, 0, .35));
+    pointer-events: none;
+  }
+  .stage {
+    position: relative; width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    padding-bottom: 14px;
+  }
+  /* ---- the orb, scaled from the 56 px composer spec ---- */
+  #orbwrap { position: relative; width: 152px; height: 152px; display: grid; place-items: center; flex: none; }
+  .halo {
+    position: absolute; inset: -52px; border-radius: 50%;
+    background: radial-gradient(closest-side, rgba(255, 130, 70, .5), rgba(208, 102, 69, .2) 48%, transparent 74%);
+    filter: blur(18px); pointer-events: none;
+    animation: breathe 1.2s ease-in-out infinite;
+  }
+  .ring {
+    position: absolute; inset: -6px; border-radius: 50%;
+    border: 3.5px solid rgba(255, 160, 115, .55);
+    opacity: 0; pointer-events: none;
+    animation: ripple 1.8s ease-out infinite;
+  }
+  .ring.r2 { animation-delay: .6s; }
+  .ring.r3 { animation-delay: 1.2s; }
+  .orb { position: relative; width: 152px; height: 152px; border-radius: 50%; background: transparent; outline: none; }
+  .orbclip {
+    position: absolute; inset: 0; border-radius: 50%; overflow: hidden; background: #1a0d08;
+    box-shadow:
+      0 22px 52px rgba(208, 102, 69, .45),
+      0 4px 12px rgba(0, 0, 0, .4),
+      0 0 0 2px rgba(255, 226, 206, .22) inset,
+      0 -16px 28px rgba(40, 10, 2, .5) inset,
+      0 8px 18px rgba(255, 214, 190, .26) inset;
+    animation: clipbreathe 1.8s ease-in-out infinite;
+  }
+  .blob {
+    position: absolute; inset: -10%; border-radius: 50%;
+    background: conic-gradient(from 0deg,
+      #ffb37a, #f2622d 14%, #a8320f 30%, #6d1c09 44%,
+      #d24a1f 57%, #ff9f63 72%, #ffd3ad 82%, #ff8a4c 92%, #ffb37a);
+    animation: spin 3.6s linear infinite;
+  }
+  .blob.b2 {
+    inset: -4%; border-radius: 42% 58% 55% 45% / 55% 42% 58% 45%;
+    background: conic-gradient(from 120deg,
+      rgba(255, 255, 255, .4), rgba(255, 255, 255, 0) 20%,
+      rgba(40, 8, 0, .45) 46%, rgba(255, 255, 255, .08) 70%,
+      rgba(255, 255, 255, .4));
+    animation: spin 1.8s linear infinite reverse;
+    filter: blur(6px); mix-blend-mode: overlay;
+  }
+  .blob.b3 {
+    inset: 12%; border-radius: 50%;
+    background: radial-gradient(circle at 36% 30%, rgba(255, 230, 204, .8), rgba(255, 140, 80, .26) 42%, transparent 68%);
+    filter: blur(4px); mix-blend-mode: screen;
+    animation: wobble 1.2s ease-in-out infinite;
+  }
+  .sheen {
+    position: absolute; inset: 0; border-radius: 50%; pointer-events: none;
+    background:
+      radial-gradient(circle at 31% 24%, rgba(255, 255, 255, .46), rgba(255, 255, 255, .06) 30%, transparent 48%),
+      radial-gradient(circle at 74% 82%, rgba(255, 150, 95, .28), transparent 44%);
+  }
+  .mark {
+    position: absolute; inset: 0; margin: auto; width: 66px; height: 66px;
+    filter: drop-shadow(0 2px 5px rgba(60, 20, 5, .5)); pointer-events: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes breathe { 0%, 100% { opacity: .55; transform: scale(.9); } 50% { opacity: 1; transform: scale(1.1); } }
+  @keyframes clipbreathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.035); } }
+  @keyframes ripple { 0% { transform: scale(.92); opacity: .78; } 100% { transform: scale(1.95); opacity: 0; } }
+  @keyframes wobble { 0%, 100% { transform: translate(7%, -8%) scale(1); } 50% { transform: translate(-8%, 6%) scale(1.14); } }
+
+  #pill {
+    margin-top: 34px; height: 56px; padding: 0 25px 0 19px;
+    display: inline-flex; align-items: center; gap: 13px;
+    border-radius: 999px; background: rgba(12, 16, 24, .86);
+    border: 1px solid var(--line);
+    box-shadow: 0 18px 38px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .06);
+    font-size: 23px; font-weight: 560; letter-spacing: .01em; color: var(--fg); white-space: nowrap;
+  }
+  .bars { display: inline-flex; align-items: center; gap: 4px; height: 22px; flex: none; }
+  .bars i {
+    display: block; width: 4px; height: 6px; border-radius: 3px;
+    background: var(--rust-hot); opacity: .9; transform-origin: center;
+    animation: eq .9s ease-in-out infinite;
+  }
+  .bars i:nth-child(2) { height: 11px; animation-delay: -.15s; }
+  .bars i:nth-child(3) { height: 17px; animation-delay: -.3s; }
+  .bars i:nth-child(4) { height: 9px; animation-delay: -.45s; }
+  @keyframes eq { 0%, 100% { transform: scaleY(.4); } 50% { transform: scaleY(1.2); } }
+  .cap {
+    margin-top: 22px; font-size: 14px; letter-spacing: .2em; text-transform: uppercase;
+    color: var(--dim); opacity: .8;
+  }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="stage" data-state="listening">
+    <div id="orbwrap">
+      <div class="halo"></div>
+      <div class="ring r1"></div>
+      <div class="ring r2"></div>
+      <div class="ring r3"></div>
+      <div class="orb">
+        <div class="orbclip">
+          <div class="blob"></div>
+          <div class="blob b2"></div>
+          <div class="blob b3"></div>
+          <div class="sheen"></div>
+        </div>
+        <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M16 3 27.3 9.5v13L16 29 4.7 22.5v-13Z" fill="none" stroke="#fff6ef" stroke-width="1.7" stroke-linejoin="round" opacity=".92"/>
+          <path d="M16 9.2 21.2 12.2v6L16 21.2 10.8 18.2v-6Z" fill="#fff6ef" opacity=".96"/>
+        </svg>
+      </div>
+    </div>
+    <div id="pill">
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span>Listening…</span>
+    </div>
+  </div>
+</div>
+<script>
+  // Frame renderer for the README GIF: ?t=SECONDS freezes every CSS animation
+  // at that time so a headless screenshot is deterministic.
+  const q = new URLSearchParams(location.search);
+  const t = parseFloat(q.get("t") || "0") || 0;
+  document.getAnimations().forEach(a => { a.pause(); a.currentTime = t * 1000; });
+</script>
+</body>
+</html>
