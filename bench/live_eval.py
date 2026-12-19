@@ -107,22 +107,28 @@ def journal_mtime(path):
         return None
 
 
-def ollama_tags():
-    req = urllib.request.Request(OLLAMA_URL + "/api/tags", method="GET")
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def preflight(models):
+def planner_models(url):
     try:
-        tags = ollama_tags()
+        req = urllib.request.Request(url.rstrip("/") + "/api/tags", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("models", [])
+    except Exception:
+        req = urllib.request.Request(url.rstrip("/") + "/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8")).get("data", [])
+            return [{"name": m.get("id"), "digest": None, "modified_at": None} for m in data if isinstance(m, dict)]
+
+
+def preflight(models, url):
+    try:
+        tags = {"models": planner_models(url)}
     except Exception as exc:  # noqa: BLE001 - report any connection failure precisely
-        sys.exit(f"Ollama not reachable at {OLLAMA_URL}: {exc}")
+        sys.exit(f"Planner endpoint not reachable at {url}: {exc}")
     present = {m.get("name"): m for m in tags.get("models", []) if isinstance(m, dict)}
     missing = [m for m in models if m not in present]
     if missing:
         sys.exit(
-            f"Model(s) not available on {OLLAMA_URL}: {', '.join(missing)}; "
+            f"Model(s) not available on {url}: {', '.join(missing)}; "
             f"available: {', '.join(sorted(present))}"
         )
     return {m: {"digest": present[m].get("digest"), "modified_at": present[m].get("modified_at")} for m in models}
@@ -142,7 +148,7 @@ def oracle_ok(state, oracle):
     return all(state.get(k) == v for k, v in oracle.items())
 
 
-def isolated_env(root, model):
+def isolated_env(root, model, url):
     home = os.path.join(root, "home")
     tmp = os.path.join(root, "tmp")
     os.makedirs(home, exist_ok=True)
@@ -153,7 +159,7 @@ def isolated_env(root, model):
             env.pop(key)
     env["HOME"] = home
     env["TMPDIR"] = tmp
-    env["RUSTDIVE_PLANNER_URL"] = OLLAMA_URL
+    env["RUSTDIVE_PLANNER_URL"] = url
     env["RUSTDIVE_PLANNER_MODEL"] = model
     env["RUSTDIVE_PLANNER_FALLBACK"] = "off"
     return env
@@ -180,9 +186,9 @@ def parse_output(stdout):
     return steps, summary, unparsed
 
 
-def run_one(goal_id, goal, oracle, binary, model, rep, max_steps, timeout):
+def run_one(goal_id, goal, oracle, binary, model, rep, max_steps, timeout, url):
     with tempfile.TemporaryDirectory(prefix="rustdive-live-eval-") as root:
-        env = isolated_env(root, model)
+        env = isolated_env(root, model, url)
         state_path = os.path.join(root, "state.json")
         fixture = subprocess.Popen(
             [FIXTURE_BIN, state_path],
@@ -311,6 +317,7 @@ def main():
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     parser.add_argument("--binary", default="", help="rustdive binary (default target/release/rustdive)")
     parser.add_argument("--goal-delay", type=float, default=1.0, help="seconds between runs")
+    parser.add_argument("--planner-url", default=OLLAMA_URL, help="planner endpoint base URL (default local Ollama)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.reps <= 5:
@@ -334,7 +341,7 @@ def main():
     build_fixture()
     if not os.path.exists(binary):
         sys.exit(f"Binary not found: {binary}")
-    model_info = preflight(models)
+    model_info = preflight(models, args.planner_url)
 
     journal = real_journal_path()
     journal_before = journal_mtime(journal)
@@ -345,7 +352,7 @@ def main():
     for goal_id, goal, oracle in goals:
         for model in models:
             for rep in range(1, args.reps + 1):
-                runs.append(run_one(goal_id, goal, oracle, binary, model, rep, args.max_steps, args.timeout))
+                runs.append(run_one(goal_id, goal, oracle, binary, model, rep, args.max_steps, args.timeout, args.planner_url))
                 if args.goal_delay > 0:
                     time.sleep(args.goal_delay)
 
@@ -359,6 +366,7 @@ def main():
         "binary": binary_before,
         "binary_unchanged_during_run": binary_before["sha256"] == binary_after["sha256"],
         "fixture": file_info(FIXTURE_BIN),
+        "planner_url": args.planner_url,
         "ollama_url": OLLAMA_URL,
         "ollama_models": model_info,
         "planner_fallback": "off",

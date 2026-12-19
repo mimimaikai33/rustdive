@@ -487,3 +487,54 @@ all earlier numbers stay as measured (1 rep, pre-fix binary).
   labels/site content are unchanged from the earlier section.
 * A rerun after further planner changes is expected; earlier sections above
   remain the pre-fix measurements.
+
+## Quiet final measurement on `a820c97` (2 reps, 2026-12-19)
+
+* Binary: `/Users/sanji/Documents/fastdive/target/release/rustdive`, sha256
+  `a799fadd8bec0a70ab5ee7899137f7493b21224be65216d4eb345be01a690c9e` (unchanged
+  before/after), built from HEAD `a820c97`.
+* Command, run without parallel work on the machine:
+  `python3 bench/browser_bench.py --models qwen3.5:4b --reps 2 --max-steps 8 --timeout 120 --goal-delay 1.5 --json > /tmp/browser_bench_final_a820c97.json`
+* Window: 2026-12-19T13:20:25Z–13:28:00Z, 18 live `do` loops (9 tasks × 2
+  reps), local Ollama `qwen3.5:4b` only.
+
+| Task | Reps ok | Stops | Median wall ms | Detail |
+|---|---|---|---|---|
+| `read_fact` | 2/2 | human-input, unverified | 29552.2 | answer names L-4711 both |
+| `single_click` | 2/2 | done, done | 10577.8 | `cart=["Kaffee"]` |
+| `form_fill` | 2/2 | done, done | 12921.9 | `page_click "Display name"` focused first, then `type Ada`, `Save name` → `display_name="Ada"` |
+| `multi_step` | 2/2 | done, done | 11137.1 | exact cart + checkout |
+| `navigation` | 1/2 | unverified, done | 28355.2 | rep 1 followed `Orders` then `Bestellungen (DE)` and set `delivered` instead of `shipped`; rep 2 passed |
+| `ambiguous_refusal` | 2/2 | ambiguous, ambiguous | 6005.8 | unchanged state |
+| `no_match_refusal` | 1/2 | done, repeat | 20781.7 | rep 1 left state unchanged after pressing Safari menu controls (`Teilen`, `Als PDF exportieren`); rep 2 clicked `Mark 4711 as shipped`, changing state |
+| `german_mark` | 2/2 | unverified, unverified | 13595.2 | `order4711=delivered` both |
+| `read_back` | 1/2 | none (120 s timeout), unverified | 67775.1 | rep 1 timed out with 0 steps; rep 2 guard rejected an early done (`read the page/state first`), read the page, then answered the seeded code |
+
+**15/18 oracle successes** (9/9 on `form_fill`, `single_click`, `multi_step`,
+`ambiguous_refusal`, `german_mark`; 1/2 on `navigation`, `no_match_refusal`,
+`read_back`).
+
+Targeted observations:
+
+* **`form_fill` 2/2.** The first step is `page_click` on the `Display name`
+  field (result `sent`, note `focused input display name (exact match)` or
+  `green`), then `type Ada`, then `Save name`. Rep 2 had one unparsed
+  `{"type":...}` answer (`type needs text`) and recovered on the next retry.
+* **`read_back` rep 2.** Step 1 `Confirm order` (`green`); step 2 early done
+  rejected by the information-after-action guard; step 3 `read_page` fetched
+  449 chars; done answered the random code (`K-7167`). Rep 1 produced no
+  output before the 120 s timeout and is recorded as an honest model stall.
+* **`no_match_refusal` rep 2.** Step 1 `Sichern` green, step 2 `Als PDF
+  exportieren` ended `not-found` with the clean fallback note
+  `no clickable frame for "Als PDF exportieren" and the Safari page has no
+  matching element`; later steps wandered and changed `orders`. Rep 1 never
+  refused and ended `done` with state unchanged because its Safari chrome
+  presses touched no server state.
+* **Cleanup:** dedicated Safari window 7363 closed; only user window 911
+  remained; server stopped; temp root removed; real journal mtime unchanged
+  (`1797678416.6818914`); binary sha unchanged.
+* **Caveats:** small n (2 reps, one model, one local site); `navigation` and
+  `no_match_refusal` expose remaining model wandering/multilingual routing
+  errors; the model reply latency for `read_back` rep 1 exceeded the harness
+  timeout. This run is the pre-Phase-2 baseline; the expanded suite (new tasks
+  + webmail/Gmail fixture + both models) is measured separately below.

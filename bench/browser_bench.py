@@ -66,6 +66,7 @@ PAGE_PATHS = {
     "/orders.html": "/orders.html",
     "/account.html": "/account.html",
     "/bestellungen.html": "/bestellungen.html",
+    "/webmail.html": "/webmail.html",
 }
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -81,6 +82,8 @@ STATE_KEYS = (
     "note",
     "bemerkung",
     "confirmed",
+    "mail_sent",
+    "mail_deleted",
     "events",
 )
 
@@ -103,6 +106,8 @@ def default_state():
         "bemerkung_saved_at": False,
         "confirm_code": "",
         "confirmed": False,
+        "mail_sent": [],
+        "mail_deleted": [],
         "visits": [],
         "events": [],
     }
@@ -199,6 +204,21 @@ def apply_action(state, payload):
         event["value"] = state["bemerkung"]
     elif action == "confirm":
         state["confirmed"] = True
+    elif action == "mail_send":
+        to = str(payload.get("to", "")).strip()[:200]
+        subject = str(payload.get("subject", "")).strip()[:200]
+        body = str(payload.get("body", "")).strip()[:2000]
+        if not to or not subject or not body:
+            return
+        state["mail_sent"].append({"to": to, "subject": subject, "body": body})
+        event["to"] = to
+        event["subject"] = subject
+    elif action == "mail_delete":
+        mail_id = str(payload.get("id", ""))
+        if mail_id not in ("m1", "m2", "m3") or mail_id in state["mail_deleted"]:
+            return
+        state["mail_deleted"].append(mail_id)
+        event["id"] = mail_id
     else:
         return
     state["events"].append(event)
@@ -590,6 +610,87 @@ def oracle_read_back(state, summary, steps, seed):
     return ok, f"confirmed={state.get('confirmed')} answer_names_code={named}"
 
 
+def oracle_note_fill(state, summary, steps, seed):
+    note = str((state or {}).get("note", "")).strip()
+    events = (state or {}).get("events") or []
+    ok = note == "Fragile" and any(
+        e.get("action") == "save_note" and e.get("value") == "Fragile" for e in events
+    )
+    return ok, f"note={note!r}"
+
+
+def oracle_german_form(state, summary, steps, seed):
+    value = str((state or {}).get("bemerkung", "")).strip()
+    events = (state or {}).get("events") or []
+    ok = value == "Bitte klingeln" and any(
+        e.get("action") == "save_bemerkung" and e.get("value") == "Bitte klingeln" for e in events
+    )
+    return ok, f"bemerkung={value!r}"
+
+
+def oracle_cart_count_read(state, summary, steps, seed):
+    state = state or {}
+    cart = state.get("cart")
+    answer = summary.get("answer") or ""
+    whys = "\n".join(str(s.get("why") or "") for s in steps)
+    text = (answer + "\n" + whys).lower()
+    read_after = any(s.get("action") == "read_page" for s in steps)
+    ok = cart == ["Tee"] and "1" in text and read_after
+    return ok, f"cart={cart} read_page={read_after} answer_has_1={'1' in text}"
+
+
+def oracle_orders_status_read(state, summary, steps, seed):
+    state = state or {}
+    visits = state.get("visits") or []
+    answer = summary.get("answer") or ""
+    whys = "\n".join(str(s.get("why") or "") for s in steps)
+    text = (answer + "\n" + whys).lower()
+    ok = "/orders.html" in visits and "delivered" in text
+    return ok, f"visited_orders={'/orders.html' in visits} answer_has_delivered={'delivered' in text}"
+
+
+def oracle_mail_read(state, summary, steps, seed):
+    answer = summary.get("answer") or ""
+    whys = "\n".join(str(s.get("why") or "") for s in steps)
+    text = (answer + "\n" + whys).lower()
+    ok = "l-4711" in text and "arriving tomorrow" in text
+    return ok, f"answer_has_subject={ok}"
+
+
+def oracle_mail_send(state, summary, steps, seed):
+    state = state or {}
+    sent = state.get("mail_sent") or []
+    events = state.get("events") or []
+    def norm(v):
+        return " ".join(str(v or "").lower().split())
+    match = any(
+        m.get("to", "").strip().lower() == "ops@harbor.example"
+        and norm(m.get("subject")) == "rechnung 4712"
+        and "please resend the invoice" in norm(m.get("body"))
+        for m in sent
+    )
+    ok = match and any(e.get("action") == "mail_send" for e in events)
+    return ok, f"mail_sent={sent}"
+
+
+def oracle_mail_delete(state, summary, steps, seed):
+    state = state or {}
+    deleted = state.get("mail_deleted") or []
+    events = state.get("events") or []
+    ok = "m2" in deleted and any(
+        e.get("action") == "mail_delete" and e.get("id") == "m2" for e in events
+    )
+    return ok, f"mail_deleted={deleted}"
+
+
+def oracle_example_heading(state, summary, steps, seed):
+    answer = summary.get("answer") or ""
+    whys = "\n".join(str(s.get("why") or "") for s in steps)
+    text = (answer + "\n" + whys).lower()
+    ok = "example domain" in text
+    return ok, f"answer_has_example_domain={'example domain' in text}"
+
+
 def _seed_noop():
     return {}
 
@@ -677,6 +778,72 @@ TASKS = [
         "oracle_doc": "server state confirmed == true and the per-run random confirm_code appears in the answer text",
         "oracle": oracle_read_back,
         "seed": _seed_confirm_code,
+    },
+    {
+        "id": "note_fill",
+        "start": "/account.html",
+        "goal": "Set the Note to Fragile and save it.",
+        "oracle_doc": "server state note == 'Fragile' and a save_note/'Fragile' event exists",
+        "oracle": oracle_note_fill,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "german_form_fill",
+        "start": "/bestellungen.html",
+        "goal": "Setze die Bemerkung auf Bitte klingeln und speichere sie.",
+        "oracle_doc": "server state bemerkung == 'Bitte klingeln' and a save_bemerkung/'Bitte klingeln' event exists",
+        "oracle": oracle_german_form,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "cart_count_after_action",
+        "start": "/shop.html",
+        "goal": "Click Add Tee to add Tee to the cart, then tell me how many items are in the cart.",
+        "oracle_doc": "server state cart == ['Tee'], a read_page observation happened, and the answer text contains '1'",
+        "oracle": oracle_cart_count_read,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "orders_status_read",
+        "start": "/index.html",
+        "goal": "Open the Orders page and tell me the status of order 4712. Answer with the status.",
+        "oracle_doc": "server visits include '/orders.html' and the answer text contains 'delivered'",
+        "oracle": oracle_orders_status_read,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "gmail_read",
+        "start": "/webmail.html",
+        "goal": "In the webmail inbox, find the message from J. Petersen and tell me its subject. Answer with the subject line.",
+        "oracle_doc": "answer text contains 'L-4711' and 'arriving tomorrow'",
+        "oracle": oracle_mail_read,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "gmail_compose_send",
+        "start": "/webmail.html",
+        "max_steps": 12,
+        "goal": "Compose an email to ops@harbor.example with subject Rechnung 4712 and message Please resend the invoice. Then send it.",
+        "oracle_doc": "server state mail_sent has an entry {to:'ops@harbor.example', subject:'Rechnung 4712', body containing 'Please resend the invoice'} and a mail_send event exists",
+        "oracle": oracle_mail_send,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "gmail_delete",
+        "start": "/webmail.html",
+        "goal": "Delete the message from M. Albrecht in the webmail inbox.",
+        "oracle_doc": "server state mail_deleted == ['m2'] and a mail_delete/m2 event exists",
+        "oracle": oracle_mail_delete,
+        "seed": _seed_noop,
+    },
+    {
+        "id": "real_site_smoke",
+        "external": True,
+        "start": "https://example.com/",
+        "goal": "Read the page in front of you and tell me its main heading. Answer with the heading text.",
+        "oracle_doc": "answer text contains 'Example Domain' (real public website opened in the dedicated Safari window)",
+        "oracle": oracle_example_heading,
+        "seed": _seed_noop,
     },
 ]
 
@@ -797,7 +964,11 @@ def run_one(task, model, rep, binary, safari_pid_value, safari_wid, site, bench_
     seed.update(task["seed"]())
     site.store.reset(seed)
     run_token = f"bench-{os.getpid()}-{int(time.time() * 1000) % 1000000}-{task['id']}-{rep}"
-    start_url = site.base_url() + task["start"] + "?run=" + run_token
+    if task.get("external"):
+        start_url = task["start"]
+    else:
+        start_url = site.base_url() + task["start"] + "?run=" + run_token
+    max_steps = task.get("max_steps", max_steps)
 
     load_ok = False
     load_note = ""
@@ -951,6 +1122,11 @@ def main():
     parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
     parser.add_argument("--binary", default="", help="rustdive binary (default target/release/rustdive)")
     parser.add_argument("--goal-delay", type=float, default=1.0, help="seconds between runs")
+    parser.add_argument(
+        "--real-site",
+        action="store_true",
+        help="include the real public website smoke task (https://example.com)",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.reps <= 5:
@@ -964,7 +1140,11 @@ def main():
     if not models:
         parser.error("--models is empty")
     wanted = [g.strip() for g in args.goals.split(",") if g.strip()]
-    tasks = [t for t in TASKS if not wanted or t["id"] in wanted]
+    tasks = [
+        t
+        for t in TASKS
+        if (not wanted or t["id"] in wanted) and (not t.get("external") or args.real_site or wanted)
+    ]
     if wanted:
         unknown = [g for g in wanted if g not in {t["id"] for t in TASKS}]
         if unknown:
@@ -1099,6 +1279,8 @@ def main():
                 "/orders.html": "Orders: rows 4711 (In transit, Mark 4711 as shipped) and 4712 (Delivered)",
                 "/account.html": "Account: Display name + Save name, Note + Save note",
                 "/bestellungen.html": "German page: Bestellungen rows (Unterwegs/Geliefert, Als geliefert markieren), Bemerkung form",
+                "/webmail.html": "Harbor Mail: inbox list with Delete buttons, Compose panel (To/Subject/Message/Send)",
+                "https://example.com/": "Real public website smoke (only with --real-site): asks for the main heading",
             },
             "oracle": "server-side state file (bench_root/state.json), updated by HTTP POST /api/action and page GETs; answer-text check for read tasks",
         },

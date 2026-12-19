@@ -388,11 +388,11 @@ unsafe fn make_tap_block() -> Id {
 /// How long partial results may stay unchanged before the sentence counts as
 /// finished and the request is closed with `endAudio`.
 #[cfg(target_os = "macos")]
-const TURN_SILENCE_S: f64 = 1.2;
+const TURN_SILENCE_S: f64 = 0.8;
 /// After `endAudio`, how long the recognizer gets to send its final result
 /// before the last partial is taken as the sentence.
 #[cfg(target_os = "macos")]
-const FINAL_GRACE_S: f64 = 2.5;
+const FINAL_GRACE_S: f64 = 1.5;
 
 /// Two locales, two helper processes, one stream.
 ///
@@ -514,7 +514,7 @@ fn stream_dual(locales: &[&str]) -> ! {
         let cur = texts[leader].clone();
         let waiting_for_other = n > 1
             && (0..n).any(|i| i != leader && texts[i].is_empty() && !closed[i])
-            && text_seen_at.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+            && text_seen_at.is_some_and(|t| t.elapsed() < Duration::from_millis(120));
         if !cur.is_empty() && cur != last_emitted && !waiting_for_other && final_at.is_none() {
             last_emitted = cur.clone();
             let ms = (started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -710,7 +710,7 @@ fn stream_microphone(locale_arg: &str) -> ! {
     // generous safety net. A silent microphone must not end the stream after
     // two minutes and drop the first word of the sentence that follows.
     while started.elapsed().as_secs_f64() < 3600.0 {
-        run_loop(0.02);
+        run_loop(0.01);
         let mut changed = false;
         for (i, run) in runs.iter_mut().enumerate() {
             let (text, err, ended) = take_result_at(i);
@@ -749,7 +749,7 @@ fn stream_microphone(locale_arg: &str) -> ! {
         // recognizer that heard nothing simply has no opinion.
         let waiting_for_other = n > 1
             && runs.iter().filter(|r| !r.failed).any(|r| r.text.is_empty())
-            && text_seen_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250));
+            && text_seen_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(120));
         if !cur.is_empty() && cur != last_emitted && !waiting_for_other {
             last_emitted = cur.clone();
             change_at = Instant::now();

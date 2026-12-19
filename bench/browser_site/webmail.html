@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Harbor Mail — Inbox</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/webmail.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">Harbor Mail</div>
+    <nav>
+      <a href="/index.html">Home</a>
+      <a href="/shop.html">Supplies</a>
+      <a href="/orders.html">Orders</a>
+      <a href="/account.html">Account</a>
+      <a href="/bestellungen.html">Bestellungen (DE)</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Inbox</h1>
+    <p class="lede">Messages for the depot order desk. Local test mailbox — nothing leaves this machine.</p>
+
+    <p><button id="compose" type="button">Compose</button></p>
+
+    <section id="compose-panel" hidden>
+      <h2>New message</h2>
+      <div class="field">
+        <span class="field-label">To</span>
+        <input id="mail-to" name="to" type="text" placeholder="To" aria-label="To" autocomplete="off">
+      </div>
+      <div class="field">
+        <span class="field-label">Subject</span>
+        <input id="mail-subject" name="subject" type="text" placeholder="Subject" aria-label="Subject" autocomplete="off">
+      </div>
+      <div class="field">
+        <span class="field-label">Message</span>
+        <textarea id="mail-body" name="body" rows="4" placeholder="Message" aria-label="Message"></textarea>
+      </div>
+      <p>
+        <button id="mail-send" type="button">Send</button>
+        <button id="mail-discard" class="secondary" type="button">Discard</button>
+      </p>
+    </section>
+    <p id="mail-sent-state" class="saved"></p>
+
+    <h2>Messages</h2>
+    <ul id="mail-list">
+      <li class="mail-item" data-mail-id="m1">
+        <strong class="mail-from">J. Petersen</strong>
+        <span class="mail-subject">Delivery L-4711 arriving tomorrow</span>
+        <span class="mail-snippet">The pallet left Hamburg this morning and should reach Bremen by noon.</span>
+        <button class="secondary delete-mail" data-mail-id="m1" type="button" aria-label="Delete message from J. Petersen">Delete message from J. Petersen</button>
+      </li>
+      <li class="mail-item" data-mail-id="m2">
+        <strong class="mail-from">M. Albrecht</strong>
+        <span class="mail-subject">Invoice 4712 attached</span>
+        <span class="mail-snippet">Please forward the signed delivery note to accounting.</span>
+        <button class="secondary delete-mail" data-mail-id="m2" type="button" aria-label="Delete message from M. Albrecht">Delete message from M. Albrecht</button>
+      </li>
+      <li class="mail-item" data-mail-id="m3">
+        <strong class="mail-from">A. Nowak</strong>
+        <span class="mail-subject">Returns counter schedule</span>
+        <span class="mail-snippet">The returns counter opens at 09:00 from Monday to Friday.</span>
+        <button class="secondary delete-mail" data-mail-id="m3" type="button" aria-label="Delete message from A. Nowak">Delete message from A. Nowak</button>
+      </li>
+    </ul>
+    <p id="mail-list-empty" class="saved"></p>
+  </main>
+  <footer>Harbor Office Supply · internal order desk · ext. 4412</footer>
+</body>
+</html>

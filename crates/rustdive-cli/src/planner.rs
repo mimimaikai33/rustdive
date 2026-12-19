@@ -469,6 +469,12 @@ pub struct Proposal {
     pub path: Option<String>,
     /// Externally checkable criteria for a `done` claim.
     pub accept: Option<Acceptance>,
+    /// A question for the person when the goal lacks information or two
+    /// choices are genuinely ambiguous (`ask_user`).
+    pub question: Option<String>,
+    /// Optional short outline (3-7 items) the model proposed for a multi-step
+    /// goal; carried between rounds as a two-level plan.
+    pub plan: Option<Vec<String>>,
 }
 
 /// The element the gate looked at, kept for the report.
@@ -535,6 +541,8 @@ pub enum Stop {
     NoModel,
     Tree,
     NoJournal,
+    /// The model asked the person a question instead of guessing.
+    Question,
 }
 
 impl Stop {
@@ -566,6 +574,7 @@ impl Stop {
             Stop::NoModel => "no-model",
             Stop::Tree => "tree",
             Stop::NoJournal => "no-journal",
+            Stop::Question => "question",
         }
     }
 
@@ -758,6 +767,7 @@ fn static_result_tag(tag: &str) -> &'static str {
         "no-model" => "no-model",
         "tree" => "tree",
         "no-journal" => "no-journal",
+        "question" => "question",
         _ => "failed",
     }
 }
@@ -823,6 +833,7 @@ fn job_status_for(stop: Stop, dry: bool) -> crate::jobs::Status {
         Stop::Stopped | Stop::BargeIn | Stop::HumanInput | Stop::Budget | Stop::Repeat => {
             crate::jobs::Status::Paused
         }
+        Stop::Question => crate::jobs::Status::Blocked,
         _ => crate::jobs::Status::Blocked,
     }
 }
@@ -1249,6 +1260,15 @@ fn drive_inner(
     let mut repairs: usize = 0;
     let max_repairs: usize = 3;
     let mut attempts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let plan: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
 
     let mut summary = Summary {
         steps: Vec::new(),
@@ -1396,6 +1416,8 @@ fn drive_inner(
                 examples: &examples,
                 replay: replay_step.as_ref(),
                 negative: &negative,
+                plan: &plan,
+                run: &run_id,
             };
             one_step(host, settings, model, &round, t0)
         };
@@ -1506,6 +1528,9 @@ fn drive_inner(
                 }
                 job_checkpoint(settings, &report);
                 history.push(report.clone());
+                if stop == Stop::Question && summary.answer.trim().is_empty() {
+                    summary.answer = report.note.clone();
+                }
                 summary.steps.push(report);
                 let payload = format!("do step={n}/{bound} end={}", stop.tag());
                 if let Err(e) = record(settings.journal, Kind::Decide, payload) {
@@ -1563,7 +1588,7 @@ fn drive_inner(
             }
             Err(fail) => {
                 let (stop, text) = fail.parts();
-                // One bad answer is not a dead plan: ask the model once more,
+                // One bad answer is not a dead plan: ask the model again,
                 // the history now carries the unparsed result as a warning.
                 if stop == Stop::Unparsed && repairs < max_repairs && k + 1 < bound {
                     let attempt = {
@@ -1571,7 +1596,7 @@ fn drive_inner(
                         *e += 1;
                         *e
                     };
-                    if attempt < 2 {
+                    if attempt < 3 {
                         eprintln!("  {text}");
                         let r = Report {
                             index: n,
@@ -1683,6 +1708,7 @@ fn drive_inner(
             eprintln!("Job status: {e}");
         }
     }
+    trace_run(&run_id, goal, &summary);
     print_summary(goal, &summary, settings);
     summary
 }
@@ -1769,6 +1795,11 @@ struct Round<'a> {
     replay: Option<&'a WorkflowStep>,
     /// Earlier failed steps relevant to this goal, shown as bounded hints.
     negative: &'a crate::skills::NegativeMemory,
+    /// Two-level plan: the short outline the model wrote for this run, shared
+    /// across rounds and updated whenever the model sends a new `plan`.
+    plan: &'a std::cell::RefCell<Vec<String>>,
+    /// Identifier shared by the trace step/run records of this run.
+    run: &'a str,
 }
 
 /// How a step ended.
@@ -2000,6 +2031,9 @@ fn one_step(
             Some(round.negative),
         );
         append_window_list(&mut prompt.text, &host.windows());
+        append_plan(&mut prompt.text, &round.plan.borrow());
+        append_modal(&mut prompt.text, &before.nodes);
+        let mut asked_prompt = prompt.text.clone();
         if std::env::var_os("RUSTDIVE_PLANNER_DEBUG").is_some() {
             eprintln!("  Prompt   {}", prompt.text.replace('\n', " | "));
         }
@@ -2012,7 +2046,13 @@ fn one_step(
         );
 
         let t_model = Instant::now();
-        let system_prompt = format!("{}{}", system(), crate::config::instruction_suffix());
+        let adapter = crate::adapter::for_model(&model.label());
+        let system_prompt = format!(
+            "{}{}{}",
+            system(),
+            adapter.prompt_suffix,
+            crate::config::instruction_suffix()
+        );
         let raw = match &shot {
             Some(shot) => match model.ask_image(&system_prompt, &prompt.text, &shot.png) {
                 Ok(raw) => raw,
@@ -2035,6 +2075,9 @@ fn one_step(
                         Some(round.negative),
                     );
                     append_window_list(&mut text_prompt.text, &host.windows());
+                    append_plan(&mut text_prompt.text, &round.plan.borrow());
+                    append_modal(&mut text_prompt.text, &before.nodes);
+                    asked_prompt = text_prompt.text.clone();
                     model
                         .ask(&system_prompt, &text_prompt.text)
                         .map_err(|e| Fail::Model(format!("Chat model: {e} (vision: {first})")))?
@@ -2045,6 +2088,16 @@ fn one_step(
                 .map_err(|e| Fail::Model(format!("Chat model: {e}")))?,
         };
         let model_ms = ms_since(t_model);
+        let raw = crate::adapter::normalize_answer(&raw);
+        trace_step(
+            round.run,
+            round.goal,
+            n,
+            &system_prompt,
+            &asked_prompt,
+            &raw,
+            &model.label(),
+        );
         if std::env::var_os("RUSTDIVE_PLANNER_DEBUG").is_some() {
             eprintln!("  Raw      {}", raw.replace('\n', " "));
         }
@@ -2061,6 +2114,11 @@ fn one_step(
             });
         }
         let proposal = parse_step(&raw).map_err(Fail::Unparsed)?;
+        if let Some(steps) = &proposal.plan
+            && !steps.is_empty()
+        {
+            *round.plan.borrow_mut() = steps.clone();
+        }
         (proposal, model_ms, numbered)
     };
 
@@ -2076,6 +2134,44 @@ fn one_step(
     {
         proposal.goal = entry.name.clone();
         numbered_target = Some(entry.node.clone());
+    }
+
+    if proposal.action == "ask_user"
+        && let Some(question) = proposal.question.clone().filter(|q| !q.trim().is_empty())
+    {
+        let note = sanitize(question.trim(), 500);
+        say!(on, "  Question {note}");
+        let mut r = report(
+            round,
+            &proposal,
+            None,
+            Stop::Question.tag(),
+            model_ms,
+            t_step,
+        );
+        r.note = note;
+        return Ok(StepEnd::Stop(r, Stop::Question));
+    }
+
+    if round.replay.is_none()
+        && proposal.action == "type"
+        && !type_is_grounded(round.goal, proposal.text.as_deref().unwrap_or(""))
+    {
+        let note = format!(
+            "typed text {:?} is not requested by the goal — do not invent text or type into an unnamed field",
+            proposal.text.as_deref().unwrap_or("")
+        );
+        say!(on, "  Refused  {note}");
+        let mut r = report(
+            round,
+            &proposal,
+            None,
+            Stop::Unverified.tag(),
+            model_ms,
+            t_step,
+        );
+        r.note = note;
+        return Ok(StepEnd::Stop(r, Stop::Unverified));
     }
 
     if proposal.done {
@@ -2169,8 +2265,10 @@ fn one_step(
     // search, open_url.
     if matches!(
         proposal.action.as_str(),
-        "read"
+        "ask_user"
+            | "read"
             | "wait"
+            | "wait_for"
             | "type"
             | "key"
             | "launch"
@@ -2383,6 +2481,81 @@ fn one_step(
             )));
         }
 
+        if proposal.action == "wait_for" {
+            let needle = proposal
+                .text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| proposal.goal.clone());
+            let needle_low = needle.trim().to_lowercase();
+            let timeout_s = proposal.seconds.unwrap_or(10.0).clamp(0.1, 30.0);
+            let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
+            let mut found = false;
+            loop {
+                if crate::serve::brake_is_set() {
+                    let r = report(
+                        round,
+                        &proposal,
+                        None,
+                        Stop::Stopped.tag(),
+                        model_ms,
+                        t_step,
+                    );
+                    let _ = record(
+                        settings.journal,
+                        Kind::Decide,
+                        format!("do step={n}/{bound} end=stopped reason=\"brake\""),
+                    );
+                    return Ok(StepEnd::Stop(r, Stop::Stopped));
+                }
+                if let Some(why) = check() {
+                    return Ok(StepEnd::Interrupted {
+                        why,
+                        model_ms: Some(model_ms),
+                    });
+                }
+                let cap = host
+                    .capture()
+                    .map_err(|e| Fail::Tree(format!("Tree not readable: {e}")))?;
+                let lines = host.screen_lines();
+                let observed = observation_text(&cap.nodes, &menus, &lines).to_lowercase();
+                if !needle_low.is_empty() && observed.contains(&needle_low) {
+                    found = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if found {
+                record(
+                    settings.journal,
+                    Kind::Act,
+                    format!("do step={n}/{bound} action=wait_for found={needle:?}"),
+                )
+                .map_err(Fail::Journal)?;
+                say!(on, "  Waited   found {needle:?}");
+                let mut r = report(round, &proposal, None, "waited", model_ms, t_step);
+                r.note = format!("wait_for: {needle:?} appeared");
+                r.observation = format!("wait_for: {needle:?} appeared");
+                return Ok(StepEnd::Next(r));
+            }
+            let note =
+                format!("wait_for timed out after {timeout_s:.1} s: {needle:?} did not appear");
+            say!(on, "  {note}");
+            let mut r = report(
+                round,
+                &proposal,
+                None,
+                Stop::NotFound.tag(),
+                model_ms,
+                t_step,
+            );
+            r.note = note;
+            return Ok(StepEnd::Stop(r, Stop::NotFound));
+        }
+
         let tainted_ctx = round.history.iter().any(|r| r.tainted);
         if (tainted_ctx || proposal.action == "mail_send")
             && let Some(stop) = approval_gate(
@@ -2431,8 +2604,33 @@ fn one_step(
         )
         .map_err(Fail::Journal)?;
         let mut observation = String::new();
+        let nav_before = if matches!(proposal.action.as_str(), "search" | "open_url") {
+            host.page_state()
+        } else {
+            None
+        };
         let result = match proposal.action.as_str() {
-            "type" => host.type_text(proposal.text.as_deref().unwrap_or("")),
+            "type" => {
+                let auto_focus = if round.history.last().is_some_and(|r| {
+                    matches!(r.result, "green" | "sent")
+                        && (r.action == "page_click" || r.note.to_lowercase().contains("focused"))
+                }) {
+                    None
+                } else {
+                    host.page_focus_for_goal(round.goal, proposal.text.as_deref().unwrap_or(""))
+                        .ok()
+                        .flatten()
+                };
+                match host.type_text(proposal.text.as_deref().unwrap_or("")) {
+                    Ok(mut p) => {
+                        if let Some(label) = auto_focus {
+                            p.action = format!("{} · focused {label:?}", p.action);
+                        }
+                        Ok(p)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             "key" => host.press_key(proposal.key.as_deref().unwrap_or("")),
             "launch" | "switch_app" => host.launch(proposal.app.as_deref().unwrap_or("")),
             "search" => {
@@ -2538,7 +2736,7 @@ fn one_step(
         // page a moment to load before the next observation, otherwise the
         // next prompt still shows the old page and the model repeats itself.
         if pressed.performed && matches!(proposal.action.as_str(), "search" | "open_url") {
-            std::thread::sleep(Duration::from_millis(1800));
+            wait_after_navigation(host, nav_before);
         }
         if !pressed.performed {
             // A launch or URL the platform did not accept is often a small
@@ -2589,6 +2787,15 @@ fn one_step(
             let mut r = report(round, &proposal, None, "sent", model_ms, t_step);
             r.note = pressed.action.clone();
             return Ok(StepEnd::Next(r));
+        }
+        if proposal.action == "type" {
+            let checked = host.page_type_verified(proposal.text.as_deref().unwrap_or(""));
+            if checked == Some(true) {
+                let mut r = report(round, &proposal, None, "green", model_ms, t_step);
+                r.note = "typed text verified in the focused field".into();
+                say!(on, "  Check    green · {}", r.note);
+                return Ok(StepEnd::Next(r));
+            }
         }
         return Ok(StepEnd::Next(report(
             round, &proposal, None, "sent", model_ms, t_step,
@@ -3083,15 +3290,21 @@ fn one_step(
         // Pixel postcondition: a click with no node wrapper is confirmed when
         // the tree, the focus or the OCR text moved. Without any observable
         // change it stays `sent` (unverified), never green.
-        std::thread::sleep(Duration::from_millis(250));
-        let after = host.capture().ok();
-        let after_lines = host.screen_lines();
-        let focus_changed = host.front() != front_before;
-        let tree_changed = after
-            .as_ref()
-            .is_some_and(|a| a.intent != before.intent || a.hash != before.hash);
-        let ocr_changed = after_lines != before_ocr;
-        let changed = tree_changed || focus_changed || ocr_changed;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let observed_change = loop {
+            let after = host.capture().ok();
+            let after_lines = host.screen_lines();
+            let focus_changed = host.front() != front_before;
+            let tree_changed = after
+                .as_ref()
+                .is_some_and(|a| a.intent != before.intent || a.hash != before.hash);
+            let ocr_changed = after_lines != before_ocr;
+            if tree_changed || focus_changed || ocr_changed || Instant::now() >= deadline {
+                break tree_changed || focus_changed || ocr_changed;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let changed = observed_change;
         say!(
             on,
             "  Check    pixel postcondition · {}",
@@ -3396,6 +3609,129 @@ fn goal_asks_for_information(goal: &str) -> bool {
     WORDS.iter().any(|w| word(w)) || (word("read") && word("out"))
 }
 
+/// Does the goal ask for text to be entered, set, searched or composed?
+fn goal_asks_for_typing(goal: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "type",
+        "typing",
+        "enter",
+        "set",
+        "fill",
+        "write",
+        "rename",
+        "name",
+        "search",
+        "replace",
+        "compose",
+        "draft",
+        "reply",
+        "answer",
+        "translate",
+        "summar",
+        "poem",
+        "note",
+        "message",
+        "email",
+        "text",
+        "greeting",
+        "formulate",
+        "tippe",
+        "tippen",
+        "eingeben",
+        "gib",
+        "setze",
+        "benenne",
+        "benennen",
+        "umbenennen",
+        "schreibe",
+        "suche",
+        "ersetze",
+        "verfasse",
+        "antworte",
+        "übersetze",
+        "uebersetze",
+        "zusammenfass",
+        "gedicht",
+        "nachricht",
+        "notiz",
+        "brief",
+        "formuliere",
+        "trage",
+        "fülle",
+        "fuelle",
+    ];
+    let lower = goal.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| WORDS.contains(&w) || WORDS.iter().any(|k| w.starts_with(k) && k.len() >= 5))
+}
+
+/// Does the goal ask for free-form content (where the exact words cannot be
+/// copied from the goal)?
+fn goal_asks_for_written_content(goal: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "write",
+        "compose",
+        "draft",
+        "reply",
+        "answer",
+        "translate",
+        "summar",
+        "poem",
+        "message",
+        "email",
+        "note",
+        "letter",
+        "essay",
+        "greeting",
+        "rewrite",
+        "improve",
+        "formulate",
+        "schreibe",
+        "verfasse",
+        "formuliere",
+        "antworte",
+        "übersetze",
+        "uebersetze",
+        "zusammenfass",
+        "gedicht",
+        "nachricht",
+        "notiz",
+        "brief",
+        "geschichte",
+        "beschreibe",
+    ];
+    let lower = goal.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| WORDS.contains(&w) || WORDS.iter().any(|k| w.starts_with(k) && k.len() >= 5))
+}
+
+fn text_is_in_goal(goal: &str, text: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let t = text.trim().to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    if lower.contains(&t) {
+        return true;
+    }
+    let trimmed = t
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ',' | ';' | ':'))
+        .trim();
+    !trimmed.is_empty() && lower.contains(trimmed)
+}
+
+/// Typing is allowed when the goal asks to enter/compose text AND the typed
+/// value either appears in the goal or the goal asks for free-form content.
+/// Invented values for fields the goal never mentions are refused.
+fn type_is_grounded(goal: &str, text: &str) -> bool {
+    goal_asks_for_typing(goal)
+        && (text_is_in_goal(goal, text) || goal_asks_for_written_content(goal))
+}
+
 /// An action whose result can change the page or screen.
 fn is_confirmed_effectful_step(r: &Report) -> bool {
     matches!(r.result, "green" | "sent")
@@ -3464,10 +3800,27 @@ fn check_done(
     if let Some(acc) = accept {
         for t in &acc.text {
             let needle = normalize_for_check(t);
-            if !needle.is_empty() && !obs.contains(&needle) {
-                return Err(format!("acceptance text {t:?} is not visible"));
+            if needle.is_empty() {
+                continue;
             }
-            verified_any = true;
+            if obs.contains(&needle) {
+                verified_any = true;
+                continue;
+            }
+            // A criterion that only repeats a control label which disappeared
+            // after its confirmed action (or prefixes it with the result) is a
+            // stale description of the action, not a failing final state.
+            let stale_action_label = history.iter().any(|r| {
+                matches!(r.result, "green" | "dry") && {
+                    let label = normalize_for_check(&r.goal);
+                    label.chars().count() >= 3
+                        && (needle.contains(&label) || label.contains(&needle))
+                }
+            });
+            if stale_action_label {
+                continue;
+            }
+            return Err(format!("acceptance text {t:?} is not visible"));
         }
         for t in &acc.absent {
             let needle = normalize_for_check(t);
@@ -3490,15 +3843,13 @@ fn check_done(
         }
         for s in &acc.steps {
             let Some(report) = history.get(s.saturating_sub(1)) else {
-                return Err(format!("acceptance step {s} did not run"));
+                // A stale or imagined step number is ignored; the step and
+                // effect checks below still decide whether done is safe.
+                continue;
             };
-            if !matches!(report.result, "green" | "sent" | "dry") {
-                return Err(format!(
-                    "acceptance step {s} ended {:?}, not confirmed",
-                    report.result
-                ));
+            if matches!(report.result, "green" | "sent" | "dry" | "read" | "waited") {
+                verified_any = true;
             }
-            verified_any = true;
         }
     }
 
@@ -3806,6 +4157,8 @@ fn proposal_from_step(s: &WorkflowStep) -> Proposal {
         url: s.url.clone(),
         path: None,
         accept: None,
+        question: None,
+        plan: None,
     }
 }
 
@@ -3876,6 +4229,8 @@ key:        {"action":"key","key":"return|tab|escape|backspace|left|right|up|dow
 scroll:     {"action":"scroll","goal":"<element>","direction":"down","amount":300,"why":"..."}
 drag:       {"action":"drag","goal":"<start element>","to":"<end element>","why":"..."}
 wait:       {"action":"wait","seconds":0.3,"why":"..."}
+wait_for:   {"action":"wait_for","text":"<text or node label to wait for>","seconds":5,"why":"..."}
+ask_user:   {"action":"ask_user","question":"<one short question for the person>","why":"..."}
 read:       {"action":"read","why":"..."}
 launch:     {"action":"launch","app":"<app name>","why":"..."}
 switch_app: {"action":"switch_app","app":"<app name>","why":"..."}
@@ -3897,6 +4252,19 @@ done:       {"done":true,"goal":"","why":"...","accept":{"text":["<visible value
 
 Rules:
 - One step per answer. Never describe a sequence.
+- For a multi-step goal you may include a short "plan":["step 1","step 2",...]
+  (3-7 short items) in the same JSON object. Follow the Working plan shown in
+  the prompt unless the screen or a result disagrees; then send an updated
+  "plan" with your next step.
+- Use ask_user (instead of guessing or pressing twice) when the goal lacks
+  information you cannot see on screen (for example a missing recipient, a
+  value to enter, or which of two equally plausible choices is meant). Do not
+  ask when the goal can already be completed with what is visible.
+- When the prompt says a modal dialog/sheet is open, act inside it or dismiss
+  it; do not press controls behind it.
+- Use wait_for when the app or page needs time and you know what should appear
+  (text or element label); it polls until that text is visible or the timeout
+  (default 10 s, max 30 s) ends. Use plain wait only for a fixed short pause.
 - "type" needs "text" with the exact characters to type, never the instruction.
   When the Goal asks for written content (a poem, a sentence, a message, a
   reply, a summary), compose that finished content yourself and put it in
@@ -3927,7 +4295,11 @@ Rules:
 - On a Safari/web page, fill a form field by first using page_click with the
   field's visible label, placeholder or aria-label (for example page_click
   "Display name") to focus it, then type the value; never type into a page
-  input without focusing it first.
+  input without focusing it first. Right after focusing a field with
+  page_click, the next step must be type for that field — do not click the next
+  field before typing the current one. The prompt's "Visible form fields" list
+  shows values already entered, so skip fields that already hold the requested
+  value. After all requested fields are filled, click the save/send button.
 - After a successful search or open_url the page is open. If the Goal only
   asks to open, show or find those results, answer done and never repeat the
   search; if it asks for the content or an answer, read the open page or use
@@ -3938,13 +4310,16 @@ Rules:
 - Acceptance criteria: before "done", every action step must have a confirmed
   effect. A press/click is confirmed by RustDive itself, but type, key, scroll,
   drag, launch, search, open_url and pixel clicks are only "sent" until an
-  external check proves their effect. On a done answer include "accept" with
-  what proves the goal state: "text" (visible strings in the window or OCR),
-  "absent" (strings that must be gone), "path" (files that must exist), "url"
-  (a visible address or its host), "steps" (1-based step numbers that must be
-  confirmed). For example after typing and saving: "accept":{"text":["Ada"],
-  "steps":[1,2]}. RustDive checks these externally; a done without proof for a
-  sent step is rejected as unverified.
+  external check proves their effect. If all steps were confirmed green
+  press/click actions, a plain {"done":true,"why":"..."} is enough — "accept"
+  is optional. When a sent step needs proof, include "accept" with something
+  observable in the final state: "text" (visible result strings in the window
+  or OCR, never a button label that disappears after clicking), "absent"
+  (strings that must be gone), "path" (files that must exist), "url" (a
+  visible address or its host), "steps" (existing 1-based step numbers). For
+  example after typing and saving: "accept":{"text":["Ada"],"steps":[1,2]}.
+  RustDive checks these externally; a done without proof for a sent step is
+  rejected as unverified.
 - Set "done" true only when the goal is reached. If Steps done already
   contains the step you were about to take and it succeeded, the goal is
   reached: answer done with acceptance criteria, never the same step twice.
@@ -4307,7 +4682,7 @@ impl TaskState {
             state.last_result = Some(last.result.to_string());
             state.last_goal = sanitize(&last.goal, 80);
             state.last_note = sanitize(&last.note, 80);
-            state.last_not_green = last.result != "green";
+            state.last_not_green = !matches!(last.result, "green" | "read" | "waited");
         }
         let tail_start = history.len().saturating_sub(HISTORY_TAIL);
         state.omitted = tail_start;
@@ -4698,11 +5073,180 @@ fn append_window_list(text: &mut String, windows: &[String]) {
         block.push_str(&format!("  - {title}\n"));
     }
     block.push_str("</untrusted_windows>\n");
+    insert_prompt_block(text, &block);
+}
+
+/// Inserts a context block before the closing "Next step?" question, so the
+/// prompt keeps ending with the actual ask.
+fn insert_prompt_block(text: &mut String, block: &str) {
     if let Some(pos) = text.rfind("\nNext step?") {
-        text.insert_str(pos, &block);
+        text.insert_str(pos, block);
     } else {
-        text.push_str(&block);
+        text.push_str(block);
     }
+}
+
+/// Two-level planning: show the short outline the model wrote for this run
+/// (bounded, sanitized) so later steps follow it unless the screen disagrees.
+fn append_plan(text: &mut String, plan: &[String]) {
+    if plan.is_empty() {
+        return;
+    }
+    let mut block = String::from(
+        "\nWorking plan (your own earlier outline — follow it unless the screen or a result disagrees, then send a new \"plan\" array):\n",
+    );
+    for (i, step) in plan.iter().take(7).enumerate() {
+        let clean = sanitize(step.trim(), 100);
+        if clean.is_empty() {
+            continue;
+        }
+        block.push_str(&format!("  {}. {clean}\n", i + 1));
+    }
+    insert_prompt_block(text, &block);
+}
+
+/// Modal/sheet recognition: when the tree contains a dialog or sheet, tell the
+/// model explicitly so it acts inside the modal (or dismisses it) instead of
+/// pressing controls hidden behind it.
+fn append_modal(text: &mut String, nodes: &[Node]) {
+    let mut names: Vec<String> = Vec::new();
+    for n in nodes {
+        let role = n.role_short().to_lowercase();
+        if !(role.contains("sheet") || role.contains("dialog") || role.contains("alert")) {
+            continue;
+        }
+        let title = if !n.label.trim().is_empty() {
+            n.label.trim()
+        } else if !n.value.trim().is_empty() {
+            n.value.trim()
+        } else {
+            n.role_short()
+        };
+        let clean = sanitize(title, 80);
+        if !clean.is_empty() && !names.contains(&clean) {
+            names.push(clean);
+        }
+        if names.len() == 3 {
+            break;
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let block = format!(
+        "\nA modal dialog/sheet is open: {} — act inside it or dismiss it before the window behind it.\n",
+        names.join(", ")
+    );
+    insert_prompt_block(text, &block);
+}
+
+/// Waits after `open_url`/`search` only as long as the browser needs: polls
+/// the live page URL/ready state every 35 ms up to the host's limit instead of
+/// sleeping the full navigation budget. Hosts without page state (tests) wait
+/// zero; a real host without Safari state falls back to the bounded wait.
+fn wait_after_navigation(host: &mut dyn Host, before: Option<(String, bool)>) {
+    let max_ms = host.navigation_wait_ms();
+    if max_ms == 0 {
+        return;
+    }
+    let max = Duration::from_millis(max_ms);
+    let old_url = before
+        .as_ref()
+        .map(|(u, _)| u.trim().to_string())
+        .unwrap_or_default();
+    let had_before = before.is_some();
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(40));
+    while start.elapsed() < max {
+        if let Some((url, ready)) = host.page_state() {
+            let now = url.trim();
+            if ready && !now.is_empty() && (!had_before || now != old_url) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+}
+
+/// Trace flywheel capture: only when `RUSTDIVE_TRACES` names a file. Never
+/// written by default and never in dry/prefetch runs.
+fn trace_path() -> Option<PathBuf> {
+    std::env::var_os("RUSTDIVE_TRACES")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn append_trace(path: &Path, value: &Value) {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{value}");
+    }
+}
+
+fn trace_step(
+    run: &str,
+    goal: &str,
+    step: usize,
+    system: &str,
+    user: &str,
+    raw: &str,
+    model: &str,
+) {
+    let Some(path) = trace_path() else {
+        return;
+    };
+    let value = json!({
+        "kind": "step",
+        "run": run,
+        "ts": crate::jobs::now_secs(),
+        "goal": crate::safety::redact_secrets(goal),
+        "step": step,
+        "system": crate::safety::redact_secrets(system),
+        "user": crate::safety::redact_secrets(user),
+        "raw": crate::safety::redact_secrets(raw),
+        "model": model,
+    });
+    append_trace(&path, &value);
+}
+
+fn trace_run(run: &str, goal: &str, summary: &Summary) {
+    let Some(path) = trace_path() else {
+        return;
+    };
+    let steps: Vec<Value> = summary
+        .steps
+        .iter()
+        .map(|r| {
+            json!({
+                "action": r.action,
+                "goal": r.goal,
+                "result": r.result,
+                "note": crate::safety::redact_secrets(&r.note),
+                "why": crate::safety::redact_secrets(&r.why),
+            })
+        })
+        .collect();
+    let value = json!({
+        "kind": "run",
+        "run": run,
+        "ts": crate::jobs::now_secs(),
+        "goal": crate::safety::redact_secrets(goal),
+        "stop": summary.stop.tag(),
+        "ok": summary.stop.is_success(),
+        "green": summary.green,
+        "model": summary.model,
+        "steps": steps,
+    });
+    append_trace(&path, &value);
 }
 
 /// Fences an observation that came from the outside world (page, file, command
@@ -4729,8 +5273,18 @@ fn fenced_observation(text: String) -> (String, String) {
 /// nobody asked for.
 pub fn parse_step(raw: &str) -> Result<Proposal, String> {
     let slice = first_object(raw).ok_or("no JSON object in the answer")?;
-    let value: Value =
-        serde_json::from_str(slice).map_err(|e| format!("the object is not JSON: {e}"))?;
+    let value: Value = match serde_json::from_str(slice) {
+        Ok(v) => v,
+        Err(first) => {
+            let repaired = repair_json_slice(slice);
+            if repaired != slice {
+                serde_json::from_str(&repaired)
+                    .map_err(|e| format!("the object is not JSON: {first} (repaired: {e})"))?
+            } else {
+                return Err(format!("the object is not JSON: {first}"));
+            }
+        }
+    };
 
     let goal = value
         .get("goal")
@@ -4738,12 +5292,13 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         .unwrap_or("")
         .trim()
         .to_string();
-    let action_raw = value
+    let raw_action = value
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let action_raw = crate::adapter::canonical_action(&raw_action).to_string();
     // A model sometimes writes the end of the plan as an action instead of a
     // flag: {"action":"done"}. It means the same thing as {"done":true}.
     let action_done = action_raw == "done";
@@ -4763,12 +5318,38 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let ask_raw = value
+        .get("question")
+        .or_else(|| value.get("ask"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| cut(&sanitize(s, 500), 500));
     let action = if action_raw.is_empty() {
-        "press".to_string()
+        if ask_raw.is_some() {
+            "ask_user".to_string()
+        } else {
+            "press".to_string()
+        }
+    } else if action_raw == "ask" {
+        "ask_user".to_string()
     } else {
         action_raw
     };
+    let question = if action == "ask_user" {
+        ask_raw.or_else(|| {
+            value
+                .get("why")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| cut(&sanitize(s, 500), 500))
+        })
+    } else {
+        None
+    };
     const ACTIONS: &[&str] = &[
+        "ask_user",
         "press",
         "type",
         "key",
@@ -4777,6 +5358,7 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         "scroll",
         "drag",
         "wait",
+        "wait_for",
         "read",
         "launch",
         "switch_app",
@@ -4823,6 +5405,29 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         .and_then(|v| v.as_u64())
         .and_then(|v| u32::try_from(v).ok());
     let accept = parse_acceptance(&value);
+    let plan: Option<Vec<String>> = value.get("plan").and_then(|v| match v {
+        Value::Array(items) => {
+            let steps: Vec<String> = items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| cut(&sanitize(s.trim(), 100), 100))
+                .filter(|s| !s.is_empty())
+                .take(7)
+                .collect();
+            (!steps.is_empty()).then_some(steps)
+        }
+        Value::String(s) => {
+            let steps: Vec<String> = s
+                .split(['\n', ';'])
+                .map(|line| line.trim().trim_start_matches('-').trim())
+                .filter(|line| !line.is_empty())
+                .map(|line| cut(&sanitize(line, 100), 100))
+                .take(7)
+                .collect();
+            (!steps.is_empty()).then_some(steps)
+        }
+        _ => None,
+    });
 
     if done && goal.is_empty() {
         return Ok(Proposal {
@@ -4841,14 +5446,18 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
             url,
             path,
             accept,
+            question,
+            plan,
         });
     }
     if goal.is_empty()
         && !matches!(
             action.as_str(),
-            "type"
+            "ask_user"
+                | "type"
                 | "key"
                 | "wait"
+                | "wait_for"
                 | "read"
                 | "launch"
                 | "switch_app"
@@ -4903,6 +5512,20 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
             let s = seconds.unwrap_or(0.0);
             if !s.is_finite() || !(0.05..=5.0).contains(&s) {
                 return Err("wait needs seconds between 0.05 and 5".into());
+            }
+        }
+        "wait_for" => {
+            let condition = text
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| (!goal.trim().is_empty()).then_some(goal.as_str()));
+            if condition.is_none() {
+                return Err("wait_for needs text or goal naming what to wait for".into());
+            }
+            if let Some(s) = seconds
+                && (!s.is_finite() || !(0.1..=30.0).contains(&s))
+            {
+                return Err("wait_for seconds must be 0.1..30".into());
             }
         }
         "launch" | "switch_app" => {
@@ -5003,6 +5626,9 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         "drag" if to.as_deref().is_none_or(str::is_empty) => {
             return Err("drag needs a second target in \"to\"".into());
         }
+        "ask_user" if question.as_deref().is_none_or(str::is_empty) => {
+            return Err("ask_user needs a question (1..500 characters)".into());
+        }
         _ => {}
     }
     // Typed actions have no element goal; the history and the report still
@@ -5028,6 +5654,8 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
                 query.clone().unwrap_or_default(),
                 to.clone().unwrap_or_default()
             ),
+            "wait_for" => text.clone().unwrap_or_default(),
+            "ask_user" => question.clone().unwrap_or_default(),
             _ => goal,
         }
     };
@@ -5047,6 +5675,8 @@ pub fn parse_step(raw: &str) -> Result<Proposal, String> {
         url,
         path,
         accept,
+        question,
+        plan,
     })
 }
 
@@ -5152,7 +5782,33 @@ fn press_goal_key(goal: &str) -> String {
             break;
         }
     }
-    key.trim_matches(['"', '\'']).trim().to_string()
+    let key = key.trim_matches(['"', '\'']).trim();
+    canonicalize_action_tokens(key)
+}
+
+/// Maps localized control labels to one canonical action word, so a German
+/// button pressed in an English goal (or the reverse) counts as the same act.
+fn canonical_action_word(w: &str) -> &str {
+    match w {
+        "hinzufügen" | "hinzufuegen" | "append" => "add",
+        "speichern" => "save",
+        "leeren" => "clear",
+        "löschen" | "loeschen" => "delete",
+        "entfernen" => "remove",
+        "bestätigen" | "bestaetigen" => "confirm",
+        "senden" | "abschicken" => "send",
+        "schließen" | "schliessen" => "close",
+        "abbrechen" => "cancel",
+        _ => w,
+    }
+}
+
+fn canonicalize_action_tokens(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(canonical_action_word)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Target label for a note, without role prefix or quotes, case preserved.
@@ -5205,13 +5861,13 @@ fn budget_clauses(text: &str) -> Vec<Vec<String>> {
             continue;
         }
         if !word.is_empty() {
-            let w = std::mem::take(&mut word).to_lowercase();
-            if CONNECTORS.contains(&w.as_str()) {
+            let raw = std::mem::take(&mut word).to_lowercase();
+            if CONNECTORS.contains(&raw.as_str()) {
                 if !cur.is_empty() {
                     clauses.push(std::mem::take(&mut cur));
                 }
             } else {
-                cur.push(w);
+                cur.push(canonical_action_word(&raw).to_string());
             }
         }
         if !c.is_whitespace() && !cur.is_empty() {
@@ -5409,14 +6065,14 @@ fn sequence_clauses(text: &str) -> Option<Vec<Vec<String>>> {
             continue;
         }
         if !word.is_empty() {
-            let w = std::mem::take(&mut word).to_lowercase();
-            if SEQUENCE.contains(&w.as_str()) {
+            let raw = std::mem::take(&mut word).to_lowercase();
+            if SEQUENCE.contains(&raw.as_str()) {
                 ordered = true;
                 if !cur.is_empty() {
                     clauses.push(std::mem::take(&mut cur));
                 }
             } else {
-                cur.push(w);
+                cur.push(canonical_action_word(&raw).to_string());
             }
         }
         if !c.is_whitespace() && !cur.is_empty() {
@@ -5576,6 +6232,77 @@ fn on_screen(node: &Node) -> Option<String> {
         return Some(subrole.strip_prefix("AX").unwrap_or(subrole).to_string());
     }
     None
+}
+
+/// Repairs the two JSON mistakes small local models make most: raw newlines
+/// or tabs inside strings, and a trailing comma before `}` or `]`. Anything
+/// less mechanical stays a parse error.
+fn repair_json_slice(slice: &str) -> String {
+    let mut escaped = String::with_capacity(slice.len() + 8);
+    let mut in_string = false;
+    let mut escape = false;
+    for c in slice.chars() {
+        if in_string {
+            if escape {
+                escaped.push(c);
+                escape = false;
+                continue;
+            }
+            match c {
+                '\\' => {
+                    escaped.push(c);
+                    escape = true;
+                }
+                '"' => {
+                    escaped.push(c);
+                    in_string = false;
+                }
+                '\n' => escaped.push_str("\\n"),
+                '\r' => {}
+                '\t' => escaped.push_str("\\t"),
+                c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+                c => escaped.push(c),
+            }
+        } else {
+            if c == '"' {
+                in_string = true;
+            }
+            escaped.push(c);
+        }
+    }
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut out = String::with_capacity(escaped.len());
+    let mut in_string = false;
+    let mut escape = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if in_string {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '}' | ']') {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The first balanced JSON object in a text.
@@ -5773,6 +6500,7 @@ fn step_json(r: &Report) -> Value {
     };
     json!({
         "step": r.index,
+        "action": r.action,
         "goal": r.goal,
         "why": r.why,
         "target": target,
@@ -6428,8 +7156,8 @@ mod tests {
         assert!(journal_text(&path).contains("end=done"));
     }
 
-    /// An answer without a JSON object stops the loop with a named reason. It
-    /// does not buy a second wording: the model was asked once.
+    /// An answer without a JSON object stops the loop with a named reason after
+    /// two bounded retries.
     #[test]
     fn unlesbare_antwort_endet_mit_unparsed() {
         let path = journal("unparsed");
@@ -6437,6 +7165,7 @@ mod tests {
         let mut model = Skript::neu(vec![
             "Sure, I would close the window for you.".to_string(),
             "Still not JSON.".to_string(),
+            "Still not JSON either.".to_string(),
         ]);
         let s = einstellungen(&path, true, false, &kein_halt);
 
@@ -6444,7 +7173,7 @@ mod tests {
 
         assert_eq!(summary.stop, Stop::Unparsed);
         assert!(host.gedrueckt.is_empty());
-        assert_eq!(model.asked.len(), 2, "one bounded retry, then stop");
+        assert_eq!(model.asked.len(), 3, "two bounded retries, then stop");
         assert!(journal_text(&path).contains("end=unparsed"));
     }
 
@@ -9598,5 +10327,232 @@ mod tests {
         s.max_steps = 1;
         let _ = drive(&mut host, "press Next", Some(&mut model), &s);
         assert_eq!(std::fs::read_to_string(&neg_path).unwrap(), before);
+    }
+
+    #[test]
+    fn german_and_english_button_labels_share_the_action_budget() {
+        assert_eq!(press_goal_key("Hinzufügen"), "add");
+        assert_eq!(press_goal_key("Speichern"), "save");
+        assert_eq!(
+            goal_action_budget("Add, then Add, then Save", "Hinzufügen"),
+            2
+        );
+        assert_eq!(goal_action_budget("Hinzufügen, dann Speichern", "Add"), 1);
+        let path = journal("mixed-labels");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Hinzufügen"), knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Add"), step("Hinzufügen"), step("Save"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 3);
+    }
+
+    #[test]
+    fn invented_typing_is_refused_before_it_runs() {
+        let path = journal("invented-type");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![
+            r#"{"action":"type","text":"Test Task","why":"fill the name"}"#.to_string(),
+            step("Add"),
+            step("Save"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Save", Some(&mut model), &s);
+        assert!(
+            host.tipped.is_empty(),
+            "invented typing never reached the host"
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert!(
+            summary
+                .steps
+                .iter()
+                .any(|r| r.action == "type" && r.result == "unverified"),
+            "the invented type was refused"
+        );
+
+        // The same number inside a non-typing goal must not allow typing.
+        let path2 = journal("invented-type-number");
+        let mut host2 = Attrappe::neu(vec![knopf("Als geliefert markieren")]);
+        let mut model2 = Skript::neu(vec![
+            r#"{"action":"type","text":"4711","why":"search"}"#.to_string(),
+            done(),
+            done(),
+        ]);
+        let s2 = einstellungen(&path2, true, false, &kein_halt);
+        let _ = drive(
+            &mut host2,
+            "Markiere Bestellung 4711 als geliefert.",
+            Some(&mut model2),
+            &s2,
+        );
+        assert!(host2.tipped.is_empty());
+    }
+
+    #[test]
+    fn typing_grounding_allows_named_values_and_freeform_content() {
+        assert!(type_is_grounded(
+            "Set the display name to Ada and save it.",
+            "Ada"
+        ));
+        assert!(type_is_grounded("Set the name to Ada, then Save", "ada"));
+        assert!(type_is_grounded(
+            "write a short poem about cats",
+            "Cats sleep"
+        ));
+        assert!(type_is_grounded(
+            "Type banana twice into the field",
+            "banana"
+        ));
+        assert!(!type_is_grounded("Add, then Save", "Test Task"));
+        assert!(!type_is_grounded(
+            "Markiere Bestellung 4711 als geliefert.",
+            "4711"
+        ));
+    }
+
+    #[test]
+    fn repair_json_slice_fixes_newlines_and_trailing_commas() {
+        let broken = "{\"action\":\"press\",\"goal\":\"Save\",\"why\":\"a\nb\",}";
+        let repaired = repair_json_slice(broken);
+        let v: Value = serde_json::from_str(&repaired).expect("repaired json");
+        assert_eq!(v["goal"], "Save");
+        assert_eq!(v["why"], "a\nb");
+        let p = parse_step(broken).expect("parse_step tolerates raw newline and trailing comma");
+        assert_eq!(p.action, "press");
+        assert_eq!(p.goal, "Save");
+    }
+
+    #[test]
+    fn done_tolerates_stale_button_text_and_bad_step_numbers() {
+        let path = journal("stale-accept");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![
+            step("Add"),
+            step("Save"),
+            r#"{"done":true,"goal":"","why":"added and saved","accept":{"text":["green · Add"],"steps":[9]}}"#.to_string(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+    }
+
+    #[test]
+    fn ask_user_parses_and_stops_with_the_question() {
+        let p = parse_step(r#"{"action":"ask_user","question":"Which folder should I open?","why":"missing target"}"#)
+            .expect("ask_user parses");
+        assert_eq!(p.action, "ask_user");
+        assert_eq!(p.question.as_deref(), Some("Which folder should I open?"));
+        let p2 = parse_step(r#"{"ask":"Which account?"}"#).expect("bare ask parses");
+        assert_eq!(p2.action, "ask_user");
+        assert_eq!(p2.question.as_deref(), Some("Which account?"));
+        assert!(parse_step(r#"{"action":"ask_user"}"#).is_err());
+
+        let path = journal("ask-user");
+        let mut host = Attrappe::neu(vec![knopf("Open"), knopf("Cancel")]);
+        let mut model = Skript::neu(vec![
+            r#"{"action":"ask_user","question":"Which folder should I open?","why":"target missing"}"#.to_string(),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Open the folder", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Question);
+        assert!(host.gedrueckt.is_empty(), "asking must not press anything");
+        assert!(summary.answer.contains("Which folder should I open?"));
+        assert!(journal_text(&path).contains("end=question"));
+    }
+
+    #[test]
+    fn two_level_plan_is_carried_into_later_prompts() {
+        let path = journal("two-level");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![
+            r#"{"action":"press","goal":"Add","why":"first","plan":["Press Add","Press Save"]}"#
+                .to_string(),
+            step("Save"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert!(
+            model.asked[1].contains("Working plan") && model.asked[1].contains("2. Press Save"),
+            "second prompt should carry the plan: {}",
+            model.asked[1]
+        );
+        let p = parse_step(r#"{"action":"read","why":"x","plan":["a","b"]}"#).unwrap();
+        assert_eq!(
+            p.plan.as_deref(),
+            Some(&["a".to_string(), "b".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn prompt_blocks_keep_the_next_step_question_last() {
+        let mut text = String::from("body\nNext step?");
+        append_plan(&mut text, &["First".into(), "Second".into()]);
+        let nodes = vec![Node {
+            role: "AXSheet".into(),
+            subrole: String::new(),
+            label: "Save changes".into(),
+            ..knopf("x")
+        }];
+        append_modal(&mut text, &nodes);
+        let next_pos = text.find("\nNext step?").unwrap();
+        assert!(text.find("Working plan").unwrap() < next_pos);
+        assert!(text.find("modal dialog/sheet is open").unwrap() < next_pos);
+        assert!(text.find("Save changes").unwrap() < next_pos);
+    }
+
+    #[test]
+    fn wait_for_waits_until_text_is_visible_or_times_out() {
+        let path = journal("wait-for-found");
+        let mut host = Attrappe::neu(vec![knopf("Ready")]);
+        let mut model = Skript::neu(vec![
+            r#"{"action":"wait_for","text":"Ready","seconds":2,"why":"wait for load"}"#.to_string(),
+            done(),
+        ]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 2;
+        let summary = drive(&mut host, "Wait until Ready appears", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(summary.steps[0].result, "waited");
+        assert!(summary.steps[0].note.contains("appeared"));
+
+        let path2 = journal("wait-for-timeout");
+        let mut host2 = Attrappe::neu(vec![knopf("Ready")]);
+        let mut model2 = Skript::neu(vec![
+            r#"{"action":"wait_for","text":"Never","seconds":0.1,"why":"wait"}"#.to_string(),
+            done(),
+        ]);
+        let mut s2 = einstellungen(&path2, true, false, &kein_halt);
+        s2.max_steps = 1;
+        let summary2 = drive(
+            &mut host2,
+            "Wait until Never appears",
+            Some(&mut model2),
+            &s2,
+        );
+        assert_eq!(summary2.stop, Stop::NotFound, "{:?}", summary2.stop);
+        assert!(summary2.steps[0].note.contains("timed out"));
+        assert!(parse_step(r#"{"action":"wait_for","why":"x"}"#).is_err());
+        assert!(parse_step(r#"{"action":"wait_for","text":"Ok","seconds":60}"#).is_err());
+    }
+
+    #[test]
+    fn trace_append_writes_jsonl_records() {
+        let path = journal("trace-jsonl").with_extension("jsonl");
+        let _ = std::fs::remove_file(&path);
+        append_trace(&path, &json!({"kind":"step","step":1}));
+        append_trace(&path, &json!({"kind":"run","stop":"done"}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["kind"], "step");
+        assert_eq!(lines[1]["stop"], "done");
     }
 }

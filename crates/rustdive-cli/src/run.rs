@@ -678,7 +678,7 @@ fn second_look(
             return Some((ms, change, shown));
         }
         let left = budget.saturating_sub(t.elapsed());
-        std::thread::sleep(left.min(std::time::Duration::from_millis(110)));
+        std::thread::sleep(left.min(std::time::Duration::from_millis(25)));
     }
 }
 

@@ -2514,7 +2514,12 @@ pub fn early_plan(text: &str) -> Option<Plan> {
                 && plan.steps.iter().all(|s| {
                     matches!(
                         s,
-                        Step::Key { .. } | Step::Scroll { .. } | Step::Launch { .. }
+                        Step::Key { .. }
+                            | Step::Scroll { .. }
+                            | Step::Launch { .. }
+                            | Step::OpenUrl { .. }
+                            | Step::FocusWindow { .. }
+                            | Step::Show { .. }
                     )
                 }) =>
         {
@@ -2567,6 +2572,39 @@ pub fn common_prefix(earlier: &[Step], later: &[Step]) -> usize {
 
 // ---------------------------------------------------------------- execution
 
+fn wait_for_composer_page(previous: Option<i32>, platform: &str) {
+    let host = if platform == "LinkedIn" {
+        "linkedin.com"
+    } else {
+        "x.com"
+    };
+    let started = Instant::now();
+    let max = Duration::from_millis(1400);
+    let mut front_changed = false;
+    while started.elapsed() < max {
+        if let Ok((state, ready)) = crate::task::safari_navigation_state()
+            && ready
+            && state.to_lowercase().contains(host)
+        {
+            return;
+        }
+        let now = front_pid();
+        if !front_changed && now != previous && now.is_some() {
+            front_changed = true;
+            let non_safari = now.is_some_and(|pid| {
+                rustdive_mac::ax::apps()
+                    .into_iter()
+                    .any(|(q, name)| q == pid && !name.to_lowercase().contains("safari"))
+            });
+            if non_safari {
+                std::thread::sleep(Duration::from_millis(120));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn front_pid() -> Option<i32> {
     rustdive_mac::ax::frontmost_pid()
 }
@@ -2577,18 +2615,18 @@ fn wait_for_front(previous: Option<i32>, want_name: &str) {
     while started.elapsed() < Duration::from_millis(1600) {
         let now = front_pid();
         if now != previous && now.is_some() {
-            // Avoid racing the app's first window: give it a beat.
-            std::thread::sleep(Duration::from_millis(70));
+            // Avoid racing the app's first window: give it a short beat.
+            std::thread::sleep(Duration::from_millis(20));
             return;
         }
         if let Some(p) = now
             && let Some((_, name)) = rustdive_mac::ax::apps().into_iter().find(|(q, _)| *q == p)
             && name.to_lowercase().contains(&want)
         {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(15));
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -2987,8 +3025,14 @@ fn send_mail_reply() -> (bool, String) {
                     },
                 );
             }
-            std::thread::sleep(Duration::from_millis(450));
-            let after = crate::stream::snapshot(pid).ok();
+            let deadline = Instant::now() + Duration::from_millis(450);
+            let after = loop {
+                let snap = crate::stream::snapshot(pid).ok();
+                if snap.as_ref().is_some_and(visible) || Instant::now() >= deadline {
+                    break snap;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            };
             if !after.as_ref().is_some_and(visible) {
                 return (false, "the reply field did not take the draft".into());
             }
@@ -3031,9 +3075,10 @@ fn compose_post(platform: &str, topic: &str, body: Option<&str>) -> (bool, Strin
         rustdive_core::journal::Kind::Act,
         format!("action=compose platform={platform}"),
     );
-    // The browser takes the front and loads the composer; wait until its
-    // window is up before keystrokes would land nowhere.
-    std::thread::sleep(Duration::from_millis(1400));
+    // The browser takes the front and loads the composer; poll until the
+    // Safari URL reaches the host and the document is ready, bounded by the
+    // old fixed budget for non-Safari browsers.
+    wait_for_composer_page(previous, platform);
     let _ = previous;
     let text = match body {
         Some(b) if !b.trim().is_empty() => b.trim().to_string(),
@@ -3580,6 +3625,10 @@ mod tests {
                 combo: "cmd+t".into()
             }]
         );
+        assert!(matches!(
+            early_plan("öffne example.com").map(|p| p.steps),
+            Some(steps) if matches!(steps.as_slice(), [Step::OpenUrl { .. }])
+        ));
         assert!(early_plan("schreib Hallo").is_none());
         assert!(early_plan("klick Speichern").is_none());
         assert!(early_plan("Wie geht es dir?").is_none());

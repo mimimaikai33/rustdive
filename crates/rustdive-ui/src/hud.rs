@@ -562,12 +562,12 @@ fn hud_lock() -> Option<std::fs::File> {
 
 /// How long a partial transcript must stay unchanged before a complete fast
 /// command in it is executed while the person is still speaking.
-const EARLY_STABLE: Duration = Duration::from_millis(240);
+const EARLY_STABLE: Duration = Duration::from_millis(100);
 
 /// How long a partial transcript must stay unchanged before a speculative
 /// dry-run plan is made for a goal that needs the planner. Longer than a fast
 /// command: a sentence this long is more likely to still be growing.
-const PREFETCH_STABLE: Duration = Duration::from_millis(520);
+const PREFETCH_STABLE: Duration = Duration::from_millis(220);
 
 /// The speculative plan for the sentence currently being spoken: the partial
 /// goal it was made for and the seed file the planner wrote. The child planner
@@ -1792,7 +1792,7 @@ pub fn run() -> std::process::ExitCode {
                             prev_front = Some(p);
                         }
                         fenster.aktivieren();
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(30));
                         fenster.fokus_eingabe();
                     }
                     typed_turn = false;
@@ -1995,7 +1995,7 @@ pub fn run() -> std::process::ExitCode {
                         // once the work is done.
                         if let Some(p) = prev_front {
                             crate::objc::app_aktivieren(p);
-                            std::thread::sleep(Duration::from_millis(150));
+                            std::thread::sleep(Duration::from_millis(40));
                         }
                         patch(&fenster, &state, |s| s.transcript = goal.clone());
                         mode = "working";
@@ -2059,7 +2059,7 @@ pub fn run() -> std::process::ExitCode {
                         // Give the front switch a moment before the page
                         // focuses the field, so a typed goal acts after
                         // the keyboard really arrived here.
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(30));
                         fenster.fokus_eingabe();
                     } else if let Some(p) = prev_front.take() {
                         crate::objc::app_aktivieren(p);

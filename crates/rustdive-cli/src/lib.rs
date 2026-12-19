@@ -8,6 +8,7 @@
 //! The modules therefore live here instead of in the program: `crate::` now
 //! points at this library, and both programs use the same one.
 
+pub mod adapter;
 pub mod bench;
 pub mod cache;
 pub mod chat;

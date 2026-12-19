@@ -40,9 +40,10 @@ has a paid Developer ID membership.
 
 - [x] **B1 — "Acts while you are still talking".** Done 2026-12-17 (verified
       in the tree; shipped in 0.0.20): the speech helper streams partials while
-      `TURN_SILENCE_S = 1.2 s` closes the final; the composer runs
-      `intent::early_plan` after a partial is stable for 240 ms, restricted to
-      fast no-payload steps (keyboard shortcut, scroll, app launch), extends a
+      `TURN_SILENCE_S = 0.8 s` closes the final (1.5 s grace if no final arrives); the
+      composer runs `intent::early_plan` after a partial is stable for 100 ms,
+      restricted to fast no-payload steps (keyboard shortcut, scroll, app launch,
+      open URL, focus window, show overlay), extends a
       growing chain once without re-running steps (`steps_after`), and a
       stop/steer sentence still wins (`hud.rs:1823`, `intent.rs:2390`, test
       `early_plans_are_only_fast_steps_and_extend_cleanly`; README).

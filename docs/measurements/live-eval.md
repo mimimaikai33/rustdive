@@ -445,3 +445,30 @@ not-frontmost `tree` stop).
   (`/Users/sanji/Library/Application Support/rustdive/journal.jsonl`,
   1797678416.6818914); no `TaskFixture` process or temp dir left; binary sha256
   unchanged before and after.
+
+## Quiet final measurement on `a820c97` (2 reps)
+
+Binary `/Users/sanji/Documents/fastdive/target/release/rustdive`, sha256
+`a799fadd8bec0a70ab5ee7899137f7493b21224be65216d4eb345be01a690c9e` (unchanged
+during the run), HEAD `a820c97`. Command, run without parallel work:
+
+`python3 bench/live_eval.py --models qwen3.5:4b --reps 2 --max-steps 6 --timeout 120 --goal-delay 1.5 --json > /tmp/live_eval_final_a820c97.json`
+
+Window 2026-12-19T13:28:09Z–13:32:24Z, local Ollama `qwen3.5:4b`, 10 live
+loops; real journal mtime unchanged (`journal_mtime_unchanged: true`).
+
+| Goal | Reps ok | Stops | Median wall ms | Final state |
+|---|---|---|---|---|
+| `add_save` | 2/2 | done, done | 21004.0 | `{count:1, saved:true}` (plus invented `name:"Test Task"`) |
+| `add_twice_save` | 2/2 | done, repeat | 28021.0 | `{count:2, saved:true}` both |
+| `name_save` | 2/2 | done, done | 13179.8 | `{name:"Ada", saved:true}` both |
+| `german_add_save` | 1/2 | done, repeat | 22833.8 | rep 1 `{count:1, saved:true}`; rep 2 ended `repeat` at `{count:0, saved:false}` |
+| `reset_save` | 2/2 | budget, budget | 29505.0 | `{count:0, saved:true}` both (oracle met; model then ran out of steps after an extra step) |
+
+**9/10 oracle successes**, including the two targeted goals `add_twice_save`
+2/2 and `reset_save` 2/2. `add_save`/`name_save` continue to show invented
+typing into `Name` ("Test Task", "test task") even though the oracle subset
+does not constrain `name`; the deterministic invented-typing guard is in the
+follow-up commit and is covered by unit tests there. Caveats: small n (2
+reps, one model, one fixture), no baseline significance claim; wall medians
+include repeated/`budget` steps.

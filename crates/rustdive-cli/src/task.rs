@@ -450,9 +450,119 @@ end run"#;
 }
 
 /// Visible text of the logged-in Safari tab read from the live DOM.
+/// Current Safari tab URL and `document.readyState == "complete"`, for
+/// adaptive navigation waits instead of a fixed multi-second sleep.
+pub fn safari_navigation_state() -> Result<(String, bool), String> {
+    let raw = safari_dom_js("location.href + '\\n' + document.readyState")?;
+    let (url, state) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
+    Ok((url.trim().to_string(), state.trim() == "complete"))
+}
+
+/// Focuses the one visible page input whose label (aria-label, placeholder,
+/// name, title, id or associated label) best matches the goal/text. Used as a
+/// deterministic fallback before `type` when the model did not focus a field:
+/// never clicks buttons and refuses to guess between equally scored fields.
+fn page_focus_goal_js(goal: &str, text: &str) -> Result<String, String> {
+    let goal_js = serde_json::to_string(goal).map_err(|e| format!("goal: {e}"))?;
+    let text_js = serde_json::to_string(text).map_err(|e| format!("text: {e}"))?;
+    Ok(format!(
+        r#"(() => {{
+  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const goal = norm({goal_js});
+  const typed = norm({text_js});
+  const goalWords = goal.replace(/[^a-z0-9äöüß-]+/g, " ").trim().split(/\s+/);
+  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')]
+    .filter(el => !el.disabled && (el.getClientRects().length > 0));
+  if (!fields.length) return JSON.stringify({{status: "not_found", label: "", count: 0}});
+  const parts = el => {{
+    const arr = [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("name"), el.getAttribute("title"), el.id ? el.id.replace(/[_-]+/g, " ") : ""];
+    if (el.labels) for (const l of el.labels) arr.push(l.innerText);
+    const p = el.closest(".field, div, label");
+    if (p) {{ const l = p.querySelector(".field-label, label"); if (l) arr.push(l.innerText); }}
+    return arr.filter(Boolean).map(norm);
+  }};
+  const scored = fields.map(el => {{
+    const ps = parts(el);
+    let score = 0;
+    for (const p of ps) {{
+      if (!p) continue;
+      if (goal.includes(p)) score = Math.max(score, 100 + p.length);
+      for (const w of p.split(/\s+/)) {{
+        if (w.length >= 2 && goalWords.includes(w)) score = Math.max(score, 10 + w.length);
+      }}
+    }}
+    if (typed.includes("@") && ps.some(p => p === "to" || p.includes("recipient") || p.includes("email") || p.includes("e-mail") || p === "an" || p.startsWith("empf"))) score += 60;
+    if (typed && ps.some(p => p.length >= 3 && typed.includes(p))) score += 30;
+    const val = (el.value || (el.isContentEditable ? el.innerText : "") || "").trim();
+    if (val && goal.includes(norm(val))) score -= 40;
+    return {{ el, ps, score }};
+  }}).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+  if (!scored.length) return JSON.stringify({{status: "not_found", label: "", count: 0}});
+  const top = scored[0];
+  if (scored.length > 1 && scored[1].score === top.score) {{
+    return JSON.stringify({{status: "ambiguous", label: "", count: scored.length}});
+  }}
+  top.el.focus();
+  const label = top.ps[0] || top.el.tagName.toLowerCase();
+  return JSON.stringify({{status: "focused", label: label, count: scored.length}});
+}})()"#,
+    ))
+}
+
+pub fn safari_dom_focus_goal(goal: &str, text: &str) -> Result<String, String> {
+    let raw = safari_dom_js(&page_focus_goal_js(goal, text)?)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("page focus result unreadable: {e}"))?;
+    match v["status"].as_str().unwrap_or("") {
+        "focused" => Ok(v["label"].as_str().unwrap_or("field").to_string()),
+        "ambiguous" => Err("more than one page input matches the goal".into()),
+        _ => Err("no page input matches the goal".into()),
+    }
+}
+
+/// Whether the focused Safari page field now contains the typed text:
+/// `Some(true)` verified, `Some(false)` the field exists but does not hold the
+/// text, `None` when Safari has no editable field focused.
+pub fn safari_dom_type_check(text: &str) -> Result<Option<bool>, String> {
+    let text_js = serde_json::to_string(text).map_err(|e| format!("text: {e}"))?;
+    let script = format!(
+        r#"(() => {{
+  const el = document.activeElement;
+  if (!el) return JSON.stringify({{status: "no_field"}});
+  const tag = el.tagName.toLowerCase();
+  const editable = tag === "input" || tag === "textarea" || el.isContentEditable;
+  if (!editable || el.disabled || el.getClientRects().length === 0) {{
+    return JSON.stringify({{status: "no_field"}});
+  }}
+  const want = {text_js};
+  const val = el.isContentEditable ? (el.innerText || "") : (el.value || "");
+  return JSON.stringify({{status: val.includes(want) ? "verified" : "missing"}});
+}})()"#
+    );
+    let raw = safari_dom_js(&script)?;
+    let v: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("type check unreadable: {e}"))?;
+    match v["status"].as_str().unwrap_or("") {
+        "verified" => Ok(Some(true)),
+        "missing" => Ok(Some(false)),
+        _ => Ok(None),
+    }
+}
+
 pub fn safari_dom_text() -> Result<String, String> {
-    let raw =
-        safari_dom_js("location.href + '\\n' + (document.body ? document.body.innerText : '')")?;
+    let script = r#"(() => {
+  const labelOf = el => el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || el.id || el.tagName.toLowerCase();
+  const fields = [...document.querySelectorAll('input:not([type="hidden"]):not([type="password"]),textarea,select')]
+    .filter(el => el.getClientRects().length > 0)
+    .map(el => {
+      const v = el.type === "checkbox" || el.type === "radio" ? (el.checked ? "checked" : "") : (el.value || "");
+      return v.trim() ? labelOf(el) + ": " + v.trim().slice(0, 200) : "";
+    })
+    .filter(Boolean);
+  const body = document.body ? document.body.innerText : "";
+  return location.href + "\n" + body + (fields.length ? "\nVisible form fields:\n" + fields.join("\n") : "");
+})()"#;
+    let raw = safari_dom_js(script)?;
     let (url, body) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
     let text = body.trim().to_string();
     if text.is_empty() {
@@ -639,8 +749,8 @@ fn finish_click_outcome(
     }
 }
 
-const PAGE_CLICK_POLL_MS: u64 = 150;
-const PAGE_CLICK_POLLS: usize = 5;
+const PAGE_CLICK_POLL_MS: u64 = 35;
+const PAGE_CLICK_POLLS: usize = 8;
 
 /// Polls the live DOM after the action: a no-op click must not be reported as
 /// a success. An unreadable state is an error, never an assumed change.
@@ -834,6 +944,29 @@ pub trait Host {
     /// Clicks a control or focuses a field in the front Safari tab by label.
     fn page_click(&mut self, _text: &str) -> Result<String, String> {
         Err("this host cannot click inside a browser page".into())
+    }
+
+    /// Focuses a visible page input for the goal/text without clicking
+    /// buttons; `Ok(None)` when there is no browser page or no matching input.
+    fn page_focus_for_goal(&mut self, _goal: &str, _text: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Whether a typed text is verified in the focused browser page field.
+    fn page_type_verified(&mut self, _text: &str) -> Option<bool> {
+        None
+    }
+
+    /// Current browser URL and ready flag, when the host can read it.
+    fn page_state(&mut self) -> Option<(String, bool)> {
+        None
+    }
+
+    /// Upper bound for waiting after an open_url/search navigation.
+    /// Zero keeps test stubs instant; the real browser host allows the full
+    /// load window and polls page_state instead of sleeping blindly.
+    fn navigation_wait_ms(&mut self) -> u64 {
+        0
     }
 
     /// Lists the newest inbox messages through Mail.app.
@@ -1672,6 +1805,29 @@ impl Host for MacHost {
         safari_dom_click(text)
     }
 
+    fn page_focus_for_goal(&mut self, goal: &str, text: &str) -> Result<Option<String>, String> {
+        match safari_dom_focus_goal(goal, text) {
+            Ok(label) => Ok(Some(label)),
+            Err(e) if e.starts_with("no page input") || e.starts_with("more than one") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn page_type_verified(&mut self, text: &str) -> Option<bool> {
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return None;
+        }
+        safari_dom_type_check(text).ok().flatten()
+    }
+
+    fn page_state(&mut self) -> Option<(String, bool)> {
+        safari_navigation_state().ok()
+    }
+
+    fn navigation_wait_ms(&mut self) -> u64 {
+        1800
+    }
+
     fn mail_list(&mut self) -> Result<String, String> {
         let rows = crate::mail::list(10)?;
         if rows.is_empty() {
@@ -1815,7 +1971,7 @@ impl MacHost {
                 }
                 candidate = Some(pid);
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
         candidate
     }
