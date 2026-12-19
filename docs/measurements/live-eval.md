@@ -187,3 +187,96 @@ Step detail (pass B):
   `planner.rs`/`skills.rs`/`task.rs`/`workflows.rs` edits; a rerun is
   expected once the next binary is built. The harness is ready:
   `python3 bench/live_eval.py --models qwen3.5:4b,ahmadwaqar/holo-3.1:4b-q4 --reps 1 --json`.
+
+## Rerun on rebuilt binary (HEAD 6f38f71)
+
+Clean rerun on 2026-12-19 after the working-tree changes landed and
+`target/release/rustdive` was rebuilt; the machine was quiet. Earlier sections
+above are unchanged.
+
+* Binary: `/Users/sanji/Documents/fastdive/target/release/rustdive`, mtime
+  `2026-12-19T12:31:39Z` (local 13:31:39), sha256
+  `4915cfd0d13478f35b37a96ce99948e799f0c11445d45e15ffb7e560a8311d7e`,
+  unchanged across both passes.
+* Fixture and environment identical to the earlier passes (fresh TaskFixture,
+  fresh state file, isolated HOME/TMPDIR, `RUSTDIVE_PLANNER_FALLBACK=off`,
+  `RUSTDIVE_PLANNER_SHOT` unset, `--confirm --json --max-steps 6`, 120 s
+  timeout, oracle = state-file subset only).
+* Commands:
+  * `python3 bench/live_eval.py --models qwen3.5:4b --reps 1 --json > /tmp/live_eval_rerun_qwen.json`
+    (2026-12-19T12:33:40Z–12:36:04Z)
+  * `python3 bench/live_eval.py --models ahmadwaqar/holo-3.1:4b-q4 --reps 1 --json > /tmp/live_eval_rerun_holo.json`
+    (2026-12-19T12:36:07Z–12:40:21Z)
+* Live loops: 5 + 5 = 10.
+
+### `qwen3.5:4b`
+
+| Goal | Oracle ok | Exit | Stop | Steps | RT | Wall ms | Model ms | Final state |
+|---|---|---|---|---|---|---|---|---|
+| `add_save` | yes | 0 | done | 3 | 4 | 30870.3 | 29132.5 | `{count:1, name:"Test Task", saved:true}` |
+| `add_twice_save` | no | 0 | repeat | 5 | 4 | 27251.6 | 21215.2 | `{count:1, name:"test task", saved:false}` |
+| `name_save` | yes | 0 | done | 2 | 3 | 18246.0 | 17179.4 | `{count:0, name:"Ada", saved:true}` |
+| `german_add_save` | no | 0 | repeat | 4 | 4 | 22970.4 | 21965.0 | `{count:1, name:"Test Task", saved:false}` |
+| `reset_save` | no | 0 | repeat | 6 | 6 | 33676.0 | 32007.0 | `{count:0, name:"Test Task 2", saved:false}` |
+
+2/5 oracle successes. Steps:
+
+* `add_save`: `sent 'Test Task'`; `green` Add; `green` Save; `done`.
+* `add_twice_save`: `sent 'test task'`; one `unparsed` step (note "answer was
+  not one JSON step — answer one JSON object", stderr "the answer names no
+  goal and does not say done"); `green` Add; `repeat` Add ×2.
+* `name_save`: `sent 'Ada'`; `green` Save; `done`.
+* `german_add_save`: `sent 'Test Task'`; `green` `Hinzufügen`; `repeat`
+  `Hinzufügen` ×2.
+* `reset_save`: `green` Add; `sent 'Test Task'`; `green` Save; `green`
+  Delete all; `sent 'Test Task 2'`; `repeat` Save (the final Save was refused
+  as a repeat of the earlier Save, so `saved` stayed false).
+
+### `ahmadwaqar/holo-3.1:4b-q4`
+
+| Goal | Oracle ok | Exit | Stop | Steps | RT | Wall ms | Model ms | Final state |
+|---|---|---|---|---|---|---|---|---|
+| `add_save` | yes | 1 | tree | 3 | 3 | 44144.4 | 35747.2 | `{count:1, name:"", saved:true}` |
+| `add_twice_save` | no | 0 | repeat | 5 | 5 | 55547.7 | 53770.2 | `{count:1, name:"Ada", saved:false}` |
+| `name_save` | yes | 0 | repeat | 5 | 5 | 45231.3 | 43481.7 | `{count:0, name:"Ada", saved:true}` |
+| `german_add_save` | yes | 0 | repeat | 4 | 4 | 38846.3 | 37505.5 | `{count:1, name:"", saved:true}` |
+| `reset_save` | no | 0 | repeat | 6 | 6 | 59173.3 | 57060.5 | `{count:0, name:"", saved:false}` |
+
+3/5 oracle successes (oracle from the state file only; exit code and stop
+reason are not the criterion). Steps:
+
+* `add_save`: `red` Name (note "step ended red — try a different element or
+  way"); `green` Add; `green` Save; state already `{count:1, saved:true}`;
+  stderr "Postcondition not measurable: ... TaskFixture returns no tree;
+  AXWindows=1", stop `tree`, exit 1.
+* `add_twice_save`: `red` Name; `sent 'Ada'`; `green` Add; `repeat` Add ×2.
+* `name_save`: `red` Name; `sent 'Ada'`; `green` Save; `repeat` `Save button`
+  ×2 after the oracle state was already met (`{name:"Ada", saved:true}`).
+* `german_add_save`: `green` `Hinzufügen`; `green` `Speichern`; `repeat`
+  `Speichern` ×2; oracle already met.
+* `reset_save`: `green` Add; `red` Save; `green` `Speichern`; `green`
+  Delete all; `repeat` `Speichern`; `repeat` Delete all; final state
+  `{count:0, saved:false}` (Delete all undid `saved`).
+
+### Summary (rerun, 1 rep per goal/model)
+
+| Goal | `qwen3.5:4b` ok / wall / model ms | `holo-3.1:4b-q4` ok / wall / model ms |
+|---|---|---|
+| `add_save` | yes · 30870.3 · 29132.5 | yes · 44144.4 · 35747.2 |
+| `add_twice_save` | no · 27251.6 · 21215.2 | no · 55547.7 · 53770.2 |
+| `name_save` | yes · 18246.0 · 17179.4 | yes · 45231.3 · 43481.7 |
+| `german_add_save` | no · 22970.4 · 21965.0 | yes · 38846.3 · 37505.5 |
+| `reset_save` | no · 33676.0 · 32007.0 | no · 59173.3 · 57060.5 |
+
+Totals: `qwen3.5:4b` 2/5, `holo-3.1:4b-q4` 3/5. No `human-input` or
+not-frontmost stops occurred in this quiet rerun; the `qwen3.5:4b` pass had no
+environment interference. Residual quirks in the rerun: `holo` sometimes
+pressed `Name` (`red`), then typed the value anyway, and both models triggered
+the repeat guard by proposing the same press again after the goal state was
+already reached (so the oracle passed while the stop was `repeat`); `holo`'s
+`add_save` oracle passed but the postcondition read failed (`tree`, exit 1);
+`qwen3.5:4b` still types invented text into `Name` unrequested, and
+`reset_save` failed for both models. Real journal mtime unchanged
+(1797678416.6818914); no fixture processes or temp dirs left. Caveats as
+above: small n (1 rep per goal/model, one fixture), not a statistically
+significant benchmark.
