@@ -1,0 +1,832 @@
+//! Skill library helpers: parameter slots, instantiation, partial replay,
+//! negative memory and simple template induction.
+//!
+//! Self-contained APIs; the planner is not wired to them yet. A recorded step
+//! can carry `{slot}` placeholders in its text fields. Instantiation replaces
+//! every placeholder from a value map and refuses to leave a literal `{slot}`
+//! behind — an unresolved slot is an error or stops a replay prefix, never an
+//! action.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::workflows::{SkillMeta, Workflow, WorkflowStep};
+
+/// Placeholders are `{name}` where the name is non-empty and made of ASCII
+/// alphanumerics, `_` or `-`.
+fn token_spans(text: &str) -> Vec<(usize, usize, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(rel) = text[i + 1..].find('}')
+        {
+            let end = i + 1 + rel;
+            let name = &text[i + 1..end];
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                out.push((i, end + 1, name.to_string()));
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn slots_in_text(text: &str) -> Vec<String> {
+    token_spans(text)
+        .into_iter()
+        .map(|(_, _, name)| name)
+        .collect()
+}
+
+fn subst_text(text: &str, values: &BTreeMap<String, String>) -> Result<String, String> {
+    let spans = token_spans(text);
+    if spans.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end, name) in spans {
+        out.push_str(&text[at..start]);
+        let Some(value) = values.get(&name) else {
+            return Err(format!("unresolved slot {{{name}}}"));
+        };
+        out.push_str(value);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    Ok(out)
+}
+
+fn step_fields(s: &WorkflowStep) -> Vec<(&'static str, Option<&str>)> {
+    vec![
+        ("goal", Some(s.goal.as_str())),
+        ("why", (!s.why.is_empty()).then_some(s.why.as_str())),
+        ("text", s.text.as_deref()),
+        ("query", s.query.as_deref()),
+        ("url", s.url.as_deref()),
+        ("app", s.app.as_deref()),
+        ("to", s.to.as_deref()),
+        ("key", s.key.as_deref()),
+    ]
+}
+
+fn map_step_fields(
+    s: &WorkflowStep,
+    mut f: impl FnMut(&'static str, Option<&str>) -> Result<String, String>,
+) -> Result<WorkflowStep, String> {
+    let mut out = s.clone();
+    out.goal = f("goal", Some(&s.goal))?;
+    out.why = if s.why.is_empty() {
+        String::new()
+    } else {
+        f("why", Some(&s.why))?
+    };
+    out.text = match s.text.as_deref() {
+        Some(v) => Some(f("text", Some(v))?),
+        None => None,
+    };
+    out.query = match s.query.as_deref() {
+        Some(v) => Some(f("query", Some(v))?),
+        None => None,
+    };
+    out.url = match s.url.as_deref() {
+        Some(v) => Some(f("url", Some(v))?),
+        None => None,
+    };
+    out.app = match s.app.as_deref() {
+        Some(v) => Some(f("app", Some(v))?),
+        None => None,
+    };
+    out.to = match s.to.as_deref() {
+        Some(v) => Some(f("to", Some(v))?),
+        None => None,
+    };
+    out.key = match s.key.as_deref() {
+        Some(v) => Some(f("key", Some(v))?),
+        None => None,
+    };
+    Ok(out)
+}
+
+/// Placeholder slot names found in one step's text fields, in order.
+pub fn step_slots(step: &WorkflowStep) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, value) in step_fields(step) {
+        if let Some(text) = value {
+            for name in slots_in_text(text) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Placeholder slot names across the goal and all steps, in order, unique.
+pub fn detect_slots(workflow: &Workflow) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |names: Vec<String>| {
+        for name in names {
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    };
+    push(slots_in_text(&workflow.goal));
+    for step in &workflow.steps {
+        push(step_slots(step));
+    }
+    out
+}
+
+/// Instantiates one step: every `{slot}` must have a value or this errors.
+pub fn instantiate_step(
+    step: &WorkflowStep,
+    values: &BTreeMap<String, String>,
+) -> Result<WorkflowStep, String> {
+    map_step_fields(step, |_, value| match value {
+        Some(text) => subst_text(text, values),
+        None => Ok(String::new()),
+    })
+}
+
+impl Workflow {
+    /// Placeholder slots in this workflow's goal and steps.
+    pub fn slots(&self) -> Vec<String> {
+        detect_slots(self)
+    }
+
+    /// Returns a copy with every `{slot}` filled from `values`. Errors when
+    /// any placeholder has no value; never yields a literal `{slot}` action.
+    pub fn instantiate(&self, values: &BTreeMap<String, String>) -> Result<Workflow, String> {
+        let goal = subst_text(&self.goal, values)?;
+        let steps = self
+            .steps
+            .iter()
+            .map(|s| instantiate_step(s, values))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Workflow { goal, steps })
+    }
+}
+
+/// The replayable prefix of a skill.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayPrefix {
+    pub steps: Vec<WorkflowStep>,
+    /// Index of the step where replay stopped (absent when the whole skill is
+    /// replayable).
+    pub stopped_at: Option<usize>,
+    pub reason: Option<String>,
+}
+
+impl ReplayPrefix {
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.stopped_at.is_none()
+    }
+}
+
+/// Instantiates steps from the start of `workflow` while they resolve and pass
+/// `failed`. Stops before the first step whose slot is unresolved (when
+/// `values` is `None` or missing a key) or for which `failed` is true, so the
+/// planner can replay the confirmed prefix and plan the rest live.
+pub fn replay_prefix<F>(
+    workflow: &Workflow,
+    values: Option<&BTreeMap<String, String>>,
+    failed: F,
+) -> ReplayPrefix
+where
+    F: Fn(&WorkflowStep) -> bool,
+{
+    let empty = BTreeMap::new();
+    let values = values.unwrap_or(&empty);
+    let mut steps = Vec::new();
+    for (i, step) in workflow.steps.iter().enumerate() {
+        match instantiate_step(step, values) {
+            Err(reason) => {
+                return ReplayPrefix {
+                    steps,
+                    stopped_at: Some(i),
+                    reason: Some(reason),
+                };
+            }
+            Ok(inst) => {
+                if failed(&inst) {
+                    return ReplayPrefix {
+                        steps,
+                        stopped_at: Some(i),
+                        reason: Some("step failed".into()),
+                    };
+                }
+                steps.push(inst);
+            }
+        }
+    }
+    ReplayPrefix {
+        steps,
+        stopped_at: None,
+        reason: None,
+    }
+}
+
+/// Convenience for slot maps from borrowed pairs.
+pub fn slots_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Negative memory
+// ---------------------------------------------------------------------------
+
+/// Maximum entries kept in the negative-memory store.
+pub const MAX_NEGATIVE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NegativeEntry {
+    pub key: String,
+    pub reason: String,
+    pub count: u32,
+    pub last_seen: u64,
+}
+
+impl NegativeEntry {
+    pub fn hint(&self) -> String {
+        format!("do not repeat {}: {}", self.key, self.reason)
+    }
+}
+
+fn normalize_key(key: &str) -> String {
+    key.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Bounded store of failed steps and reasons, keyed by app/screen/step (free
+/// form, e.g. `app:Safari:press:Share`), persisted as JSON.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NegativeMemory {
+    entries: Vec<NegativeEntry>,
+}
+
+/// Where negative memory lives: beside the workflows.
+pub fn negative_path() -> PathBuf {
+    crate::workflows::path().with_file_name("negative.json")
+}
+
+impl NegativeMemory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&negative_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return Self::default();
+        };
+        let mut entries = Vec::new();
+        for e in v["entries"].as_array().into_iter().flatten() {
+            let Some(key) = e["key"].as_str().map(normalize_key) else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            entries.push(NegativeEntry {
+                key,
+                reason: e["reason"].as_str().unwrap_or("").to_string(),
+                count: e["count"].as_u64().unwrap_or(1).max(1) as u32,
+                last_seen: e["last_seen"].as_u64().unwrap_or(0),
+            });
+        }
+        if entries.len() > MAX_NEGATIVE_ENTRIES {
+            let drop = entries.len() - MAX_NEGATIVE_ENTRIES;
+            entries.drain(0..drop);
+        }
+        Self { entries }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&negative_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let encoded: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "key": e.key,
+                    "reason": e.reason,
+                    "count": e.count,
+                    "last_seen": e.last_seen,
+                })
+            })
+            .collect();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, json!({"entries": encoded}).to_string())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Records a failed step. Returns false for an empty key. The store stays
+    /// bounded: when full, the least recently seen entry is evicted.
+    pub fn record(&mut self, key: &str, reason: &str) -> bool {
+        let key = normalize_key(key);
+        if key.is_empty() {
+            return false;
+        }
+        let now = now_secs();
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
+            e.count = e.count.saturating_add(1);
+            if !reason.trim().is_empty() {
+                e.reason = reason.trim().to_string();
+            }
+            e.last_seen = now;
+        } else {
+            self.entries.push(NegativeEntry {
+                key,
+                reason: reason.trim().to_string(),
+                count: 1,
+                last_seen: now,
+            });
+            if self.entries.len() > MAX_NEGATIVE_ENTRIES {
+                let oldest = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(i, e)| (e.last_seen, *i))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.entries.remove(oldest);
+            }
+        }
+        true
+    }
+
+    pub fn query(&self, key: &str) -> Option<&NegativeEntry> {
+        let key = normalize_key(key);
+        self.entries.iter().find(|e| e.key == key)
+    }
+
+    /// Entries whose key equals or starts with `scope` (e.g. `safari` or
+    /// `safari:share`), for querying per app or screen.
+    pub fn query_scope(&self, scope: &str) -> Vec<&NegativeEntry> {
+        let scope = normalize_key(scope);
+        if scope.is_empty() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|e| e.key == scope || e.key.starts_with(&format!("{scope}:")))
+            .collect()
+    }
+
+    /// A "do not repeat this" hint for one key, if recorded.
+    pub fn hint_for(&self, key: &str) -> Option<String> {
+        self.query(key).map(NegativeEntry::hint)
+    }
+
+    /// Hints for every supplied key that has a record.
+    pub fn hints(&self, keys: &[&str]) -> Vec<String> {
+        keys.iter().filter_map(|k| self.hint_for(k)).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> &[NegativeEntry] {
+        &self.entries
+    }
+}
+
+/// Persisted convenience: record one failed step in the store at `path`.
+pub fn record_failure_at(path: &Path, key: &str, reason: &str) -> Result<(), String> {
+    let mut memory = NegativeMemory::load_from(path);
+    if memory.record(key, reason) {
+        memory.save_to(path)?;
+    }
+    Ok(())
+}
+
+/// Persisted convenience: hint for one key from the store at `path`.
+pub fn hint_at(path: &Path, key: &str) -> Option<String> {
+    NegativeMemory::load_from(path).hint_for(key)
+}
+
+// ---------------------------------------------------------------------------
+// Induction
+// ---------------------------------------------------------------------------
+
+fn unique_slot(slots: &mut Vec<String>, base: &str) -> String {
+    let mut name = base.to_string();
+    let mut n = 2;
+    while slots.contains(&name) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    slots.push(name.clone());
+    name
+}
+
+fn template_field(
+    a: Option<&str>,
+    b: Option<&str>,
+    base: &str,
+    slots: &mut Vec<String>,
+) -> Option<Option<String>> {
+    match (a, b) {
+        (None, None) => Some(None),
+        (Some(x), Some(y)) if x == y => Some(Some(x.to_string())),
+        (Some(_), Some(_)) => Some(Some(format!("{{{}}}", unique_slot(slots, base)))),
+        // One side has the field, the other does not: not a clean template.
+        _ => None,
+    }
+}
+
+fn template_step(
+    a: &WorkflowStep,
+    b: &WorkflowStep,
+    slots: &mut Vec<String>,
+) -> Option<WorkflowStep> {
+    if a.action != b.action {
+        return None;
+    }
+    let goal = template_field(Some(&a.goal), Some(&b.goal), "goal", slots)?;
+    let why = template_field(
+        (!a.why.is_empty()).then_some(a.why.as_str()),
+        (!b.why.is_empty()).then_some(b.why.as_str()),
+        "why",
+        slots,
+    )?;
+    let text = template_field(a.text.as_deref(), b.text.as_deref(), "text", slots)?;
+    let query = template_field(a.query.as_deref(), b.query.as_deref(), "query", slots)?;
+    let url = template_field(a.url.as_deref(), b.url.as_deref(), "url", slots)?;
+    let app = template_field(a.app.as_deref(), b.app.as_deref(), "app", slots)?;
+    let to = template_field(a.to.as_deref(), b.to.as_deref(), "to", slots)?;
+    let key = template_field(a.key.as_deref(), b.key.as_deref(), "key", slots)?;
+    Some(WorkflowStep {
+        action: a.action.clone(),
+        goal: goal.unwrap_or_default(),
+        why: why.unwrap_or_default(),
+        text,
+        key,
+        app,
+        seconds: if a.seconds == b.seconds {
+            a.seconds
+        } else {
+            None
+        },
+        direction: if a.direction == b.direction {
+            a.direction.clone()
+        } else {
+            None
+        },
+        amount: if a.amount == b.amount { a.amount } else { None },
+        to,
+        query,
+        url,
+    })
+}
+
+/// Clusters two similar successful workflows into one slot-parameterized
+/// template. Requires the same number of steps with the same actions and the
+/// same present fields; differing goal/text/query/url/app/to/key/why fields
+/// become `{slot}` placeholders. Returns `None` when the workflows differ
+/// structurally (different length, actions, or set of fields).
+pub fn induce_template(a: &Workflow, b: &Workflow) -> Option<Workflow> {
+    if a.steps.len() != b.steps.len() || a.steps.is_empty() {
+        return None;
+    }
+    let mut slots: Vec<String> = Vec::new();
+    let goal = template_field(Some(&a.goal), Some(&b.goal), "goal", &mut slots)?;
+    let mut steps = Vec::with_capacity(a.steps.len());
+    for (sa, sb) in a.steps.iter().zip(b.steps.iter()) {
+        steps.push(template_step(sa, sb, &mut slots)?);
+    }
+    Some(Workflow {
+        goal: goal.unwrap_or_default(),
+        steps,
+    })
+}
+
+/// Convenience wrapper that also stores the induced slot names.
+pub fn induce_with_meta(a: &Workflow, b: &Workflow) -> Option<(Workflow, SkillMeta)> {
+    let template = induce_template(a, b)?;
+    let slots = detect_slots(&template);
+    let meta = SkillMeta {
+        slots,
+        ..Default::default()
+    };
+    Some((template, meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp(name: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "rustdive-skills-{}-{}-{}",
+            name,
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("negative.json")
+    }
+
+    fn skill() -> Workflow {
+        Workflow {
+            goal: "send a mail to {to} about {topic}".into(),
+            steps: vec![
+                WorkflowStep {
+                    action: "launch".into(),
+                    goal: "Mail".into(),
+                    app: Some("Mail".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "type".into(),
+                    goal: "to field".into(),
+                    to: Some("{to}".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "type".into(),
+                    goal: "subject".into(),
+                    text: Some("About {topic}".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "press".into(),
+                    goal: "Send".into(),
+                    key: Some("Send".into()),
+                    ..Default::default()
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn slots_are_detected_in_order_and_unique() {
+        assert_eq!(detect_slots(&skill()), vec!["to", "topic"]);
+        let s = WorkflowStep {
+            action: "type".into(),
+            goal: "x".into(),
+            text: Some("a {b} c {a} d {b}".into()),
+            query: Some("{a-1} {_c}".into()),
+            ..Default::default()
+        };
+        assert_eq!(step_slots(&s), vec!["b", "a", "a-1", "_c"]);
+        // Not placeholders: empty braces, spaces, punctuation.
+        let s = WorkflowStep {
+            action: "press".into(),
+            goal: "plain {not a slot} {} {bad!}".into(),
+            ..Default::default()
+        };
+        assert!(step_slots(&s).is_empty());
+    }
+
+    #[test]
+    fn instantiate_substitutes_every_field_and_refuses_missing_slots() {
+        let wf = skill();
+        let values = slots_map(&[("to", "anna@example.com"), ("topic", "bicycles")]);
+        let inst = wf.instantiate(&values).unwrap();
+        assert_eq!(inst.goal, "send a mail to anna@example.com about bicycles");
+        assert_eq!(inst.steps[0], wf.steps[0]);
+        assert_eq!(inst.steps[1].to.as_deref(), Some("anna@example.com"));
+        assert_eq!(inst.steps[2].text.as_deref(), Some("About bicycles"));
+        assert_eq!(inst.steps[3], wf.steps[3]);
+        // No placeholder survived anywhere.
+        assert!(detect_slots(&inst).is_empty());
+
+        let partial = slots_map(&[("to", "anna@example.com")]);
+        let err = wf.instantiate(&partial).unwrap_err();
+        assert!(err.contains("topic"), "error names the missing slot: {err}");
+
+        // Extra values are harmless.
+        let extra = slots_map(&[("to", "x"), ("topic", "y"), ("unused", "z")]);
+        assert!(wf.instantiate(&extra).is_ok());
+    }
+
+    #[test]
+    fn a_workflow_without_slots_instantiates_unchanged() {
+        let wf = Workflow {
+            goal: "open notes".into(),
+            steps: vec![WorkflowStep {
+                action: "launch".into(),
+                goal: "Notes".into(),
+                ..Default::default()
+            }],
+        };
+        assert!(wf.slots().is_empty());
+        let inst = wf.instantiate(&slots_map(&[])).unwrap();
+        assert_eq!(inst, wf);
+    }
+
+    #[test]
+    fn replay_prefix_stops_at_unresolved_or_failed_step() {
+        let wf = skill();
+        let values = slots_map(&[("to", "anna@example.com"), ("topic", "bicycles")]);
+        // Whole skill replays when nothing fails.
+        let full = replay_prefix(&wf, Some(&values), |_| false);
+        assert!(full.complete());
+        assert_eq!(full.len(), 4);
+        assert_eq!(full.stopped_at, None);
+
+        // Stop at the failed second step: only the first step is replayable.
+        let stopped = replay_prefix(&wf, Some(&values), |s| s.action == "type");
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped.stopped_at, Some(1));
+        assert_eq!(stopped.reason.as_deref(), Some("step failed"));
+        assert!(!stopped.complete());
+
+        // Missing slot values stop before the first unresolved step.
+        let none = replay_prefix(&wf, None, |_| false);
+        assert_eq!(none.len(), 1);
+        assert_eq!(none.stopped_at, Some(1));
+        assert!(none.reason.unwrap().contains("to"));
+
+        // Partial values stop at the step using the missing slot (step 2).
+        let partial = slots_map(&[("to", "anna@example.com")]);
+        let p = replay_prefix(&wf, Some(&partial), |_| false);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.stopped_at, Some(2));
+        assert!(p.reason.unwrap().contains("topic"));
+    }
+
+    #[test]
+    fn negative_memory_appends_queries_bounds_and_persists() {
+        let path = temp("negative");
+        let mut mem = NegativeMemory::new();
+        assert!(mem.is_empty());
+        assert!(!mem.record("   ", "empty"));
+        assert!(mem.record("Safari: Share", "Share button disabled"));
+        assert!(mem.record("safari:  share", "still disabled"));
+        let e = mem.query("SAFARI: SHARE").unwrap();
+        assert_eq!(e.count, 2);
+        assert_eq!(e.reason, "still disabled");
+        assert_eq!(mem.len(), 1);
+        let hint = mem.hint_for("safari: share").unwrap();
+        assert!(hint.starts_with("do not repeat"));
+        assert!(hint.contains("still disabled"));
+        assert_eq!(mem.hints(&["safari: share", "absent"]).len(), 1);
+
+        mem.record("safari: open tab", "no tab bar");
+        mem.record("notes: save", "dialog hidden");
+        assert_eq!(mem.query_scope("safari").len(), 2);
+        assert_eq!(mem.query_scope("Safari: share").len(), 1);
+        assert_eq!(mem.query_scope("notes").len(), 1);
+        assert!(mem.query_scope("").is_empty());
+
+        mem.save_to(&path).unwrap();
+        let back = NegativeMemory::load_from(&path);
+        assert_eq!(back, mem);
+        assert_eq!(back.query("notes: save").unwrap().reason, "dialog hidden");
+
+        // Persisted convenience helpers.
+        record_failure_at(&path, "mail: send", "offline").unwrap();
+        assert!(hint_at(&path, "mail: send").unwrap().contains("offline"));
+
+        // Bounded: MAX entries, oldest evicted first.
+        let path = temp("bounded");
+        let mut mem = NegativeMemory::new();
+        for i in 0..(MAX_NEGATIVE_ENTRIES + 6) {
+            mem.record(&format!("app: step {i}"), "failed");
+        }
+        assert_eq!(mem.len(), MAX_NEGATIVE_ENTRIES);
+        assert!(mem.query("app: step 0").is_none(), "oldest evicted");
+        assert!(
+            mem.query(&format!("app: step {}", MAX_NEGATIVE_ENTRIES + 5))
+                .is_some()
+        );
+        mem.save_to(&path).unwrap();
+        assert_eq!(NegativeMemory::load_from(&path).len(), MAX_NEGATIVE_ENTRIES);
+        // Missing or corrupt file loads empty.
+        assert!(NegativeMemory::load_from(&path.with_file_name("nope.json")).is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(NegativeMemory::load_from(&path).is_empty());
+    }
+
+    #[test]
+    fn induction_clusters_two_similar_workflows_into_slots() {
+        let a = Workflow {
+            goal: "write note about cats".into(),
+            steps: vec![
+                WorkflowStep {
+                    action: "launch".into(),
+                    goal: "Notes".into(),
+                    app: Some("Notes".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "type".into(),
+                    goal: "write text".into(),
+                    text: Some("cats sleep".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let b = Workflow {
+            goal: "write note about dogs".into(),
+            steps: vec![
+                WorkflowStep {
+                    action: "launch".into(),
+                    goal: "Notes".into(),
+                    app: Some("Notes".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "type".into(),
+                    goal: "write text".into(),
+                    text: Some("dogs bark".into()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let template = induce_template(&a, &b).unwrap();
+        assert_eq!(template.slots(), vec!["goal", "text"]);
+        assert_eq!(template.goal, "{goal}");
+        assert_eq!(template.steps[0].app.as_deref(), Some("Notes"));
+        assert_eq!(template.steps[1].text.as_deref(), Some("{text}"));
+        let inst = template
+            .instantiate(&slots_map(&[
+                ("goal", "write note about birds"),
+                ("text", "birds sing"),
+            ]))
+            .unwrap();
+        assert_eq!(inst.goal, "write note about birds");
+        assert_eq!(inst.steps[1].text.as_deref(), Some("birds sing"));
+
+        let (_, meta) = induce_with_meta(&a, &b).unwrap();
+        assert_eq!(meta.slots, vec!["goal", "text"]);
+
+        // Identical workflows induce without slots.
+        let same = induce_template(&a, &a).unwrap();
+        assert!(same.slots().is_empty());
+        assert_eq!(same, a);
+
+        // Structurally different workflows are refused.
+        let mut longer = b.clone();
+        longer.steps.push(WorkflowStep {
+            action: "press".into(),
+            goal: "Save".into(),
+            ..Default::default()
+        });
+        assert!(induce_template(&a, &longer).is_none());
+        let mut other_action = b.clone();
+        other_action.steps[1].action = "press".into();
+        assert!(induce_template(&a, &other_action).is_none());
+        let mut missing_field = b.clone();
+        missing_field.steps[0].app = None;
+        assert!(induce_template(&a, &missing_field).is_none());
+    }
+}

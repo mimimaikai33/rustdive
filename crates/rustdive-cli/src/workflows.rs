@@ -36,6 +36,85 @@ pub struct Workflow {
     pub steps: Vec<WorkflowStep>,
 }
 
+/// Small per-workflow skill record: parameter slots and outcome statistics.
+///
+/// Kept beside the workflow (stored under `"skill"` in `workflows.json`) so the
+/// `Workflow` shape stays exactly `{ goal, steps }` for existing callers. Older
+/// files without this record load with defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillMeta {
+    pub slots: Vec<String>,
+    pub successes: u32,
+    pub failures: u32,
+    pub last_used: Option<u64>,
+    pub version: u32,
+}
+
+impl Default for SkillMeta {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            successes: 0,
+            failures: 0,
+            last_used: None,
+            version: 1,
+        }
+    }
+}
+
+impl SkillMeta {
+    /// Poor track record: at least two failures and more failures than
+    /// successes. Such a skill should not be auto-replayed.
+    pub fn is_unreliable(&self) -> bool {
+        self.failures >= 2 && self.failures > self.successes
+    }
+
+    fn from_json(v: &Value) -> Self {
+        let mut meta = Self::default();
+        if let Some(slots) = v.get("slots").and_then(Value::as_array) {
+            meta.slots = slots
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        meta.successes = v
+            .get("successes")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        meta.failures = v
+            .get("failures")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        meta.last_used = v.get("last_used").and_then(Value::as_u64);
+        meta.version = v
+            .get("version")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1);
+        meta
+    }
+
+    fn to_json(&self) -> Value {
+        let mut out = json!({
+            "slots": self.slots,
+            "successes": self.successes,
+            "failures": self.failures,
+            "version": self.version,
+        });
+        if let Some(obj) = out.as_object_mut()
+            && let Some(last) = self.last_used
+        {
+            obj.insert("last_used".into(), json!(last));
+        }
+        out
+    }
+}
+
 /// Where the workflows live: beside the journal and the brake.
 pub fn path() -> PathBuf {
     crate::serve::journal_path().with_file_name("workflows.json")
@@ -202,9 +281,8 @@ fn step_to_json(s: &WorkflowStep) -> Value {
     out
 }
 
-/// Reads the workflows from a file. Unreadable or older entries are skipped,
-/// never invented.
-pub fn load_from(path: &Path) -> Vec<Workflow> {
+/// Workflows plus their skill metadata, as stored on disk.
+fn load_entries_from(path: &Path) -> Vec<(Workflow, SkillMeta)> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -221,24 +299,52 @@ pub fn load_from(path: &Path) -> Vec<Workflow> {
             .filter_map(step_from_json)
             .collect();
         if !goal.is_empty() && !steps.is_empty() {
-            out.push(Workflow { goal, steps });
+            let meta = entry
+                .get("skill")
+                .map(SkillMeta::from_json)
+                .unwrap_or_default();
+            out.push((Workflow { goal, steps }, meta));
         }
     }
     out
+}
+
+/// Reads the workflows from a file. Unreadable or older entries are skipped,
+/// never invented.
+pub fn load_from(path: &Path) -> Vec<Workflow> {
+    load_entries_from(path)
+        .into_iter()
+        .map(|(w, _)| w)
+        .collect()
 }
 
 pub fn load() -> Vec<Workflow> {
     load_from(&path())
 }
 
-/// Writes the list atomically: a crash cannot leave half a workflow behind.
-fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
-    let encoded: Vec<Value> = all
+/// Reads workflows together with their skill metadata.
+pub fn load_with_meta_from(path: &Path) -> Vec<(Workflow, SkillMeta)> {
+    load_entries_from(path)
+}
+
+/// Skill metadata for one recorded workflow goal (case-insensitive).
+pub fn meta_for(path: &Path, goal: &str) -> Option<SkillMeta> {
+    let wanted = goal.trim().to_lowercase();
+    load_entries_from(path)
+        .into_iter()
+        .find(|(w, _)| w.goal.to_lowercase() == wanted)
+        .map(|(_, m)| m)
+}
+
+/// Writes the entries atomically: a crash cannot leave half a workflow behind.
+fn store_entries(path: &Path, entries: &[(Workflow, SkillMeta)]) -> Result<(), String> {
+    let encoded: Vec<Value> = entries
         .iter()
-        .map(|w| {
+        .map(|(w, meta)| {
             json!({
                 "goal": w.goal,
                 "steps": w.steps.iter().map(step_to_json).collect::<Vec<_>>(),
+                "skill": meta.to_json(),
             })
         })
         .collect();
@@ -251,24 +357,91 @@ fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Writes a plain workflow list, preserving existing metadata for kept goals.
+fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
+    let existing = load_entries_from(path);
+    let entries: Vec<(Workflow, SkillMeta)> = all
+        .iter()
+        .map(|w| {
+            let meta = existing
+                .iter()
+                .find(|(old, _)| old.goal.to_lowercase() == w.goal.to_lowercase())
+                .map(|(_, m)| m.clone())
+                .unwrap_or_default();
+            (w.clone(), meta)
+        })
+        .collect();
+    store_entries(path, &entries)
+}
+
 /// Appends or replaces a workflow with the same goal (case-insensitive) and
-/// keeps at most `MAX_WORKFLOWS` entries, oldest dropped first.
+/// keeps at most `MAX_WORKFLOWS` entries, oldest dropped first. Existing skill
+/// metadata for a replaced goal is kept.
 pub fn save_to(path: &Path, workflow: &Workflow) -> Result<(), String> {
     if workflow.goal.trim().is_empty() || workflow.steps.is_empty() {
         return Err("a workflow needs a goal and at least one step".into());
     }
-    let mut all = load_from(path);
-    all.retain(|w| w.goal.to_lowercase() != workflow.goal.to_lowercase());
-    all.push(workflow.clone());
-    if all.len() > MAX_WORKFLOWS {
-        let drop = all.len() - MAX_WORKFLOWS;
-        all.drain(0..drop);
+    let mut entries = load_entries_from(path);
+    let key = workflow.goal.to_lowercase();
+    let meta = entries
+        .iter()
+        .find(|(w, _)| w.goal.to_lowercase() == key)
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
+    entries.retain(|(w, _)| w.goal.to_lowercase() != key);
+    entries.push((workflow.clone(), meta));
+    if entries.len() > MAX_WORKFLOWS {
+        let drop = entries.len() - MAX_WORKFLOWS;
+        entries.drain(0..drop);
     }
-    store(path, &all)
+    store_entries(path, &entries)
 }
 
 pub fn save(workflow: &Workflow) -> Result<(), String> {
     save_to(&path(), workflow)
+}
+
+/// Records one outcome for the workflow with this goal: success or failure
+/// increments, `last_used` is set to now (Unix seconds).
+pub fn record_outcome_at(path: &Path, goal: &str, success: bool) -> Result<SkillMeta, String> {
+    let key = goal.trim().to_lowercase();
+    let mut entries = load_entries_from(path);
+    let Some((_, meta)) = entries
+        .iter_mut()
+        .find(|(w, _)| w.goal.to_lowercase() == key)
+    else {
+        return Err(format!("no recorded workflow for goal: {goal}"));
+    };
+    if success {
+        meta.successes = meta.successes.saturating_add(1);
+    } else {
+        meta.failures = meta.failures.saturating_add(1);
+    }
+    meta.last_used = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    let updated = meta.clone();
+    store_entries(path, &entries)?;
+    Ok(updated)
+}
+
+/// Stores parameter slot names for a recorded workflow.
+pub fn set_slots_at(path: &Path, goal: &str, slots: Vec<String>) -> Result<SkillMeta, String> {
+    let key = goal.trim().to_lowercase();
+    let mut entries = load_entries_from(path);
+    let Some((_, meta)) = entries
+        .iter_mut()
+        .find(|(w, _)| w.goal.to_lowercase() == key)
+    else {
+        return Err(format!("no recorded workflow for goal: {goal}"));
+    };
+    meta.slots = slots;
+    let updated = meta.clone();
+    store_entries(path, &entries)?;
+    Ok(updated)
 }
 
 /// Forgets one workflow by its goal. `Ok(false)` when nothing matched.
@@ -468,5 +641,82 @@ mod tests {
         all.clear();
         store(&path, &all).unwrap();
         assert!(load_from(&path).is_empty());
+    }
+
+    fn simple_wf(goal: &str) -> Workflow {
+        Workflow {
+            goal: goal.into(),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Save".into(),
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn skill_meta_defaults_for_older_files_and_round_trips() {
+        let path = temp("meta-old");
+        std::fs::write(
+            &path,
+            json!({"workflows": [{"goal": "old goal", "steps": [{"action": "launch", "goal": "Notes"}]}]})
+                .to_string(),
+        )
+        .unwrap();
+        let meta = meta_for(&path, "OLD GOAL").unwrap();
+        assert_eq!(meta, SkillMeta::default());
+        assert_eq!(meta.version, 1);
+        assert!(!meta.is_unreliable());
+
+        let path = temp("meta-roundtrip");
+        save_to(&path, &simple_wf("save doc")).unwrap();
+        set_slots_at(&path, "save doc", vec!["name".into(), "app".into()]).unwrap();
+        let m = record_outcome_at(&path, "save doc", true).unwrap();
+        assert_eq!(m.successes, 1);
+        assert_eq!(m.failures, 0);
+        assert!(m.last_used.is_some());
+        let back = meta_for(&path, "Save Doc").unwrap();
+        assert_eq!(back.slots, vec!["name".to_string(), "app".to_string()]);
+        assert_eq!(back.successes, 1);
+        assert_eq!(back, m);
+        // Plain load still yields the workflow unchanged.
+        assert_eq!(load_from(&path), vec![simple_wf("save doc")]);
+    }
+
+    #[test]
+    fn recording_outcomes_increments_and_flags_unreliable_skills() {
+        let path = temp("meta-outcome");
+        save_to(&path, &simple_wf("flaky")).unwrap();
+        assert!(record_outcome_at(&path, "missing", true).is_err());
+        record_outcome_at(&path, "flaky", false).unwrap();
+        let m = record_outcome_at(&path, "flaky", false).unwrap();
+        assert_eq!((m.successes, m.failures), (0, 2));
+        assert!(m.is_unreliable());
+        record_outcome_at(&path, "flaky", true).unwrap();
+        let m = record_outcome_at(&path, "flaky", true).unwrap();
+        assert_eq!((m.successes, m.failures), (2, 2));
+        assert!(!m.is_unreliable(), "equal record is still usable");
+        record_outcome_at(&path, "flaky", true).unwrap();
+        let m = meta_for(&path, "flaky").unwrap();
+        assert_eq!(m.successes, 3);
+        assert!(!m.is_unreliable());
+    }
+
+    #[test]
+    fn saving_and_deleting_keep_or_drop_meta_consistently() {
+        let path = temp("meta-keep");
+        save_to(&path, &simple_wf("one")).unwrap();
+        save_to(&path, &simple_wf("two")).unwrap();
+        record_outcome_at(&path, "one", true).unwrap();
+        record_outcome_at(&path, "two", false).unwrap();
+        // Re-saving the same goal keeps its stats.
+        save_to(&path, &simple_wf("ONE")).unwrap();
+        assert_eq!(meta_for(&path, "one").unwrap().successes, 1);
+        // Removing one keeps the other's meta via store.
+        let mut all = load_from(&path);
+        all.retain(|w| w.goal.to_lowercase() != "one");
+        store(&path, &all).unwrap();
+        assert!(meta_for(&path, "one").is_none());
+        assert_eq!(meta_for(&path, "two").unwrap().failures, 1);
     }
 }

@@ -38,6 +38,7 @@ pub mod safety;
 pub mod say;
 pub mod see;
 pub mod serve;
+pub mod skills;
 pub mod stream;
 pub mod task;
 pub mod text;
