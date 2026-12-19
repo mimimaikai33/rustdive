@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Harbor Office Supply — Orders</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">Harbor Office Supply</div>
+    <nav>
+      <a href="/index.html">Home</a>
+      <a href="/shop.html">Supplies</a>
+      <a href="/orders.html">Orders</a>
+      <a href="/account.html">Account</a>
+      <a href="/bestellungen.html">Bestellungen (DE)</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Orders</h1>
+    <p class="lede">Open and recently closed depot orders. Status updates are visible to the customer portal.</p>
+
+    <table>
+      <thead>
+        <tr><th>Order</th><th>Items</th><th>Date</th><th>Status</th><th>Action</th></tr>
+      </thead>
+      <tbody>
+        <tr data-order-row="4711">
+          <td>#4711</td>
+          <td>Kaffee &amp; Tee</td>
+          <td>14.12.2026</td>
+          <td class="order-status">In transit</td>
+          <td class="order-action"><button>Mark 4711 as shipped</button></td>
+        </tr>
+        <tr data-order-row="4712">
+          <td>#4712</td>
+          <td>Filter paper</td>
+          <td>11.12.2026</td>
+          <td class="order-status">Delivered</td>
+          <td class="order-action"></td>
+        </tr>
+      </tbody>
+    </table>
+  </main>
+  <footer>Harbor Office Supply · internal order desk · ext. 4412</footer>
+</body>
+</html>

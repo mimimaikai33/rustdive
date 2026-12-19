@@ -2141,19 +2141,28 @@ fn one_step(
     }
 
     // A model that keeps proposing the same press/click on a target that
-    // already went through is looping, not asking for a second click: a second
-    // click on "Send" or "Delete" is never what the person meant.
-    if matches!(proposal.action.as_str(), "press" | "click" | "double_click")
-        && round.history.iter().any(|last| {
-            let goal_now = press_goal_key(&proposal.goal);
-            let goal_was = press_goal_key(&last.goal);
-            !goal_now.is_empty() && goal_now == goal_was && matches!(last.result, "sent" | "green")
-        })
-    {
-        let mut r = report(round, &proposal, None, Stop::Repeat.tag(), model_ms, t_step);
-        r.note = "the same step again — not clicked twice".to_string();
-        say!(on, "  {}", r.note);
-        return Ok(StepEnd::Stop(r, Stop::Repeat));
+    // already went through is looping, not asking for a second click — unless
+    // the goal asks for that target more than once ("Add, then Add, then Save").
+    // Confirmed presses are budgeted against the goal text, not banned forever.
+    if matches!(proposal.action.as_str(), "press" | "click" | "double_click") {
+        let goal_now = press_goal_key(&proposal.goal);
+        let confirmed = round
+            .history
+            .iter()
+            .filter(|last| {
+                let goal_was = press_goal_key(&last.goal);
+                !goal_now.is_empty()
+                    && goal_now == goal_was
+                    && matches!(last.result, "sent" | "green")
+            })
+            .count();
+        let budget = goal_action_budget(round.goal, &proposal.goal);
+        if !goal_now.is_empty() && confirmed >= budget {
+            let mut r = report(round, &proposal, None, Stop::Repeat.tag(), model_ms, t_step);
+            r.note = "the same step again — not clicked twice".to_string();
+            say!(on, "  {}", r.note);
+            return Ok(StepEnd::Stop(r, Stop::Repeat));
+        }
     }
 
     // Non-target typed actions: read, wait, type, key, launch, switch_app,
@@ -2185,20 +2194,25 @@ fn one_step(
         // not recognise its own result. Sending the same text, key or launch
         // twice is never what the person asked for; the history is right there.
         let launch = matches!(proposal.action.as_str(), "launch" | "switch_app");
-        let same_as_last = round.history.iter().any(|last| {
-            let goal_now = proposal.goal.trim().to_lowercase();
-            let goal_was = last.goal.trim().to_lowercase();
-            let same_goal = if launch {
-                same_app_name(&goal_now, &goal_was)
-            } else {
-                goal_now == goal_was
-            };
-            same_goal
-                && !goal_now.is_empty()
-                && last.action == proposal.action
-                && matches!(last.result, "sent" | "green")
-        });
-        if same_as_last {
+        let goal_now = proposal.goal.trim().to_lowercase();
+        let confirmed = round
+            .history
+            .iter()
+            .filter(|last| {
+                let goal_was = last.goal.trim().to_lowercase();
+                let same_goal = if launch {
+                    same_app_name(&goal_now, &goal_was)
+                } else {
+                    goal_now == goal_was
+                };
+                same_goal
+                    && !goal_now.is_empty()
+                    && last.action == proposal.action
+                    && matches!(last.result, "sent" | "green")
+            })
+            .count();
+        let budget = goal_action_budget(round.goal, &proposal.goal);
+        if !goal_now.is_empty() && confirmed >= budget {
             let mut r = report(round, &proposal, None, Stop::Repeat.tag(), model_ms, t_step);
             r.note = "the same step again — not sent twice".to_string();
             say!(on, "  {}", r.note);
@@ -3356,6 +3370,38 @@ fn check_done(
         return Ok(());
     }
 
+    // Required repetitions: a goal that asks for the same control more than
+    // once ("Add, then Add, then Save", "Save twice") cannot end done while
+    // fewer confirmed steps for that target exist.
+    let mut seen_keys: Vec<String> = Vec::new();
+    for r in history
+        .iter()
+        .filter(|r| matches!(r.result, "green" | "sent"))
+    {
+        let key = confirmed_step_key(r);
+        if key.is_empty() || seen_keys.contains(&key) {
+            continue;
+        }
+        seen_keys.push(key.clone());
+        let confirmed = history
+            .iter()
+            .filter(|o| matches!(o.result, "green" | "sent") && confirmed_step_key(o) == key)
+            .count();
+        let budget = goal_action_budget(goal, &r.goal);
+        if confirmed < budget {
+            return Err(format!(
+                "done claimed, but the goal asks for {} {budget} times and only {confirmed} is confirmed",
+                action_target_display(&r.goal)
+            ));
+        }
+    }
+
+    // Ordered goal clauses ("Add, then Save"): a later clause whose tokens are
+    // exactly a listed control's name must have been attempted before done.
+    if let Some(note) = missing_ordered_control(goal, nodes, menus, history) {
+        return Err(note);
+    }
+
     let explicit_proof = accept.is_some_and(Acceptance::has_external_proof);
     let mut uncovered: Vec<String> = Vec::new();
     for r in history.iter().filter(|r| is_unverified_step(r)) {
@@ -3679,6 +3725,10 @@ Rules:
   reply, a summary), compose that finished content yourself and put it in
   "text"; never type the instruction itself.
 - "goal" is the element name copied from the list; never invent or rename one.
+- Never invent text and never type into a field unless the Goal names the
+  exact text to type or explicitly asks to enter or set something. If the Goal
+  only names controls or buttons to press, press them and do not type into
+  unrelated fields such as "Name".
 - Never name a key combination or a coordinate.
 - To create a new note in Notes: launch or switch to Notes, press the app's
   menu command for a new note (for example "Neue Notiz" or "New Note"); when
@@ -4919,6 +4969,297 @@ fn press_goal_key(goal: &str) -> String {
         }
     }
     key.trim_matches(['"', '\'']).trim().to_string()
+}
+
+/// Target label for a note, without role prefix or quotes, case preserved.
+fn action_target_display(target: &str) -> String {
+    let mut key = target.trim();
+    for role in [
+        "button ",
+        "radio button ",
+        "checkbox ",
+        "check box ",
+        "link ",
+        "menu item ",
+        "tab ",
+        "text field ",
+        "static text ",
+        "image ",
+        "window ",
+    ] {
+        if let Some(prefix) = key.get(..role.len())
+            && prefix.eq_ignore_ascii_case(role)
+        {
+            key = key[role.len()..].trim();
+            break;
+        }
+    }
+    key.trim_matches(['"', '\'']).trim().to_string()
+}
+
+/// Splits a goal into action clauses for repetition budgets: punctuation and
+/// sequence/joining words end a clause, so a count word in a later clause
+/// ("Add, Save twice") never attaches to an earlier target.
+fn budget_clauses(text: &str) -> Vec<Vec<String>> {
+    const CONNECTORS: &[&str] = &[
+        "then",
+        "dann",
+        "danach",
+        "anschliessend",
+        "anschließend",
+        "afterwards",
+        "followed",
+        "and",
+        "und",
+    ];
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut word = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            let w = std::mem::take(&mut word).to_lowercase();
+            if CONNECTORS.contains(&w.as_str()) {
+                if !cur.is_empty() {
+                    clauses.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(w);
+            }
+        }
+        if !c.is_whitespace() && !cur.is_empty() {
+            clauses.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        clauses.push(cur);
+    }
+    if clauses.is_empty() {
+        clauses.push(Vec::new());
+    }
+    clauses
+}
+
+/// Start indices of non-overlapping phrase occurrences in `hay`.
+fn phrase_positions(hay: &[String], needle: &[String]) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == *needle {
+            out.push(i);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Repetition count named at `i`, if any. Single words and two-word German
+/// markers ("noch einmal", "einmal mehr") both count.
+fn repeat_marker_at(words: &[String], i: usize) -> Option<usize> {
+    let next = words.get(i + 1).map(String::as_str);
+    match words[i].as_str() {
+        "noch" if next == Some("einmal") => return Some(2),
+        "einmal" if next == Some("mehr") => return Some(2),
+        "once" if next == Some("more") => return Some(2),
+        _ => {}
+    }
+    match words[i].as_str() {
+        "twice" | "two" | "2" | "again" | "repeat" | "nochmal" | "nochmal," | "wiederholen"
+        | "wieder" | "zweimal" | "zwei" => Some(2),
+        "three" | "3" | "thrice" | "dreimal" | "drei" => Some(3),
+        "four" | "4" | "viermal" | "vier" => Some(4),
+        _ => None,
+    }
+}
+
+/// Repetition count attached to a phrase occurrence, looking at the same
+/// clause just before and after it (two tokens left, three tokens right).
+fn repeat_count_near(words: &[String], start: usize, len: usize) -> Option<usize> {
+    let mut count: Option<usize> = None;
+    let left = start.saturating_sub(2);
+    let right = (start + len + 3).min(words.len());
+    for i in left..start {
+        if let Some(n) = repeat_marker_at(words, i) {
+            count = Some(count.map_or(n, |c| c.max(n)));
+        }
+    }
+    for i in start + len..right {
+        if let Some(n) = repeat_marker_at(words, i) {
+            count = Some(count.map_or(n, |c| c.max(n)));
+        }
+    }
+    count
+}
+
+/// How many times the goal asks for this target/action.
+///
+/// Each whole-phrase occurrence of the target in the goal counts once, and an
+/// adjacent repetition word or number grows that occurrence ("Add twice" -> 2,
+/// "dreimal Speichern" -> 3). A goal that never names the target keeps the old
+/// guard floor of one.
+fn goal_action_budget(goal: &str, target: &str) -> usize {
+    let key = press_goal_key(target);
+    let needle: Vec<String> = key
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if needle.is_empty() {
+        return 1;
+    }
+    let clauses = budget_clauses(goal);
+    let mut budget = 0usize;
+    let mut occurrences = 0usize;
+    for clause in &clauses {
+        for start in phrase_positions(clause, &needle) {
+            occurrences += 1;
+            let n = repeat_count_near(clause, start, needle.len()).unwrap_or(1);
+            budget += n.max(1);
+        }
+    }
+    if occurrences == 0 {
+        // A target that itself contains a joining word ("Find and Replace")
+        // spans the clause split; count flat occurrences at one each.
+        let flat: Vec<String> = clauses.iter().flatten().cloned().collect();
+        occurrences = phrase_positions(&flat, &needle).len();
+        budget = occurrences;
+    }
+    if occurrences == 0 {
+        return 1;
+    }
+    budget.max(1)
+}
+
+/// History key under which confirmed steps are counted against the goal: the
+/// same target normalization the repeat guards use.
+fn confirmed_step_key(r: &Report) -> String {
+    if matches!(r.action.as_str(), "press" | "click" | "double_click") {
+        let key = press_goal_key(&r.goal);
+        if key.is_empty() {
+            String::new()
+        } else {
+            format!("tap:{key}")
+        }
+    } else {
+        let goal = r.goal.trim().to_lowercase();
+        if goal.is_empty() {
+            String::new()
+        } else {
+            format!("{}:{goal}", r.action)
+        }
+    }
+}
+
+/// Goal clauses separated by an ordered sequence word ("then", "dann", ...).
+/// Returns `None` when the goal names no such sequence.
+fn sequence_clauses(text: &str) -> Option<Vec<Vec<String>>> {
+    const SEQUENCE: &[&str] = &[
+        "then",
+        "dann",
+        "danach",
+        "anschliessend",
+        "anschließend",
+        "afterwards",
+        "followed",
+    ];
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut ordered = false;
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_alphanumeric() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            let w = std::mem::take(&mut word).to_lowercase();
+            if SEQUENCE.contains(&w.as_str()) {
+                ordered = true;
+                if !cur.is_empty() {
+                    clauses.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(w);
+            }
+        }
+        if !c.is_whitespace() && !cur.is_empty() {
+            clauses.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        clauses.push(cur);
+    }
+    ordered.then_some(clauses)
+}
+
+/// A later clause in an ordered goal that is exactly a listed control's name
+/// (filler words like "the"/"click" ignored) and was never attempted.
+fn missing_ordered_control(
+    goal: &str,
+    nodes: &[Node],
+    menus: &[Node],
+    history: &[Report],
+) -> Option<String> {
+    let clauses = sequence_clauses(goal)?;
+    if clauses.len() < 2 {
+        return None;
+    }
+    const FILLER: &[&str] = &[
+        "the", "a", "an", "button", "click", "press", "please", "bitte", "den", "die", "das",
+        "der", "auf", "druecke", "drücke", "klicke", "knopf", "taste", "it", "to", "push",
+    ];
+    let trimmed = |words: &[String]| -> Vec<String> {
+        words
+            .iter()
+            .filter(|w| !FILLER.contains(&w.as_str()))
+            .cloned()
+            .collect()
+    };
+    let attempted: Vec<String> = history
+        .iter()
+        .filter(|r| matches!(r.result, "green" | "sent"))
+        .map(|r| press_goal_key(&r.goal))
+        .filter(|k| !k.is_empty())
+        .collect();
+    for clause in clauses.iter().skip(1) {
+        let rest = trimmed(clause);
+        if rest.is_empty() {
+            continue;
+        }
+        for node in nodes.iter().chain(menus.iter()) {
+            if !node.is_target() || !node.enabled {
+                continue;
+            }
+            let Some(name) = on_screen(node) else {
+                continue;
+            };
+            let key = press_goal_key(&name);
+            let label_words: Vec<String> = key
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect();
+            if label_words.is_empty() || trimmed(&label_words) != rest {
+                continue;
+            }
+            if !attempted.contains(&key) {
+                return Some(format!(
+                    "done claimed, but the goal names {:?} after \"then\" and it was never attempted",
+                    action_target_display(&name)
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn same_app_name(a: &str, b: &str) -> bool {
@@ -6665,6 +7006,222 @@ mod tests {
         let summary = drive(&mut host, "open rechner", Some(&mut model), &s);
         assert_eq!(summary.stop, Stop::Repeat);
         assert_eq!(host.gestartet, vec!["Calculator".to_string()]);
+    }
+
+    /// The repeat budget counts goal occurrences and repetition words/numbers
+    /// in English and German, per clause; an unnamed target keeps the floor.
+    #[test]
+    fn repeat_budget_follows_the_goal() {
+        assert_eq!(goal_action_budget("Add, then Add, then Save", "Add"), 2);
+        assert_eq!(goal_action_budget("Add, then Add, then Save", "Save"), 1);
+        assert_eq!(
+            goal_action_budget("Add, then Save, then Delete all, then Save", "Save"),
+            2
+        );
+        assert_eq!(
+            goal_action_budget("Add, then Save, then Delete all, then Save", "Delete all"),
+            1
+        );
+        assert_eq!(goal_action_budget("Add, then Save", "Add"), 1);
+        assert_eq!(
+            goal_action_budget("Hinzufügen, dann Speichern", "Hinzufügen"),
+            1
+        );
+        assert_eq!(
+            goal_action_budget("Hinzufügen, dann Speichern", "Speichern"),
+            1
+        );
+        assert_eq!(goal_action_budget("Add twice, then Save", "Add"), 2);
+        assert_eq!(goal_action_budget("Add twice, then Save", "Save"), 1);
+        assert_eq!(goal_action_budget("Add again", "Add"), 2);
+        assert_eq!(goal_action_budget("Speichern zweimal", "Speichern"), 2);
+        assert_eq!(goal_action_budget("zweimal Hinzufügen", "Hinzufügen"), 2);
+        assert_eq!(goal_action_budget("Speichern noch einmal", "Speichern"), 2);
+        assert_eq!(goal_action_budget("Save three times", "Save"), 3);
+        assert_eq!(goal_action_budget("dreimal Speichern", "Speichern"), 3);
+        assert_eq!(goal_action_budget("press Save", "Button \"Save\""), 1);
+        assert_eq!(goal_action_budget("press 7", "7"), 1);
+        assert_eq!(goal_action_budget("press Save twice", "Foo"), 1);
+        assert_eq!(goal_action_budget("Add, Save twice", "Add"), 1);
+        assert_eq!(goal_action_budget("Add, Save twice", "Save"), 2);
+    }
+
+    /// "Add, then Add, then Save" allows two Adds and blocks a third, then the
+    /// Save still goes through.
+    #[test]
+    fn goal_driven_repeat_allows_two_adds_and_blocks_the_third() {
+        let path = journal("zwei-adds");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![
+            step("Add"),
+            step("Add"),
+            step("Add"),
+            step("Add"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Repeat, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 2, "two Adds, the third is refused");
+    }
+
+    /// Two Adds then Save finish the goal as done when the model cooperates.
+    #[test]
+    fn goal_driven_repeat_completes_add_twice_then_save() {
+        let path = journal("zwei-adds-done");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Add"), step("Add"), step("Save"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 3);
+    }
+
+    /// Save, Delete all, Save is allowed: the goal asks for two Saves and the
+    /// second is not blocked by the first.
+    #[test]
+    fn goal_driven_repeat_allows_save_after_delete_all() {
+        let path = journal("save-reset-save");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save"), knopf("Delete all")]);
+        let mut model = Skript::neu(vec![
+            step("Add"),
+            step("Save"),
+            step("Delete all"),
+            step("Save"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Add, then Save, then Delete all, then Save",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 4);
+    }
+
+    /// Early done after Delete all is rejected while the goal's second Save is
+    /// still missing.
+    #[test]
+    fn early_done_is_rejected_when_a_required_repeat_is_missing() {
+        let path = journal("fruehes-done");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save"), knopf("Delete all")]);
+        let mut model = Skript::neu(vec![
+            step("Add"),
+            step("Save"),
+            step("Delete all"),
+            done(),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Add, then Save, then Delete all, then Save",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Unverified, "{:?}", summary.stop);
+        let note = &summary.steps.last().expect("step").note;
+        assert!(
+            note.contains("asks for Save 2 times and only 1 is confirmed"),
+            "{note}"
+        );
+    }
+
+    /// Early done after the first ordered clause is rejected: the later clause
+    /// names a listed control that was never attempted.
+    #[test]
+    fn early_done_is_rejected_when_a_later_ordered_control_was_not_attempted() {
+        let path = journal("then-nie");
+        let mut host = Attrappe::neu(vec![knopf("Add"), knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Add"), done(), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "Add, then Save", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Unverified, "{:?}", summary.stop);
+        let note = &summary.steps.last().expect("step").note;
+        assert!(note.contains("never attempted"), "{note}");
+    }
+
+    /// German goal with a single Hinzufügen still blocks the second press.
+    #[test]
+    fn german_goal_blocks_a_second_hinzufuegen() {
+        let path = journal("de-einmal");
+        let mut host = Attrappe::neu(vec![knopf("Hinzufügen"), knopf("Speichern")]);
+        let mut model = Skript::neu(vec![
+            step("Hinzufügen"),
+            step("Hinzufügen"),
+            step("Hinzufügen"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Hinzufügen, dann Speichern",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Repeat, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 1);
+    }
+
+    /// A German repetition word allows the second press the goal asks for.
+    #[test]
+    fn german_repeat_word_allows_two_presses() {
+        let path = journal("de-zweimal");
+        let mut host = Attrappe::neu(vec![knopf("Hinzufügen"), knopf("Speichern")]);
+        let mut model = Skript::neu(vec![
+            step("Hinzufügen"),
+            step("Hinzufügen"),
+            step("Speichern"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Zweimal Hinzufügen, dann Speichern",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 3);
+    }
+
+    /// Non-target steps follow the same goal budget: "twice" allows a second
+    /// type, while a single mention still blocks it (see type_is_not_sent_twice).
+    #[test]
+    fn non_target_repeat_follows_goal_budget() {
+        let path = journal("typ-zweimal");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+        let typ = r#"{"action":"type","text":"banana","why":"typing"}"#.to_string();
+        let mut model = Skript::neu(vec![typ.clone(), typ.clone(), done(), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "type banana twice into the field",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(
+            host.tipped,
+            vec!["banana".to_string(), "banana".to_string()]
+        );
+        assert_eq!(summary.stop, Stop::Unverified, "{:?}", summary.stop);
+    }
+
+    /// The system prompt forbids inventing text or typing into fields the goal
+    /// never asked to fill.
+    #[test]
+    fn der_systemprompt_verbietet_erfundenes_tippen() {
+        let prompt = system();
+        assert!(
+            prompt.contains("Never invent text and never type into a field"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("unrelated fields such as \"Name\""),
+            "{prompt}"
+        );
     }
 
     /// The step bound grows with a goal that chains actions and stays 6 for

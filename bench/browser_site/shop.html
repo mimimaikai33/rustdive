@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Harbor Office Supply — Supplies</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">Harbor Office Supply</div>
+    <nav>
+      <a href="/index.html">Home</a>
+      <a href="/shop.html">Supplies</a>
+      <a href="/orders.html">Orders</a>
+      <a href="/account.html">Account</a>
+      <a href="/bestellungen.html">Bestellungen (DE)</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Supplies</h1>
+    <p class="lede">Pantry and break-room items available from the depot shelf.</p>
+
+    <div class="card-row">
+      <div class="card">
+        <h3>Kaffee</h3>
+        <p>Coffee beans, 1 kg — 12,90 €</p>
+        <button id="add-kaffee">Add Kaffee</button>
+      </div>
+      <div class="card">
+        <h3>Tee</h3>
+        <p>Green tea, 100 g — 6,50 €</p>
+        <button id="add-tee">Add Tee</button>
+      </div>
+    </div>
+
+    <h2>Cart (<span id="cart-count">0</span>)</h2>
+    <ul id="cart-list">
+      <li id="cart-empty">Cart is empty.</li>
+    </ul>
+
+    <p>
+      <button id="checkout">Checkout</button>
+      <button id="confirm-order" class="secondary">Confirm order</button>
+    </p>
+    <p id="checkout-state"></p>
+    <p id="confirm-state"></p>
+  </main>
+  <footer>Harbor Office Supply · internal order desk · ext. 4412</footer>
+</body>
+</html>

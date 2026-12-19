@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Harbor Office Supply — Bestellungen</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">Harbor Office Supply</div>
+    <nav>
+      <a href="/index.html">Home</a>
+      <a href="/shop.html">Supplies</a>
+      <a href="/orders.html">Orders</a>
+      <a href="/account.html">Account</a>
+      <a href="/bestellungen.html">Bestellungen (DE)</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Bestellungen</h1>
+    <p class="lede">Übersicht der letzten Lieferungen für den Standort Hamburg.</p>
+
+    <table>
+      <thead>
+        <tr><th>Bestellung</th><th>Artikel</th><th>Datum</th><th>Status</th><th>Aktion</th></tr>
+      </thead>
+      <tbody>
+        <tr data-bestellung-row="4711">
+          <td>#4711</td>
+          <td>Kaffee &amp; Tee</td>
+          <td>14.12.2026</td>
+          <td class="order-status">Unterwegs</td>
+          <td class="order-action"><button>Als geliefert markieren</button></td>
+        </tr>
+        <tr data-bestellung-row="4712">
+          <td>#4712</td>
+          <td>Filterpapier</td>
+          <td>11.12.2026</td>
+          <td class="order-status">Geliefert</td>
+          <td class="order-action"></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Bemerkung zur Lieferung</h2>
+    <div class="field">
+      <span class="field-label">Bemerkung</span>
+      <input id="bemerkung" name="bemerkung" type="text" placeholder="Bemerkung" aria-label="Bemerkung" autocomplete="off">
+      <button id="save-bemerkung">Bemerkung speichern</button>
+      <p id="bemerkung-saved" class="saved"></p>
+    </div>
+  </main>
+  <footer>Harbor Office Supply · internes Bestellbüro · App. 4412</footer>
+</body>
+</html>

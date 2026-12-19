@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Harbor Office Supply — Account</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand">Harbor Office Supply</div>
+    <nav>
+      <a href="/index.html">Home</a>
+      <a href="/shop.html">Supplies</a>
+      <a href="/orders.html">Orders</a>
+      <a href="/account.html">Account</a>
+      <a href="/bestellungen.html">Bestellungen (DE)</a>
+    </nav>
+  </header>
+  <main>
+    <h1>Account</h1>
+    <p class="lede">Profile details used on order sheets and delivery notes.</p>
+
+    <h2>Profile</h2>
+    <div class="field">
+      <span class="field-label">Display name</span>
+      <input id="display_name" name="display_name" type="text" placeholder="Display name" aria-label="Display name" autocomplete="off">
+      <button id="save-name">Save name</button>
+      <p id="name-saved" class="saved"></p>
+    </div>
+
+    <div class="field">
+      <span class="field-label">Note</span>
+      <input id="note" name="note" type="text" placeholder="Note" aria-label="Note" autocomplete="off">
+      <button id="save-note">Save note</button>
+      <p id="note-saved" class="saved"></p>
+    </div>
+  </main>
+  <footer>Harbor Office Supply · internal order desk · ext. 4412</footer>
+</body>
+</html>
