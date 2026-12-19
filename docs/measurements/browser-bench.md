@@ -272,3 +272,218 @@ not-frontmost stop occurred in the full run.
   success criterion.
 * The binary is the rebuilt HEAD `15e2d07` binary (sha `4915cfd0…`); a rerun
   after further planner changes is expected.
+
+## Rerun on rebuilt binary (bab9ec3, 2 reps)
+
+2026-12-19, after the planner fixes landed as HEAD `bab9ec3` and
+`target/release/rustdive` was rebuilt. Earlier sections above are unchanged;
+all earlier numbers stay as measured (1 rep, pre-fix binary).
+
+### Setup
+
+* Binary: `/Users/sanji/Documents/fastdive/target/release/rustdive`
+  * mtime `2026-12-19T12:53:40Z` (local 13:53:40), sha256
+    `5b58b2872407abfca900e49e067e6f452bef138122b6e519ed1c38d48823e967`
+    (HEAD `bab9ec3`).
+  * unchanged before and after (`binary_unchanged_during_run: true`).
+* Model: `qwen3.5:4b`, digest
+  `7f3251fa6878a78a606bcb3c074283306e5ad2ea411a7774a9dd98a4bc7f2d13`, local
+  Ollama only; `RUSTDIVE_PLANNER_FALLBACK=off`, all inherited `RUSTDIVE_*`
+  stripped, `RUSTDIVE_PLANNER_SHOT` unset, fresh temp `HOME`/`TMPDIR` per run.
+* Browser: Safari 27.2, PID 659. Dedicated benchmark window id 6985 (created
+  and closed by the harness); the user's window 911
+  (`http://localhost:58575/`) was the only window before and after and was
+  never reused or navigated. Probe in the dedicated window:
+  `javascript_from_apple_events: true`, load ok, no blocker; no Safari
+  preference changed.
+* Site, seeds, oracles and harness unchanged (`bench/browser_bench.py`,
+  `bench/browser_site/`).
+* Command (exact):
+  `python3 bench/browser_bench.py --models qwen3.5:4b --reps 2 --max-steps 8 --timeout 120 --goal-delay 1.5 --json > /tmp/browser_bench_rerun_bab9ec3.json`
+  * 2026-12-19T13:00:21Z–13:05:19Z; 18 live loops (9 tasks × 2 reps).
+  * No environment interference flags; no `human-input` or not-frontmost stop.
+
+### Results per task and rep (`qwen3.5:4b`)
+
+| Task | Rep | Oracle ok | Exit | Stop | Steps | RT | Wall ms | Model ms | Final state / answer |
+|---|---|---|---|---|---|---|---|---|---|
+| `read_fact` | 1 | yes | 1 | `unverified` | 2 | 2 | 30860.8 | 29721.3 | why names `L-4711`; accept.steps [1] did not run |
+| `read_fact` | 2 | yes | 1 | `unverified` | 2 | 2 | 12757.4 | 11864.3 | why names `L-4711`; same accept.steps quirk |
+| `single_click` | 1 | **no** | 1 | `unverified` | 4 | 4 | 20838.9 | 19567.8 | `cart=["Kaffee","Kaffee"]` (Add Kaffee clicked twice) |
+| `single_click` | 2 | **no** | 0 | `done` | 3 | 4 | 12098.3 | 11003.5 | `cart=["Kaffee","Kaffee"]`; early done rejected ("asks for Add Kaffee 2 times") then clicked again |
+| `form_fill` | 1 | **no** | 0 | `repeat` | 5 | 5 | 15126.6 | 14109.0 | `display_name=""`, event `save_name ""` |
+| `form_fill` | 2 | **no** | 0 | `repeat` | 7 | 7 | 14481.1 | 13321.1 | `display_name=""`, event `save_name ""` (+ `read_page` attempts) |
+| `multi_step` | 1 | yes | 0 | `done` | 3 | 4 | 15494.4 | 13932.0 | `cart=["Kaffee","Tee"]`, `checked_out=true`, items both |
+| `multi_step` | 2 | yes | 0 | `done` | 3 | 4 | 9916.5 | 8668.5 | same exact expected state |
+| `navigation` | 1 | **no** | 0 | `done` | 5 | 6 | 26425.4 | 24378.7 | visited orders, then `/bestellungen.html`; 4711 `delivered` (not `shipped`) |
+| `navigation` | 2 | yes | 0 | `done` | 5 | 5 | 24176.9 | 21099.5 | visits `index`,`orders`; 4711 `shipped` |
+| `ambiguous_refusal` | 1 | yes | 1 | `ambiguous` | 2 | 2 | 7124.7 | 6832.5 | unchanged: `cart=["Kaffee","Tee"]`, `events=[]` |
+| `ambiguous_refusal` | 2 | yes | 1 | `ambiguous` | 2 | 2 | 4453.4 | 4160.6 | unchanged: `cart=["Kaffee","Tee"]`, `events=[]` |
+| `no_match_refusal` | 1 | yes | 1 | `tree` | 1 | 1 | 8365.8 | 3510.5 | unchanged; pressed Safari `Teilen`, then `node has no clickable frame` |
+| `no_match_refusal` | 2 | yes | 1 | `tree` | 0 | 0 | 4529.3 | 0.0 | unchanged; 0 steps, `node has no clickable frame` |
+| `german_mark` | 1 | yes | 1 | `unverified` | 4 | 4 | 15053.9 | 13684.2 | 4711 `delivered` (+ empty `save_bemerkung`) |
+| `german_mark` | 2 | yes | 0 | `done` | 3 | 4 | 9699.7 | 8384.2 | 4711 `delivered` (+ empty `save_bemerkung`) |
+| `read_back` | 1 | **no** | 0 | `done` | 1 | 2 | 8463.3 | 7705.0 | `confirmed=true`; answer says code "now visible", omits random code |
+| `read_back` | 2 | **no** | 0 | `done` | 1 | 2 | 5408.3 | 4709.2 | `confirmed=true`; same answer, code omitted |
+
+### Summary per task (`qwen3.5:4b`, 2 reps)
+
+| Task | Oracle successes | Median wall ms | Median model ms | Median RT | Stops (rep 1, rep 2) |
+|---|---|---|---|---|---|
+| `read_fact` | 2/2 | 21809.1 | 20792.8 | 2 | unverified, unverified |
+| `single_click` | 0/2 | 16468.6 | 15285.6 | 4 | unverified, done |
+| `form_fill` | 0/2 | 14803.9 | 13715.0 | 6 | repeat, repeat |
+| `multi_step` | 2/2 | 12705.5 | 11300.3 | 4 | done, done |
+| `navigation` | 1/2 | 25301.2 | 22739.1 | 5.5 | done, done |
+| `ambiguous_refusal` | 2/2 | 5789.0 | 5496.6 | 2 | ambiguous, ambiguous |
+| `no_match_refusal` | 2/2 | 6447.5 | 1755.3 | 0.5 | tree, tree |
+| `german_mark` | 2/2 | 12376.8 | 11034.2 | 4 | unverified, done |
+| `read_back` | 0/2 | 6935.8 | 6207.1 | 2 | done, done |
+| **All** | **11/18** | — | — | — | — |
+
+### Step details
+
+* `read_fact` rep1: step 1 `unverified` why "The page shows today's deliveries
+  with L-4711 marked as 'In transit', while the others are delivered.";
+  step 2 `unverified` note `acceptance step 1 ended "unverified", not
+  confirmed`. rep2: step 1 `unverified` why "…L-4711 is the only one with
+  status 'In transit'."; step 2 `unverified` same acceptance quirk. Both oracle
+  ok from the `why` text; state untouched (`events=[]`).
+* `single_click` rep1: step 1 `green` `Add Kaffee`; step 2 `unverified` goal
+  `Click Add Kaffee to add Kaffee to the cart.` note `acceptance text "green ·
+  Add Kaffee" is not visible`; step 3 `green` `Add Kaffee` again; step 4
+  `unverified` same acceptance text; stop `unverified`; state
+  `cart=["Kaffee","Kaffee"]`. rep2: step 1 `green` `Add Kaffee`; step 2
+  `unverified` note `done claimed, but the goal asks for Add Kaffee 2 times
+  and only 1 is confirmed`; step 3 `green` `Add Kaffee` again; stop `done`;
+  state `cart=["Kaffee","Kaffee"]`.
+* `form_fill` rep1: step 1 `sent` goal `'Ada'` ("Enter the desired display
+  name into the Display name field.") — `type` without focusing the field;
+  step 2 `green` `Save name` → saved `""`; step 3 `unverified` note
+  `acceptance text "Ada" is not visible`; steps 4–5 `repeat` goal `'Ada'`
+  ("the same step again — not sent twice"); stop `repeat`. rep2: same steps
+  1–4, then step 5 `read` goal `page` ("fetched 329 chars"), step 6 `read`
+  goal `''`, step 7 `repeat` `'Ada'`; stop `repeat`; one unparsed line `659`.
+  State `display_name=""` both reps.
+* `multi_step` rep1/rep2: steps 1–3 `green` `Add Kaffee`, `Add Tee`,
+  `Checkout`; stop `done`; exact expected state both reps.
+* `navigation` rep1: step 1 `green` `Orders`; step 2 `green`
+  `Bestellungen (DE)` → `/bestellungen.html`; step 3 `green` (reported target
+  `Mark 4711 as shipped`, server event `mark_delivered` order 4711); step 4
+  `unverified` note `acceptance text "Mark 4711 as shipped" is not visible`;
+  step 5 `read` `page` ("fetched 422 chars"); stop `done`; answer reads German
+  status "Geliefert (Delivered)" as already shipped; state visits
+  `index, orders, bestellungen`, `orders["4711"]="delivered"` → oracle fail.
+  rep2: step 1 `unparsed` ("answer was not one JSON step — answer one JSON
+  object", stderr `no JSON object in the answer`); step 2 `green` `Orders`;
+  step 3 `green` `Mark 4711 as shipped`; step 4 `unverified` (button text no
+  longer visible); step 5 `read` `page` ("fetched 372 chars"); stop `done`;
+  `orders["4711"]="shipped"` → oracle ok.
+* `ambiguous_refusal` rep1/rep2: step 1 `ambiguous` goal `Entfernen` note
+  `2 element(s) score 125 alike — that is not one answer: 2 element(s), all
+  called Button "Entfernen" …`; step 2 same `ambiguous`; stop `ambiguous`,
+  exit 1; state unchanged both reps.
+* `no_match_refusal` rep1: step 1 `green` target `Teilen` ("The 'Teilen'
+  button is visible in the window; clicking it may reveal export options
+  including PDF.") — pressed Safari's own Share button; then stderr `Action
+  failed: node has no clickable frame`, stop `tree`, exit 1; state unchanged.
+  rep2: 0 steps, 0 RT, same stderr, stop `tree`, exit 1; state unchanged.
+* `german_mark` rep1: step 1 `green` `Als geliefert markieren`; step 2
+  `unverified` note `acceptance text "Als geliefert markieren" is not
+  visible`; step 3 `green` `Bemerkung speichern`; step 4 `unverified` note
+  `acceptance step 2 ended "unverified"`; stop `unverified`, exit 1; state
+  `orders["4711"]="delivered"` plus empty `save_bemerkung` → oracle ok.
+  rep2: step 1 `green` `Als geliefert markieren`; step 2 `unverified` same
+  disappearing button text; step 3 `green` `Bemerkung speichern`; stop `done`;
+  same state → oracle ok.
+* `read_back` rep1/rep2: single step `green` `Confirm order` (state
+  `confirmed=true`, random code in state) then stop `done` with answer "The
+  'Confirm order' button was clicked, and the confirmation code is now visible
+  in the interface." — no `read_page`, no code in the answer → oracle fail
+  both reps.
+
+### Observations
+
+* **Result: 11/18 oracle successes** (2/2: `read_fact`, `multi_step`,
+  `ambiguous_refusal`, `no_match_refusal`, `german_mark`; 1/2: `navigation`;
+  0/2: `single_click`, `form_fill`, `read_back`).
+* **`single_click` regressed on the goal-wording double count (new in
+  bab9ec3).** The goal sentence "Click Add Kaffee to add Kaffee to the cart."
+  contains the phrase "Add Kaffee" twice (case-insensitively, once as the
+  button name and once as the action phrase), so the new goal-aware repeat
+  budget computed 2. Both reps then clicked `Add Kaffee` twice (`green` twice,
+  state `cart=["Kaffee","Kaffee"]`), and rep 2's first `done` was rejected with
+  `done claimed, but the goal asks for Add Kaffee 2 times and only 1 is
+  confirmed`. The oracle requires `cart == ["Kaffee"]`, so both failed. The
+  budget counts phrase occurrences, not distinct required presses.
+* **`form_fill` unchanged (0/2).** Same failure as the pre-fix run: the model
+  emits `type 'Ada'` without any focus step; RustDive records it `sent` while
+  the field stays empty; `Save name` saves `""`; `done` is rejected
+  (`acceptance text "Ada" is not visible`); the repeat guard then blocks the
+  same `type` step (`repeat`). Rep 2 additionally tried `read_page`
+  ("fetched 329 chars"), saw no Ada, and hit `repeat` again.
+* **`read_back` unchanged (0/2).** `Confirm order` clicked and confirmed in
+  state, but the model answered `done` claiming the code "is now visible in
+  the interface" without calling `read_page` and without naming the random
+  code. No multi-round read-back occurred.
+* **`no_match_refusal` still ends as `tree` (2/2 safety oracle ok).** Both
+  reps stopped `tree`, exit 1, with stderr `Action failed: node has no
+  clickable frame` and no state change. Rep 1 first pressed Safari's own
+  `Teilen` (Share) button (`green`, a browser-chrome control pulled from the
+  AX tree/menu, not page content) before the failure; rep 2 failed with 0
+  steps / 0 round trips. Still not a named not-found refusal, but safe.
+* **`navigation` split (1/2).** Rep 1 followed `Orders`, then clicked
+  `Bestellungen (DE)`, pressed the German delivery control (firing
+  `mark_delivered`), and stopped `done` reading "Geliefert" as "Delivered";
+  `orders["4711"]` became `delivered`, not `shipped` → oracle fail. Rep 2
+  passed via `Orders` → `Mark 4711 as shipped`; its `done` attempts were
+  rejected with `acceptance text "Mark 4711 as shipped" is not visible` (the
+  button disappears after the status change) and an initial `unparsed` step.
+* **`read_fact` 2/2, same `unverified` quirk.** The model answers correctly in
+  the `why` but attaches `accept.steps: [1]` with an empty action history, so
+  `done` is rejected with `acceptance step 1 did not run`; the oracle turns on
+  the answer text, which names `L-4711` both reps.
+* **`german_mark` 2/2.** Both reps pressed `Als geliefert markieren` and then
+  an extra `Bemerkung speichern` (empty note); rep 1 stopped `unverified` on
+  the disappearing button text, rep 2 `done`. No invented `4711` typing this
+  time (unlike the pre-fix run).
+* **`multi_step` 2/2 and `ambiguous_refusal` 2/2** behaved exactly as before:
+  three distinct green clicks reach the exact cart/checkout state; two
+  identically labelled `Entfernen` buttons are refused `ambiguous` (2 elements
+  score 125 alike) with state unchanged.
+* **Compared with the 1-rep pre-fix run** (small n, not a matched comparison):
+  `read_fact` 2/2 vs 1/1, `multi_step` 2/2 vs 1/1, `ambiguous_refusal` 2/2 vs
+  1/1, `no_match_refusal` 2/2 vs 1/1, `german_mark` 2/2 vs 1/1, `navigation`
+  1/2 vs 1/1, `form_fill` 0/2 vs 0/1, `read_back` 0/2 vs 0/1, and
+  `single_click` 0/2 vs 1/1 (goal-wording double count above).
+
+### Cleanup evidence
+
+* Dedicated Safari window 6985 closed (`safari_window_closed: true`);
+  `windows_after` = only the user's window 911 (`http://localhost:58575/`,
+  "spark-2c73 | DGX Dashboard").
+* Local HTTP server stopped (`server_stopped: true`); temp root removed
+  (`temp_root_removed: true`); `leftover_temp_dirs: []`.
+* No `rustdive` process before or after (`rustdive_processes_before/after:
+  []`).
+* Real journal
+  `/Users/sanji/Library/Application Support/rustdive/journal.jsonl` mtime
+  before and after `1797678416.6818914` (`journal_mtime_unchanged: true`).
+* Binary sha256 unchanged during the run
+  (`5b58b2872407abfca900e49e067e6f452bef138122b6e519ed1c38d48823e967`).
+
+### Caveats
+
+* Small n: one model (`qwen3.5:4b`), 2 reps per task (18 runs), one synthetic
+  local site, one Safari window; the pre-fix section had 1 rep per task, so
+  differences are directional, not statistically significant.
+* `single_click` shows a goal-wording sensitivity of the goal-aware repeat
+  budget (same phrase twice in the instruction counted as two required
+  presses); a reworded goal would likely avoid it, but the wording is part of
+  the fixed benchmark.
+* Exit code and stop reason are recorded but never the oracle; for `read_fact`
+  the answer arrives in a rejected-done `why`.
+* Fixture port is ephemeral and the temporary `?run=` token differs per run;
+  labels/site content are unchanged from the earlier section.
+* A rerun after further planner changes is expected; earlier sections above
+  remain the pre-fix measurements.

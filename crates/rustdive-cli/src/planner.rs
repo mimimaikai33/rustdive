@@ -2212,7 +2212,9 @@ fn one_step(
             })
             .count();
         let budget = goal_action_budget(round.goal, &proposal.goal);
-        if !goal_now.is_empty() && confirmed >= budget {
+        let retry_after_focus =
+            proposal.action == "type" && type_retry_after_focus(round.history, &goal_now);
+        if !goal_now.is_empty() && confirmed >= budget && !retry_after_focus {
             let mut r = report(round, &proposal, None, Stop::Repeat.tag(), model_ms, t_step);
             r.note = "the same step again — not sent twice".to_string();
             say!(on, "  {}", r.note);
@@ -2846,7 +2848,7 @@ fn one_step(
     } else {
         Vec::new()
     };
-    let mut pressed = if pixel_click {
+    let acted = if pixel_click {
         host.click_pixels(choice.node.bounds)
     } else {
         match proposal.action.as_str() {
@@ -2893,8 +2895,107 @@ fn one_step(
             }
             _ => host.press(node_id),
         }
-    }
-    .map_err(|e| Fail::Tree(format!("Action failed: {e}")))?;
+    };
+    let mut pressed = match acted {
+        Ok(p) => p,
+        Err(e)
+            if matches!(proposal.action.as_str(), "press" | "click" | "double_click")
+                && e.contains("no clickable frame") =>
+        {
+            // A browser node without an AX frame cannot be clicked at a point,
+            // but the page DOM can still find the element by its visible name.
+            // The fallback is a second action: fresh brake, interrupt and intent.
+            if let Some(reason) = retry_brake(settings) {
+                let _ = record(
+                    settings.journal,
+                    Kind::Decide,
+                    format!("do step={n}/{bound} end=stopped reason={reason:?}"),
+                );
+                let r = report(
+                    round,
+                    &proposal,
+                    Some(target),
+                    Stop::Stopped.tag(),
+                    model_ms,
+                    t_step,
+                );
+                return Ok(StepEnd::Stop(r, Stop::Stopped));
+            }
+            if let Some(why) = check() {
+                return Ok(StepEnd::Interrupted {
+                    why,
+                    model_ms: Some(model_ms),
+                });
+            }
+            record(
+                settings.journal,
+                Kind::Decide,
+                format!(
+                    "intent do step={n}/{bound} action=page_click plan={:?} id={} retry=page-click confirm=true",
+                    proposal.goal, node_id.0
+                ),
+            )
+            .map_err(Fail::Journal)?;
+            match host.page_click(&proposal.goal) {
+                Ok(note) => {
+                    record(
+                        settings.journal,
+                        Kind::Act,
+                        format!(
+                            "do step={n}/{bound} plan={:?} id={} action={} sent=true retry=page-click",
+                            proposal.goal, node_id.0, note
+                        ),
+                    )
+                    .map_err(Fail::Journal)?;
+                    say!(on, "  Retry    {note} (no clickable frame)");
+                    task::Press {
+                        action: note,
+                        performed: true,
+                    }
+                }
+                Err(pe) if pe.contains("no element on the Safari page matches") => {
+                    let note = format!(
+                        "no clickable frame for {:?} and the Safari page has no matching element",
+                        proposal.goal
+                    );
+                    let mut r = report(
+                        round,
+                        &proposal,
+                        Some(target),
+                        Stop::NotFound.tag(),
+                        model_ms,
+                        t_step,
+                    );
+                    r.note = note;
+                    let _ = record(
+                        settings.journal,
+                        Kind::Decide,
+                        format!("do step={n}/{bound} end=not-found reason={pe:?}"),
+                    );
+                    return Ok(StepEnd::Stop(r, Stop::NotFound));
+                }
+                Err(pe) => {
+                    let note = format!("Action failed: {e}; page_click: {pe}");
+                    let mut r = report(
+                        round,
+                        &proposal,
+                        Some(target),
+                        Stop::Tree.tag(),
+                        model_ms,
+                        t_step,
+                    );
+                    r.note = note.clone();
+                    let _ = record(
+                        settings.journal,
+                        Kind::Decide,
+                        format!("do step={n}/{bound} end=tree reason={note:?}"),
+                    );
+                    return Ok(StepEnd::Stop(r, Stop::Tree));
+                }
+            }
+        }
+        Err(e) => return Err(Fail::Tree(format!("Action failed: {e}"))),
+    };
 
     // A control with no usable AX action (web rows, canvases) answers an
     // AXPress with nothing. A real mouse click at its centre is what a hand
@@ -3259,6 +3360,67 @@ fn is_unverified_step(r: &Report) -> bool {
     r.result == "sent"
 }
 
+/// Does the goal ask for an answer about what is shown or what a value is?
+fn goal_asks_for_information(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let word = |w: &str| words.contains(&w);
+    const PHRASES: &[&[&str]] = &[
+        &["tell", "me"],
+        &["show", "me"],
+        &["answer", "with"],
+        &["what", "is"],
+        &["what", "was"],
+        &["what's"],
+        &["what’s"],
+        &["how", "many"],
+        &["gib", "mir"],
+        &["sag", "mir"],
+        &["wie", "lautet"],
+        &["was", "ist"],
+        &["was", "war"],
+    ];
+    if PHRASES
+        .iter()
+        .any(|p| p.len() == 1 && word(p[0]) || p.len() == 2 && words.windows(2).any(|w| w == *p))
+    {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "which", "who", "where", "when", "report", "welche", "welcher", "welches", "welchen",
+        "nenne", "lies", "berichte",
+    ];
+    WORDS.iter().any(|w| word(w)) || (word("read") && word("out"))
+}
+
+/// An action whose result can change the page or screen.
+fn is_confirmed_effectful_step(r: &Report) -> bool {
+    matches!(r.result, "green" | "sent")
+        && matches!(
+            r.action.as_str(),
+            "press"
+                | "click"
+                | "double_click"
+                | "scroll"
+                | "drag"
+                | "type"
+                | "key"
+                | "open_url"
+                | "search"
+                | "launch"
+                | "switch_app"
+                | "page_click"
+                | "write_file"
+                | "command"
+                | "focus_window"
+                | "mail_draft"
+                | "mail_send"
+        )
+}
+
 /// Verifies a model's claimed `done` against the observed screen/OCR, the
 /// filesystem and the step history.
 ///
@@ -3368,6 +3530,21 @@ fn check_done(
             }
         }
         return Ok(());
+    }
+
+    // An information-seeking goal after an action ("click Confirm and tell me
+    // the code") cannot be answered from the step history: the value shown on
+    // the page has to be read after the last effectful step.
+    if goal_asks_for_information(goal)
+        && let Some(pos) = history.iter().rposition(is_confirmed_effectful_step)
+        && !history[pos + 1..]
+            .iter()
+            .any(|r| r.result == "read" || !r.observation.trim().is_empty())
+    {
+        return Err(
+            "the goal asks for information after an action — read the page/state first and put the observed value in why"
+                .into(),
+        );
     }
 
     // Required repetitions: a goal that asks for the same control more than
@@ -3747,10 +3924,17 @@ Rules:
 - After a type step, never propose type again for the same field: if the text
   was a search query or address, press key "return" to submit it; if it was a
   document body, the text is already written.
+- On a Safari/web page, fill a form field by first using page_click with the
+  field's visible label, placeholder or aria-label (for example page_click
+  "Display name") to focus it, then type the value; never type into a page
+  input without focusing it first.
 - After a successful search or open_url the page is open. If the Goal only
   asks to open, show or find those results, answer done and never repeat the
   search; if it asks for the content or an answer, read the open page or use
   read_url.
+- After an action that changes the page or screen, when the Goal asks what is
+  shown or what the value is, take a read_page (or otherwise observe) and put
+  the observed value in the done "why"; never answer from assumption.
 - Acceptance criteria: before "done", every action step must have a confirmed
   effect. A press/click is confirmed by RustDive itself, but type, key, scroll,
   drag, launch, search, open_url and pixel clicks are only "sent" until an
@@ -5099,12 +5283,20 @@ fn repeat_count_near(words: &[String], start: usize, len: usize) -> Option<usize
     count
 }
 
+/// Occurrence of a target in an infinitive/purpose position: "to add Kaffee to
+/// the cart" repeats the button name as prose, not as a second action. German
+/// "zu"/"um ... zu" and "zum"/"zur" nominalized purpose mark the same.
+fn is_purpose_position(words: &[String], start: usize) -> bool {
+    start > 0 && matches!(words[start - 1].as_str(), "to" | "zu" | "zum" | "zur")
+}
+
 /// How many times the goal asks for this target/action.
 ///
 /// Each whole-phrase occurrence of the target in the goal counts once, and an
 /// adjacent repetition word or number grows that occurrence ("Add twice" -> 2,
-/// "dreimal Speichern" -> 3). A goal that never names the target keeps the old
-/// guard floor of one.
+/// "dreimal Speichern" -> 3). Purpose/prose occurrences after "to"/"zu" do not
+/// count as actions. A goal that never names the target keeps the old guard
+/// floor of one.
 fn goal_action_budget(goal: &str, target: &str) -> usize {
     let key = press_goal_key(target);
     let needle: Vec<String> = key
@@ -5119,24 +5311,60 @@ fn goal_action_budget(goal: &str, target: &str) -> usize {
     let clauses = budget_clauses(goal);
     let mut budget = 0usize;
     let mut occurrences = 0usize;
+    let mut raw = 0usize;
     for clause in &clauses {
         for start in phrase_positions(clause, &needle) {
+            raw += 1;
+            if is_purpose_position(clause, start) {
+                continue;
+            }
             occurrences += 1;
             let n = repeat_count_near(clause, start, needle.len()).unwrap_or(1);
             budget += n.max(1);
         }
     }
-    if occurrences == 0 {
+    if raw == 0 {
         // A target that itself contains a joining word ("Find and Replace")
         // spans the clause split; count flat occurrences at one each.
         let flat: Vec<String> = clauses.iter().flatten().cloned().collect();
-        occurrences = phrase_positions(&flat, &needle).len();
-        budget = occurrences;
+        for start in phrase_positions(&flat, &needle) {
+            if is_purpose_position(&flat, start) {
+                continue;
+            }
+            occurrences += 1;
+            budget += 1;
+        }
     }
     if occurrences == 0 {
         return 1;
     }
     budget.max(1)
+}
+
+/// May a `type` step run again? A type step that only ended `sent` was never
+/// verified; when a successful `page_click` (which focuses a page input)
+/// followed it, the retry targets a focused field and is a new attempt, not a
+/// duplicate. A confirmed (`green`) type still blocks the repeat.
+fn type_retry_after_focus(history: &[Report], goal_now: &str) -> bool {
+    if goal_now.is_empty() {
+        return false;
+    }
+    let mut last_same: Option<usize> = None;
+    let mut all_sent = true;
+    for (i, r) in history.iter().enumerate() {
+        if r.action == "type" && r.goal.trim().to_lowercase() == goal_now {
+            if r.result != "sent" {
+                all_sent = false;
+            }
+            last_same = Some(i);
+        }
+    }
+    all_sent
+        && last_same.is_some_and(|pos| {
+            history[pos + 1..]
+                .iter()
+                .any(|r| r.action == "page_click" && matches!(r.result, "sent" | "green"))
+        })
 }
 
 /// History key under which confirmed steps are counted against the goal: the
@@ -5670,6 +5898,8 @@ mod tests {
         focused_window: Option<String>,
         /// Whether a pixel click changes a visible OCR line.
         pixel_changes: bool,
+        /// Error `click` returns; `None` keeps the trait default refusal.
+        click_error: Option<String>,
         /// DOM text the host returns for `page_dom` (and read_page).
         dom_page: String,
         /// Labels page_click can find; empty means not found.
@@ -5710,6 +5940,7 @@ mod tests {
                 windows: Vec::new(),
                 focused_window: None,
                 pixel_changes: true,
+                click_error: None,
                 dom_page: String::new(),
                 page_labels: Vec::new(),
                 page_clicked: Vec::new(),
@@ -5748,6 +5979,13 @@ mod tests {
                 action: "AXPress".into(),
                 performed: self.performed,
             })
+        }
+
+        fn click(&mut self, _id: NodeId) -> Result<Press, String> {
+            match &self.click_error {
+                Some(e) => Err(e.clone()),
+                None => Err("this host cannot click".into()),
+            }
         }
 
         fn settle(
@@ -7044,6 +7282,76 @@ mod tests {
         assert_eq!(goal_action_budget("press Save twice", "Foo"), 1);
         assert_eq!(goal_action_budget("Add, Save twice", "Add"), 1);
         assert_eq!(goal_action_budget("Add, Save twice", "Save"), 2);
+        assert_eq!(
+            goal_action_budget("Click Add Kaffee to add Kaffee to the cart.", "Add Kaffee"),
+            1
+        );
+        assert_eq!(
+            goal_action_budget(
+                "Add Kaffee to the cart, then add Tee, then click Checkout",
+                "Add Kaffee"
+            ),
+            1
+        );
+        assert_eq!(
+            goal_action_budget(
+                "Add Kaffee to the cart, then add Tee, then click Checkout",
+                "Add Tee"
+            ),
+            1
+        );
+        assert_eq!(
+            goal_action_budget(
+                "Add Kaffee to the cart, then add Tee, then click Checkout",
+                "Checkout"
+            ),
+            1
+        );
+        assert_eq!(
+            goal_action_budget("Set the display name to Ada and save it.", "Ada"),
+            1
+        );
+        assert_eq!(
+            goal_action_budget("Klicke Hinzufügen, um Kaffee zu Speichern", "Speichern"),
+            1
+        );
+    }
+
+    /// "Click Add Kaffee to add Kaffee to the cart." asks for one click: the
+    /// second phrase is prose, not a second Add; a repeated press is refused
+    /// and done accepts after the single confirmed click.
+    #[test]
+    fn purpose_clause_does_not_inflate_repeat_budget() {
+        let path = journal("kaffee-einmal");
+        let mut host = Attrappe::neu(vec![knopf("Add Kaffee")]);
+        let mut model = Skript::neu(vec![
+            step("Add Kaffee"),
+            step("Add Kaffee"),
+            step("Add Kaffee"),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Click Add Kaffee to add Kaffee to the cart.",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Repeat, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 1, "only one Add Kaffee is pressed");
+
+        let path_done = journal("kaffee-einmal-done");
+        let mut host_done = Attrappe::neu(vec![knopf("Add Kaffee")]);
+        let mut model_done = Skript::neu(vec![step("Add Kaffee"), done()]);
+        let s_done = einstellungen(&path_done, true, false, &kein_halt);
+        let summary_done = drive(
+            &mut host_done,
+            "Click Add Kaffee to add Kaffee to the cart.",
+            Some(&mut model_done),
+            &s_done,
+        );
+        assert_eq!(summary_done.stop, Stop::Done, "{:?}", summary_done.stop);
+        assert_eq!(host_done.gedrueckt.len(), 1);
     }
 
     /// "Add, then Add, then Save" allows two Adds and blocks a third, then the
@@ -7492,6 +7800,211 @@ mod tests {
         assert!(!summary.steps[0].observation.contains("raw html fallback"));
         assert_eq!(host.page_clicked, vec!["Weiter".to_string()]);
         assert_eq!(summary.steps[1].result, "sent");
+    }
+
+    #[test]
+    fn a_click_without_a_frame_falls_back_to_page_click() {
+        let path = journal("noframe-fallback");
+        let mut host = Attrappe::neu(vec![knopf("Confirm order")]);
+        host.click_error = Some("node has no clickable frame".into());
+        host.page_labels = vec!["Confirm order".into()];
+        let mut model = Skript::neu(vec![
+            r#"{"action":"click","goal":"Confirm order","why":"confirm"}"#.to_string(),
+            done(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "confirm the order", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.page_clicked, vec!["Confirm order".to_string()]);
+        assert!(host.gedrueckt.is_empty(), "no AX press after the fallback");
+        assert_eq!(summary.steps[0].result, "green");
+        assert_eq!(summary.steps[0].action, "click");
+        let text = journal_text(&path);
+        assert!(text.contains("retry=page-click"), "{text}");
+        assert!(text.contains("clicked Confirm order"), "{text}");
+    }
+
+    #[test]
+    fn a_click_without_a_frame_and_no_page_element_ends_not_found() {
+        let path = journal("noframe-notfound");
+        let mut host = Attrappe::neu(vec![knopf("Export PDF")]);
+        host.click_error = Some("node has no clickable frame".into());
+        let click = r#"{"action":"click","goal":"Export PDF","why":"download"}"#.to_string();
+        let mut model = Skript::neu(vec![click.clone(), click]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Click the Export PDF button",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::NotFound, "{:?}", summary.stop);
+        assert!(host.page_clicked.is_empty());
+        assert!(host.gedrueckt.is_empty());
+        assert_eq!(summary.steps.len(), 2);
+        let note = &summary.steps.last().expect("step").note;
+        assert!(note.contains("Export PDF"), "{note}");
+        assert!(note.contains("no matching element"), "{note}");
+        let text = journal_text(&path);
+        assert!(text.contains("retry=page-click"), "{text}");
+        assert!(text.contains("end=not-found"), "{text}");
+    }
+
+    #[test]
+    fn information_goals_are_detected_in_english_and_german() {
+        for g in [
+            "Click Confirm order and tell me the confirmation code shown.",
+            "Look at Today's deliveries and tell me which delivery is still in transit. Answer with the delivery number.",
+            "What is the total?",
+            "Who owns order 4711?",
+            "Where is the invoice?",
+            "When was it saved?",
+            "How many items are in the cart?",
+            "Report the status.",
+            "Show me the confirmation code.",
+            "Read the code out.",
+            "Gib mir die Bestellnummer.",
+            "Nenne den Status.",
+            "Welche Lieferung ist unterwegs?",
+            "Welcher Code wird angezeigt?",
+            "Wie lautet die Bestellnummer?",
+            "Was ist der Status?",
+            "Lies die Nachricht vor.",
+            "Sag mir den Code.",
+            "Berichte den Status.",
+        ] {
+            assert!(goal_asks_for_information(g), "{g}");
+        }
+        for g in [
+            "Click Add Kaffee to add Kaffee to the cart.",
+            "Set the display name to Ada and save it.",
+            "Markiere Bestellung 4711 als geliefert.",
+            "Open the Orders page and mark order 4711 as shipped.",
+            "save the document",
+            "Add, then Add, then Save",
+        ] {
+            assert!(!goal_asks_for_information(g), "{g}");
+        }
+    }
+
+    #[test]
+    fn done_after_an_action_requires_a_fresh_read_for_information_goals() {
+        let path = journal("readback");
+        let mut host = Attrappe::neu(vec![knopf("Confirm order")]);
+        host.dom_page = "Bestellung bestätigt\nBestätigungscode: K-3904".into();
+        let mut model = Skript::neu(vec![
+            step("Confirm order"),
+            done(),
+            r#"{"action":"read_page","why":"read the code"}"#.to_string(),
+            r#"{"done":true,"goal":"","why":"The confirmation code shown is K-3904."}"#.to_string(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Click Confirm order and tell me the confirmation code shown.",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(summary.steps[0].result, "green");
+        assert_eq!(summary.steps[1].result, "unverified");
+        assert!(
+            summary.steps[1].note.contains("read the page/state first"),
+            "{}",
+            summary.steps[1].note
+        );
+        assert_eq!(summary.steps[2].result, "read");
+        assert_eq!(summary.answer, "The confirmation code shown is K-3904.");
+    }
+
+    #[test]
+    fn an_information_goal_without_a_prior_action_accepts_done() {
+        let path = journal("readfact");
+        let mut host = Attrappe::neu(vec![knopf("Deliveries")]);
+        host.screen = vec!["L-4711 In transit".into()];
+        let mut model = Skript::neu(vec![
+            r#"{"done":true,"goal":"","why":"Delivery L-4711 is still in transit."}"#.to_string(),
+        ]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Tell me which delivery is still in transit.",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert!(summary.steps.is_empty());
+        assert_eq!(summary.answer, "Delivery L-4711 is still in transit.");
+    }
+
+    #[test]
+    fn a_type_retry_after_a_page_click_focus_is_allowed() {
+        let path = journal("type-refocus");
+        let mut host = Attrappe::neu(vec![knopf("Save name")]);
+        host.page_labels = vec!["Display name".into()];
+        let typ = r#"{"action":"type","text":"Ada","why":"fill the field"}"#.to_string();
+        let mut model = Skript::neu(vec![
+            typ.clone(),
+            r#"{"action":"page_click","text":"Display name","why":"focus the field"}"#.to_string(),
+            typ,
+        ]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 3;
+        let summary = drive(
+            &mut host,
+            "Set the display name to Ada and save it.",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Budget, "{:?}", summary.stop);
+        assert_eq!(host.tipped, vec!["Ada".to_string(), "Ada".to_string()]);
+        assert_eq!(host.page_clicked, vec!["Display name".to_string()]);
+        assert_eq!(
+            summary.steps.iter().map(|r| r.result).collect::<Vec<_>>(),
+            vec!["sent", "sent", "sent"]
+        );
+    }
+
+    #[test]
+    fn type_retry_after_focus_requires_only_unverified_types() {
+        let make = |index: usize, action: &str, goal: &str, result: &'static str| Report {
+            index,
+            action: action.into(),
+            goal: goal.into(),
+            why: String::new(),
+            target: None,
+            result,
+            note: String::new(),
+            observation: String::new(),
+            tainted: false,
+            model_ms: 0.0,
+            step_ms: 0.0,
+            at: 0,
+            recorded: WorkflowStep::default(),
+        };
+        let sent_type = make(1, "type", "Ada", "sent");
+        let focus = make(2, "page_click", "Display name", "sent");
+        assert!(type_retry_after_focus(
+            &[sent_type.clone(), focus.clone()],
+            "ada"
+        ));
+        assert!(!type_retry_after_focus(&[sent_type], "ada"));
+        let green_type = make(1, "type", "Ada", "green");
+        assert!(!type_retry_after_focus(&[green_type, focus], "ada"));
+    }
+
+    #[test]
+    fn the_system_prompt_asks_for_a_focus_before_typing_and_a_read_before_answering() {
+        let flat = system().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("never type into a page input without focusing it first"),
+            "{flat}"
+        );
+        assert!(
+            flat.contains("take a read_page (or otherwise observe)"),
+            "{flat}"
+        );
+        assert!(flat.contains("never answer from assumption"), "{flat}");
     }
 
     #[test]

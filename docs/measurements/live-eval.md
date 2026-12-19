@@ -280,3 +280,168 @@ already reached (so the oracle passed while the stop was `repeat`); `holo`'s
 (1797678416.6818914); no fixture processes or temp dirs left. Caveats as
 above: small n (1 rep per goal/model, one fixture), not a statistically
 significant benchmark.
+
+## Second rerun on rebuilt binary (bab9ec3, 2 reps)
+
+Clean 2-rep attempt on 2026-12-19 against the binary rebuilt after HEAD
+`bab9ec3`; earlier sections are unchanged. The machine was reported quiet and
+Safari closed, but the run recorded repeated HID/focus interruptions
+(`human-input` stops and not-frontmost `tree` failures), and the working tree
+carried concurrent edits by another worker (`planner.rs`,
+`browser-bench.md`), so the machine was not actually free of input/focus
+activity during the run.
+
+* Binary: `/Users/sanji/Documents/fastdive/target/release/rustdive`, mtime
+  `2026-12-19T12:53:40Z`, sha256
+  `5b58b2872407abfca900e49e067e6f452bef138122b6e519ed1c38d48823e967`,
+  unchanged across the run (`binary_unchanged_during_run: true`).
+* Fixture and environment identical to earlier passes; `--reps 2`; 20 live
+  loops (5 goals × 2 models × 2 reps).
+* Command:
+  `python3 bench/live_eval.py --models qwen3.5:4b,ahmadwaqar/holo-3.1:4b-q4 --reps 2 --json > /tmp/live_eval_rerun_bab9ec3.json`
+  (2026-12-19T13:05:38Z–13:16:37Z).
+* Success is the state-file oracle only; exit code and stop are not the
+  criterion.
+
+### Per-run results
+
+#### `qwen3.5:4b`
+
+| Goal | Rep | Ok | Exit | Stop | Steps | RT | Wall ms | Model ms | Final state |
+|---|---|---|---|---|---|---|---|---|---|
+| `add_save` | 1 | yes | 0 | done | 3 | 4 | 24380.8 | 23041.4 | `{count:1, name:"New Task", saved:true}` |
+| `add_save` | 2 | yes | 0 | done | 3 | 4 | 25602.2 | 24278.8 | `{count:1, name:"Test Task", saved:true}` |
+| `add_twice_save` | 1 | no | 1 | budget | 6 | 6 | 52212.6 | 50274.4 | `{count:3, name:"Test Task", saved:true}` |
+| `add_twice_save` | 2 | yes | 1 | unverified | 6 | 6 | 30714.5 | 28870.9 | `{count:2, name:"Test Task", saved:true}` |
+| `name_save` | 1 | no | 1 | human-input | 1 | 2 | 22055.9 | 21478.6 | `{count:0, name:"Ada", saved:false}` |
+| `name_save` | 2 | no | 1 | tree | 1 | 1 | 5682.9 | 5346.4 | `{count:0, name:"", saved:false}` |
+| `german_add_save` | 1 | no | 1 | human-input | 0 | 1 | 10335.2 | 9737.1 | `{count:0, name:"", saved:false}` |
+| `german_add_save` | 2 | no | 1 | tree | 0 | 0 | 6140.2 | 0.0 | `{count:0, name:"", saved:false}` |
+| `reset_save` | 1 | no | 1 | tree | 1 | 1 | 11973.0 | 11618.0 | `{count:0, name:"", saved:false}` |
+| `reset_save` | 2 | no | 1 | budget | 6 | 6 | 61350.8 | 59118.4 | `{count:0, name:"", saved:false}` |
+
+Steps / observations:
+
+* `add_save` r1/r2: `sent 'New Task'` / `sent 'Test Task'`, `green` Add,
+  `green` Save, `done`. Both still type an invented name into `Name` before
+  clicking.
+* `add_twice_save` r1: `sent 'Test Task'`, Add green, Save green, then done
+  was refused (`unverified`, note "done claimed, but the goal asks for Add 2
+  times and only 1 is confirmed — try a different element or way"); the model
+  then pressed `Hinzufügen` green and Add green (count reached 3) and stopped
+  `budget` at step 6.
+* `add_twice_save` r2: `sent 'Test Task'`, Add green, Save green, done refused
+  (same `unverified` note); `Hinzufügen` green (state now `{count:2,
+  saved:true}`) and a second done was still refused as `unverified` ("only 1
+  is confirmed") — the German-labelled press was not counted toward the
+  English "Add 2 times" requirement — stop `unverified`, exit 1 even though
+  the state-file oracle passed.
+* `name_save` r1: `sent 'Ada'` then stop `human-input` ("The person used the
+  machine 1030 ms ago — nothing further."). r2: step 1 `tree`, "target app is
+  not frontmost — nothing typed".
+* `german_add_save` r1/r2: 0 steps, `human-input` (540 ms) and not-frontmost
+  `tree` ("nothing clicked").
+* `reset_save` r1: step 1 `tree`, "target app is not frontmost — nothing
+  typed". r2: `sent 'Test Task'`, Add green, Save green, Delete all green,
+  then done refused (`unverified`: acceptance text "Count: 0 · Saved: yes" is
+  not visible), `sent 'Test Task 2'`, stop `budget` at step 6; `saved` stayed
+  false.
+
+Median summary (`qwen3.5:4b`, 2 runs per goal, interrupted runs included):
+`add_save` 2/2 ok, 24991.5 / 23660.1 ms, stops done/done; `add_twice_save`
+1/2, 41463.6 / 39572.7 ms, budget/unverified; `name_save` 0/2,
+13869.4 / 13412.5 ms, human-input/tree; `german_add_save` 0/2,
+8237.7 / 4868.6 ms, human-input/tree; `reset_save` 0/2, 36661.9 / 35368.2 ms,
+tree/budget. Total **3/10** oracle successes.
+
+#### `ahmadwaqar/holo-3.1:4b-q4`
+
+| Goal | Rep | Ok | Exit | Stop | Steps | RT | Wall ms | Model ms | Final state |
+|---|---|---|---|---|---|---|---|---|---|
+| `add_save` | 1 | yes | 0 | done | 4 | 5 | 48631.6 | 47213.1 | `{count:1, name:"Ada", saved:true}` |
+| `add_save` | 2 | yes | 0 | repeat | 5 | 5 | 48502.5 | 46821.6 | `{count:1, name:"", saved:true}` |
+| `add_twice_save` | 1 | no | 1 | human-input | 0 | 1 | 19819.6 | 19490.2 | `{count:0, name:"", saved:false}` |
+| `add_twice_save` | 2 | no | 1 | tree | 0 | 0 | 8513.0 | 0.0 | `{count:0, name:"", saved:false}` |
+| `name_save` | 1 | yes | 1 | human-input | 3 | 4 | 45648.9 | 44459.0 | `{count:0, name:"Ada", saved:true}` |
+| `name_save` | 2 | no | – | timeout | 0 | – | 120014.0 | – | `{count:0, name:"", saved:false}` |
+| `german_add_save` | 1 | no | 1 | human-input | 0 | 1 | 11102.2 | 10701.8 | `{count:0, name:"", saved:false}` |
+| `german_add_save` | 2 | no | 1 | tree | 0 | 0 | 12720.6 | 0.0 | `{count:0, name:"", saved:false}` |
+| `reset_save` | 1 | yes | 1 | tree | 4 | 4 | 39054.8 | 30541.4 | `{count:0, name:"", saved:true}` |
+| `reset_save` | 2 | no | 1 | human-input | 0 | 1 | 10362.7 | 10048.8 | `{count:0, name:"", saved:false}` |
+
+Steps / observations:
+
+* `add_save` r1: Add green, Save green, Save `repeat` (the goal-aware repeat
+  guard let the loop continue), `sent 'Ada'`; `done`; oracle yes. `add_save`
+  r2: Add green, Save green, Save `repeat`, Name `red`, Save `repeat`; stop
+  `repeat`; oracle yes (`{count:1, saved:true}`). The repeat-guard fix let
+  holo finish both add+save runs, but it still wandered after `saved` was set.
+* `add_twice_save` r1/r2 and `german_add_save` r1/r2: 0 steps, interrupted by
+  `human-input` ("306 ms ago") and not-frontmost `tree`.
+* `name_save` r1: `sent 'Ada'`, Save green, Save `repeat`, then `human-input`
+  stop — oracle still met (`{name:"Ada", saved:true}`). r2: no output before
+  the 120 s timeout (0 steps, exit None); the model did not answer in time.
+* `reset_save` r1: Add green, Save green, Delete all green, `Speichern` green
+  → state `{count:0, saved:true}` (oracle yes), then not-frontmost `tree`,
+  exit 1. r2: `human-input` at 0 steps.
+
+Median summary (`holo-3.1:4b-q4`, 2 runs per goal, interrupted runs included):
+`add_save` 2/2 ok, 48567.1 / 47017.3 ms, done/repeat; `add_twice_save` 0/2,
+14166.3 / 9745.1 ms, human-input/tree; `name_save` 1/2, 82831.4 / 44459.0 ms,
+human-input/timeout; `german_add_save` 0/2, 11911.4 / 5350.9 ms,
+human-input/tree; `reset_save` 1/2, 24708.8 / 20295.1 ms, tree/human-input.
+Total **4/10** oracle successes.
+
+### Summary (bab9ec3, 2 reps)
+
+| Goal | `qwen3.5:4b` ok/2 · median wall/model ms · stops | `holo-3.1:4b-q4` ok/2 · median wall/model ms · stops |
+|---|---|---|
+| `add_save` | 2/2 · 24991.5/23660.1 · done, done | 2/2 · 48567.1/47017.3 · done, repeat |
+| `add_twice_save` | 1/2 · 41463.6/39572.7 · budget, unverified | 0/2 · 14166.3/9745.1 · human-input, tree |
+| `name_save` | 0/2 · 13869.4/13412.5 · human-input, tree | 1/2 · 82831.4/44459.0 · human-input, timeout |
+| `german_add_save` | 0/2 · 8237.7/4868.6 · human-input, tree | 0/2 · 11911.4/5350.9 · human-input, tree |
+| `reset_save` | 0/2 · 36661.9/35368.2 · tree, budget | 1/2 · 24708.8/20295.1 · tree, human-input |
+| **Total** | **3/10** | **4/10** |
+
+Runs without an interruption stop (`human-input`, not-frontmost `tree`,
+`timeout`): `qwen3.5:4b` 3/5 (`add_save` 2/2, `add_twice_save` 1/2,
+`reset_save` r2 no); `holo-3.1:4b-q4` 2/2 (`add_save` both; its other runs
+were interrupted, except `reset_save` r1 which met the oracle before a
+not-frontmost `tree` stop).
+
+### Observations
+
+* **Repeat/done fixes in action.** The goal-aware repeat guard let `holo`
+  press Save and continue to `done` on `add_save` (2/2, previously 1/1 with
+  the repeat stopping it). On `add_twice_save`, `qwen`'s early `done` after
+  one Add was refused (`unverified`: "asks for Add 2 times and only 1 is
+  confirmed") and the model went back and pressed again; in rep 2 the state
+  file ended at `{count:2, saved:true}` (oracle yes) but the final done was
+  still refused as `unverified` because the second press was the German
+  `Hinzufügen` button, which the repeat/confirmation count did not credit as
+  an `Add`. `reset_save` done was refused because "Count: 0 · Saved: yes" was
+  not yet visible; the model then typed again instead of proposing Save and
+  ran out of steps (`budget`).
+* **Invented typing into `Name` persists.** `qwen3.5:4b` typed an invented
+  value into `Name` at the start of every add/reset run that got a step in
+  (`add_save` r1/r2, `add_twice_save` r1/r2, `reset_save` r1/r2: "New Task",
+  "Test Task", "Test Task 2") and typed the requested "Ada" in `name_save`
+  r1; `holo` only typed when its plan included a name ("Ada" in `add_save`
+  r1 and `name_save` r1).
+* **Interruptions dominated this run.** 13 of 20 runs were affected by
+  external interference: 6 `human-input` stops, 6 not-frontmost `tree`
+  failures, 1 120 s timeout (`holo` `name_save` r2). Two of the interrupted
+  runs (`holo` `name_save` r1, `holo` `reset_save` r1) still met the oracle
+  before the stop. Wall/model medians above therefore mix interrupted runs
+  with completed ones and are not a latency comparison.
+
+### Caveats
+
+* Small n: 2 reps per goal/model, one fixture, shared machine with concurrent
+  worker activity during the run; not a statistically significant benchmark.
+* The oracle is the fixture state file only; exit codes and stops are recorded
+  as-is (including the `unverified` stop on an oracle-passing run).
+* Real journal mtime unchanged
+  (`/Users/sanji/Library/Application Support/rustdive/journal.jsonl`,
+  1797678416.6818914); no `TaskFixture` process or temp dir left; binary sha256
+  unchanged before and after.
