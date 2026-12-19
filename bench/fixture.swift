@@ -1,7 +1,7 @@
-// A tiny AppKit fixture for the task suite: one window, four buttons, one text
-// field, and a state file that is the external oracle. Every action writes the
-// window's state to that file, so the suite verifies what the app holds and not
-// what RustDive reported.
+// A tiny AppKit fixture for the task suite: one window, a text field, and
+// buttons with English and German labels, plus a state file that is the
+// external oracle. Every action writes the window's state to that file, so the
+// suite verifies what the app holds and not what RustDive reported.
 //
 // Built and started by bench/tasks.py; takes the state file path as argv[1].
 
@@ -115,6 +115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buttons.orientation = .horizontal
         buttons.spacing = 10
 
+        // German-labelled controls share the same actions, so a goal in either
+        // language resolves literally against a label the app itself carries.
+        let addDe = NSButton(title: "Hinzufügen", target: fixture, action: #selector(Fixture.add(_:)))
+        let clearDe = NSButton(title: "Leeren", target: fixture, action: #selector(Fixture.clear(_:)))
+        let saveDe = NSButton(title: "Speichern", target: fixture, action: #selector(Fixture.save(_:)))
+        let buttonsDe = NSStackView(views: [addDe, clearDe, saveDe])
+        buttonsDe.orientation = .horizontal
+        buttonsDe.spacing = 10
+
         let fieldRow = NSStackView(views: [label, field])
         fieldRow.orientation = .horizontal
         fieldRow.spacing = 8
@@ -122,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fixture.list.orientation = .vertical
         fixture.list.alignment = .leading
         fixture.list.spacing = 4
-        let stack = NSStackView(views: [title, fieldRow, buttons, status, fixture.list])
+        let stack = NSStackView(views: [title, fieldRow, buttons, buttonsDe, status, fixture.list])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14

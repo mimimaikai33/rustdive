@@ -1,7 +1,8 @@
 name: ci
 
-# This workflow checks the platform-free part of the project, on Linux, because
-# a Linux runner is the only kind this account is given.
+# This workflow checks the platform-free part of the project on Linux, because
+# a Linux runner is the only kind this account is given for push and pull
+# request runs.
 #
 # The evidence, from run 49557923901: the `linux` job ran seven steps on runner
 # "GitHub Actions 1000000005" and succeeded. The `macos` job in the same run
@@ -9,10 +10,12 @@ name: ci
 # parked in `queued`. A job that cannot start is not a red test, but on the
 # repository page it looks like one, and it blocks every run behind it.
 #
-# So there is no macOS job in this file. Everything that needs a Mac — the app
-# bundle, the Objective-C bridge, the universal binary, the real accessibility
-# tree, the microphone — is checked by `bash scripts/check.sh` on a Mac, which
-# runs the same three commands plus the bundle build.
+# So the macOS job only runs on workflow_dispatch (manual trigger), never on
+# push or pull request: the Linux job is never blocked behind an unavailable
+# macOS runner, and the Apple Silicon runner is exercised when one is granted.
+# It runs `scripts/check.sh` (fmt, clippy, workspace tests), a staged
+# `scripts/package.sh` build into a temp directory (never ~/Applications), and
+# the task suite against the release CLI binary.
 
 permissions:
   contents: read
@@ -20,6 +23,7 @@ permissions:
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -41,3 +45,22 @@ jobs:
       # a reason that is not in the diff.
       - run: cargo check -p rustdive-core -p rustdive-linux -p rustdive-windows --all-targets --locked
       - run: cargo test -p rustdive-core --release --locked
+
+  macos:
+    # Push and pull request runs skip this job; run it by hand from the Actions
+    # tab when a macOS runner is available.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: bash scripts/check.sh
+      # Staged build: package.sh leaves target/release/rustdive in place and
+      # installs the bundle into INSTALL_DIR instead of ~/Applications.
+      - run: INSTALL_DIR="$RUNNER_TEMP/apps" bash scripts/package.sh
+      - run: python3 bench/tasks.py --json
+        env:
+          RUSTDIVE_BIN: target/release/rustdive

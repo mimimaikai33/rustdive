@@ -1168,4 +1168,21 @@ mod tests {
         assert!(!llm.probe_vision());
         assert_eq!(llm.chat("sys", "hi").expect("chat still works"), "ok");
     }
+
+    #[test]
+    fn a_404_chat_surface_falls_back_to_completion_on_the_same_connection() {
+        // A llama.cpp-style server without /v1/chat/completions answers 404
+        // with a complete body. That error leaves the keep-alive connection in
+        // sync, so the /completion retry must run on the same socket.
+        let port = antwort_server(|path| match path {
+            "/completion" => (200, r#"{"content":"ok"}"#),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "plain")).expect("connect");
+        assert_eq!(
+            llm.chat("sys", "hi")
+                .expect("fallback on the same connection"),
+            "ok"
+        );
+    }
 }

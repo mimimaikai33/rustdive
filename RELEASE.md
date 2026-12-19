@@ -45,9 +45,13 @@ was checked.
 ## Publishing
 
 ```
-bash scripts/publish.sh            # creates or updates repo, topics and release
+bash scripts/publish.sh            # creates repo, topics and release; refuses an existing tag
 bash scripts/publish.sh --dry-run  # everything except the network writes
 ```
+
+`publish.sh` never overwrites an existing release tag. If `v<version>` is
+already published it stops and names the tag: raise the version and cut a new
+release (see Rollback).
 
 ## After publishing, by hand
 
@@ -59,6 +63,8 @@ bash scripts/publish.sh --dry-run  # everything except the network writes
 - [ ] Run `doctor`, then perform one real task.
 - [ ] Go through all four dialogs: Accessibility, Screen Recording, Microphone,
       Speech Recognition. Each one is a place where a stranger gives up.
+- [ ] Trigger one Safari DOM read and one Mail action; macOS shows the
+      Automation prompt for each and lists RustDive under Privacy & Security.
 
 ## What notarization cannot do
 
@@ -74,14 +80,14 @@ comment in `packaging/Info.plist.in`.
 
 ## What is in the Info.plist, and what is not
 
-Four areas, three keys, one deliberately absent:
+Four areas, four keys:
 
 | Area | Key | State |
 |---|---|---|
 | Microphone | `NSMicrophoneUsageDescription` | present |
 | Speech recognition | `NSSpeechRecognitionUsageDescription` | present |
 | Screen Recording | none | there is none; the dialog comes from the system |
-| Automation | `NSAppleEventsUsageDescription` | deliberately absent, no Apple Events are sent |
+| Automation | `NSAppleEventsUsageDescription` | present — RustDive sends Apple Events to Safari and Mail for DOM and Mail scripting (`osascript`/AppleScript) |
 
 Adding `NSScreenCaptureUsageDescription` adds a key that does not exist. It has
 no effect, but in a review it looks like a promise.

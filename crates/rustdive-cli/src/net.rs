@@ -125,10 +125,12 @@ impl Conn {
         );
 
         if let Err(e) = self.stream.write_all(req.as_bytes()) {
+            self.dead = true;
             self.buf.clear();
             return Err(format!("send: {e}"));
         }
         if let Err(e) = self.stream.flush() {
+            self.dead = true;
             self.buf.clear();
             return Err(format!("send: {e}"));
         }
@@ -143,9 +145,12 @@ impl Conn {
 
     /// Reads one complete reply from the buffer.
     ///
-    /// Every error makes the connection unusable: after a timeout in the middle
-    /// of the body there are leftover bytes in the socket that would be read as
-    /// a header line on the next call.
+    /// A protocol, transport or truncated-read error makes the connection
+    /// unusable: after a timeout in the middle of the body there are leftover
+    /// bytes in the socket that would be read as a header line on the next call.
+    /// An HTTP error status (>= 400) whose complete body was consumed leaves
+    /// the stream in sync, so the connection stays reusable — the `/completion`
+    /// fallback in `llm.rs` depends on that.
     fn read_response(&mut self) -> Result<String, String> {
         if self.dead {
             return Err("connection was discarded; connect again".into());
@@ -153,14 +158,16 @@ impl Conn {
         match self.read_response_inner() {
             Ok(s) => Ok(s),
             Err(e) => {
-                self.dead = true;
-                self.buf.clear();
-                Err(e)
+                if !e.reusable {
+                    self.dead = true;
+                    self.buf.clear();
+                }
+                Err(e.message)
             }
         }
     }
 
-    fn read_response_inner(&mut self) -> Result<String, String> {
+    fn read_response_inner(&mut self) -> Result<String, ReplyError> {
         let deadline = Instant::now() + Duration::from_secs(180);
         let mut chunk = [0u8; 16 * 1024];
 
@@ -175,12 +182,13 @@ impl Conn {
                     .map(|v| v.to_ascii_lowercase().contains("chunked"))
                     .unwrap_or(false);
 
-                // Determine the complete body together with the length used.
+                // Determine the complete body together with the length used and
+                // whether the peer closed the connection to delimit it.
                 // `consumed` refers to `self.buf`, so the rest survives for the
                 // next reply on the same connection.
-                let complete: Option<(Vec<u8>, usize)> = if chunked {
+                let complete: Option<(Vec<u8>, usize, bool)> = if chunked {
                     decode_chunked(&self.buf[body_start..])
-                        .map(|(body, used)| (body, body_start + used))
+                        .map(|(body, used)| (body, body_start + used, false))
                 } else if let Some(len) = header_value(&head, "content-length")
                     .and_then(|v| v.trim().parse::<usize>().ok())
                 {
@@ -188,6 +196,7 @@ impl Conn {
                         Some((
                             self.buf[body_start..body_start + len].to_vec(),
                             body_start + len,
+                            false,
                         ))
                     } else {
                         None
@@ -200,30 +209,46 @@ impl Conn {
                     match self.stream.read(&mut chunk) {
                         Ok(0) => {
                             let body = self.buf[body_start..].to_vec();
-                            Some((body, self.buf.len()))
+                            Some((body, self.buf.len(), true))
                         }
                         Ok(n) => {
                             if self.buf.len() + n > MAX_RESPONSE {
-                                return Err(format!("reply larger than {MAX_RESPONSE} bytes"));
+                                return Err(ReplyError::fatal(format!(
+                                    "reply larger than {MAX_RESPONSE} bytes"
+                                )));
                             }
                             self.buf.extend_from_slice(&chunk[..n]);
                             None
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => None,
-                        Err(e) => return Err(format!("read: {e}")),
+                        Err(e) => return Err(ReplyError::fatal(format!("read: {e}"))),
                     }
                 };
 
-                if let Some((body, consumed)) = complete {
+                if let Some((body, consumed, peer_closed)) = complete {
                     // The connection stays in sync: only what was used is dropped.
                     self.buf.drain(..consumed);
+                    if peer_closed {
+                        // The peer closed to delimit the body; nothing left to reuse.
+                        self.dead = true;
+                    }
 
-                    let text =
-                        String::from_utf8(body).map_err(|e| format!("reply is not UTF-8: {e}"))?;
+                    let text = match String::from_utf8(body) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            return Err(ReplyError {
+                                message: format!("reply is not UTF-8: {e}"),
+                                reusable: !peer_closed,
+                            });
+                        }
+                    };
 
                     if status >= 400 {
                         let short: String = text.chars().take(300).collect();
-                        return Err(format!("HTTP {status}: {short}"));
+                        return Err(ReplyError {
+                            message: format!("HTTP {status}: {short}"),
+                            reusable: !peer_closed,
+                        });
                     }
                     return Ok(text);
                 }
@@ -231,32 +256,77 @@ impl Conn {
 
             if Instant::now() > deadline {
                 self.buf.clear();
-                return Err("deadline for the reply exceeded".into());
+                return Err(ReplyError::fatal("deadline for the reply exceeded"));
             }
 
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
                     if self.buf.is_empty() {
-                        return Err("connection closed without a reply".into());
+                        return Err(ReplyError::fatal("connection closed without a reply"));
                     }
-                    // Reply without a length field, now complete.
-                    let raw = std::mem::take(&mut self.buf);
-                    return Ok(split_body(String::from_utf8_lossy(&raw).to_string()));
+                    // EOF is only a complete reply if the headers ended and no
+                    // announced length is still outstanding. A short
+                    // Content-Length body or a cut-off chunked stream is an
+                    // error, never a reply.
+                    let Some(head_end) = find_headers_end(&self.buf) else {
+                        return Err(ReplyError::fatal(
+                            "connection closed before the reply headers were complete",
+                        ));
+                    };
+                    let head = String::from_utf8_lossy(&self.buf[..head_end]).to_string();
+                    let body_start = head_end + 4;
+                    let status = status_code(&head);
+                    let chunked = header_value(&head, "transfer-encoding")
+                        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+                        .unwrap_or(false);
+                    if chunked {
+                        // Complete chunked bodies were returned above; reaching
+                        // EOF here means the terminating zero chunk never came.
+                        return Err(ReplyError::fatal(
+                            "connection closed before the chunked body was complete",
+                        ));
+                    }
+                    if let Some(len) = header_value(&head, "content-length")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        && self.buf.len() < body_start + len
+                    {
+                        return Err(ReplyError::fatal(format!(
+                            "connection closed after {} of {len} announced body bytes",
+                            self.buf.len().saturating_sub(body_start)
+                        )));
+                    }
+                    // No length field: the body ends at EOF and is complete, but
+                    // the connection itself is gone and must not be reused.
+                    self.dead = true;
+                    let body = self.buf[body_start..].to_vec();
+                    self.buf.clear();
+                    let text = String::from_utf8(body)
+                        .map_err(|e| ReplyError::fatal(format!("reply is not UTF-8: {e}")))?;
+                    if status >= 400 {
+                        let short: String = text.chars().take(300).collect();
+                        return Err(ReplyError {
+                            message: format!("HTTP {status}: {short}"),
+                            reusable: false,
+                        });
+                    }
+                    return Ok(text);
                 }
                 Ok(n) => {
                     if self.buf.len() + n > MAX_RESPONSE {
-                        return Err(format!("reply larger than {MAX_RESPONSE} bytes"));
+                        return Err(ReplyError::fatal(format!(
+                            "reply larger than {MAX_RESPONSE} bytes"
+                        )));
                     }
                     self.buf.extend_from_slice(&chunk[..n]);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     self.buf.clear();
-                    return Err("timeout while reading".into());
+                    return Err(ReplyError::fatal("timeout while reading"));
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => {
                     self.buf.clear();
-                    return Err(format!("read: {e}"));
+                    return Err(ReplyError::fatal(format!("read: {e}")));
                 }
             }
         }
@@ -264,15 +334,20 @@ impl Conn {
 
     /// A single GET for diagnostics, without a body.
     pub fn get(&mut self, path: &str) -> Result<String, String> {
+        if self.dead {
+            return Err("connection was discarded; connect again".into());
+        }
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\n{}Connection: keep-alive\r\n\r\n",
             self.host,
             self.port,
             self.auth_line()
         );
-        self.stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("Senden: {e}"))?;
+        if let Err(e) = self.stream.write_all(req.as_bytes()) {
+            self.dead = true;
+            self.buf.clear();
+            return Err(format!("Senden: {e}"));
+        }
         self.read_response()
     }
 }
@@ -304,11 +379,22 @@ pub fn header_value(head: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Cut the body out of a complete raw reply (fallback path).
-fn split_body(raw: String) -> String {
-    match raw.find("\r\n\r\n") {
-        Some(i) => raw[i + 4..].to_string(),
-        None => raw,
+/// A reply that could not be returned, and whether the connection may be reused.
+///
+/// `reusable` is true only when the complete body of an HTTP error reply was
+/// consumed: the stream is still in sync. Every protocol, transport or
+/// truncated-read error leaves it false — a half-read stream is never reused.
+struct ReplyError {
+    message: String,
+    reusable: bool,
+}
+
+impl ReplyError {
+    fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            reusable: false,
+        }
     }
 }
 
@@ -434,6 +520,43 @@ mod tests {
 
     // ---------------------------------------------------- against a real socket
 
+    fn drain_request(s: &mut std::net::TcpStream) -> bool {
+        use std::io::Read as _;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let Some(head_end) = find_headers_end(&buf) else {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => return false,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        continue;
+                    }
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let len = head
+                .lines()
+                .skip(1)
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            if buf.len() >= head_end + 4 + len {
+                return true;
+            }
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
     fn schluckauf_server(antwort: &'static [u8], offen_halten: bool) -> u16 {
         use std::io::Write as _;
         use std::net::TcpListener;
@@ -442,10 +565,14 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
+                // Drain the request so closing sends a clean FIN, not an RST.
+                let _ = drain_request(&mut s);
                 let _ = s.write_all(antwort);
                 let _ = s.flush();
                 if offen_halten {
                     std::thread::sleep(std::time::Duration::from_secs(3));
+                } else {
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                 }
             }
         });
@@ -516,5 +643,163 @@ mod tests {
     fn empty_chunked_body() {
         let (body, _) = decode_chunked(b"0\r\n\r\n").expect("complete");
         assert!(body.is_empty());
+    }
+
+    // ------------------------------------------------- scripted keep-alive server
+
+    /// One listening socket that answers `replies` in order on a single
+    /// connection, reading each request (head + declared body) before replying.
+    fn scripted_server(replies: Vec<&'static [u8]>) -> u16 {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 4096];
+            for reply in replies {
+                loop {
+                    let Some(head_end) = find_headers_end(&buf) else {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                continue;
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let len = head
+                        .lines()
+                        .skip(1)
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let need = head_end + 4 + len;
+                    if buf.len() < need {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                continue;
+                            }
+                        }
+                    }
+                    buf.drain(..need);
+                    break;
+                }
+                if s.write_all(reply).is_err() {
+                    return;
+                }
+                let _ = s.flush();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        port
+    }
+
+    #[test]
+    fn a_declared_length_cut_short_by_eof_is_an_error_not_a_reply() {
+        // The audit's reproduction: a 500 announces 20 bytes, sends 5, closes.
+        let port = schluckauf_server(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20\r\n\r\nshort",
+            false,
+        );
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        let r = c.post_json("/x", "{}");
+        assert!(
+            r.is_err(),
+            "a body cut short by EOF must not be a success: {r:?}"
+        );
+        assert!(c.is_dead(), "a half-read stream is never reused");
+    }
+
+    #[test]
+    fn a_200_body_cut_short_by_eof_is_an_error() {
+        let port = schluckauf_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"a\":",
+            false,
+        );
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        let r = c.post_json("/x", "{}");
+        assert!(r.is_err(), "declared Content-Length needs all bytes: {r:?}");
+        assert!(c.is_dead());
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_headers_finish_is_an_error() {
+        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\nContent", false);
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        assert!(c.post_json("/x", "{}").is_err());
+        assert!(c.is_dead());
+    }
+
+    #[test]
+    fn a_chunked_body_cut_short_by_eof_is_an_error() {
+        let port = schluckauf_server(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHel",
+            false,
+        );
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        assert!(c.post_json("/x", "{}").is_err());
+        assert!(c.is_dead());
+    }
+
+    #[test]
+    fn an_http_error_with_a_complete_body_leaves_the_connection_reusable() {
+        let port = scripted_server(vec![
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nbroken",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        ]);
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        let r = c.post_json("/x", "{}");
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("500"));
+        assert!(
+            !c.is_dead(),
+            "the complete error body was consumed; the connection is in sync"
+        );
+        assert_eq!(
+            c.post_json("/x", "{}")
+                .expect("second request on the same connection"),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn a_close_delimited_reply_at_eof_is_read_but_not_reused() {
+        let port = schluckauf_server(b"HTTP/1.1 200 OK\r\n\r\n{\"a\":1}", false);
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        assert_eq!(
+            c.post_json("/x", "{}").expect("complete at EOF"),
+            "{\"a\":1}"
+        );
+        assert!(c.is_dead(), "a closed connection is not reused");
+    }
+
+    #[test]
+    fn an_http_error_without_content_length_at_eof_is_an_error() {
+        let port = schluckauf_server(b"HTTP/1.1 503 Service Unavailable\r\n\r\nbusy", false);
+        let mut c =
+            Conn::connect("127.0.0.1", port, Duration::from_millis(800)).expect("connected");
+        let r = c.post_json("/x", "{}");
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("503"));
     }
 }

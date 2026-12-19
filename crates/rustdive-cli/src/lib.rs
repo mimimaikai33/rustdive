@@ -15,6 +15,7 @@ pub mod config;
 pub mod doctor;
 pub mod dump;
 pub mod embed;
+pub mod guard;
 pub mod intent;
 pub mod jobs;
 pub mod latency;

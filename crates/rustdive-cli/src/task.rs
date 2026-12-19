@@ -169,10 +169,22 @@ pub fn scoped_path(raw: &str, for_write: bool) -> Result<PathBuf, String> {
             ".ssh",
             ".aws",
             ".gnupg",
-            ".config/gcloud",
-            "Library/Keychains",
-            "Library/Application Support/rustdive",
+            ".config",
+            ".local",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+            ".password-store",
+            ".npmrc",
+            ".pypirc",
             ".qoder",
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Mail",
+            "Library/Messages",
+            "Library/Safari",
+            "Library/Application Support/rustdive",
         ];
         for d in deny {
             if resolved.starts_with(home.join(d)) {
@@ -458,47 +470,217 @@ pub fn safari_dom_text() -> Result<String, String> {
     Ok(out)
 }
 
+/// Shared JS helpers for the DOM snapshot: a small FNV-1a fingerprint over the
+/// URL, title, visible text, focused element and checked-input count. Kept
+/// short so AppleScript never has to carry the whole page back twice.
+const DOM_STATE_HELPERS: &str = r#"
+  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const fpState = () => {
+    const s = [
+      location.href,
+      document.title || "",
+      document.body ? document.body.innerText : "",
+      document.activeElement ? document.activeElement.tagName + "|" + (document.activeElement.getAttribute("name") || "") + "|" + (document.activeElement.getAttribute("placeholder") || "") : "",
+      String(document.querySelectorAll("input:checked").length)
+    ].join("\n");
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return h.toString(16) + ":" + s.length;
+  };
+"#;
+
+/// A fingerprint of the page state, read after an action to prove it changed.
+fn dom_state_js() -> String {
+    format!("(() => {{{DOM_STATE_HELPERS}\n  return fpState();\n}})()")
+}
+
+/// The click/focus script. It refuses ambiguity (more than one exact or
+/// substring match), and returns the state fingerprint from before the action
+/// so the caller can verify the page actually changed.
+fn page_click_js(needle: &str) -> Result<String, String> {
+    let needle_js = serde_json::to_string(needle).map_err(|e| format!("label: {e}"))?;
+    Ok(format!(
+        r#"(() => {{
+{DOM_STATE_HELPERS}
+  const want = {needle_js};
+  const labels = el => [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), el.getAttribute("name")];
+  const describe = el => el.tagName.toLowerCase() + " " + norm(el.innerText || el.value || el.getAttribute("aria-label") || "").slice(0, 60);
+  const w = norm(want);
+  const pick = els => {{
+    const exact = els.filter(el => labels(el).some(l => norm(l) === w));
+    if (exact.length > 0) return {{ list: exact, mode: "exact" }};
+    return {{ list: els.filter(el => labels(el).some(l => norm(l).includes(w))), mode: "substring" }};
+  }};
+  const ambiguous = (mode, list) => JSON.stringify({{ status: "ambiguous", mode: mode, count: list.length, targets: list.slice(0, 5).map(describe), state: "" }});
+  const clickable = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],input[type="checkbox"],input[type="radio"],summary,label,[onclick]')];
+  const c = pick(clickable);
+  if (c.list.length > 1) return ambiguous(c.mode, c.list);
+  if (c.list.length === 1) {{
+    const hit = c.list[0];
+    const before = fpState();
+    hit.click();
+    return JSON.stringify({{ status: "clicked", mode: c.mode, count: 1, target: describe(hit), state: before }});
+  }}
+  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')];
+  const f = pick(fields);
+  if (f.list.length > 1) return ambiguous(f.mode, f.list);
+  if (f.list.length === 1) {{
+    const field = f.list[0];
+    const before = fpState();
+    field.focus();
+    return JSON.stringify({{ status: "focused", mode: f.mode, count: 1, target: describe(field), state: before }});
+  }}
+  return JSON.stringify({{ status: "not_found", mode: "", count: 0, targets: [], state: "" }});
+}})()"#
+    ))
+}
+
+#[derive(Debug, PartialEq)]
+enum ClickOutcome {
+    Clicked {
+        target: String,
+        mode: String,
+        state: String,
+    },
+    Focused {
+        target: String,
+        mode: String,
+        state: String,
+    },
+    Ambiguous {
+        count: usize,
+        targets: Vec<String>,
+    },
+    NotFound,
+}
+
+fn parse_click_outcome(raw: &str) -> Result<ClickOutcome, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("page click result unreadable: {e}"))?;
+    let status = v["status"].as_str().unwrap_or("");
+    let mode = v["mode"].as_str().unwrap_or("").to_string();
+    let target = v["target"].as_str().unwrap_or("").to_string();
+    let state = v["state"].as_str().unwrap_or("").to_string();
+    let count = v["count"].as_u64().unwrap_or(0) as usize;
+    let targets: Vec<String> = v["targets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    match status {
+        "clicked" => Ok(ClickOutcome::Clicked {
+            target,
+            mode,
+            state,
+        }),
+        "focused" => Ok(ClickOutcome::Focused {
+            target,
+            mode,
+            state,
+        }),
+        "ambiguous" => Ok(ClickOutcome::Ambiguous { count, targets }),
+        "not_found" => Ok(ClickOutcome::NotFound),
+        other => Err(format!("unknown page click status {other:?}")),
+    }
+}
+
+fn ambiguous_message(needle: &str, count: usize, targets: &[String]) -> String {
+    let shown = targets
+        .iter()
+        .take(3)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if shown.is_empty() {
+        format!("{count} elements on the Safari page match {needle:?} — ambiguous, nothing clicked")
+    } else {
+        format!(
+            "{count} elements on the Safari page match {needle:?} ({shown}) — ambiguous, nothing clicked"
+        )
+    }
+}
+
+fn state_changed(before: &str, after: &str) -> bool {
+    before.trim() != after.trim()
+}
+
+/// Turns the JS outcome into the public result. `verify` is called with the
+/// pre-action fingerprint and must prove the page changed; an ambiguous or
+/// missing target never calls it.
+fn finish_click_outcome(
+    needle: &str,
+    outcome: ClickOutcome,
+    verify: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    match outcome {
+        ClickOutcome::NotFound => Err(format!("no element on the Safari page matches {needle:?}")),
+        ClickOutcome::Ambiguous { count, targets } => {
+            Err(ambiguous_message(needle, count, &targets))
+        }
+        ClickOutcome::Clicked {
+            target,
+            mode,
+            state,
+        } => {
+            verify(&state)?;
+            Ok(format!("clicked {target} ({mode} match)"))
+        }
+        ClickOutcome::Focused {
+            target,
+            mode,
+            state,
+        } => {
+            verify(&state)?;
+            Ok(format!("focused {target} ({mode} match)"))
+        }
+    }
+}
+
+const PAGE_CLICK_POLL_MS: u64 = 150;
+const PAGE_CLICK_POLLS: usize = 5;
+
+/// Polls the live DOM after the action: a no-op click must not be reported as
+/// a success. An unreadable state is an error, never an assumed change.
+fn verify_state_changed(before: &str) -> Result<(), String> {
+    let js = dom_state_js();
+    let mut read_error: Option<String> = None;
+    for _ in 0..PAGE_CLICK_POLLS {
+        std::thread::sleep(std::time::Duration::from_millis(PAGE_CLICK_POLL_MS));
+        match safari_dom_js(&js) {
+            Ok(after) => {
+                if state_changed(before, &after) {
+                    return Ok(());
+                }
+            }
+            Err(e) => read_error = Some(e),
+        }
+    }
+    if let Some(e) = read_error {
+        return Err(format!(
+            "the action was sent, but the page state could not be re-read to verify it: {e}"
+        ));
+    }
+    Err("the page did not change after the action — no-op, not reported as success".into())
+}
+
 /// Clicks a visible control (or focuses a form field) in the front Safari tab
-/// by its text, aria-label, title, placeholder or name.
+/// by its text, aria-label, title, placeholder or name. More than one match is
+/// refused as ambiguous; success requires a visible DOM/URL/focus change.
 pub fn safari_dom_click(text: &str) -> Result<String, String> {
     let needle = text.trim();
     if needle.is_empty() || needle.chars().count() > 200 || needle.chars().any(char::is_control) {
         return Err("page_click needs a visible label (1..200 characters)".into());
     }
-    let needle_js = serde_json::to_string(needle).map_err(|e| format!("label: {e}"))?;
-    let js = format!(
-        r#"(() => {{
-  const want = {needle_js};
-  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
-  const labels = el => [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), el.getAttribute("name")];
-  const w = norm(want);
-  const clickable = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],input[type="checkbox"],input[type="radio"],summary,label,[onclick]')];
-  let hit = clickable.find(el => labels(el).some(l => norm(l) === w));
-  if (!hit) hit = clickable.find(el => labels(el).some(l => norm(l).includes(w)));
-  if (hit) {{
-    hit.click();
-    const name = norm(hit.innerText || hit.value || hit.getAttribute("aria-label") || "").slice(0, 60);
-    return "clicked " + hit.tagName.toLowerCase() + " " + name;
-  }}
-  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')];
-  let field = fields.find(el => labels(el).some(l => norm(l) === w));
-  if (!field) field = fields.find(el => labels(el).some(l => norm(l).includes(w)));
-  if (field) {{
-    field.focus();
-    const name = (field.getAttribute("placeholder") || field.getAttribute("name") || "").slice(0, 60);
-    return "focused " + field.tagName.toLowerCase() + " " + name;
-  }}
-  return "NOT_FOUND";
-}})()"#
-    );
+    let js = page_click_js(needle)?;
     let raw = safari_dom_js(&js)?;
-    if raw == "NOT_FOUND" {
-        return Err(format!("no element on the Safari page matches {needle:?}"));
-    }
     if raw.is_empty() {
         return Err("Safari returned no result for the page click".into());
     }
-    Ok(raw)
+    let outcome = parse_click_outcome(&raw)?;
+    finish_click_outcome(needle, outcome, verify_state_changed)
 }
 
 pub trait Host {
@@ -675,11 +857,14 @@ pub trait Host {
     }
 }
 
-/// Arguments for one bounded HTTP fetch. Plain protocols only, also across
-/// redirects, and a cookie jar that survives between steps.
+/// Arguments for one bounded HTTP fetch. Plain protocols only, and a cookie
+/// jar that survives between steps.
+///
+/// No `-L`: `fetch_url` follows redirects itself, validating every target (and
+/// its DNS results) against local/private addresses before the next request.
 fn curl_args(jar: &std::path::Path) -> Vec<String> {
     vec![
-        "-sL".into(),
+        "-s".into(),
         "--compressed".into(),
         "--max-time".into(),
         "8".into(),
@@ -700,6 +885,249 @@ fn curl_args(jar: &std::path::Path) -> Vec<String> {
         "-b".into(),
         jar.display().to_string(),
     ]
+}
+
+const MAX_FETCH_REDIRECTS: usize = 5;
+const CURL_META_MARKER: &str = "\n__RUSTDIVE_CURL_META__\n";
+
+/// Scheme, host and effective port of a plain http(s) URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublicUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+fn parse_http_url(url: &str) -> Result<PublicUrl, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 800 {
+        return Err("fetch_url needs a plain http(s) URL (1..800 characters)".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL must not contain control characters or whitespace".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("fetch_url needs a plain http(s) URL".into());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("fetch_url allows only http:// and https:// URLs".into());
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        let Some((h, tail)) = after_bracket.split_once(']') else {
+            return Err("unterminated IPv6 host in URL".into());
+        };
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p
+                .parse::<u16>()
+                .map_err(|_| "URL port is not a number".to_string())?,
+            None if tail.is_empty() => default_port,
+            None => return Err("unexpected text after IPv6 host in URL".into()),
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => {
+                if h.contains(':') {
+                    return Err("IPv6 hosts in URLs must be written in brackets".into());
+                }
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| "URL port is not a number".to_string())?;
+                (h.to_string(), port)
+            }
+            None => (hostport.to_string(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return Err("URL has no host".into());
+    }
+    if port == 0 {
+        return Err("URL port must be 1..65535".into());
+    }
+    Ok(PublicUrl {
+        scheme,
+        host: host.to_ascii_lowercase(),
+        port,
+    })
+}
+
+fn host_is_localhost(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "localhost.localdomain"
+        || h == "ip6-localhost"
+        || h == "ip6-loopback"
+}
+
+/// Addresses an SSRF guard must refuse: loopback, private, link-local,
+/// unspecified, multicast, broadcast, CGNAT and reserved ranges, including
+/// IPv4 embedded in IPv6 forms.
+fn blocked_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return blocked_ip(IpAddr::V4(mapped));
+            }
+            let s = v6.segments();
+            let low = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+            if low && (s[6] != 0 || s[7] > 1) {
+                let embedded = std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                );
+                return blocked_ip(IpAddr::V4(embedded));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                || s[0] == 0x2002
+                || (s[0] == 0x0064 && s[1] == 0xff9b)
+                || (s[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+/// inet_aton-style numeric host forms: `2130706433`, `0x7f000001`, `127.1`,
+/// `0177.0.0.1`. getaddrinfo accepts these; the guard must see their address.
+fn parse_lenient_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let host = host.trim_end_matches('.');
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let n = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(hex, 16).ok()?
+            }
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        nums.push(n);
+    }
+    let last = nums.len() - 1;
+    let mut value: u64 = 0;
+    for (i, n) in nums.iter().enumerate() {
+        if i < last {
+            if *n > 255 {
+                return None;
+            }
+            value = (value << 8) | *n;
+        } else {
+            let remaining = 4 - last;
+            let max = match remaining {
+                4 => u32::MAX as u64,
+                3 => 0x00ff_ffff,
+                2 => 0x0000_ffff,
+                _ => 0xff,
+            };
+            if *n > max {
+                return None;
+            }
+            value = (value << (8 * remaining as u32)) | *n;
+        }
+    }
+    Some(std::net::Ipv4Addr::from(value as u32))
+}
+
+/// Parses and validates a fetch target: only http/https, and neither the host
+/// literal nor any DNS result may be loopback, private, link-local,
+/// unspecified, multicast, broadcast or otherwise non-public.
+fn validate_fetch_url(url: &str) -> Result<PublicUrl, String> {
+    let parsed = parse_http_url(url)?;
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return Err("fetch_url allows only http:// and https:// URLs".into());
+    }
+    if host_is_localhost(&parsed.host) {
+        return Err(format!("fetch_url refuses local host {:?}", parsed.host));
+    }
+    if let Ok(ip) = parsed.host.parse::<std::net::IpAddr>() {
+        if blocked_ip(ip) {
+            return Err(format!("fetch_url refuses local or private address {ip}"));
+        }
+        return Ok(parsed);
+    }
+    if let Some(v4) = parse_lenient_ipv4(&parsed.host) {
+        let ip = std::net::IpAddr::V4(v4);
+        if blocked_ip(ip) {
+            return Err(format!("fetch_url refuses local or private address {ip}"));
+        }
+        return Ok(parsed);
+    }
+    use std::net::ToSocketAddrs;
+    let resolved: Vec<std::net::IpAddr> = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("fetch_url could not resolve {:?}: {e}", parsed.host))?
+        .map(|a| a.ip())
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!("fetch_url could not resolve {:?}", parsed.host));
+    }
+    for ip in &resolved {
+        if blocked_ip(*ip) {
+            return Err(format!(
+                "fetch_url refuses {:?}: it resolves to local or private address {ip}",
+                parsed.host
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Splits curl's stdout into body, HTTP status and redirect target, as laid
+/// out by `-w {CURL_META_MARKER}%{{http_code}}\n%{{redirect_url}}`.
+fn parse_curl_output(stdout: &str) -> Result<(&str, u16, &str), String> {
+    let Some((body, meta)) = stdout.rsplit_once(CURL_META_MARKER) else {
+        return Err("fetch produced no HTTP status".into());
+    };
+    let mut lines = meta.splitn(2, '\n');
+    let status = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .ok_or_else(|| "fetch status was not readable".to_string())?;
+    let redirect = lines.next().unwrap_or("").trim();
+    Ok((body, status, redirect))
 }
 
 /// Turns fetched HTML into readable text: scripts and styles dropped, tags
@@ -1252,14 +1680,6 @@ impl Host for MacHost {
     }
 
     fn fetch_url(&mut self, url: &str) -> Result<String, String> {
-        let url = url.trim();
-        if url.is_empty()
-            || url.len() > 800
-            || url.chars().any(|c| c.is_control() || c.is_whitespace())
-            || !(url.starts_with("https://") || url.starts_with("http://"))
-        {
-            return Err("fetch_url needs a plain http(s) URL".into());
-        }
         // Cookies from earlier fetches persist in a private jar beside the
         // journal, so a site that sets a session cookie (consent, locale,
         // paywall preview) stays usable across read_url steps. This is not
@@ -1268,28 +1688,62 @@ impl Host for MacHost {
         if let Some(dir) = jar.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let out = std::process::Command::new("/usr/bin/curl")
-            .args(curl_args(&jar))
-            .arg(url)
-            .output()
-            .map_err(|e| format!("curl failed: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600));
+        let mut current = url.trim().to_string();
+        let mut hops = 0usize;
+        loop {
+            validate_fetch_url(&current)?;
+            let out = std::process::Command::new("/usr/bin/curl")
+                .args(curl_args(&jar))
+                .arg("-w")
+                .arg(format!(
+                    "{CURL_META_MARKER}%{{http_code}}\n%{{redirect_url}}"
+                ))
+                .arg(&current)
+                .output()
+                .map_err(|e| format!("curl failed: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&jar, std::fs::Permissions::from_mode(0o600));
+            }
+            if !out.status.success() {
+                return Err(format!(
+                    "fetch failed ({})",
+                    out.status.code().unwrap_or(-1)
+                ));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (body, status, redirect) = parse_curl_output(&stdout)?;
+            if (300..400).contains(&status) {
+                let target = redirect.trim();
+                if target.is_empty() {
+                    return Err(format!(
+                        "fetch failed (HTTP {status} redirect without a target)"
+                    ));
+                }
+                hops += 1;
+                if hops > MAX_FETCH_REDIRECTS {
+                    return Err(format!(
+                        "too many redirects (more than {MAX_FETCH_REDIRECTS})"
+                    ));
+                }
+                // The next loop iteration validates scheme, host and DNS
+                // results before curl is allowed near the redirect target.
+                current = target.to_string();
+                continue;
+            }
+            if status == 0 {
+                return Err("fetch failed (no HTTP status)".into());
+            }
+            if status >= 400 {
+                return Err(format!("fetch failed (HTTP {status})"));
+            }
+            let text = html_to_text(body);
+            if text.is_empty() {
+                return Err("page had no readable text".into());
+            }
+            return Ok(text.chars().take(4000).collect());
         }
-        if !out.status.success() {
-            return Err(format!(
-                "fetch failed ({})",
-                out.status.code().unwrap_or(-1)
-            ));
-        }
-        let html = String::from_utf8_lossy(&out.stdout);
-        let text = html_to_text(&html);
-        if text.is_empty() {
-            return Err("page had no readable text".into());
-        }
-        Ok(text.chars().take(4000).collect())
     }
 }
 
@@ -4178,5 +4632,286 @@ mod tests {
         assert!(has(&["--max-redirs", "5"]));
         assert!(has(&["-c", "/tmp/x/http_cookies.txt"]));
         assert!(has(&["-b", "/tmp/x/http_cookies.txt"]));
+        assert!(
+            !args.iter().any(|a| a == "-L" || a == "-sL"),
+            "redirects are followed manually, never by curl -L: {args:?}"
+        );
+    }
+
+    #[test]
+    fn only_plain_http_urls_parse() {
+        assert_eq!(
+            parse_http_url("http://example.com/a?b=1").expect("plain"),
+            PublicUrl {
+                scheme: "http".into(),
+                host: "example.com".into(),
+                port: 80
+            }
+        );
+        assert_eq!(
+            parse_http_url("https://user:pw@Example.COM:8443/x")
+                .expect("userinfo stripped")
+                .host,
+            "example.com"
+        );
+        assert_eq!(parse_http_url("https://example.com/").unwrap().port, 443);
+        assert_eq!(
+            parse_http_url("http://[2606:2800:220:1:248:1893:25c8:1946]/")
+                .unwrap()
+                .host,
+            "2606:2800:220:1:248:1893:25c8:1946"
+        );
+        for bad in [
+            "ftp://example.com/x",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://",
+            "http://exa mple.com/",
+            "http://example.com\nevil",
+            "http://example.com:0/",
+            "http://example.com:99999/",
+            "http://::1/",
+        ] {
+            assert!(parse_http_url(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn local_and_private_addresses_are_blocked() {
+        use std::net::IpAddr;
+        let blocked = [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.10",
+            "169.254.169.254",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "100.64.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+        ];
+        for s in blocked {
+            let ip: IpAddr = s.parse().expect("ip literal");
+            assert!(blocked_ip(ip), "{s} must be blocked");
+        }
+        for s in [
+            "93.184.216.34",
+            "8.8.8.8",
+            "2606:2800:220:1:248:1893:25c8:1946",
+            "2001:4860:4860::8888",
+        ] {
+            let ip: IpAddr = s.parse().expect("ip literal");
+            assert!(!blocked_ip(ip), "{s} must stay reachable");
+        }
+    }
+
+    #[test]
+    fn lenient_numeric_ipv4_forms_are_recognised() {
+        use std::net::Ipv4Addr;
+        assert_eq!(
+            parse_lenient_ipv4("2130706433"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_lenient_ipv4("0x7f000001"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_lenient_ipv4("127.1"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_lenient_ipv4("0177.0.0.1"),
+            Some(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(parse_lenient_ipv4("example.com"), None);
+        assert_eq!(parse_lenient_ipv4("1.2.3.4.5"), None);
+        assert_eq!(parse_lenient_ipv4("999.1.1.1"), None);
+    }
+
+    #[test]
+    fn fetch_url_validation_refuses_local_targets_without_network() {
+        let refused = [
+            "http://localhost/",
+            "http://LOCALHOST./",
+            "http://app.localhost/x",
+            "http://127.0.0.1/",
+            "http://127.1/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://10.1.2.3/",
+            "http://172.16.5.5/",
+            "http://192.168.0.5/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "https://user@127.0.0.1/",
+            "ftp://example.com/",
+        ];
+        for url in refused {
+            assert!(
+                validate_fetch_url(url).is_err(),
+                "{url} must be refused by the SSRF guard"
+            );
+        }
+        assert!(validate_fetch_url("http://93.184.216.34/").is_ok());
+        assert!(validate_fetch_url("https://[2606:2800:220:1:248:1893:25c8:1946]/").is_ok());
+    }
+
+    #[test]
+    fn curl_output_splits_body_status_and_redirect() {
+        let raw = format!("<html>ok</html>{CURL_META_MARKER}200\n");
+        let (body, status, redirect) = parse_curl_output(&raw).expect("parsed");
+        assert_eq!(body, "<html>ok</html>");
+        assert_eq!(status, 200);
+        assert_eq!(redirect, "");
+
+        let raw = format!("moved{CURL_META_MARKER}302\nhttps://example.com/next\n");
+        let (_, status, redirect) = parse_curl_output(&raw).expect("parsed");
+        assert_eq!(status, 302);
+        assert_eq!(redirect, "https://example.com/next");
+
+        let forged = format!("body{CURL_META_MARKER}fake{CURL_META_MARKER}404\n");
+        let (body, status, _) = parse_curl_output(&forged).expect("last marker wins");
+        assert!(body.ends_with("fake"), "{body:?}");
+        assert_eq!(status, 404);
+        assert!(parse_curl_output("no metadata").is_err());
+    }
+
+    #[test]
+    fn protected_locations_are_refused_under_home() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let denied = [
+            ".ssh/id_ed25519",
+            ".aws/credentials",
+            ".gnupg/secring.gpg",
+            ".config/gcloud/credentials.db",
+            ".local/share/keyrings/login.keyring",
+            ".kube/config",
+            ".docker/config.json",
+            ".netrc",
+            ".git-credentials",
+            ".password-store/site.gpg",
+            "Library/Keychains/login.keychain-db",
+            "Library/Cookies/Cookies.binarycookies",
+            "Library/Mail/V10/MailData",
+            "Library/Messages/chat.db",
+            "Library/Safari/History.db",
+            "Library/Application Support/rustdive/config.json",
+            ".qoder/settings.json",
+        ];
+        for rel in denied {
+            let path = format!("{home}/{rel}");
+            let err = scoped_path(&path, false).expect_err(&format!("{rel} must be refused"));
+            assert!(err.contains("protected location"), "{rel}: {err}");
+        }
+    }
+
+    #[test]
+    fn ordinary_home_and_temp_paths_stay_allowed() {
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let ok = format!("{home}/rustdive-scoped-test-{}", std::process::id());
+        assert!(scoped_path(&ok, false).is_ok());
+        let tmp = std::env::temp_dir().join(format!("rustdive-scoped-tmp-{}", std::process::id()));
+        assert!(scoped_path(&tmp.display().to_string(), false).is_ok());
+        assert!(scoped_path("/etc/passwd", false).is_err());
+        assert!(scoped_path("relative/path", false).is_err());
+    }
+
+    #[test]
+    fn page_click_js_refuses_ambiguity_and_returns_state() {
+        let js = page_click_js("Weiter").expect("js");
+        assert!(js.contains("\"ambiguous\""), "ambiguity outcome missing");
+        assert!(js.contains("fpState"), "pre-action state missing");
+        assert!(js.contains("hit.click()"));
+        assert!(js.contains("field.focus()"));
+        assert!(dom_state_js().contains("fpState()"));
+    }
+
+    #[test]
+    fn click_outcomes_are_parsed_and_ambiguous_matches_are_refused() {
+        let clicked = parse_click_outcome(
+            r#"{"status":"clicked","mode":"exact","count":1,"target":"button weiter","state":"abc:12"}"#,
+        )
+        .expect("clicked");
+        assert_eq!(
+            clicked,
+            ClickOutcome::Clicked {
+                target: "button weiter".into(),
+                mode: "exact".into(),
+                state: "abc:12".into()
+            }
+        );
+        let ambiguous = parse_click_outcome(
+            r#"{"status":"ambiguous","mode":"substring","count":2,"targets":["button next","a next page"],"state":""}"#,
+        )
+        .expect("ambiguous");
+        assert_eq!(
+            ambiguous,
+            ClickOutcome::Ambiguous {
+                count: 2,
+                targets: vec!["button next".into(), "a next page".into()]
+            }
+        );
+        assert_eq!(
+            parse_click_outcome(
+                r#"{"status":"not_found","mode":"","count":0,"targets":[],"state":""}"#
+            )
+            .expect("not found"),
+            ClickOutcome::NotFound
+        );
+        assert!(parse_click_outcome(r#"{"status":"weird"}"#).is_err());
+
+        let mut verified = false;
+        let err = finish_click_outcome("next", ambiguous, |_| {
+            verified = true;
+            Ok(())
+        })
+        .expect_err("ambiguous is refused");
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("nothing clicked"), "{err}");
+        assert!(
+            !verified,
+            "an ambiguous match must never trigger the action/verifier"
+        );
+
+        // A clicked outcome whose page state never changed is not a success.
+        let noop = ClickOutcome::Clicked {
+            target: "button next".into(),
+            mode: "exact".into(),
+            state: "same:10".into(),
+        };
+        let err = finish_click_outcome("next", noop, |before| {
+            assert_eq!(before, "same:10");
+            Err("the page did not change".into())
+        })
+        .expect_err("no-op is refused");
+        assert!(err.contains("did not change"), "{err}");
+    }
+
+    #[test]
+    fn state_comparison_treats_identical_fingerprints_as_unchanged() {
+        assert!(!state_changed("abc:12", "abc:12"));
+        assert!(!state_changed("abc:12\n", " abc:12 "));
+        assert!(state_changed("abc:12", "abd:12"));
     }
 }

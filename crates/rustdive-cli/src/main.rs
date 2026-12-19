@@ -294,32 +294,38 @@ fn mail_cmd(args: &[String]) -> Result<(), u8> {
             let to = flag_value(&args[1..], "--to").unwrap_or_default();
             let subject = flag_value(&args[1..], "--subject").unwrap_or_default();
             let body = flag_value(&args[1..], "--body").unwrap_or_default();
-            if sub == "send" && !args.iter().any(|a| a == "--confirm") {
-                eprintln!(
-                    "Without --confirm nothing is sent. Preview: to {to} · subject {subject:?} · {} chars",
-                    body.chars().count()
-                );
-                return Err(1);
+            if sub == "send" {
+                if !args.iter().any(|a| a == "--confirm") {
+                    eprintln!(
+                        "Without --confirm nothing is sent. Preview: to {to} · subject {subject:?} · {} chars",
+                        body.chars().count()
+                    );
+                    return Err(1);
+                }
+                if serve::brake_is_set() {
+                    eprintln!("Stopped — nothing sent. Clear it with `rustdive stop --clear`.");
+                    return Err(EX_STOPPED);
+                }
+                let outcome =
+                    mail_send_guarded(&to, &subject, &body, &serve::journal_path(), || {
+                        rustdive::mail::send(&to, &subject, &body)
+                    })
+                    .map_err(|e| {
+                        eprintln!("{e}");
+                        1
+                    })?;
+                println!("{outcome}");
+                return Ok(());
             }
-            let outcome = if sub == "draft" {
-                rustdive::mail::draft(&to, &subject, &body)
-            } else {
-                rustdive::mail::send(&to, &subject, &body)
-            }
-            .map_err(|e| {
+            let outcome = rustdive::mail::draft(&to, &subject, &body).map_err(|e| {
                 eprintln!("{e}");
                 1
             })?;
-            let kind = if sub == "send" {
-                rustdive_core::Kind::Act
-            } else {
-                rustdive_core::Kind::Decide
-            };
             let _ = rustdive_core::journal::append_to(
-                &rustdive::serve::journal_path(),
-                kind,
+                &serve::journal_path(),
+                rustdive_core::Kind::Decide,
                 format!(
-                    "mail {sub} to={to} subject={subject:?} chars={}",
+                    "mail draft to={to} subject={subject:?} chars={}",
                     body.chars().count()
                 ),
             );
@@ -332,6 +338,38 @@ fn mail_cmd(args: &[String]) -> Result<(), u8> {
             Err(64)
         }
     }
+}
+
+/// Journals the intent before a send, then the outcome after the attempt.
+///
+/// The order is the point: an unwritable journal refuses before `send` runs, and
+/// an outcome entry that cannot be appended is reported without turning a
+/// delivered message into an error that reads like it never left.
+fn mail_send_guarded(
+    to: &str,
+    subject: &str,
+    body: &str,
+    journal: &std::path::Path,
+    send: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let chars = body.chars().count();
+    rustdive_core::journal::append_to(
+        journal,
+        rustdive_core::Kind::Decide,
+        format!("intent mail send to={to} subject={subject:?} chars={chars}"),
+    )
+    .map_err(|e| format!("Journal not writable ({e}) — nothing sent."))?;
+    let outcome = send();
+    let result = match &outcome {
+        Ok(_) => format!("mail send to={to} subject={subject:?} chars={chars} result=sent"),
+        Err(e) => {
+            format!("mail send to={to} subject={subject:?} chars={chars} result=failed error={e:?}")
+        }
+    };
+    if let Err(e) = rustdive_core::journal::append_to(journal, rustdive_core::Kind::Act, result) {
+        eprintln!("Journal outcome not written ({e}) — the send attempt already happened.");
+    }
+    outcome
 }
 
 fn jobs_cmd(args: &[String]) -> Result<(), u8> {
@@ -1638,5 +1676,66 @@ fn autostart(on: bool) -> bool {
             eprintln!("Could not write {}: {e}", plist.display());
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rustdive-mail-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn mail_send_refuses_before_sending_when_the_journal_is_not_writable() {
+        let dir = temp_path("journaldir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut called = false;
+        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &dir, || {
+            called = true;
+            Ok("sent".into())
+        });
+        let err = out.expect_err("unwritable journal refuses");
+        assert!(err.contains("Journal not writable"), "{err}");
+        assert!(
+            !called,
+            "send must not run when the journal cannot be written"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mail_send_journals_intent_before_and_outcome_after() {
+        let path = temp_path("ok.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut seen = String::new();
+        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &path, || {
+            seen = std::fs::read_to_string(&path).unwrap_or_default();
+            Ok("sent to a@example.com".into())
+        });
+        assert_eq!(out.unwrap(), "sent to a@example.com");
+        assert!(
+            seen.contains("intent mail send to=a@example.com")
+                && seen.contains("chars=5")
+                && seen.contains("\"kind\":\"decide\""),
+            "intent must be on disk before send runs: {seen}"
+        );
+        let all = std::fs::read_to_string(&path).unwrap();
+        assert!(all.contains("result=sent"), "{all}");
+
+        let failed_path = temp_path("fail.jsonl");
+        let _ = std::fs::remove_file(&failed_path);
+        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &failed_path, || {
+            Err("Mail refused".into())
+        });
+        assert_eq!(out.unwrap_err(), "Mail refused");
+        let all = std::fs::read_to_string(&failed_path).unwrap();
+        assert!(all.contains("intent mail send"), "{all}");
+        assert!(all.contains("result=failed"), "{all}");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&failed_path);
     }
 }

@@ -63,6 +63,17 @@ if [ "$KONTO" != "$OWNER" ]; then
   fi
 fi
 
+# ------------------------------------------------------- Release immutability
+# Releases are immutable (RELEASE.md, Rollback): a tag is published once and
+# never overwritten. Refuse before anything is built, replaced or pushed.
+TAG_EXISTS=0
+if gh release view "$TAG" --repo "$NEU" > /dev/null 2>&1; then
+  TAG_EXISTS=1
+fi
+if [ "$TAG_EXISTS" = "1" ] && [ "$TROCKEN" != "1" ]; then
+  die "Release $TAG already exists at $NEU. Releases are immutable (RELEASE.md, Rollback): raise version in Cargo.toml and cut a new release."
+fi
+
 # ------------------------------------------------------------ Replacements
 # Every place the name stands in. sed with | as the separator, because the
 # name contains a slash.
@@ -131,7 +142,11 @@ if [ "$TROCKEN" = "1" ]; then
   say "Dry run over. Without --dry-run this would have happened:"
   say "  gh repo create $NEU --public --push"
   say "  gh repo edit $NEU --add-topic ... (10 topics)"
-  say "  gh release create $TAG with four files"
+  if [ "$TAG_EXISTS" = "1" ]; then
+    say "  refused: release $TAG already exists — raise version in Cargo.toml and cut a new release"
+  else
+    say "  gh release create $TAG with four files (never overwrites an existing tag)"
+  fi
   exit 0
 fi
 if gh repo view "$NEU" > /dev/null 2>&1; then
@@ -152,26 +167,18 @@ gh repo edit "$NEU" \
   --add-topic no-cloud > /dev/null
 
 # ------------------------------------------------------------------ Release
-if gh release view "$TAG" --repo "$NEU" > /dev/null 2>&1; then
-  say "== Release $TAG already exists, re-uploading the files"
-  gh release upload "$TAG" --repo "$NEU" --clobber \
-    "dist/$ZIP_ASSET" \
-    "dist/$DMG_ASSET" \
-    dist/install.sh dist/SHA256SUMS
-else
-  say "== Release $TAG"
-  # The notes come from the section of THIS version, not from a fixed one. The
-  # awk was pinned to 0.0.1 and would have published the 0.0.1 text as the notes
-  # of 0.0.3 — a release page that describes another release.
-  gh release create "$TAG" --repo "$NEU" --title "RustDive $VERSION" \
-    --notes-file <(awk -v v="$VERSION" '
-        index($0, "## [" v "]") == 1 {f=1; next}
-        /^## \[/ {f=0}
-        f' CHANGELOG.md) \
-    "dist/$ZIP_ASSET" \
-    "dist/$DMG_ASSET" \
-    dist/install.sh dist/SHA256SUMS
-fi
+say "== Release $TAG"
+# The notes come from the section of THIS version, not from a fixed one. The
+# awk was pinned to 0.0.1 and would have published the 0.0.1 text as the notes
+# of 0.0.3 — a release page that describes another release.
+gh release create "$TAG" --repo "$NEU" --title "RustDive $VERSION" \
+  --notes-file <(awk -v v="$VERSION" '
+      index($0, "## [" v "]") == 1 {f=1; next}
+      /^## \[/ {f=0}
+      f' CHANGELOG.md) \
+  "dist/$ZIP_ASSET" \
+  "dist/$DMG_ASSET" \
+  dist/install.sh dist/SHA256SUMS
 
 say ""
 say "Done: https://github.com/$NEU/releases/tag/$TAG"

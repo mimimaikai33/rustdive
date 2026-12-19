@@ -6,8 +6,9 @@
 //! lives beside the journal and is written atomically, so a crash cannot leave
 //! a half task behind.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -54,6 +55,8 @@ pub struct JobStep {
     pub goal: String,
     pub result: String,
     pub note: String,
+    /// The step ran on an untrusted/tainted observation; survives resume.
+    pub tainted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,14 +79,20 @@ pub struct Job {
     pub result: String,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Process that started or last resumed this job, for stale-running
+    /// detection. `None` for legacy job files (treated as stale).
+    pub owner_pid: Option<u32>,
 }
 
 impl Job {
     /// Steps with a confirmed or accepted effect, for "continue".
+    ///
+    /// `"sent"` is deliberately excluded: it means executed but unconfirmed,
+    /// so it is not a completion and its goal stays open across resume.
     pub fn completed_steps(&self) -> Vec<&JobStep> {
         self.steps
             .iter()
-            .filter(|s| matches!(s.result.as_str(), "green" | "sent" | "read" | "waited"))
+            .filter(|s| matches!(s.result.as_str(), "green" | "read" | "waited"))
             .collect()
     }
 
@@ -200,6 +209,7 @@ fn step_from_json(v: &Value) -> Option<JobStep> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        tainted: v.get("tainted").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -210,6 +220,7 @@ fn step_to_json(s: &JobStep) -> Value {
         "goal": s.goal,
         "result": s.result,
         "note": s.note,
+        "tainted": s.tainted,
     })
 }
 
@@ -263,6 +274,10 @@ fn job_from_json(v: &Value) -> Option<Job> {
             .to_string(),
         created_at: v.get("created_at").and_then(Value::as_u64).unwrap_or(0),
         updated_at: v.get("updated_at").and_then(Value::as_u64).unwrap_or(0),
+        owner_pid: v
+            .get("owner_pid")
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok()),
     })
 }
 
@@ -280,6 +295,7 @@ fn job_to_json(j: &Job) -> Value {
         "result": j.result,
         "created_at": j.created_at,
         "updated_at": j.updated_at,
+        "owner_pid": j.owner_pid,
     })
 }
 
@@ -325,6 +341,55 @@ fn trim(all: &mut Vec<Job>) {
     }
 }
 
+const LOCK_RETRY: Duration = Duration::from_millis(5);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cross-process exclusive lock beside `jobs.json`, held across each
+/// read-modify-write mutation. Created atomically with `create_new`, removed
+/// on drop. A crash that leaves the lock behind makes later mutations time
+/// out with an explicit error rather than silently losing updates.
+struct StoreLock {
+    file: PathBuf,
+}
+
+impl StoreLock {
+    fn acquire(target: &Path) -> Result<StoreLock, String> {
+        let file = target.with_extension("lock");
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+            {
+                Ok(mut handle) => {
+                    let _ = write!(handle, "{}", std::process::id());
+                    return Ok(StoreLock { file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "{}: job store is busy (lock held elsewhere)",
+                            file.display()
+                        ));
+                    }
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(e) => return Err(format!("{}: {e}", file.display())),
+            }
+        }
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
 /// Starts a fresh job for a goal (a new id even when an earlier job had the
 /// same goal; resuming uses [`resume_at`]).
 pub fn start_new_at(path: &Path, goal: &str) -> Result<Job, String> {
@@ -332,6 +397,7 @@ pub fn start_new_at(path: &Path, goal: &str) -> Result<Job, String> {
     if goal.is_empty() {
         return Err("a job needs a goal".into());
     }
+    let _lock = StoreLock::acquire(path)?;
     let mut all = load_from(path);
     let now = now_secs();
     let job = Job {
@@ -347,6 +413,7 @@ pub fn start_new_at(path: &Path, goal: &str) -> Result<Job, String> {
         result: String::new(),
         created_at: now,
         updated_at: now,
+        owner_pid: Some(std::process::id()),
     };
     all.push(job.clone());
     trim(&mut all);
@@ -357,6 +424,7 @@ pub fn start_new_at(path: &Path, goal: &str) -> Result<Job, String> {
 /// Resumes a job by id (or the most recent resumable job, optionally matching
 /// `goal`). Marks it running and records the resume as a decision.
 pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Job, String> {
+    let _lock = StoreLock::acquire(path)?;
     let mut all = load_from(path);
     let pos = match id {
         Some(id) => all.iter().position(|j| j.id == id.trim()),
@@ -391,6 +459,7 @@ pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Jo
         job.status = Status::Running;
         job.phase = "resuming".into();
         job.updated_at = now;
+        job.owner_pid = Some(std::process::id());
         job.decisions.push(format!(
             "resumed at step {}",
             job.steps.iter().map(|s| s.index).max().unwrap_or(0)
@@ -401,8 +470,10 @@ pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Jo
     Ok(job)
 }
 
-/// Applies a mutation to one job and persists it.
+/// Applies a mutation to one job and persists it. The lock is taken here, so
+/// helpers built on it never nest locks.
 pub fn update_at<F: FnOnce(&mut Job)>(path: &Path, id: &str, f: F) -> Result<Job, String> {
+    let _lock = StoreLock::acquire(path)?;
     let mut all = load_from(path);
     let next = now_secs().max(
         all.iter()
@@ -414,7 +485,11 @@ pub fn update_at<F: FnOnce(&mut Job)>(path: &Path, id: &str, f: F) -> Result<Job
     let Some(job) = all.iter_mut().find(|j| j.id == id) else {
         return Err(format!("no job {id:?}"));
     };
+    let was_running = job.status == Status::Running;
     f(job);
+    if job.status == Status::Running && !was_running {
+        job.owner_pid = Some(std::process::id());
+    }
     job.updated_at = next;
     let out = job.clone();
     store(path, &all)?;
@@ -481,12 +556,32 @@ pub fn latest_resumable() -> Option<Job> {
     latest_resumable_at(&path())
 }
 
+/// Liveness probe via `kill -0 <pid>` (POSIX, works on macOS and Linux).
+/// Legacy jobs without `owner_pid` cannot prove a live owner and count as
+/// stale. PID reuse may keep a dead owner looking alive (errs toward keeping
+/// the job running rather than pausing a live one).
+fn owner_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 /// Marks jobs left `running` by a dead process as paused (called on HUD start).
+/// A running job whose owner process is still alive is left alone.
 pub fn pause_stale_running_at(path: &Path) -> Result<usize, String> {
+    let _lock = StoreLock::acquire(path)?;
     let mut all = load_from(path);
     let mut changed = 0usize;
     for job in &mut all {
-        if job.status == Status::Running {
+        if job.status == Status::Running && !job.owner_pid.is_some_and(owner_alive) {
             job.status = Status::Paused;
             job.phase = "paused after restart".into();
             job.updated_at = now_secs();
@@ -548,6 +643,7 @@ mod tests {
                 goal: "Notes".into(),
                 result: "green".into(),
                 note: String::new(),
+                tainted: false,
             },
         )
         .expect("step");
@@ -594,13 +690,190 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_running_job_is_paused_after_a_restart() {
+    fn a_running_job_owned_by_a_live_process_stays_running() {
+        let path = tmp("live-owner");
+        let job = start_new_at(&path, "goal").expect("start");
+        assert_eq!(job.owner_pid, Some(std::process::id()));
+        assert_eq!(pause_stale_running_at(&path).expect("pause"), 0);
+        assert_eq!(load_from(&path)[0].status, Status::Running);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stale_running_job_of_a_dead_owner_is_paused() {
         let path = tmp("stale");
         let job = start_new_at(&path, "goal").expect("start");
+        let mut all = load_from(&path);
+        all[0].owner_pid = Some(u32::MAX);
+        store(&path, &all).expect("store");
         assert_eq!(pause_stale_running_at(&path).expect("pause"), 1);
         let loaded = load_from(&path);
         assert_eq!(loaded[0].status, Status::Paused);
         assert_eq!(loaded[0].id, job.id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_legacy_running_job_without_owner_pid_is_treated_as_stale() {
+        let path = tmp("legacy-owner");
+        let raw = json!({"jobs": [{
+            "id": "job-legacy",
+            "goal": "goal",
+            "status": "running",
+            "phase": "planning",
+            "created_at": 1,
+            "updated_at": 1
+        }]});
+        std::fs::write(&path, raw.to_string()).expect("write");
+        assert_eq!(load_from(&path)[0].owner_pid, None);
+        assert_eq!(pause_stale_running_at(&path).expect("pause"), 1);
+        let loaded = load_from(&path);
+        assert_eq!(loaded[0].status, Status::Paused);
+        assert_eq!(loaded[0].owner_pid, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_sent_step_is_unconfirmed_and_stays_open() {
+        let path = tmp("sent");
+        let job = start_new_at(&path, "send mail then close").expect("start");
+        record_step_at(
+            &path,
+            &job.id,
+            JobStep {
+                index: 1,
+                action: "mail_send".into(),
+                goal: "send mail".into(),
+                result: "sent".into(),
+                note: String::new(),
+                tainted: true,
+            },
+        )
+        .expect("step");
+        let loaded = load_from(&path);
+        assert!(loaded[0].completed_steps().is_empty());
+        assert_eq!(
+            loaded[0].open_goals(),
+            vec!["send mail".to_string(), "close".to_string()]
+        );
+        assert!(loaded[0].steps[0].tainted);
+        assert_eq!(loaded[0].status, Status::Running);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn taint_round_trips_and_old_steps_default_to_untainted() {
+        let path = tmp("taint");
+        let job = start_new_at(&path, "goal").expect("start");
+        record_step_at(
+            &path,
+            &job.id,
+            JobStep {
+                index: 1,
+                action: "launch".into(),
+                goal: "goal".into(),
+                result: "read".into(),
+                note: String::new(),
+                tainted: true,
+            },
+        )
+        .expect("step");
+        assert!(load_from(&path)[0].steps[0].tainted);
+
+        let legacy = tmp("legacy-taint");
+        let raw = json!({"jobs": [{
+            "id": "job-old",
+            "goal": "goal",
+            "status": "paused",
+            "steps": [{"index": 1, "action": "launch", "goal": "goal", "result": "green"}]
+        }]});
+        std::fs::write(&legacy, raw.to_string()).expect("write");
+        assert!(!load_from(&legacy)[0].steps[0].tainted);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&legacy);
+    }
+
+    #[test]
+    fn owner_pid_follows_resume_and_restart_updates_but_is_preserved_otherwise() {
+        let path = tmp("owner-update");
+        let job = start_new_at(&path, "goal").expect("start");
+        let mut all = load_from(&path);
+        all[0].owner_pid = Some(999_999);
+        store(&path, &all).expect("store");
+        add_decision_at(&path, &job.id, "kept").expect("decision");
+        assert_eq!(load_from(&path)[0].owner_pid, Some(999_999));
+
+        set_status_at(&path, &job.id, Status::Paused, "paused", None).expect("pause");
+        assert_eq!(load_from(&path)[0].owner_pid, Some(999_999));
+
+        let resumed = resume_at(&path, Some(&job.id), None).expect("resume");
+        assert_eq!(resumed.owner_pid, Some(std::process::id()));
+
+        set_status_at(&path, &job.id, Status::Paused, "paused again", None).expect("pause");
+        let mut all = load_from(&path);
+        all[0].owner_pid = Some(999_999);
+        store(&path, &all).expect("store");
+        set_status_at(&path, &job.id, Status::Running, "restarted", None).expect("restart");
+        assert_eq!(load_from(&path)[0].owner_pid, Some(std::process::id()));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_mutations_do_not_lose_each_others_updates() {
+        let path = tmp("concurrent");
+        let job = start_new_at(&path, "goal").expect("start");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let path = path.clone();
+            let id = job.id.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for n in 0..10 {
+                    add_decision_at(&path, &id, &format!("worker {worker} decision {n}"))
+                        .expect("decision");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+        let loaded = load_from(&path);
+        assert_eq!(loaded[0].decisions.len(), 20);
+        for worker in 0..2 {
+            for n in 0..10 {
+                let want = format!("worker {worker} decision {n}");
+                assert!(loaded[0].decisions.contains(&want), "missing {want}");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_lock_file_is_removed_after_each_mutation() {
+        let path = tmp("lock-cleanup");
+        let lock = path.with_extension("lock");
+        let job = start_new_at(&path, "goal").expect("start");
+        assert!(!lock.exists());
+        record_step_at(
+            &path,
+            &job.id,
+            JobStep {
+                index: 1,
+                action: "launch".into(),
+                goal: "goal".into(),
+                result: "green".into(),
+                note: String::new(),
+                tainted: false,
+            },
+        )
+        .expect("step");
+        assert!(!lock.exists());
+        add_decision_at(&path, &job.id, "d").expect("decision");
+        assert!(!lock.exists());
+        pause_stale_running_at(&path).expect("pause");
+        assert!(!lock.exists());
         let _ = std::fs::remove_file(&path);
     }
 }

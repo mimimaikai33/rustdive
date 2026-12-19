@@ -498,22 +498,30 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
 
     // A press that reported success and moved nothing gets the other way once:
     // the mouse after an AX press, the AX action after a click that landed
-    // without effect.
+    // without effect. The retry is a new side effect: the brake, the policy and
+    // the journal intent are asked again before it, so a stop or a deny that
+    // arrives after the first press also stops the retry.
     if !pick.pixels.is_some() && !tree.as_ref().is_some_and(|v| v.ok()) {
         let mut retried = false;
-        if used_mouse {
-            if let Some(element) = handle.element(node.id)
-                && let Ok(o) = handle.press_resolved(&nodes, node, &element)
-                && o.performed
-            {
-                println!("Retry    {} after a click without effect", o.action);
-                retried = true;
+        match retry_gate(pid, node, &nodes) {
+            Err(refusal) => eprintln!("{refusal}"),
+            Ok(()) if used_mouse => {
+                if let Some(element) = handle.element(node.id)
+                    && let Ok(o) = handle.press_resolved(&nodes, node, &element)
+                    && o.performed
+                {
+                    println!("Retry    {} after a click without effect", o.action);
+                    retried = true;
+                }
             }
-        } else if let Some((click, sent)) = click_node_centre(pid, node, scale)
-            && sent
-        {
-            println!("Retry    {click} after an AX press without effect");
-            retried = true;
+            Ok(()) => {
+                if let Some((click, sent)) = click_node_centre(pid, node, scale)
+                    && sent
+                {
+                    println!("Retry    {click} after an AX press without effect");
+                    retried = true;
+                }
+            }
         }
         if retried
             && !snap_before.nodes.is_empty()
@@ -606,6 +614,26 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
         println!("{shown}");
     }
     false
+}
+
+/// Checks before a retry press: brake, policy, journal intent, brake again.
+///
+/// The first press passed these; the retry is a second side effect and may not
+/// inherit its permission. Re-assessing from the tree also refreshes the risk
+/// context instead of trusting the decision cached before the first press.
+fn retry_gate(pid: i32, node: &Node, nodes: &[Node]) -> Result<(), String> {
+    let (risk, decision) = task::assess(node, nodes);
+    crate::guard::before(
+        risk,
+        decision,
+        "pressed",
+        format!(
+            "intent action=retry pid={pid} id={} role={} risk={}",
+            node.id.0,
+            node.role_short(),
+            risk.tag()
+        ),
+    )
 }
 
 /// The second look for a pixel press: the window again, then the sets.
@@ -1366,5 +1394,81 @@ mod tests {
         assert!(captcha_hit(&solved).is_none());
         let tab = vec![line("@ rd_captcha.html")];
         assert!(captcha_hit(&tab).is_none());
+    }
+
+    fn retry_node(label: &str) -> Node {
+        use rustdive_core::{NodeId, Rect};
+        Node {
+            id: NodeId(7),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
+
+    /// The retry press is refused after a policy deny and after a stop.
+    ///
+    /// Run in child processes: the policy is a process-wide `OnceLock` and the
+    /// brake marker lives under `HOME`, so the parent gives each child its own
+    /// temporary home and policy file instead of touching the real ones.
+    #[test]
+    fn a_retry_never_runs_after_a_stop_or_a_deny() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let dir = std::env::temp_dir().join(format!("rustdive-retry-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in ["deny", "brake"] {
+            let home = dir.join(format!("home-{mode}"));
+            let support = home.join("Library/Application Support/rustdive");
+            std::fs::create_dir_all(&support).unwrap();
+            let policy = dir.join(format!("policy-{mode}.json"));
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "run::tests::retry_gate_child",
+                "--nocapture",
+            ])
+            .env("HOME", &home)
+            .env("RUSTDIVE_TEST_MODE", mode);
+            if mode == "deny" {
+                std::fs::write(&policy, r#"{"deny":[{"label":"Sichern"}]}"#).unwrap();
+                cmd.env("RUSTDIVE_POLICY", &policy);
+            } else {
+                std::fs::write(support.join("stopped"), "stop\n").unwrap();
+                cmd.env_remove("RUSTDIVE_POLICY");
+            }
+            let out = cmd.output().expect("child test runs");
+            let log = format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success(),
+                "mode {mode} did not refuse the retry: {log}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn retry_gate_child() {
+        let mode = std::env::var("RUSTDIVE_TEST_MODE").unwrap_or_default();
+        let node = retry_node("Sichern");
+        let nodes = vec![node.clone()];
+        let refusal = retry_gate(7, &node, &nodes).expect_err("retry refused");
+        match mode.as_str() {
+            "deny" => assert!(refusal.contains("policy"), "{refusal}"),
+            "brake" => assert!(refusal.contains("Stopped"), "{refusal}"),
+            other => panic!("unknown mode {other}"),
+        }
     }
 }

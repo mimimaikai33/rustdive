@@ -27,7 +27,7 @@ if [ -z "$BIN" ] || [ ! -e "$BIN" ]; then
   exit 64
 fi
 
-ENTITLEMENTS="$(dirname "$0")/../fixtures/rustdive.entitlements"
+ENTITLEMENTS="$(dirname "$0")/../packaging/RustDive.entitlements"
 SIGN_ARGS=(--force --options runtime --timestamp=none)
 if [ -f "$ENTITLEMENTS" ]; then
   SIGN_ARGS+=(--entitlements "$ENTITLEMENTS")

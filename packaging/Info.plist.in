@@ -91,10 +91,12 @@
 	     key. A key of our own invention would have no effect but would look
 	     like a promise in a review. -->
 
-	<!-- Automation needs NSAppleEventsUsageDescription. The key deliberately
-	     does not stand here: RustDive drives through the accessibility tree and
-	     sends no Apple Events. As soon as an adapter uses osascript or
-	     NSAppleScript it has to stand here, or macOS terminates the process on
-	     first access without an error message. -->
+	<!-- Automation. RustDive sends Apple Events to Safari and Mail through
+	     osascript/AppleScript to read the live page DOM and to list, read,
+	     draft or send mail at the person's request. Without this key macOS
+	     terminates the process on first Apple Event without an error message;
+	     with it the system asks the person once in the Automation dialog. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>RustDive controls Safari and Mail through AppleScript to read a web page or read, draft and send mail when you ask it to. macOS may ask you to allow this the first time.</string>
 </dict>
 </plist>

@@ -15,7 +15,7 @@
 //! a tool ends up doing something no rule covered.
 
 use rustdive_core::NodeId;
-use rustdive_core::{Decision, Risk, classify, decide, risk_input};
+use rustdive_core::{Decision, Node, Risk, TreeContext, classify, decide_with_policy, risk_input};
 
 pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     let Ok(id) = raw_id.parse::<u64>() else {
@@ -51,8 +51,7 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     };
 
     // The context comes from the same tree the node comes from.
-    let risk = classify(&risk_input(&node, outcome.context));
-    let decision = decide(risk);
+    let (risk, decision) = assess(&node, outcome.context);
 
     println!(
         "Target   {} {} \"{}\"",
@@ -91,17 +90,10 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     // all; both are a no, and `--confirm` answers neither. Refusing only
     // `Irreversible` here left the one hole: a node nobody understands was
     // pressed by the command that takes an id.
-    if let Err(refusal) = gate(risk, decision) {
-        eprintln!("{refusal}");
-        return false;
-    }
-
-    if crate::serve::brake_is_set() {
-        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
-        return false;
-    }
-    if let Err(e) = crate::serve::journal_direct(
-        rustdive_core::journal::Kind::Decide,
+    if let Err(refusal) = crate::guard::before(
+        risk,
+        decision,
+        "pressed",
         format!(
             "intent action=press pid={pid} id={} role={} risk={}",
             node.id.0,
@@ -109,11 +101,7 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
             risk.tag()
         ),
     ) {
-        eprintln!("Journal not writable ({e}) — nothing pressed.");
-        return false;
-    }
-    if crate::serve::brake_is_set() {
-        eprintln!("Stopped — nothing pressed. Clear it with `rustdive stop --clear`.");
+        eprintln!("{refusal}");
         return false;
     }
     let result = handle.press(target);
@@ -142,19 +130,25 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
     }
 }
 
+/// The node's risk and the policy-aware gate decision.
+///
+/// `decide` alone never returns `Forbidden`, so a deny rule or a policy file
+/// that failed to parse could not stop a typed `--confirm`. The policy-aware
+/// decision is what `--confirm` is answered against.
+fn assess(node: &Node, context: TreeContext) -> (Risk, Decision) {
+    let input = risk_input(node, context);
+    let risk = classify(&input);
+    (risk, decide_with_policy(&input, risk))
+}
+
 /// Does the gate let `--confirm` through?
 ///
 /// A spoken or typed command is the person's decision: every table decision
 /// passes. Only a policy refusal (`Forbidden`) stops it, in one function so
 /// that the by-id path cannot drift away from the by-goal paths.
+#[cfg(test)]
 fn gate(risk: Risk, decision: Decision) -> Result<(), String> {
-    if decision != Decision::Forbidden {
-        return Ok(());
-    }
-    Err(format!(
-        "Gate: the policy forbids this ({}) — nothing pressed.",
-        risk.tag()
-    ))
+    crate::guard::gate(risk, decision, "pressed")
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -168,6 +162,22 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustdive_core::{Rect, decide};
+
+    fn node(label: &str) -> Node {
+        Node {
+            id: NodeId(7),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: label.into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: Rect::new(0.0, 0.0, 10.0, 10.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        }
+    }
 
     /// Every table decision passes; only a policy refusal stops `--confirm`.
     #[test]
@@ -179,6 +189,69 @@ mod tests {
 
         let refused = gate(Risk::Reversible, Decision::Forbidden).expect_err("refused");
         assert!(refused.contains("policy"), "{refused}");
+    }
+
+    /// A deny rule and a policy file that cannot be parsed both reach the gate
+    /// as `Forbidden`, which `--confirm` does not answer.
+    ///
+    /// Each runs in a child process because `Policy::active()` is a process-wide
+    /// `OnceLock`: the parent cannot swap the active policy under a parallel test.
+    #[test]
+    fn a_policy_deny_and_a_broken_policy_refuse_a_confirmed_press() {
+        let exe = std::env::current_exe().expect("test binary path");
+        let dir =
+            std::env::temp_dir().join(format!("rustdive-press-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (mode, content) in [
+            ("deny", r#"{"deny":[{"label":"Sichern"}]}"#),
+            ("broken", "{ not json"),
+        ] {
+            let policy = dir.join(format!("policy-{mode}.json"));
+            std::fs::write(&policy, content).unwrap();
+            let home = dir.join(format!("home-{mode}"));
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "press::tests::policy_child",
+                    "--nocapture",
+                ])
+                .env("RUSTDIVE_POLICY", &policy)
+                .env("HOME", &home)
+                .env("RUSTDIVE_TEST_POLICY", mode)
+                .output()
+                .expect("child test runs");
+            let log = format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "mode {mode} was not refused: {log}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn policy_child() {
+        let mode = std::env::var("RUSTDIVE_TEST_POLICY").unwrap_or_default();
+        let node = node("Sichern");
+        let (risk, decision) = assess(
+            &node,
+            TreeContext {
+                dialog_open: false,
+                undo_available: false,
+            },
+        );
+        assert_eq!(
+            decision,
+            Decision::Forbidden,
+            "mode {mode}, risk {}",
+            risk.tag()
+        );
+        let refusal = gate(risk, decision).expect_err("policy refusal reaches the gate");
+        assert!(refusal.contains("policy"), "{refusal}");
     }
 
     /// Long labels are cut, and a cut is marked with an ellipsis rather than

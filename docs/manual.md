@@ -152,7 +152,7 @@ rustdive replay               verify the journal: chain, head, entries
 
 `dump` and the window read the focused window; `dump --all` reads every window an app has, and both report "N of M windows".
 
-A policy file (`policy.json` beside `config.json`, or `RUSTDIVE_POLICY`) is compiled into the gate: `allow`, `ask` and `deny` rules over role, label and value (`|` alternatives, `*` wildcard). It can only make the gate stricter, with one exception: an `allow` rule may lift a benign unknown control to reversible, never an irreversible danger word. A file that exists but does not parse fails closed: every action becomes a question.
+A policy file (`policy.json` beside `config.json`, or `RUSTDIVE_POLICY`) is compiled into the gate: `allow`, `ask` and `deny` rules over role, label and value (`|` alternatives, `*` wildcard). It can only make the gate stricter, with one exception: an `allow` rule may lift a benign unknown control to reversible, never an irreversible danger word. An explicitly configured path (`RUSTDIVE_POLICY`) that is missing or unreadable, an existing policy file that cannot be read, and a policy that does not parse all fail closed: every action becomes a question.
 
 ## Models and configuration
 
