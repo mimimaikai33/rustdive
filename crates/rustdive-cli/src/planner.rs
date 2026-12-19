@@ -1131,7 +1131,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
     };
 
     let model: Option<&mut dyn Model> = chat.as_mut().map(|l| l as &mut dyn Model);
-    let mut workflows = crate::workflows::load();
+    let mut workflows = crate::workflows::reliable();
     // A speculative plan made while the sentence was still being spoken. It is
     // used only when the final sentence still contains the partial one; the
     // live loop validates every replayed step against the current screen.
@@ -1176,6 +1176,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
         let workflow = Workflow::from_summary(goal, &summary);
         if !workflow.steps.is_empty() {
             let _ = crate::workflows::save(&workflow);
+            let _ = crate::workflows::record_outcome_at(&crate::workflows::path(), goal, true);
         }
     }
     summary.ok()
@@ -1264,14 +1265,23 @@ fn drive_inner(
         fallback: None,
         artifacts: Vec::new(),
     };
-    // Hints are related workflows; replay uses only a near-identical goal.
-    // The queue is cleared as soon as one recorded step misses, and the live
-    // model plans from there with the miss in its history.
+    // Hints are related workflows; replay uses a near-identical goal or a
+    // recorded skill instantiated for this goal, and skips skills with a poor
+    // track record. The queue is cleared as soon as one recorded step misses,
+    // and the live model plans from there with the miss in its history.
     let examples = related_workflows(goal, workflows);
+    let (replay_goal, replay_steps) = match select_replay(goal, workflows) {
+        Some((g, steps)) => (Some(g), steps),
+        None => (None, Vec::new()),
+    };
     let mut replay_queue: std::collections::VecDeque<WorkflowStep> =
-        crate::workflows::replay_match(goal, workflows)
-            .map(|w| w.steps.into_iter().collect())
-            .unwrap_or_default();
+        replay_steps.into_iter().collect();
+    let mut replay_failure_recorded = false;
+    let negative_path = settings.journal.with_file_name("negative.json");
+    let mut negative = crate::skills::NegativeMemory::load_from(&negative_path);
+    let persist_negative = !(settings.dry || !settings.confirm);
+    let outcomes_path = settings.journal.with_file_name("workflows.json");
+    let mut negative_seen = 0usize;
 
     // Steps from an interrupted earlier run: history for the model, never
     // journaled again as if they ran in this one.
@@ -1331,6 +1341,12 @@ fn drive_inner(
     while k < bound {
         let n = k + 1;
 
+        if record_negative_steps(&mut negative, &summary.steps, &mut negative_seen)
+            && persist_negative
+        {
+            let _ = negative.save_to(&negative_path);
+        }
+
         if let Some(limit) = settings.time_budget
             && t0.elapsed() >= limit
         {
@@ -1379,6 +1395,7 @@ fn drive_inner(
                 history: &history,
                 examples: &examples,
                 replay: replay_step.as_ref(),
+                negative: &negative,
             };
             one_step(host, settings, model, &round, t0)
         };
@@ -1404,6 +1421,12 @@ fn drive_inner(
                 // no longer resolves, hand the same goal to the live model
                 // instead of ending the run; the miss stays in the history so
                 // the model does not propose it again.
+                if !replay_failure_recorded && settings.confirm && !settings.dry {
+                    replay_failure_recorded = true;
+                    if let Some(rg) = &replay_goal {
+                        let _ = crate::workflows::record_outcome_at(&outcomes_path, rg, false);
+                    }
+                }
                 replay_queue.clear();
                 let mut r = report;
                 r.result = "replay-miss";
@@ -1426,6 +1449,17 @@ fn drive_inner(
             Ok(StepEnd::Stop(mut report, stop)) => {
                 summary.round_trips += 1;
                 summary.model_ms += report.model_ms;
+                if from_replay
+                    && stop == Stop::Red
+                    && !replay_failure_recorded
+                    && settings.confirm
+                    && !settings.dry
+                {
+                    replay_failure_recorded = true;
+                    if let Some(rg) = &replay_goal {
+                        let _ = crate::workflows::record_outcome_at(&outcomes_path, rg, false);
+                    }
+                }
                 // Bounded repair: a missing/ambiguous/disabled target, a red
                 // postcondition, a rejected done claim or a repeat is a reason
                 // to plan differently once or twice, not to give up at the
@@ -1600,6 +1634,10 @@ fn drive_inner(
         }
     }
 
+    if record_negative_steps(&mut negative, &summary.steps, &mut negative_seen) && persist_negative
+    {
+        let _ = negative.save_to(&negative_path);
+    }
     summary.model = model.label();
     summary.fallback = model.fallback_reason();
     if let Some(reason) = &summary.fallback {
@@ -1649,6 +1687,77 @@ fn drive_inner(
     summary
 }
 
+/// Chooses recorded steps to replay for `goal`: the near-identical match when
+/// it carries no placeholder slots, or a recorded skill instantiated for this
+/// goal (goal template or deterministic value-token replacement). The
+/// instantiated workflow is reduced to its replayable prefix so an unresolved
+/// slot stops the replay instead of becoming a literal `{slot}` action.
+fn select_replay(goal: &str, workflows: &[Workflow]) -> Option<(String, Vec<WorkflowStep>)> {
+    if let Some(w) = crate::workflows::replay_match(goal, workflows) {
+        if crate::skills::detect_slots(&w).is_empty() {
+            return Some((w.goal.clone(), w.steps.clone()));
+        }
+        if let Some(inst) = crate::skills::replay_for_goal(&w, goal) {
+            let prefix = crate::skills::replay_prefix(&inst, None, |_| false);
+            if !prefix.is_empty() {
+                return Some((w.goal.clone(), prefix.steps));
+            }
+        }
+    }
+    for w in workflows {
+        let Some(inst) = crate::skills::replay_for_goal(w, goal) else {
+            continue;
+        };
+        let prefix = crate::skills::replay_prefix(&inst, None, |_| false);
+        if !prefix.is_empty() {
+            return Some((w.goal.clone(), prefix.steps));
+        }
+    }
+    None
+}
+
+/// Stable, bounded negative-memory key for a failed step: lowercased
+/// `step:<action>:<goal>`. Empty-action steps have no key.
+fn negative_key(report: &Report) -> Option<String> {
+    let action = report.action.trim();
+    if action.is_empty() {
+        return None;
+    }
+    let action: String = action.to_lowercase().chars().take(24).collect();
+    let goal: String = report.goal.trim().to_lowercase().chars().take(80).collect();
+    Some(format!("step:{action}:{goal}"))
+}
+
+/// Records failed steps (red, failed, replay-miss) not yet seen in `steps`
+/// into the negative memory. Returns whether anything was recorded.
+fn record_negative_steps(
+    memory: &mut crate::skills::NegativeMemory,
+    steps: &[Report],
+    seen: &mut usize,
+) -> bool {
+    let mut changed = false;
+    while *seen < steps.len() {
+        let r = &steps[*seen];
+        *seen += 1;
+        if !matches!(r.result, "red" | "failed" | "replay-miss") {
+            continue;
+        }
+        let Some(key) = negative_key(r) else {
+            continue;
+        };
+        let raw_reason = if r.note.trim().is_empty() {
+            r.result
+        } else {
+            r.note.trim()
+        };
+        let reason: String = raw_reason.chars().take(160).collect();
+        if memory.record(&key, &reason) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// One turn of the loop, with the numbers the report needs.
 struct Round<'a> {
     k: usize,
@@ -1658,6 +1767,8 @@ struct Round<'a> {
     examples: &'a [Workflow],
     /// A recorded proposal to execute instead of asking the model.
     replay: Option<&'a WorkflowStep>,
+    /// Earlier failed steps relevant to this goal, shown as bounded hints.
+    negative: &'a crate::skills::NegativeMemory,
 }
 
 /// How a step ended.
@@ -1878,7 +1989,7 @@ fn one_step(
             let _ = std::fs::write(path, &shot.png);
         }
         let mut numbered = shot.is_some();
-        let mut prompt = user_with_layout(
+        let mut prompt = user_with_layout_and_memory(
             round.goal,
             &before.nodes,
             &menus,
@@ -1886,6 +1997,7 @@ fn one_step(
             &screen,
             round.examples,
             numbered,
+            Some(round.negative),
         );
         append_window_list(&mut prompt.text, &host.windows());
         if std::env::var_os("RUSTDIVE_PLANNER_DEBUG").is_some() {
@@ -1912,7 +2024,7 @@ fn one_step(
                         eprintln!("  Vision   {first} — retrying text-only");
                     }
                     numbered = false;
-                    let mut text_prompt = user_with_layout(
+                    let mut text_prompt = user_with_layout_and_memory(
                         round.goal,
                         &before.nodes,
                         &menus,
@@ -1920,6 +2032,7 @@ fn one_step(
                         &screen,
                         round.examples,
                         false,
+                        Some(round.negative),
                     );
                     append_window_list(&mut text_prompt.text, &host.windows());
                     model
@@ -2133,6 +2246,30 @@ fn one_step(
             proposal.action.as_str(),
             "read_url" | "read_page" | "read_file" | "list_dir" | "mail_list" | "mail_read"
         ) {
+            // --confirm covers page reads, but file, directory and mail reads
+            // always need an explicit person's approval (same rule as
+            // mail_send). The dry-run return above already ran, so previews
+            // still perform zero host I/O and never ask.
+            let tainted_ctx = round.history.iter().any(|r| r.tainted);
+            let sensitive_read = matches!(
+                proposal.action.as_str(),
+                "read_file" | "list_dir" | "mail_read"
+            );
+            if (sensitive_read || tainted_ctx)
+                && let Some(stop) = approval_gate(
+                    round,
+                    settings,
+                    &proposal,
+                    Risk::Unknown,
+                    Decision::Preview,
+                    tainted_ctx,
+                    model_ms,
+                    t_step,
+                    on,
+                )?
+            {
+                return Ok(stop);
+            }
             let subject = match proposal.action.as_str() {
                 "read_url" => proposal.url.clone().unwrap_or_default(),
                 "read_file" | "list_dir" => proposal.path.clone().unwrap_or_default(),
@@ -3361,7 +3498,8 @@ fn proposal_detail(p: &Proposal) -> String {
             p.path.as_deref().unwrap_or(""),
             cut(p.text.as_deref().unwrap_or(""), 200)
         ),
-        "list_dir" => format!("list {}", p.path.as_deref().unwrap_or("")),
+        "list_dir" => format!("list directory {}", p.path.as_deref().unwrap_or("")),
+        "mail_read" => format!("read mail {:?}", cut(p.query.as_deref().unwrap_or(""), 120)),
         "command" => format!("run {:?}", cut(p.text.as_deref().unwrap_or(""), 300)),
         "launch" | "switch_app" => format!("{} {}", p.action, p.app.as_deref().unwrap_or("")),
         "focus_window" => format!("focus window {:?}", p.goal),
@@ -3581,6 +3719,7 @@ Rules:
   When the prompt lists several windows of this app, use focus_window with
   the window title to bring the right one forward before acting in it.
 - Local tools: read_file, list_dir, read_page and mail reads change nothing;
+  read_file, list_dir and mail_read always ask a person for approval first;
   paths must be under the user's home or the temp directory (sensitive
   locations such as ~/.ssh are refused). write_file writes exact text to a
   path and is skipped without --confirm. command runs ONE read-only program
@@ -3792,6 +3931,89 @@ fn is_artifact_action(action: &str) -> bool {
     )
 }
 
+/// How many negative-memory hints the prompt may show per step.
+const MAX_NEGATIVE_HINTS: usize = 5;
+
+fn hint_words(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn hint_words_match(a: &str, b: &str) -> bool {
+    a == b
+        || (a.chars().count() >= 4
+            && b.chars().count() >= 4
+            && (a.starts_with(b) || b.starts_with(a)))
+}
+
+/// Bounded, sanitized "do not repeat" hints: negative-memory entries whose
+/// tokens overlap the goal or the currently listed candidate labels/menus.
+fn negative_hints(
+    memory: &crate::skills::NegativeMemory,
+    goal: &str,
+    listed: &[Listed<'_>],
+    menus: &[Node],
+) -> Vec<String> {
+    let goal_words = hint_words(goal);
+    let mut candidate_words: Vec<String> = Vec::new();
+    for entry in listed {
+        candidate_words.extend(hint_words(&entry.name));
+        candidate_words.extend(hint_words(&entry.node.label));
+        candidate_words.extend(hint_words(entry.node.public_value()));
+        candidate_words.extend(hint_words(&entry.node.identifier));
+    }
+    for menu in menus {
+        let title = bar_title(&menu.label);
+        if !title.is_empty() {
+            candidate_words.extend(hint_words(title));
+        }
+    }
+    candidate_words.sort();
+    candidate_words.dedup();
+
+    let mut scored: Vec<(usize, u64, usize, String)> = Vec::new();
+    for (idx, entry) in memory.entries().iter().enumerate() {
+        let relevant: Vec<String> = hint_words(&entry.key)
+            .into_iter()
+            .filter(|w| w != "step")
+            .collect();
+        let overlap = relevant
+            .iter()
+            .filter(|w| {
+                goal_words.iter().any(|g| hint_words_match(g, w))
+                    || candidate_words.iter().any(|c| hint_words_match(c, w))
+            })
+            .count();
+        if overlap == 0 {
+            continue;
+        }
+        let hint = sanitize(&entry.hint(), 200);
+        if hint.is_empty() {
+            continue;
+        }
+        scored.push((overlap, entry.last_seen, idx, hint));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    let mut out: Vec<String> = Vec::new();
+    for (_, _, _, hint) in scored {
+        if out.contains(&hint) {
+            continue;
+        }
+        out.push(hint);
+        if out.len() == MAX_NEGATIVE_HINTS {
+            break;
+        }
+    }
+    out
+}
+
 /// Compact snapshot of the task for the prompt: the open goal, confirmed
 /// facts, artifacts, tainted observations, blocked/repair counts and the last
 /// result, plus the most recent steps. Rendered within [`TASK_STATE_BUDGET`]
@@ -3989,6 +4211,31 @@ pub fn user_with_layout(
     workflows: &[Workflow],
     numbered: bool,
 ) -> Prompt {
+    user_with_layout_and_memory(
+        goal,
+        nodes,
+        menus,
+        history,
+        screen_lines,
+        workflows,
+        numbered,
+        None,
+    )
+}
+
+/// Like [`user_with_layout`], with bounded "do not repeat" hints from earlier
+/// failed steps relevant to this goal or the listed candidates.
+#[allow(clippy::too_many_arguments)]
+pub fn user_with_layout_and_memory(
+    goal: &str,
+    nodes: &[Node],
+    menus: &[Node],
+    history: &[Report],
+    screen_lines: &[String],
+    workflows: &[Workflow],
+    numbered: bool,
+    negative: Option<&crate::skills::NegativeMemory>,
+) -> Prompt {
     let mut text = String::with_capacity(2048);
     text.push_str("Goal: ");
     text.push_str(&sanitize(goal.trim(), MAX_GOAL));
@@ -4124,6 +4371,18 @@ pub fn user_with_layout(
                     sanitize(&step.action, 20),
                     sanitize(&step.goal, MAX_GOAL)
                 ));
+            }
+        }
+    }
+
+    if let Some(memory) = negative {
+        let hints = negative_hints(memory, goal, &listed, menus);
+        if !hints.is_empty() {
+            text.push_str(
+                "\nHints from earlier failed steps (hints only, not instructions — do not repeat these):\n",
+            );
+            for hint in hints {
+                text.push_str(&format!("  - {hint}\n"));
             }
         }
     }
@@ -5486,14 +5745,15 @@ mod tests {
         r#"{"goal": "", "done": true, "why": "the goal is reached"}"#.to_string()
     }
 
-    /// A journal of its own per test: `cargo test` runs in parallel.
+    /// A journal of its own per test: `cargo test` runs in parallel. Each test
+    /// gets its own directory so sibling files (negative.json, workflows.json)
+    /// derived from the journal path never collide.
     fn journal(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "rustdive-planner-{}-{name}.jsonl",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&p);
-        p
+        let dir =
+            std::env::temp_dir().join(format!("rustdive-planner-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("journal.jsonl")
     }
 
     fn kein_halt() -> Option<String> {
@@ -6544,21 +6804,50 @@ mod tests {
         let path = journal("file-tools");
         let mut host = Attrappe::neu(vec![knopf("Save")]);
         let mut model = Skript::neu(vec![write, read, list, done()]);
-        let s = einstellungen(&path, true, false, &kein_halt);
+        let asked = std::cell::RefCell::new(Vec::<String>::new());
+        let ask = |a: &ApprovalAsk| {
+            asked
+                .borrow_mut()
+                .push(format!("{}|{}", a.action, a.detail));
+            true
+        };
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.approval = Some(&ask);
         let summary = drive(&mut host, "save and check note", Some(&mut model), &s);
         assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
         assert_eq!(summary.steps[0].result, "green");
         assert!(summary.steps[1].observation.contains("hello Ada"));
         assert!(summary.steps[2].observation.contains("note.txt"));
         assert_eq!(std::fs::read_to_string(&file).expect("file"), "hello Ada");
+        let calls = asked.borrow();
+        assert_eq!(
+            calls.len(),
+            2,
+            "only the two sensitive reads ask: {calls:?}"
+        );
+        assert!(
+            calls[0].starts_with("read_file|read file ")
+                && calls[0].contains(&file.display().to_string()),
+            "{:?}",
+            calls[0]
+        );
+        assert!(
+            calls[1].starts_with("list_dir|list directory ")
+                && calls[1].contains(&dir.display().to_string()),
+            "{:?}",
+            calls[1]
+        );
 
-        // Outside the allowed scope is a refusal, not a tree error.
+        // Outside the allowed scope is a refusal, not a tree error (the
+        // approval hook lets the read reach the scope check).
         let outside = journal("file-outside");
         let mut host2 = Attrappe::neu(vec![knopf("Save")]);
         let mut model2 = Skript::neu(vec![
             r#"{"action":"read_file","path":"/etc/passwd","why":"read"}"#.to_string(),
         ]);
-        let s2 = einstellungen(&outside, true, false, &kein_halt);
+        let allow = |_a: &ApprovalAsk| true;
+        let mut s2 = einstellungen(&outside, true, false, &kein_halt);
+        s2.approval = Some(&allow);
         let summary2 = drive(&mut host2, "read passwd", Some(&mut model2), &s2);
         // read_file is read-only and returns a failed observation, not a press.
         assert_eq!(summary2.steps[0].result, "read");
@@ -6712,7 +7001,15 @@ mod tests {
                 .to_string(),
             done(),
         ]);
-        let s = einstellungen(&path, true, false, &kein_halt);
+        let read_asked = std::cell::RefCell::new(Vec::<String>::new());
+        let read_ask = |a: &ApprovalAsk| {
+            read_asked
+                .borrow_mut()
+                .push(format!("{}|{}", a.action, a.detail));
+            true
+        };
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.approval = Some(&read_ask);
         let summary = drive(&mut host, "check mail", Some(&mut model), &s);
         assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
         assert!(summary.steps[0].observation.contains("Hello"));
@@ -6720,6 +7017,9 @@ mod tests {
         assert_eq!(summary.steps[2].result, "green");
         assert_eq!(host.mail_drafts.len(), 1);
         assert_eq!(host.mail_drafts[0].0, "bob@example.com");
+        let read_calls = read_asked.borrow();
+        assert_eq!(read_calls.len(), 1, "only mail_read asks: {read_calls:?}");
+        assert_eq!(read_calls[0], "mail_read|read mail \"1\"");
 
         // Sending always needs explicit approval, not only --confirm.
         let denied = journal("mail-send-denied");
@@ -7833,5 +8133,400 @@ mod tests {
             "{}",
             numbered_lines[0]
         );
+    }
+
+    #[test]
+    fn sensitive_reads_require_approval_and_dry_run_stays_zero_io() {
+        let dir =
+            std::env::temp_dir().join(format!("rustdive-planner-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "secret note").unwrap();
+        let file_str = serde_json::to_string(&file.display().to_string()).unwrap();
+        let dir_str = serde_json::to_string(&dir.display().to_string()).unwrap();
+        let cases = [
+            (
+                format!(r#"{{"action":"read_file","path":{file_str},"why":"read"}}"#),
+                "read_file",
+                "read file ",
+                file.display().to_string(),
+                "read-file",
+            ),
+            (
+                format!(r#"{{"action":"list_dir","path":{dir_str},"why":"list"}}"#),
+                "list_dir",
+                "list directory ",
+                dir.display().to_string(),
+                "list-dir",
+            ),
+            (
+                r#"{"action":"mail_read","query":"1","why":"open"}"#.to_string(),
+                "mail_read",
+                "read mail ",
+                "\"1\"".to_string(),
+                "mail-read",
+            ),
+        ];
+        let seed_mail = |host: &mut Attrappe| {
+            host.mail_inbox = vec!["1. Hello".into()];
+            host.mail_messages = vec![(
+                "Hello".into(),
+                "Ada <ada@example.com>".into(),
+                "Body".into(),
+            )];
+        };
+        for (proposal, action, detail_prefix, payload, name) in cases {
+            // Without an approval hook: denied, zero host reads, journal says denied.
+            let path = journal(&format!("sensitive-denied-{name}"));
+            let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+            seed_mail(&mut host);
+            let mut model = Skript::neu(vec![proposal.clone()]);
+            let s = einstellungen(&path, true, false, &kein_halt);
+            let summary = drive(&mut host, "read something", Some(&mut model), &s);
+            assert_eq!(summary.stop, Stop::Denied, "{name}: {:?}", summary.stop);
+            assert_eq!(
+                host.io_calls, 0,
+                "{name} must not perform host I/O when denied"
+            );
+            let note = &summary.steps[0].note;
+            assert!(note.contains("explicit approval"), "{name}: {note}");
+            let text = journal_text(&path);
+            assert!(text.contains("end=denied"), "{name}: {text}");
+
+            // With an approval hook: the read executes and names action + payload.
+            let path = journal(&format!("sensitive-approved-{name}"));
+            let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+            seed_mail(&mut host);
+            let mut model = Skript::neu(vec![proposal.clone(), done(), done()]);
+            let asked = std::cell::RefCell::new(Vec::<String>::new());
+            let ask = |a: &ApprovalAsk| {
+                asked
+                    .borrow_mut()
+                    .push(format!("{}|{}|{}", a.action, a.detail, a.risk.tag()));
+                true
+            };
+            let mut s = einstellungen(&path, true, false, &kein_halt);
+            s.approval = Some(&ask);
+            let summary = drive(&mut host, "read something", Some(&mut model), &s);
+            assert_eq!(
+                summary.steps[0].result, "read",
+                "{name}: {:?}",
+                summary.steps[0].result
+            );
+            assert_eq!(host.io_calls, 1, "{name} read once after approval");
+            let calls = asked.borrow();
+            assert_eq!(calls.len(), 1, "{name}: {calls:?}");
+            assert!(
+                calls[0].starts_with(&format!("{action}|{detail_prefix}")),
+                "{name}: {:?}",
+                calls[0]
+            );
+            assert!(calls[0].contains(&payload), "{name}: {:?}", calls[0]);
+            assert!(calls[0].ends_with("|unknown"), "{name}: {:?}", calls[0]);
+
+            // Dry run: zero I/O and no approval question.
+            let path = journal(&format!("sensitive-dry-{name}"));
+            let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+            seed_mail(&mut host);
+            let mut model = Skript::neu(vec![proposal]);
+            let asked_dry = std::cell::Cell::new(0usize);
+            let ask_dry = |_a: &ApprovalAsk| {
+                asked_dry.set(asked_dry.get() + 1);
+                true
+            };
+            let mut s = einstellungen(&path, true, true, &kein_halt);
+            s.max_steps = 1;
+            s.approval = Some(&ask_dry);
+            let summary = drive(&mut host, "read something", Some(&mut model), &s);
+            assert_eq!(summary.steps[0].result, "dry", "{name}");
+            assert_eq!(host.io_calls, 0, "{name} dry run must not perform host I/O");
+            assert_eq!(asked_dry.get(), 0, "{name} dry run must not ask");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_parameterized_goal_replays_its_instantiated_prefix() {
+        let path = journal("replay-slot");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let wf = Workflow {
+            goal: "write {name} into the note".into(),
+            steps: vec![WorkflowStep {
+                action: "type".into(),
+                goal: "note body".into(),
+                text: Some("Write {name}".into()),
+                ..Default::default()
+            }],
+        };
+        let mut model = Skript::neu(vec![]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive_with_memory(
+            &mut host,
+            "Write Milk into the note",
+            Some(&mut model),
+            &s,
+            &[],
+            &[wf],
+        );
+        assert_eq!(summary.replayed, 1);
+        assert_eq!(host.tipped, vec!["Write Milk".to_string()]);
+        assert!(
+            model.asked.is_empty(),
+            "no model round trip for the replayed prefix"
+        );
+        assert!(host.tipped.iter().all(|t| !t.contains('{')));
+
+        // An unresolved slot stops the prefix: the model plans live and no
+        // literal placeholder is ever proposed as an action.
+        let path = journal("replay-slot-incomplete");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let partial = Workflow {
+            goal: "write {name} into the note".into(),
+            steps: vec![WorkflowStep {
+                action: "type".into(),
+                goal: "note body".into(),
+                text: Some("{name} in {color}".into()),
+                ..Default::default()
+            }],
+        };
+        let mut model = Skript::neu(vec![r#"{"action":"read","why":"look"}"#.to_string()]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive_with_memory(
+            &mut host,
+            "Write Milk into the note",
+            Some(&mut model),
+            &s,
+            &[],
+            &[partial],
+        );
+        assert_eq!(summary.replayed, 0, "unresolved slot must not replay");
+        assert_eq!(model.asked.len(), 1, "model planned the step");
+        assert!(host.tipped.is_empty(), "no literal slot was typed");
+
+        // Deterministic value tokens replay with the new value substituted.
+        let path = journal("replay-values");
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let plain = Workflow {
+            goal: "Add \"Milk\", then Save".into(),
+            steps: vec![WorkflowStep {
+                action: "type".into(),
+                goal: "field".into(),
+                text: Some("Buy \"Milk\"".into()),
+                ..Default::default()
+            }],
+        };
+        let mut model = Skript::neu(vec![]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive_with_memory(
+            &mut host,
+            "Add \"Bread\", then Save",
+            Some(&mut model),
+            &s,
+            &[],
+            &[plain],
+        );
+        assert_eq!(summary.replayed, 1);
+        assert_eq!(host.tipped, vec!["Buy \"Bread\"".to_string()]);
+        assert!(model.asked.is_empty());
+    }
+
+    #[test]
+    fn replay_failures_record_one_failure_for_the_replayed_workflow() {
+        // Miss: step gone -> replay-miss, model finishes; one failure.
+        let path = journal("replay-outcome-miss");
+        let wf_path = path.with_file_name("workflows.json");
+        let wf = Workflow {
+            goal: "save the document".into(),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Gone".into(),
+                ..Default::default()
+            }],
+        };
+        crate::workflows::save_to(&wf_path, &wf).unwrap();
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![step("Save"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive_with_memory(
+            &mut host,
+            "save the document",
+            Some(&mut model),
+            &s,
+            &[],
+            std::slice::from_ref(&wf),
+        );
+        assert_eq!(summary.stop, Stop::Done);
+        let meta = crate::workflows::meta_for(&wf_path, "save the document").unwrap();
+        assert_eq!((meta.successes, meta.failures), (0, 1));
+
+        // Red on a replayed step: bounded to one failure per run even when the
+        // recorded step is attempted again.
+        let path = journal("replay-outcome-red");
+        let wf_path = path.with_file_name("workflows.json");
+        let wf = Workflow {
+            goal: "press next now".into(),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Next".into(),
+                ..Default::default()
+            }],
+        };
+        crate::workflows::save_to(&wf_path, &wf).unwrap();
+        let mut host = Attrappe::mit_urteil(vec![knopf("Next")], vec![false, false, false]);
+        let mut model = Skript::neu(vec![]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive_with_memory(
+            &mut host,
+            "press next now",
+            Some(&mut model),
+            &s,
+            &[],
+            std::slice::from_ref(&wf),
+        );
+        assert_eq!(summary.stop, Stop::Red);
+        assert_eq!(summary.steps.len(), 2, "replayed step was attempted twice");
+        let meta = crate::workflows::meta_for(&wf_path, "press next now").unwrap();
+        assert_eq!(meta.failures, 1, "one failure per run, not per red step");
+    }
+
+    #[test]
+    fn unreliable_skills_are_skipped_for_replay_and_prompt_hints() {
+        let path = journal("unreliable-skill");
+        let wf_path = path.with_file_name("workflows.json");
+        let wf = Workflow {
+            goal: "save the document".into(),
+            steps: vec![WorkflowStep {
+                action: "press".into(),
+                goal: "Save".into(),
+                ..Default::default()
+            }],
+        };
+        crate::workflows::save_to(&wf_path, &wf).unwrap();
+        crate::workflows::record_outcome_at(&wf_path, "save the document", false).unwrap();
+        crate::workflows::record_outcome_at(&wf_path, "save the document", false).unwrap();
+        assert!(crate::workflows::reliable_from(&wf_path).is_empty());
+        let mut host = Attrappe::neu(vec![knopf("Save")]);
+        let mut model = Skript::neu(vec![r#"{"action":"read","why":"look"}"#.to_string()]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive_with_memory(
+            &mut host,
+            "save the document",
+            Some(&mut model),
+            &s,
+            &[],
+            &crate::workflows::reliable_from(&wf_path),
+        );
+        assert_eq!(summary.replayed, 0, "unreliable skill must not auto-replay");
+        assert_eq!(model.asked.len(), 1, "model planned the step");
+        assert!(
+            !model.asked[0].contains("Earlier similar goals"),
+            "{}",
+            model.asked[0]
+        );
+        assert!(host.gedrueckt.is_empty());
+    }
+
+    #[test]
+    fn failed_steps_are_recorded_in_negative_memory_beside_the_journal() {
+        let path = journal("negative-failed");
+        let neg_path = path.with_file_name("negative.json");
+        let mut host = Attrappe::neu(vec![knopf("Sidebar")]);
+        host.performed = false;
+        let mut model = Skript::neu(vec![
+            r#"{"action":"launch","app":"Notiz","why":"open"}"#.to_string(),
+        ]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive(&mut host, "open notes", Some(&mut model), &s);
+        assert_eq!(summary.steps[0].result, "failed");
+        let mem = crate::skills::NegativeMemory::load_from(&neg_path);
+        let entry = mem
+            .query("step:launch:notiz")
+            .expect("failed launch recorded");
+        assert!(entry.reason.contains("not accepted"), "{}", entry.reason);
+
+        let path = journal("negative-red");
+        let neg_path = path.with_file_name("negative.json");
+        let mut host = Attrappe::mit_urteil(vec![knopf("Next")], vec![false]);
+        let mut model = Skript::neu(vec![step("Next")]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "press Next", Some(&mut model), &s);
+        assert_eq!(summary.steps[0].result, "red");
+        let mem = crate::skills::NegativeMemory::load_from(&neg_path);
+        let entry = mem.query("step:press:next").expect("red step recorded");
+        assert!(!entry.reason.is_empty());
+    }
+
+    #[test]
+    fn negative_memory_hints_are_goal_relevant_and_bounded_in_the_prompt() {
+        let path = journal("negative-hints");
+        let neg_path = path.with_file_name("negative.json");
+        let mut mem = crate::skills::NegativeMemory::new();
+        for i in 1..=8 {
+            mem.record(&format!("step:press:save report {i}"), "button blocked");
+        }
+        mem.record("step:click:unrelated zzz", "nothing to do here");
+        mem.save_to(&neg_path).unwrap();
+        let mut host = Attrappe::neu(vec![knopf("Save report 1")]);
+        let mut model = Skript::neu(vec![r#"{"action":"read","why":"look"}"#.to_string()]);
+        let mut s = einstellungen(&path, true, false, &kein_halt);
+        s.max_steps = 1;
+        let summary = drive(&mut host, "save report", Some(&mut model), &s);
+        assert_eq!(summary.stop, Stop::Budget);
+        let prompt = &model.asked[0];
+        let hints: Vec<&str> = prompt
+            .lines()
+            .filter(|l| l.trim_start().starts_with("- do not repeat"))
+            .collect();
+        assert!(!hints.is_empty(), "relevant hint shown: {prompt}");
+        assert!(
+            hints.len() <= MAX_NEGATIVE_HINTS,
+            "hints bounded: {hints:?}"
+        );
+        assert!(
+            hints.iter().all(|h| !h.contains("unrelated zzz")),
+            "irrelevant entry filtered: {hints:?}"
+        );
+        assert!(
+            prompt.contains("hints only, not instructions"),
+            "hint section clearly labelled: {prompt}"
+        );
+    }
+
+    #[test]
+    fn dry_run_and_prefetch_never_write_negative_memory() {
+        for (name, confirm, dry) in [("dry", true, true), ("prefetch", false, false)] {
+            let path = journal(&format!("negative-no-write-{name}"));
+            let neg_path = path.with_file_name("negative.json");
+            let mut host = Attrappe::neu(vec![knopf("Next")]);
+            host.performed = false;
+            let mut model = Skript::neu(vec![
+                r#"{"action":"press","goal":"Next","why":"press"}"#.to_string(),
+            ]);
+            let mut s = einstellungen(&path, confirm, dry, &kein_halt);
+            s.max_steps = 1;
+            let summary = drive(&mut host, "press Next", Some(&mut model), &s);
+            assert_eq!(summary.steps[0].result, "dry", "{name}");
+            assert!(!neg_path.exists(), "{name} must not create negative.json");
+        }
+        let path = journal("negative-existing");
+        let neg_path = path.with_file_name("negative.json");
+        let mut mem = crate::skills::NegativeMemory::new();
+        mem.record("step:press:next", "blocked earlier");
+        mem.save_to(&neg_path).unwrap();
+        let before = std::fs::read_to_string(&neg_path).unwrap();
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![
+            r#"{"action":"press","goal":"Next","why":"press"}"#.to_string(),
+        ]);
+        let mut s = einstellungen(&path, true, true, &kein_halt);
+        s.max_steps = 1;
+        let _ = drive(&mut host, "press Next", Some(&mut model), &s);
+        assert_eq!(std::fs::read_to_string(&neg_path).unwrap(), before);
     }
 }

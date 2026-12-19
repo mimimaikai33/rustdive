@@ -322,6 +322,22 @@ pub fn load() -> Vec<Workflow> {
     load_from(&path())
 }
 
+/// Workflows whose stored skill record is not unreliable, in file order.
+/// Auto-replay and prompt hints use this so a skill with a poor track record
+/// is skipped; entries without a skill record load as reliable.
+pub fn reliable_from(path: &Path) -> Vec<Workflow> {
+    load_entries_from(path)
+        .into_iter()
+        .filter(|(_, meta)| !meta.is_unreliable())
+        .map(|(w, _)| w)
+        .collect()
+}
+
+/// Like [`load`], but skips workflows whose skill record is unreliable.
+pub fn reliable() -> Vec<Workflow> {
+    reliable_from(&path())
+}
+
 /// Reads workflows together with their skill metadata.
 pub fn load_with_meta_from(path: &Path) -> Vec<(Workflow, SkillMeta)> {
     load_entries_from(path)
@@ -700,6 +716,21 @@ mod tests {
         let m = meta_for(&path, "flaky").unwrap();
         assert_eq!(m.successes, 3);
         assert!(!m.is_unreliable());
+    }
+
+    #[test]
+    fn unreliable_workflows_are_skipped_by_reliable_listing() {
+        let path = temp("reliable");
+        save_to(&path, &simple_wf("good")).unwrap();
+        save_to(&path, &simple_wf("bad")).unwrap();
+        save_to(&path, &simple_wf("fresh")).unwrap();
+        record_outcome_at(&path, "good", true).unwrap();
+        record_outcome_at(&path, "bad", false).unwrap();
+        record_outcome_at(&path, "bad", false).unwrap();
+        assert_eq!(load_from(&path).len(), 3, "plain load keeps everything");
+        let goals: Vec<String> = reliable_from(&path).into_iter().map(|w| w.goal).collect();
+        assert_eq!(goals, vec!["good".to_string(), "fresh".to_string()]);
+        assert!(meta_for(&path, "bad").unwrap().is_unreliable());
     }
 
     #[test]

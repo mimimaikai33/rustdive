@@ -890,12 +890,15 @@ fn curl_args(jar: &std::path::Path) -> Vec<String> {
 const MAX_FETCH_REDIRECTS: usize = 5;
 const CURL_META_MARKER: &str = "\n__RUSTDIVE_CURL_META__\n";
 
-/// Scheme, host and effective port of a plain http(s) URL.
+/// Scheme, host and effective port of a plain http(s) URL, plus the addresses
+/// that passed validation. `ips` is empty for a strict IP-literal host, which
+/// curl connects to without any DNS lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PublicUrl {
     scheme: String,
     host: String,
     port: u16,
+    ips: Vec<std::net::IpAddr>,
 }
 
 fn parse_http_url(url: &str) -> Result<PublicUrl, String> {
@@ -956,6 +959,7 @@ fn parse_http_url(url: &str) -> Result<PublicUrl, String> {
         scheme,
         host: host.to_ascii_lowercase(),
         port,
+        ips: Vec::new(),
     })
 }
 
@@ -1075,7 +1079,7 @@ fn parse_lenient_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
 /// literal nor any DNS result may be loopback, private, link-local,
 /// unspecified, multicast, broadcast or otherwise non-public.
 fn validate_fetch_url(url: &str) -> Result<PublicUrl, String> {
-    let parsed = parse_http_url(url)?;
+    let mut parsed = parse_http_url(url)?;
     if parsed.scheme != "http" && parsed.scheme != "https" {
         return Err("fetch_url allows only http:// and https:// URLs".into());
     }
@@ -1093,6 +1097,7 @@ fn validate_fetch_url(url: &str) -> Result<PublicUrl, String> {
         if blocked_ip(ip) {
             return Err(format!("fetch_url refuses local or private address {ip}"));
         }
+        parsed.ips = vec![ip];
         return Ok(parsed);
     }
     use std::net::ToSocketAddrs;
@@ -1112,7 +1117,30 @@ fn validate_fetch_url(url: &str) -> Result<PublicUrl, String> {
             ));
         }
     }
+    parsed.ips = resolved;
     Ok(parsed)
+}
+
+/// Pins a hop's validated addresses into curl's resolver (`--resolve`), so
+/// curl connects to exactly the addresses the SSRF guard checked instead of
+/// resolving the host again and risking a rebinding answer. Strict IP-literal
+/// hosts need no pin: curl connects to them without a lookup.
+fn resolve_args(pin: &PublicUrl) -> Vec<String> {
+    if pin.host.parse::<std::net::IpAddr>().is_ok() || pin.ips.is_empty() {
+        return Vec::new();
+    }
+    let addrs: Vec<String> = pin
+        .ips
+        .iter()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        })
+        .collect();
+    vec![
+        "--resolve".into(),
+        format!("{}:{}:{}", pin.host, pin.port, addrs.join(",")),
+    ]
 }
 
 /// Splits curl's stdout into body, HTTP status and redirect target, as laid
@@ -1691,9 +1719,10 @@ impl Host for MacHost {
         let mut current = url.trim().to_string();
         let mut hops = 0usize;
         loop {
-            validate_fetch_url(&current)?;
+            let pin = validate_fetch_url(&current)?;
             let out = std::process::Command::new("/usr/bin/curl")
                 .args(curl_args(&jar))
+                .args(resolve_args(&pin))
                 .arg("-w")
                 .arg(format!(
                     "{CURL_META_MARKER}%{{http_code}}\n%{{redirect_url}}"
@@ -1728,7 +1757,8 @@ impl Host for MacHost {
                     ));
                 }
                 // The next loop iteration validates scheme, host and DNS
-                // results before curl is allowed near the redirect target.
+                // results and pins them into curl before the redirect target
+                // is fetched.
                 current = target.to_string();
                 continue;
             }
@@ -4636,6 +4666,77 @@ mod tests {
             !args.iter().any(|a| a == "-L" || a == "-sL"),
             "redirects are followed manually, never by curl -L: {args:?}"
         );
+        assert!(
+            !args.iter().any(|a| a == "--resolve"),
+            "address pins are per hop via resolve_args, never baked into the shared args"
+        );
+    }
+
+    #[test]
+    fn resolve_args_pin_only_the_validated_host_port_and_addresses() {
+        let pin = |scheme: &str, host: &str, port: u16, ips: &[&str]| PublicUrl {
+            scheme: scheme.into(),
+            host: host.into(),
+            port,
+            ips: ips.iter().map(|s| s.parse().expect("ip literal")).collect(),
+        };
+        assert_eq!(
+            resolve_args(&pin(
+                "https",
+                "example.com",
+                443,
+                &["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"],
+            )),
+            vec![
+                "--resolve".to_string(),
+                "example.com:443:93.184.216.34,[2606:2800:220:1:248:1893:25c8:1946]".to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_args(&pin("http", "example.com", 8080, &["93.184.216.34"])),
+            vec![
+                "--resolve".to_string(),
+                "example.com:8080:93.184.216.34".to_string(),
+            ]
+        );
+        // Strict IP-literal hosts connect without DNS, so no pin is emitted.
+        assert!(resolve_args(&pin("http", "93.184.216.34", 80, &[])).is_empty());
+        assert!(resolve_args(&pin("http", "93.184.216.34", 80, &["93.184.216.34"])).is_empty());
+        assert!(
+            resolve_args(&pin(
+                "https",
+                "2606:2800:220:1:248:1893:25c8:1946",
+                443,
+                &["2606:2800:220:1:248:1893:25c8:1946"],
+            ))
+            .is_empty()
+        );
+        // A pin names only its own host:port, never a different host.
+        let pin_args = resolve_args(&pin("https", "good.example", 443, &["93.184.216.34"]));
+        assert_eq!(pin_args.len(), 2);
+        assert!(pin_args[1].starts_with("good.example:443:"));
+        assert!(!pin_args[1].contains("evil.example"));
+        // Validated results carry into the pin: DNS/lenient results are pinned,
+        // strict literals need none.
+        let literal = validate_fetch_url("http://93.184.216.34/").expect("public literal");
+        assert!(literal.ips.is_empty());
+        assert!(resolve_args(&literal).is_empty());
+        let numeric = validate_fetch_url("http://1572395042/").expect("public numeric form");
+        assert_eq!(
+            numeric.ips,
+            vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_args(&numeric),
+            vec![
+                "--resolve".to_string(),
+                "1572395042:80:93.184.216.34".to_string(),
+            ]
+        );
+        let v6 = validate_fetch_url("https://[2606:2800:220:1:248:1893:25c8:1946]/")
+            .expect("public IPv6 literal");
+        assert!(v6.ips.is_empty());
+        assert!(resolve_args(&v6).is_empty());
     }
 
     #[test]
@@ -4645,7 +4746,8 @@ mod tests {
             PublicUrl {
                 scheme: "http".into(),
                 host: "example.com".into(),
-                port: 80
+                port: 80,
+                ips: Vec::new()
             }
         );
         assert_eq!(
