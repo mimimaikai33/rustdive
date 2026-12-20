@@ -1533,18 +1533,19 @@ impl Host for MacHost {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
         }
         if !self.native_safari() {
-            return Err("expected click needs the strict native Safari binding — no event sent".into());
+            return Err(
+                "expected click needs the strict native Safari binding — no event sent".into(),
+            );
         }
         if self.navigation_pending {
             return Err(NAVIGATION_SENT_UNVERIFIED.into());
         }
         let (action_node, action_web_only) = self.native_node_id(id)?;
-        if !crate::native::selector_matches(
-            &expectation.action,
-            &action_node,
-            action_web_only,
-        ) {
-            return Err("native Safari action selector does not match the resolved click — no event sent".into());
+        if !crate::native::selector_matches(&expectation.action, &action_node, action_web_only) {
+            return Err(
+                "native Safari action selector does not match the resolved click — no event sent"
+                    .into(),
+            );
         }
         let (observe_node, observe_web_only) = {
             let tree = self

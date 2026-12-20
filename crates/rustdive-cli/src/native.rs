@@ -827,6 +827,7 @@ fn refresh_expected_pair(
 /// for revalidating identity and metadata; this state machine accepts only the
 /// exact after value, keeps polling only while the exact before value remains,
 /// and turns every other post-effect outcome into SentUnverified.
+#[allow(clippy::too_many_arguments)] // the polling state machine's inputs are its contract
 fn poll_expected_value<T, R, V, I, S>(
     before: &AxValue,
     after: &AxValue,
@@ -901,6 +902,7 @@ fn poll_expected_observation(
 /// Perform exactly one guarded CGEvent click for a trusted action/observation
 /// pair. Only the declared observation is polled afterwards; there is no AX
 /// press, pixel fallback, generic tree comparison, or second input event.
+#[allow(clippy::too_many_arguments)] // both nodes and both scopes are the pair's identity
 pub(crate) fn click_target_expected(
     handle: &AppHandle,
     pid: i32,

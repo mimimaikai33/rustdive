@@ -910,10 +910,7 @@ pub fn validate_expected_options(options: &Options) -> Result<(), String> {
     }
 }
 
-fn expected_settings_problem(
-    settings: &Settings<'_>,
-    prior: &[Report],
-) -> Option<&'static str> {
+fn expected_settings_problem(settings: &Settings<'_>, prior: &[Report]) -> Option<&'static str> {
     if settings.expect_click.is_none() {
         None
     } else if !settings.confirm {
@@ -1653,20 +1650,20 @@ fn drive_inner(
     // gets submitted twice; the fresh capture every step takes is the
     // reconciliation, and this notice is what makes the uncertainty visible
     // instead of silent. Dry runs and prefetch press nothing and stay quiet.
-    if settings.confirm && !settings.dry {
-        if let Ok(journal) = open_journal(settings.journal)
-            && let Some(tag) = last_uncertain_stop(&journal)
-        {
-            eprintln!(
-                "Note     the last recorded action ended {tag} — its outcome is uncertain; \\
-                 this run observes the screen fresh before anything is pressed again"
-            );
-            let _ = record(
-                settings.journal,
-                Kind::Decide,
-                format!("reconcile prior={tag} observation=fresh"),
-            );
-        }
+    if settings.confirm
+        && !settings.dry
+        && let Ok(journal) = open_journal(settings.journal)
+        && let Some(tag) = last_uncertain_stop(&journal)
+    {
+        eprintln!(
+            "Note     the last recorded action ended {tag} — its outcome is uncertain; \\
+             this run observes the screen fresh before anything is pressed again"
+        );
+        let _ = record(
+            settings.journal,
+            Kind::Decide,
+            format!("reconcile prior={tag} observation=fresh"),
+        );
     }
 
     let Some(model) = model else {
@@ -2787,7 +2784,14 @@ fn one_step(
         };
         if !note.is_empty() {
             say!(on, "  Refused  {note}");
-            let mut r = report(round, &proposal, None, Stop::Unverified.tag(), model_ms, t_step);
+            let mut r = report(
+                round,
+                &proposal,
+                None,
+                Stop::Unverified.tag(),
+                model_ms,
+                t_step,
+            );
             r.note = note;
             return Ok(StepEnd::Stop(r, Stop::Unverified));
         }
@@ -9908,12 +9912,18 @@ mod tests {
             (Stop::NotFound, "not-found")
         );
         assert_eq!(
-            action_failure_stop("click", &format!("{} — nothing pressed", task::TARGET_DRIFTED)),
+            action_failure_stop(
+                "click",
+                &format!("{} — nothing pressed", task::TARGET_DRIFTED)
+            ),
             (Stop::NotFound, "not-found"),
             "a drifted target is a repairable miss, not an infrastructure failure"
         );
         assert_eq!(
-            action_failure_stop("click", &format!("{} — nothing pressed", task::TARGET_SILENT)),
+            action_failure_stop(
+                "click",
+                &format!("{} — nothing pressed", task::TARGET_SILENT)
+            ),
             (Stop::NotFound, "not-found")
         );
     }
@@ -10001,7 +10011,10 @@ mod tests {
             host.expected_clicks.is_empty(),
             "a done claim pressed nothing"
         );
-        assert_eq!(host.click_calls, 0, "the ordinary click path stayed untouched");
+        assert_eq!(
+            host.click_calls, 0,
+            "the ordinary click path stayed untouched"
+        );
         assert!(host.gedrueckt.is_empty());
     }
 

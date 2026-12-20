@@ -37,6 +37,28 @@ proof.
   real focus change is distinguishable from a harness or timing problem
   without being auto-"repaired".
 
+### Security hardening (after NVIDIA NOCA's five controls)
+
+- **Live revalidation before every generic press.** The planner's
+  click/double-click/scroll/drag paths clicked cached bounds from the
+  step-start tree; they now re-prove the target element immediately before
+  the event — unchanged keeps the cached rectangle, moved uses the rectangle
+  the element just reported, changed or silent refuses before any event is
+  posted, and the refusal is a repairable miss so the loop re-observes.
+- **Approvals cover one observed screen state.** The approval book mints each
+  question with a fingerprint of the target element and refuses to spend it
+  on a changed observation (`stale_screen`), invalidating the question.
+- **Reconciliation after an uncertain outcome.** A run that starts after the
+  last recorded action ended sent-unverified or cleanup-uncertain says so
+  before pressing and journals the reconciliation; only the newest run-ending
+  entry counts.
+- **Done cites its evidence.** An accepted done claim journals the tree hash
+  it was verified on and the green steps behind it.
+- **The threat model is written down.** `SECURITY.md` names the worst case (a
+  fully misled agent), what bounds it outside the model, and the boundary
+  plainly: the agent acts with the user's full rights, and restricting one
+  interface does not restrict the same effect through another.
+
 ### Fixed
 
 - **Role-qualified locators keep the exact-name bonus.** `TextField "Note"`

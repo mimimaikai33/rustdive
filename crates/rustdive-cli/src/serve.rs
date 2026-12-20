@@ -2239,10 +2239,12 @@ impl Approvals {
     /// Takes the approval a press presents, if it is exactly this press's.
     ///
     /// Checks run in the order of what they cost to be wrong about: does the
-    /// nonce exist at all, does it name this target, did a person allow it, and
-    /// does the decision it lifts need the irreversible flag. Every one of them
+    /// nonce exist at all, does it name this target, does the observation still
+    /// match the one the person decided on, did a person allow it, and does
+    /// the decision it lifts need the irreversible flag. Every one of them
     /// refuses; the entry is removed only when all of them pass, so an approval
     /// is spent by the single press it authorises and by nothing else.
+    #[allow(clippy::too_many_arguments)] // the binding fields are the check's inputs
     fn consume(
         &mut self,
         nonce: &str,
@@ -6262,7 +6264,14 @@ mod tests {
     fn pending_lists_open_questions_and_hides_none_of_the_fields_a_decision_needs() {
         let mut book = fresh();
         let a = book.request(10, 20, Risk::Unknown, Decision::Preview, SCENE_A, NOW);
-        let b = book.request(11, 21, Risk::Irreversible, Decision::Preview, SCENE_A, NOW + 5);
+        let b = book.request(
+            11,
+            21,
+            Risk::Irreversible,
+            Decision::Preview,
+            SCENE_A,
+            NOW + 5,
+        );
         book.answer(&a.nonce, Answer::allow(true), NOW)
             .expect("Preview is approvable");
         let rows = book.list(NOW + 10);
@@ -6322,8 +6331,16 @@ mod tests {
     fn an_unknown_nonce_is_refused() {
         let mut book = fresh();
         assert!(
-            book.consume("00", 1, 2, Risk::Irreversible, Decision::Preview, SCENE_A, NOW)
-                .is_err()
+            book.consume(
+                "00",
+                1,
+                2,
+                Risk::Irreversible,
+                Decision::Preview,
+                SCENE_A,
+                NOW
+            )
+            .is_err()
         );
         assert_eq!(
             book.answer("00", Answer::allow(true), NOW).unwrap_err(),
@@ -6377,7 +6394,11 @@ mod tests {
         );
         book.answer(&b.nonce, Answer::allow(true), NOW)
             .expect("Preview is approvable with the flag");
-        assert!(pressed.press(&mut book, &b.nonce, IRREVERSIBLE, NOW).is_ok());
+        assert!(
+            pressed
+                .press(&mut book, &b.nonce, IRREVERSIBLE, NOW)
+                .is_ok()
+        );
         assert_eq!(pressed.0, 1);
     }
 
@@ -6398,7 +6419,11 @@ mod tests {
             focused: false,
         };
         let base = node_observation(&node);
-        assert_eq!(base, node_observation(&node), "the same node hashes the same");
+        assert_eq!(
+            base,
+            node_observation(&node),
+            "the same node hashes the same"
+        );
 
         // Action order is not a difference: the set is compared sorted.
         let mut reordered = node.clone();
@@ -6407,11 +6432,19 @@ mod tests {
 
         let mut renamed = node.clone();
         renamed.label = "Delete".into();
-        assert_ne!(base, node_observation(&renamed), "a renamed element is another");
+        assert_ne!(
+            base,
+            node_observation(&renamed),
+            "a renamed element is another"
+        );
 
         let mut moved = node.clone();
         moved.bounds = rustdive_core::Rect::new(400.0, 300.0, 80.0, 24.0);
-        assert_ne!(base, node_observation(&moved), "a moved frame is another observation");
+        assert_ne!(
+            base,
+            node_observation(&moved),
+            "a moved frame is another observation"
+        );
 
         let mut disabled = node.clone();
         disabled.enabled = false;
@@ -6633,7 +6666,14 @@ mod tests {
             decision: Decision::Ask,
             scene: SCENE_A,
         };
-        let ask = book.request(target.pid, target.id, target.risk, target.decision, target.scene, NOW);
+        let ask = book.request(
+            target.pid,
+            target.id,
+            target.risk,
+            target.decision,
+            target.scene,
+            NOW,
+        );
         assert_eq!(
             book.answer(&ask.nonce, Answer::allow(true), NOW)
                 .unwrap_err(),
@@ -6656,7 +6696,14 @@ mod tests {
         );
 
         // Dismissing one is allowed — a person may always say no.
-        let ask = book.request(target.pid, target.id, target.risk, target.decision, target.scene, NOW);
+        let ask = book.request(
+            target.pid,
+            target.id,
+            target.risk,
+            target.decision,
+            target.scene,
+            NOW,
+        );
         assert_eq!(
             book.answer(&ask.nonce, Answer::deny(), NOW)
                 .ok()
@@ -6764,7 +6811,14 @@ mod tests {
         let asking = json!({"op": "press", "pid": 4711, "id": 42, "confirm": true});
         assert!(
             matches!(
-                consume_approval(&asking, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision, SCENE_A),
+                consume_approval(
+                    &asking,
+                    4711,
+                    42,
+                    IRREVERSIBLE.risk,
+                    IRREVERSIBLE.decision,
+                    SCENE_A
+                ),
                 Ok(None)
             ),
             "no field means the branch that asks a person"
@@ -6772,8 +6826,15 @@ mod tests {
 
         let lying = json!({"op": "press", "pid": 4711, "id": 42, "approval": "deadbeef"});
         assert_eq!(
-            consume_approval(&lying, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision, SCENE_A)
-                .unwrap_err(),
+            consume_approval(
+                &lying,
+                4711,
+                42,
+                IRREVERSIBLE.risk,
+                IRREVERSIBLE.decision,
+                SCENE_A
+            )
+            .unwrap_err(),
             ApprovalRefusal::Unknown,
             "a nonce that names nothing is a refusal, not a licence to mint one"
         );
@@ -6931,12 +6992,28 @@ mod tests {
             );
             let now = now_s() as u64;
             assert!(
-                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, SCENE_A, now)
-                    .is_ok()
+                book.consume(
+                    &minted.nonce,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                    SCENE_A,
+                    now
+                )
+                .is_ok()
             );
             assert!(
-                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, SCENE_A, now)
-                    .is_err(),
+                book.consume(
+                    &minted.nonce,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                    SCENE_A,
+                    now
+                )
+                .is_err(),
                 "the same nonce a second time"
             );
         }

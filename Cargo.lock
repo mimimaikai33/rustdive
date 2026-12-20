@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "blake3",
  "rustdive-core",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive-core"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "blake3",
  "serde",
@@ -119,18 +119,18 @@ dependencies = [
 
 [[package]]
 name = "rustdive-icon"
-version = "0.0.24"
+version = "0.0.25"
 
 [[package]]
 name = "rustdive-linux"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "rustdive-core",
 ]
 
 [[package]]
 name = "rustdive-mac"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "rustdive-core",
  "serde_json",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive-menubar"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "rustdive",
  "serde_json",
@@ -146,14 +146,14 @@ dependencies = [
 
 [[package]]
 name = "rustdive-speaking"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rustdive-ui"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "rustdive",
  "rustdive-core",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "rustdive-windows"
-version = "0.0.24"
+version = "0.0.25"
 dependencies = [
  "rustdive-core",
 ]
