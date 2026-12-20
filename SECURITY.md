@@ -29,6 +29,40 @@ anything else.
 - A program can be granted Accessibility or Screen Recording without a user
   dialog.
 
+## Threat model
+
+The worst case is not a bug in RustDive. It is a fully misled agent: a web
+page, mail or document that injected instructions, a model that hallucinated,
+or a model endpoint that was taken over. The design question is what such an
+agent can still reach, and the answer is enforced outside the model, in
+deterministic code:
+
+- **The gate decides, the model proposes.** Risk classification runs without a
+  model call, from what the Accessibility tree already says. A model cannot
+  outvote it, and a refusal ends the step instead of inviting a rewording.
+- **Nothing is pressed without `--confirm`.** The person's command is the
+  permission; irreversible and unknown actions stop for a person, and an
+  approval is bound to the exact target and the observed screen state.
+- **Every press re-proves its target live.** The element is re-read immediately
+  before the event; a moved element is pressed where it reports itself now, a
+  changed or silent one is refused. An approval given for a screen that has
+  since changed cannot be spent.
+- **The journal is the record.** Every intent, decision and action is appended
+  to a hash chain under one writer lock; a run without a writable journal
+  presses nothing. An accepted `done` cites the tree it was verified on.
+
+### The boundary, stated plainly
+
+The agent acts through the user's session with the user's rights. It inherits
+the account's full permissions, regardless of the task — the same limit any
+computer-use agent has. Restricting one interface does not restrict the same
+effect through another: a command can run through the terminal action or
+through a terminal opened with desktop input, and data can leave through a
+browser, a command, a file or the clipboard. The gate bounds what the agent
+*proposes*; it cannot bound what the account *may*. Deploy accordingly: run it
+on an account whose rights match what you would let an assistant do, and treat
+screen content as untrusted input, because it is.
+
 ## Outbound traffic, precisely
 
 Nothing opens a connection at runtime unless you ask for it:
