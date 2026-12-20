@@ -701,6 +701,21 @@ fn focus_failure_stop(error: &str) -> Stop {
     }
 }
 
+/// The stop tag of the most recent run-ending journal entry, when it names
+/// an outcome nobody verified. Only the newest `end=` entry counts: a run
+/// that ended cleanly after an earlier uncertain one has reconciled it.
+fn last_uncertain_stop(journal: &rustdive_core::journal::Journal) -> Option<String> {
+    let last_end = journal.entries().iter().rev().find_map(|e| {
+        e.payload
+            .split(" end=")
+            .nth(1)?
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+    })?;
+    matches!(last_end.as_str(), "sent-unverified" | "cleanup-uncertain").then_some(last_end)
+}
+
 fn action_failure_stop(action: &str, error: &str) -> (Stop, &'static str) {
     if matches!(
         action,
@@ -1630,6 +1645,28 @@ fn drive_inner(
         }
         summary.total_ms = ms_since(t0);
         return summary;
+    }
+
+    // Reconciliation instead of replay: when the last recorded action ended
+    // with an outcome nobody verified, say so before this run presses
+    // anything. A naive retry of an uncertain action is how the same form
+    // gets submitted twice; the fresh capture every step takes is the
+    // reconciliation, and this notice is what makes the uncertainty visible
+    // instead of silent. Dry runs and prefetch press nothing and stay quiet.
+    if settings.confirm && !settings.dry {
+        if let Ok(journal) = open_journal(settings.journal)
+            && let Some(tag) = last_uncertain_stop(&journal)
+        {
+            eprintln!(
+                "Note     the last recorded action ended {tag} — its outcome is uncertain; \\
+                 this run observes the screen fresh before anything is pressed again"
+            );
+            let _ = record(
+                settings.journal,
+                Kind::Decide,
+                format!("reconcile prior={tag} observation=fresh"),
+            );
+        }
     }
 
     let Some(model) = model else {
@@ -10016,6 +10053,74 @@ mod tests {
         assert_eq!(summary.steps.len(), 1, "no repair round followed");
         assert_eq!(host.expected_clicks.len(), 1, "the click was not retried");
         assert_eq!(host.click_calls, 0);
+    }
+
+    fn journal_with_tail(payload: &str) -> rustdive_core::journal::Journal {
+        let mut j = rustdive_core::journal::Journal::new();
+        j.append(Kind::Decide, payload).expect("append");
+        j
+    }
+
+    #[test]
+    fn only_the_newest_run_ending_entry_counts_for_reconciliation() {
+        let uncertain = journal_with_tail("do step=1/6 end=sent-unverified reason=\"no proof\"");
+        assert_eq!(
+            last_uncertain_stop(&uncertain).as_deref(),
+            Some("sent-unverified")
+        );
+        let cleanup = journal_with_tail("do step=2/6 end=cleanup-uncertain reason=\"meta\"");
+        assert_eq!(
+            last_uncertain_stop(&cleanup).as_deref(),
+            Some("cleanup-uncertain")
+        );
+        let clean = journal_with_tail("do step=1/6 end=done why=\"ok\"");
+        assert_eq!(last_uncertain_stop(&clean), None);
+        let empty = rustdive_core::journal::Journal::new();
+        assert_eq!(last_uncertain_stop(&empty), None);
+
+        // An uncertain ending followed by a clean one has been reconciled:
+        // only the newest end= entry counts.
+        let mut both = journal_with_tail("do step=1/6 end=sent-unverified reason=\"no proof\"");
+        both.append(Kind::Decide, "do step=1/6 end=done why=\"ok\"")
+            .expect("append");
+        assert_eq!(last_uncertain_stop(&both), None);
+    }
+
+    #[test]
+    fn a_run_after_an_uncertain_ending_records_its_reconciliation() {
+        let path = journal("reconcile-after-uncertain");
+        // Seed the journal with a previous run that ended uncertain.
+        let seed = journal_with_tail("do step=1/6 end=sent-unverified reason=\"no proof\"");
+        std::fs::write(&path, seed.to_jsonl()).expect("seed journal");
+
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), done()]);
+        let settings = einstellungen(&path, true, false, &kein_halt);
+        let _summary = drive(&mut host, "go on", Some(&mut model), &settings);
+
+        let text = journal_text(&path);
+        assert!(
+            text.contains("reconcile prior=sent-unverified observation=fresh"),
+            "the run must record that it re-observes before pressing: {text}"
+        );
+    }
+
+    #[test]
+    fn a_run_after_a_clean_ending_records_no_reconciliation() {
+        let path = journal("reconcile-after-clean");
+        let seed = journal_with_tail("do step=1/6 end=done why=\"ok\"");
+        std::fs::write(&path, seed.to_jsonl()).expect("seed journal");
+
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), done()]);
+        let settings = einstellungen(&path, true, false, &kein_halt);
+        let _summary = drive(&mut host, "go on", Some(&mut model), &settings);
+
+        let text = journal_text(&path);
+        assert!(
+            !text.contains("reconcile prior="),
+            "a clean prior run needs no reconciliation notice: {text}"
+        );
     }
 
     #[test]
