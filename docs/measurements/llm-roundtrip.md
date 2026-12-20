@@ -164,3 +164,23 @@ between its steps, so the planner's prefix cache stays intact *within* a run;
 and `caption` was disabled in the config (it shared the planner model and
 would evict its cache during video work). All candidate models were removed
 again after measuring.
+
+## 9. Final bench under the end configuration (2026-12-20, late)
+
+`bench/browser_bench.py`, 3 tasks × 2 reps, `qwen3.5:4b` only, after all
+prompt fixes (`211de0d`) with `caption` disabled. **6/6 runs `done`, every
+oracle green.** Model time per round trip, cold first rep vs warm second rep
+of the same task:
+
+| Task | rep 1 (cold goal) | rep 2 (warm) |
+|---|---|---|
+| single_click | 8643 ms/rt | 3406 ms/rt |
+| form_fill | 4680 ms/rt | **964 ms/rt** |
+| multi_step | 3176 ms/rt | **1671 ms/rt** |
+
+The pattern is stable across every bench round measured today: the first rep
+of a task pays a cold prompt (new goal, new page), the second rep reuses the
+prefix cache and lands at **~1.0–1.7 s per round trip** on multi-step runs.
+Sub-second round trips (964 ms) appear when goal, page and prefix all match.
+The remaining cold-start cost is the full prompt prefill of a new goal —
+addressed by §6 levers 1–3, not by a different model (§4) or engine (§7).
