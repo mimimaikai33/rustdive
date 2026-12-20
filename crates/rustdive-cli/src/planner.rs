@@ -7722,6 +7722,60 @@ fn summary_risk(s: &Summary) -> &'static str {
     }
 }
 
+/// What a person can do next when a run did not reach its goal. Deterministic,
+/// from the stop tag and the run's own records — no model call, the same rule
+/// as the gate: a suggestion is an observation about what stopped the run, not
+/// an opinion. Empty for stops that are not failures (done, a preview's repeat,
+/// a person's own interrupt).
+fn next_steps(s: &Summary) -> Vec<&'static str> {
+    match s.stop {
+        Stop::Done | Stop::Repeat | Stop::Stopped | Stop::BargeIn | Stop::HumanInput => Vec::new(),
+        Stop::NotFound => vec![
+            "name the element exactly as it appears on screen, or bring its window to the front",
+            "list what is visible first: rustdive see --pid <PID>",
+        ],
+        Stop::Ambiguous => vec![
+            "make the goal more specific — several elements carry that name; add the role or context",
+        ],
+        Stop::Disabled => vec![
+            "the element is there but not pressable — enable it first, or close the dialog covering it",
+        ],
+        Stop::Irreversible => vec![
+            "this action is irreversible — run with --ask-stdin or in the composer so a person can approve it",
+        ],
+        Stop::Unverified => vec![
+            "rephrase the goal, or add acceptance criteria so done can be proven (text/absent/path/url)",
+        ],
+        Stop::SentUnverified | Stop::CleanupUncertain => vec![
+            "look at the screen before retrying — the last action's outcome is unknown, and the next run says so too",
+        ],
+        Stop::Denied => vec![
+            "a person or the policy refused this — change the goal, or the policy file if the rule is wrong",
+        ],
+        Stop::Unknown => vec![
+            "the gate could not describe the element — give it a name or open its dialog, then retry",
+        ],
+        Stop::NoModel => vec![
+            "configure a chat model: rustdive config set --role llm --url HOST:PORT --model NAME",
+        ],
+        Stop::Model => vec!["check the model endpoint: rustdive models"],
+        Stop::Unparsed => {
+            vec!["the model's answer was unusable — re-run once; if it persists, check the model"]
+        }
+        Stop::NoJournal => vec!["make the journal path writable — without it nothing is executed"],
+        Stop::Budget => vec!["raise --max-steps, or split the goal into smaller sentences"],
+        Stop::Question => vec!["answer the question the planner asked — it is waiting on you"],
+        Stop::Secret => vec!["remove the secret-looking value from the goal before planning"],
+        Stop::Tree | Stop::Sent => {
+            vec!["re-run once; if it persists, report it with the journal path"]
+        }
+        Stop::Red => {
+            vec!["the press did not take effect — re-observe the screen, then rephrase the step"]
+        }
+        Stop::Checkpoint => Vec::new(),
+    }
+}
+
 fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
     if settings.json {
         for step in &s.steps {
@@ -7746,6 +7800,7 @@ fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
             "fallback": s.fallback,
             "artifacts": s.artifacts,
             "risk": summary_risk(s),
+            "next": next_steps(s),
         });
         println!("{summary}");
         return;
@@ -7792,6 +7847,9 @@ fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
     }
     if let Some((_, id)) = settings.job {
         println!("Job      {id}");
+    }
+    for hint in next_steps(s) {
+        println!("Next     {hint}");
     }
     println!("Journal  {}", settings.journal.display());
 }
@@ -10087,6 +10145,55 @@ mod tests {
         let mut j = rustdive_core::journal::Journal::new();
         j.append(Kind::Decide, payload).expect("append");
         j
+    }
+
+    fn summary_with_stop(stop: Stop) -> Summary {
+        Summary {
+            steps: Vec::new(),
+            stop,
+            bound: 6,
+            green: 0,
+            dry: 0,
+            replayed: 0,
+            round_trips: 0,
+            model_ms: 0.0,
+            total_ms: 0.0,
+            answer: String::new(),
+            model: String::new(),
+            fallback: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_failed_run_suggests_a_concrete_next_step() {
+        assert!(
+            next_steps(&summary_with_stop(Stop::NotFound))[0].contains("exactly as it appears"),
+            "a missing element needs a naming hint"
+        );
+        assert!(next_steps(&summary_with_stop(Stop::NoModel))[0].contains("config set --role llm"));
+        assert!(
+            next_steps(&summary_with_stop(Stop::SentUnverified))[0].contains("look at the screen")
+        );
+        assert!(next_steps(&summary_with_stop(Stop::Irreversible))[0].contains("--ask-stdin"));
+        assert!(next_steps(&summary_with_stop(Stop::Budget))[0].contains("--max-steps"));
+    }
+
+    #[test]
+    fn a_successful_or_interrupted_run_suggests_nothing() {
+        for stop in [
+            Stop::Done,
+            Stop::Repeat,
+            Stop::Stopped,
+            Stop::BargeIn,
+            Stop::HumanInput,
+            Stop::Checkpoint,
+        ] {
+            assert!(
+                next_steps(&summary_with_stop(stop)).is_empty(),
+                "{stop:?} is not a failure and needs no next step"
+            );
+        }
     }
 
     #[test]

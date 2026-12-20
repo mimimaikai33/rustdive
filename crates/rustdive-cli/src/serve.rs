@@ -1336,6 +1336,25 @@ impl State {
         Ok((generation, tree))
     }
 
+    /// Files the tree a verdict ended on as the newest snapshot, under a fresh
+    /// generation. The verdict read this tree for real — it is the state the
+    /// press left — so the next command's resolve starts from it inside the
+    /// warm window instead of paying another walk (docs/measurements/latency.md
+    /// §5.4: one walk per command). A degraded tree files as degraded: half an
+    /// interface must never become the basis of the next answer.
+    fn file_verdict_tree(&mut self, pid: i32, after: &rustdive_core::SceneSnapshot) {
+        self.next_gen += 1;
+        self.snapshots.insert(
+            pid,
+            Snapshot {
+                generation: self.next_gen,
+                at: std::time::Instant::now(),
+                nodes: Arc::new(after.nodes.clone()),
+                degraded: after.degraded,
+            },
+        );
+    }
+
     /// The menu bar of an app, from the cache when it is young enough.
     fn menus(&mut self, pid: i32) -> Result<Vec<Node>, String> {
         if let Some((at, nodes)) = self.menus.get(&pid)
@@ -3596,6 +3615,11 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
             };
             let verdict_ms = verdict_t0.elapsed().as_secs_f64() * 1000.0;
 
+            // File the tree the verdict ended on under a fresh generation: the
+            // next command's resolve starts from the state this press left
+            // instead of paying another walk (one walk per command).
+            state.file_verdict_tree(pid, &after);
+
             // A successful AXPress with a red verdict is the web case, measured on
             // a WebKit sidebar row: the element is an `AXLink`, `AXPress` reports
             // success, and nothing moves. What a person does there is click, so a
@@ -3692,6 +3716,9 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                             probe.probes += again.probe.probes;
                             probe.probe_ms += again.probe.probe_ms;
                             probe.walks += again.probe.walks;
+                            // The retry read a fresher tree than the first
+                            // verdict: file that one instead.
+                            state.file_verdict_tree(pid, &again.after);
                         } else {
                             retry_ms = retry_t0.elapsed().as_secs_f64() * 1000.0;
                         }
@@ -5720,6 +5747,50 @@ mod tests {
             warm_state: String::new(),
             kill: rustdive_core::KillSwitch::new(),
         }
+    }
+
+    /// The tree a verdict ended on is filed for the next command's resolve:
+    /// one walk per command instead of two (latency.md §5.4).
+    #[test]
+    fn a_verdict_tree_is_filed_for_the_next_resolve() {
+        let mut state = leerer_zustand();
+        let node = rustdive_core::Node {
+            id: rustdive_core::NodeId::derive("app", "win", "AXButton", "Save", &[0]),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: "Save".into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: rustdive_core::Rect::new(10.0, 100.0, 80.0, 24.0),
+            actions: vec!["AXPress".into()],
+            enabled: true,
+            focused: false,
+        };
+        let after =
+            rustdive_core::SceneSnapshot::seal_with(Platform::MacOs, None, vec![node], false);
+        state.file_verdict_tree(4711, &after);
+
+        let kept = state
+            .current(4711, WARM_TTL)
+            .expect("the filed tree is warm");
+        assert_eq!(kept.nodes.len(), 1);
+        assert_eq!(kept.nodes[0].label, "Save");
+        assert!(!kept.degraded);
+
+        // Every filing mints a fresh generation: a generation identifies a walk.
+        let first = kept.generation;
+        state.file_verdict_tree(4711, &after);
+        let second = state
+            .current(4711, WARM_TTL)
+            .expect("still warm")
+            .generation;
+        assert_ne!(first, second);
+
+        // A degraded tree files as degraded: half an interface never becomes
+        // the basis of the next answer.
+        let degraded = rustdive_core::SceneSnapshot::seal_with(Platform::MacOs, None, vec![], true);
+        state.file_verdict_tree(4711, &degraded);
+        assert!(state.current(4711, WARM_TTL).expect("warm").degraded);
     }
 
     /// Files a tree under a generation, exactly as `walk` does after a read.

@@ -59,6 +59,19 @@ proof.
   plainly: the agent acts with the user's full rights, and restricting one
   interface does not restrict the same effect through another.
 
+### Speed and failure guidance
+
+- **One walk per command.** The tree a press verdict ended on is filed as the
+  newest snapshot under a fresh generation, so the next command's resolve
+  starts from the state the press left instead of paying another tree walk
+  (the gap `docs/measurements/latency.md` §5.4 named). A degraded tree files
+  as degraded.
+- **Failed runs suggest a next step.** The summary — prose and JSON (`next`)
+  — maps the stop tag to a concrete, deterministic suggestion (naming the
+  element, `--ask-stdin` for irreversible actions, `--max-steps` for budget,
+  model configuration, and so on). Successes and a person's own interrupts
+  suggest nothing.
+
 ### Fixed
 
 - **Role-qualified locators keep the exact-name bonus.** `TextField "Note"`
