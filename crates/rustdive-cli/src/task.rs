@@ -350,447 +350,77 @@ pub fn run_scoped_command(command: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Text of the current Safari tab through the running app, including pages
-/// behind a login. Uses AppleScript's `source` (the same session, no cookie
-/// export); a page with no readable text returns `Err`.
+/// An app launch/switch may have fired, but its target identity was not proved.
+/// This is not a repairable "try another app name" refusal.
+pub const APP_SWITCH_SENT_UNVERIFIED: &str =
+    "app launch/switch was sent but target identity is unverified — re-observe before any retry";
+pub const NAVIGATION_SENT_UNVERIFIED: &str =
+    "browser navigation was sent but no settled target was verified — re-observe before any retry";
+
+/// Error taxonomy retained for old journals and replays: an uncertain page
+/// effect must remain non-retryable even though new page effects are native.
+pub const DOM_ACTION_SENT_UNVERIFIED: &str =
+    "Safari page action was sent but is unverified — re-observe before any retry";
+pub const DOM_CLEANUP_UNCERTAIN: &str =
+    "Safari target metadata cleanup is uncertain — re-observe before further DOM effects";
+
+fn native_display_scale() -> Result<rustdive_core::Scale, String> {
+    rustdive_mac::display_scale_checked()
+}
+
+/// Text of the current Safari tab through native Accessibility, including
+/// pages behind a login. Secure values remain redacted and output is bounded.
 pub fn safari_page() -> Result<String, String> {
-    let script = r#"tell application "Safari"
-    if (count of windows) = 0 then return "NO_WINDOW"
-    with timeout of 5 seconds
-        set u to URL of current tab of front window
-        set s to source of current tab of front window
-        return u & "\n" & s
-    end timeout
-end tell"#;
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| format!("osascript failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Safari refused the AppleScript request".into()
-        } else {
-            err.chars().take(300).collect()
-        });
+    let pid =
+        rustdive_mac::ax::frontmost_pid().ok_or_else(|| "Safari is not frontmost".to_string())?;
+    if !crate::native::safari_pids_checked()?.contains(&pid) {
+        return Err("page read target is not Safari".into());
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let raw = raw.trim();
-    if raw == "NO_WINDOW" || raw.is_empty() {
-        return Err("Safari has no open window".into());
-    }
-    let (url, html) = raw.split_once('\n').unwrap_or(("", raw));
-    let text = html_to_text(html);
-    if text.is_empty() {
-        return Err("the current Safari tab has no readable text".into());
-    }
-    let mut out = if url.trim().is_empty() {
-        text
-    } else {
-        format!("URL: {}\n{}", url.trim(), text)
-    };
-    if out.chars().count() > 8000 {
-        out = out.chars().take(8000).collect();
-        out.push_str("\n… (truncated)");
-    }
-    Ok(out)
+    let handle = AppHandle::attach(pid, native_display_scale()?).map_err(|e| e.to_string())?;
+    crate::native::page_text(&handle, pid)
 }
 
-/// Runs one JavaScript expression in the front Safari tab through AppleScript.
-///
-/// The script arrives as an osascript argument (`on run argv`), so user text
-/// inside the JS string cannot escape into the AppleScript layer. Safari only
-/// allows this after Develop → Allow JavaScript from Apple Events; the error
-/// names that switch instead of leaving a bare AppleScript code.
-fn safari_dom_js(js: &str) -> Result<String, String> {
-    let running = std::process::Command::new("/usr/bin/pgrep")
-        .args(["-x", "Safari"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !running {
-        return Err("Safari is not running".into());
-    }
-    let script = r#"on run argv
-  set js to item 1 of argv
-  tell application "Safari"
-    if (count of windows) = 0 then return "NO_WINDOW"
-    with timeout of 6 seconds
-      return do JavaScript js in current tab of front window
-    end timeout
-  end tell
-end run"#;
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .arg(js)
-        .output()
-        .map_err(|e| format!("osascript failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let low = err.to_lowercase();
-        if low.contains("javascript")
-            || low.contains("not allowed")
-            || low.contains("not authorized")
-        {
-            return Err("Safari blocked JavaScript from Apple Events — enable Develop → Allow JavaScript from Apple Events".into());
-        }
-        return Err(if err.is_empty() {
-            "Safari refused the DOM request".into()
-        } else {
-            err.chars().take(300).collect()
-        });
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw == "NO_WINDOW" {
-        return Err("Safari has no open window".into());
-    }
-    Ok(raw)
-}
-
-/// Visible text of the logged-in Safari tab read from the live DOM.
-/// Current Safari tab URL and `document.readyState == "complete"`, for
-/// adaptive navigation waits instead of a fixed multi-second sleep.
+/// Current Safari URL and native AX web-content readiness from one strict
+/// generation. This never evaluates JavaScript in the page.
 pub fn safari_navigation_state() -> Result<(String, bool), String> {
-    let raw = safari_dom_js("location.href + '\\n' + document.readyState")?;
-    let (url, state) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
-    Ok((url.trim().to_string(), state.trim() == "complete"))
+    let pid =
+        rustdive_mac::ax::frontmost_pid().ok_or_else(|| "Safari is not frontmost".to_string())?;
+    if !crate::native::safari_pids_checked()?.contains(&pid) {
+        return Err("navigation state target is not Safari".into());
+    }
+    let handle = AppHandle::attach(pid, native_display_scale()?).map_err(|e| e.to_string())?;
+    crate::native::page_state(&handle, pid)
 }
 
-/// Focuses the one visible page input whose label (aria-label, placeholder,
-/// name, title, id or associated label) best matches the goal/text. Used as a
-/// deterministic fallback before `type` when the model did not focus a field:
-/// never clicks buttons and refuses to guess between equally scored fields.
-fn page_focus_goal_js(goal: &str, text: &str) -> Result<String, String> {
-    let goal_js = serde_json::to_string(goal).map_err(|e| format!("goal: {e}"))?;
-    let text_js = serde_json::to_string(text).map_err(|e| format!("text: {e}"))?;
-    Ok(format!(
-        r#"(() => {{
-  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
-  const goal = norm({goal_js});
-  const typed = norm({text_js});
-  const goalWords = goal.replace(/[^a-z0-9äöüß-]+/g, " ").trim().split(/\s+/);
-  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')]
-    .filter(el => !el.disabled && (el.getClientRects().length > 0));
-  if (!fields.length) return JSON.stringify({{status: "not_found", label: "", count: 0}});
-  const parts = el => {{
-    const arr = [el.getAttribute("aria-label"), el.getAttribute("placeholder"), el.getAttribute("name"), el.getAttribute("title"), el.id ? el.id.replace(/[_-]+/g, " ") : ""];
-    if (el.labels) for (const l of el.labels) arr.push(l.innerText);
-    const p = el.closest(".field, div, label");
-    if (p) {{ const l = p.querySelector(".field-label, label"); if (l) arr.push(l.innerText); }}
-    return arr.filter(Boolean).map(norm);
-  }};
-  const scored = fields.map(el => {{
-    const ps = parts(el);
-    let score = 0;
-    for (const p of ps) {{
-      if (!p) continue;
-      if (goal.includes(p)) score = Math.max(score, 100 + p.length);
-      for (const w of p.split(/\s+/)) {{
-        if (w.length >= 2 && goalWords.includes(w)) score = Math.max(score, 10 + w.length);
-      }}
-    }}
-    if (typed.includes("@") && ps.some(p => p === "to" || p.includes("recipient") || p.includes("email") || p.includes("e-mail") || p === "an" || p.startsWith("empf"))) score += 60;
-    if (typed && ps.some(p => p.length >= 3 && typed.includes(p))) score += 30;
-    const val = (el.value || (el.isContentEditable ? el.innerText : "") || "").trim();
-    if (val && goal.includes(norm(val))) score -= 40;
-    return {{ el, ps, score }};
-  }}).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
-  if (!scored.length) return JSON.stringify({{status: "not_found", label: "", count: 0}});
-  const top = scored[0];
-  if (scored.length > 1 && scored[1].score === top.score) {{
-    return JSON.stringify({{status: "ambiguous", label: "", count: scored.length}});
-  }}
-  top.el.focus();
-  const label = top.ps[0] || top.el.tagName.toLowerCase();
-  return JSON.stringify({{status: "focused", label: label, count: scored.length}});
-}})()"#,
-    ))
-}
-
+/// Compatibility wrapper: Safari DOM JavaScript is disabled. Native AX/CGEvent
+/// paths are the only supported browser automation path.
 pub fn safari_dom_focus_goal(goal: &str, text: &str) -> Result<String, String> {
-    let raw = safari_dom_js(&page_focus_goal_js(goal, text)?)?;
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("page focus result unreadable: {e}"))?;
-    match v["status"].as_str().unwrap_or("") {
-        "focused" => Ok(v["label"].as_str().unwrap_or("field").to_string()),
-        "ambiguous" => Err("more than one page input matches the goal".into()),
-        _ => Err("no page input matches the goal".into()),
-    }
+    let _ = (goal, text);
+    Err("Safari DOM JavaScript is disabled — no page action sent".into())
 }
 
-/// Whether the focused Safari page field now contains the typed text:
-/// `Some(true)` verified, `Some(false)` the field exists but does not hold the
-/// text, `None` when Safari has no editable field focused.
+/// Compatibility wrapper: Safari DOM JavaScript is disabled.
 pub fn safari_dom_type_check(text: &str) -> Result<Option<bool>, String> {
-    let text_js = serde_json::to_string(text).map_err(|e| format!("text: {e}"))?;
-    let script = format!(
-        r#"(() => {{
-  const el = document.activeElement;
-  if (!el) return JSON.stringify({{status: "no_field"}});
-  const tag = el.tagName.toLowerCase();
-  const editable = tag === "input" || tag === "textarea" || el.isContentEditable;
-  if (!editable || el.disabled || el.getClientRects().length === 0) {{
-    return JSON.stringify({{status: "no_field"}});
-  }}
-  const want = {text_js};
-  const val = el.isContentEditable ? (el.innerText || "") : (el.value || "");
-  return JSON.stringify({{status: val.includes(want) ? "verified" : "missing"}});
-}})()"#
-    );
-    let raw = safari_dom_js(&script)?;
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("type check unreadable: {e}"))?;
-    match v["status"].as_str().unwrap_or("") {
-        "verified" => Ok(Some(true)),
-        "missing" => Ok(Some(false)),
-        _ => Ok(None),
-    }
+    let _ = text;
+    Err("Safari DOM JavaScript is disabled — no page action sent".into())
 }
 
+/// Compatibility wrapper: Safari DOM JavaScript is disabled.
 pub fn safari_dom_text() -> Result<String, String> {
-    let script = r#"(() => {
-  const labelOf = el => el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || el.id || el.tagName.toLowerCase();
-  const fields = [...document.querySelectorAll('input:not([type="hidden"]):not([type="password"]),textarea,select')]
-    .filter(el => el.getClientRects().length > 0)
-    .map(el => {
-      const v = el.type === "checkbox" || el.type === "radio" ? (el.checked ? "checked" : "") : (el.value || "");
-      return v.trim() ? labelOf(el) + ": " + v.trim().slice(0, 200) : "";
-    })
-    .filter(Boolean);
-  const body = document.body ? document.body.innerText : "";
-  return location.href + "\n" + body + (fields.length ? "\nVisible form fields:\n" + fields.join("\n") : "");
-})()"#;
-    let raw = safari_dom_js(script)?;
-    let (url, body) = raw.split_once('\n').unwrap_or(("", raw.as_str()));
-    let text = body.trim().to_string();
-    if text.is_empty() {
-        return Err("the current Safari tab has no readable text".into());
-    }
-    let mut out = if url.trim().is_empty() {
-        text
-    } else {
-        format!("URL: {}\n{}", url.trim(), text)
-    };
-    if out.chars().count() > 8000 {
-        out = out.chars().take(8000).collect();
-        out.push_str("\n… (truncated)");
-    }
-    Ok(out)
+    Err("Safari DOM JavaScript is disabled — no page action sent".into())
 }
 
-/// Shared JS helpers for the DOM snapshot: a small FNV-1a fingerprint over the
-/// URL, title, visible text, focused element and checked-input count. Kept
-/// short so AppleScript never has to carry the whole page back twice.
-const DOM_STATE_HELPERS: &str = r#"
-  const norm = s => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
-  const fpState = () => {
-    const s = [
-      location.href,
-      document.title || "",
-      document.body ? document.body.innerText : "",
-      document.activeElement ? document.activeElement.tagName + "|" + (document.activeElement.getAttribute("name") || "") + "|" + (document.activeElement.getAttribute("placeholder") || "") : "",
-      String(document.querySelectorAll("input:checked").length)
-    ].join("\n");
-    let h = 2166136261 >>> 0;
-    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-    return h.toString(16) + ":" + s.length;
-  };
-"#;
-
-/// A fingerprint of the page state, read after an action to prove it changed.
-fn dom_state_js() -> String {
-    format!("(() => {{{DOM_STATE_HELPERS}\n  return fpState();\n}})()")
+/// Structured result of a native page click or field focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageClickOutcome {
+    pub note: String,
+    pub focused: bool,
 }
 
-/// The click/focus script. It refuses ambiguity (more than one exact or
-/// substring match), and returns the state fingerprint from before the action
-/// so the caller can verify the page actually changed.
-fn page_click_js(needle: &str) -> Result<String, String> {
-    let needle_js = serde_json::to_string(needle).map_err(|e| format!("label: {e}"))?;
-    Ok(format!(
-        r#"(() => {{
-{DOM_STATE_HELPERS}
-  const want = {needle_js};
-  const labels = el => [el.innerText, el.value, el.getAttribute("aria-label"), el.getAttribute("title"), el.getAttribute("placeholder"), el.getAttribute("name")];
-  const describe = el => el.tagName.toLowerCase() + " " + norm(el.innerText || el.value || el.getAttribute("aria-label") || "").slice(0, 60);
-  const w = norm(want);
-  const pick = els => {{
-    const exact = els.filter(el => labels(el).some(l => norm(l) === w));
-    if (exact.length > 0) return {{ list: exact, mode: "exact" }};
-    return {{ list: els.filter(el => labels(el).some(l => norm(l).includes(w))), mode: "substring" }};
-  }};
-  const ambiguous = (mode, list) => JSON.stringify({{ status: "ambiguous", mode: mode, count: list.length, targets: list.slice(0, 5).map(describe), state: "" }});
-  const clickable = [...document.querySelectorAll('a,button,[role="button"],input[type="submit"],input[type="button"],input[type="checkbox"],input[type="radio"],summary,label,[onclick]')];
-  const c = pick(clickable);
-  if (c.list.length > 1) return ambiguous(c.mode, c.list);
-  if (c.list.length === 1) {{
-    const hit = c.list[0];
-    const before = fpState();
-    hit.click();
-    return JSON.stringify({{ status: "clicked", mode: c.mode, count: 1, target: describe(hit), state: before }});
-  }}
-  const fields = [...document.querySelectorAll('input:not([type="hidden"]),textarea,select,[contenteditable="true"]')];
-  const f = pick(fields);
-  if (f.list.length > 1) return ambiguous(f.mode, f.list);
-  if (f.list.length === 1) {{
-    const field = f.list[0];
-    const before = fpState();
-    field.focus();
-    return JSON.stringify({{ status: "focused", mode: f.mode, count: 1, target: describe(field), state: before }});
-  }}
-  return JSON.stringify({{ status: "not_found", mode: "", count: 0, targets: [], state: "" }});
-}})()"#
-    ))
-}
-
-#[derive(Debug, PartialEq)]
-enum ClickOutcome {
-    Clicked {
-        target: String,
-        mode: String,
-        state: String,
-    },
-    Focused {
-        target: String,
-        mode: String,
-        state: String,
-    },
-    Ambiguous {
-        count: usize,
-        targets: Vec<String>,
-    },
-    NotFound,
-}
-
-fn parse_click_outcome(raw: &str) -> Result<ClickOutcome, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("page click result unreadable: {e}"))?;
-    let status = v["status"].as_str().unwrap_or("");
-    let mode = v["mode"].as_str().unwrap_or("").to_string();
-    let target = v["target"].as_str().unwrap_or("").to_string();
-    let state = v["state"].as_str().unwrap_or("").to_string();
-    let count = v["count"].as_u64().unwrap_or(0) as usize;
-    let targets: Vec<String> = v["targets"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    match status {
-        "clicked" => Ok(ClickOutcome::Clicked {
-            target,
-            mode,
-            state,
-        }),
-        "focused" => Ok(ClickOutcome::Focused {
-            target,
-            mode,
-            state,
-        }),
-        "ambiguous" => Ok(ClickOutcome::Ambiguous { count, targets }),
-        "not_found" => Ok(ClickOutcome::NotFound),
-        other => Err(format!("unknown page click status {other:?}")),
-    }
-}
-
-fn ambiguous_message(needle: &str, count: usize, targets: &[String]) -> String {
-    let shown = targets
-        .iter()
-        .take(3)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ");
-    if shown.is_empty() {
-        format!("{count} elements on the Safari page match {needle:?} — ambiguous, nothing clicked")
-    } else {
-        format!(
-            "{count} elements on the Safari page match {needle:?} ({shown}) — ambiguous, nothing clicked"
-        )
-    }
-}
-
-fn state_changed(before: &str, after: &str) -> bool {
-    before.trim() != after.trim()
-}
-
-/// Turns the JS outcome into the public result. `verify` is called with the
-/// pre-action fingerprint and must prove the page changed; an ambiguous or
-/// missing target never calls it.
-fn finish_click_outcome(
-    needle: &str,
-    outcome: ClickOutcome,
-    verify: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<String, String> {
-    match outcome {
-        ClickOutcome::NotFound => Err(format!("no element on the Safari page matches {needle:?}")),
-        ClickOutcome::Ambiguous { count, targets } => {
-            Err(ambiguous_message(needle, count, &targets))
-        }
-        ClickOutcome::Clicked {
-            target,
-            mode,
-            state,
-        } => {
-            verify(&state)?;
-            Ok(format!("clicked {target} ({mode} match)"))
-        }
-        ClickOutcome::Focused {
-            target,
-            mode,
-            state,
-        } => {
-            verify(&state)?;
-            Ok(format!("focused {target} ({mode} match)"))
-        }
-    }
-}
-
-const PAGE_CLICK_POLL_MS: u64 = 35;
-const PAGE_CLICK_POLLS: usize = 8;
-
-/// Polls the live DOM after the action: a no-op click must not be reported as
-/// a success. An unreadable state is an error, never an assumed change.
-fn verify_state_changed(before: &str) -> Result<(), String> {
-    let js = dom_state_js();
-    let mut read_error: Option<String> = None;
-    for _ in 0..PAGE_CLICK_POLLS {
-        std::thread::sleep(std::time::Duration::from_millis(PAGE_CLICK_POLL_MS));
-        match safari_dom_js(&js) {
-            Ok(after) => {
-                if state_changed(before, &after) {
-                    return Ok(());
-                }
-            }
-            Err(e) => read_error = Some(e),
-        }
-    }
-    if let Some(e) = read_error {
-        return Err(format!(
-            "the action was sent, but the page state could not be re-read to verify it: {e}"
-        ));
-    }
-    Err("the page did not change after the action — no-op, not reported as success".into())
-}
-
-/// Clicks a visible control (or focuses a form field) in the front Safari tab
-/// by its text, aria-label, title, placeholder or name. More than one match is
-/// refused as ambiguous; success requires a visible DOM/URL/focus change.
-pub fn safari_dom_click(text: &str) -> Result<String, String> {
-    let needle = text.trim();
-    if needle.is_empty() || needle.chars().count() > 200 || needle.chars().any(char::is_control) {
-        return Err("page_click needs a visible label (1..200 characters)".into());
-    }
-    let js = page_click_js(needle)?;
-    let raw = safari_dom_js(&js)?;
-    if raw.is_empty() {
-        return Err("Safari returned no result for the page click".into());
-    }
-    let outcome = parse_click_outcome(&raw)?;
-    finish_click_outcome(needle, outcome, verify_state_changed)
+/// Compatibility wrapper: Safari DOM JavaScript is disabled.
+pub fn safari_dom_click(text: &str) -> Result<PageClickOutcome, String> {
+    let _ = text;
+    Err("Safari DOM JavaScript is disabled — no page action sent".into())
 }
 
 pub trait Host {
@@ -843,6 +473,18 @@ pub trait Host {
     /// Click the centre of a resolved node's frame.
     fn click(&mut self, _id: NodeId) -> Result<Press, String> {
         Err("this host cannot click".into())
+    }
+
+    /// Click one resolved action and verify only the trusted observation
+    /// declared for this run. Default refuses: a stub must never invent proof.
+    /// The callback reports interruption while the post-effect read is bounded.
+    fn click_expected(
+        &mut self,
+        _id: NodeId,
+        _expectation: &crate::native::ClickExpectation,
+        _interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<Press, String> {
+        Err("this host cannot click with a trusted expectation".into())
     }
 
     /// Double-click the centre of a resolved node's frame.
@@ -942,19 +584,40 @@ pub trait Host {
     }
 
     /// Clicks a control or focuses a field in the front Safari tab by label.
-    fn page_click(&mut self, _text: &str) -> Result<String, String> {
+    fn page_click(&mut self, _text: &str) -> Result<PageClickOutcome, String> {
         Err("this host cannot click inside a browser page".into())
     }
 
     /// Focuses a visible page input for the goal/text without clicking
-    /// buttons; `Ok(None)` when there is no browser page or no matching input.
+    /// buttons; `Ok(None)` means this host has no browser page. A browser host
+    /// returns an error when the intended field cannot be focused unambiguously.
     fn page_focus_for_goal(&mut self, _goal: &str, _text: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
 
-    /// Whether a typed text is verified in the focused browser page field.
-    fn page_type_verified(&mut self, _text: &str) -> Option<bool> {
+    /// Label of the currently focused editable DOM field, read without any
+    /// mutation. None means no browser, no editable focus, or an unreadable target.
+    fn page_focused_field(&mut self) -> Option<String> {
         None
+    }
+
+    /// Whether a typed text is verified in the focused browser page field.
+    /// `Ok(None)` is unknown, `Ok(Some(false))` is a proven negative, and an
+    /// error after a possible post must stop as sent-unverified.
+    fn page_type_verified(&mut self, _text: &str) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+
+    /// Whether this host requires a post-typing page-value proof before the
+    /// planner may continue. Native Safari always requires it.
+    fn requires_page_type_verification(&mut self) -> bool {
+        false
+    }
+
+    /// Native Safari effects are single-attempt: an AX/mouse retry ladder must
+    /// never turn an uncertain post into a second click or key event.
+    fn single_attempt_native_effects(&mut self) -> bool {
+        false
     }
 
     /// Current browser URL and ready flag, when the host can read it.
@@ -962,11 +625,24 @@ pub trait Host {
         None
     }
 
+    /// URL, readiness and proven target metadata from one generation. Unbound
+    /// compatibility hosts can never commit navigation.
+    fn page_state_snapshot(&mut self) -> Option<crate::native::PageStateSnapshot> {
+        self.page_state()
+            .map(|(url, ready)| crate::native::PageStateSnapshot::unbound(url, ready))
+    }
+
     /// Upper bound for waiting after an open_url/search navigation.
     /// Zero keeps test stubs instant; the real browser host allows the full
     /// load window and polls page_state instead of sleeping blindly.
     fn navigation_wait_ms(&mut self) -> u64 {
         0
+    }
+
+    /// Commits only the exact observed generation, or keeps the target blocked.
+    /// Returns true only when the host proved and adopted that generation.
+    fn finish_navigation(&mut self, _settled: Option<crate::native::PageStateSnapshot>) -> bool {
+        false
     }
 
     /// Lists the newest inbox messages through Mail.app.
@@ -1351,6 +1027,9 @@ pub(crate) fn html_to_text(html: &str) -> String {
 pub struct MacHost {
     pid: i32,
     scale: rustdive_core::Scale,
+    /// Identity proved when this host was attached; an identity-query error
+    /// aborts attachment instead of selecting a less strict input path later.
+    safari_attached: bool,
     handle: AppHandle,
     /// The tree of the last access.
     ///
@@ -1363,9 +1042,182 @@ pub struct MacHost {
     /// They stand in no window tree, so `press` has to find them here:
     /// the node comes from `menus`, the handle from the handle.
     menus: Vec<Node>,
+    /// Blocks native target adoption while an intentional navigation is unsettled.
+    navigation_pending: bool,
+    /// Metadata from the same strict native page generation as `tree`.
+    native_metadata: Option<crate::native::SafariMetadata>,
+    /// The exact field authorized for the next native typing step.
+    native_pending: Option<crate::native::PendingTyping>,
 }
 
 impl MacHost {
+    fn native_safari(&self) -> bool {
+        self.safari_attached
+    }
+
+    fn invalidate_native(&mut self) {
+        self.native_metadata = None;
+        self.native_pending = None;
+    }
+
+    /// Visible web nodes from the last strict native page generation.
+    fn native_nodes(&self) -> Result<Vec<Node>, String> {
+        let tree = self
+            .tree
+            .as_ref()
+            .ok_or_else(|| "no native page capture — observe Safari first".to_string())?;
+        Ok(tree
+            .web_nodes()
+            .into_iter()
+            .filter(|node| node.bounds.area() > 0.0)
+            .cloned()
+            .collect())
+    }
+
+    fn native_field(&self, goal: &str) -> Result<Node, String> {
+        let nodes = self.native_nodes()?;
+        let resolution = crate::text::resolve(&nodes, goal);
+        if resolution.is_ambiguous() {
+            return Err(format!("ambiguous native Safari text field for {goal:?}"));
+        }
+        if let Some(disabled) = resolution.only_disabled() {
+            return Err(format!(
+                "native Safari text field is disabled: {}",
+                disabled.describe()
+            ));
+        }
+        let found = resolution.single().ok_or_else(|| {
+            format!("no unique enabled native Safari text field matches {goal:?}")
+        })?;
+        if found.node.is_secure() {
+            return Err("secure native Safari fields cannot be focused or read".into());
+        }
+        Ok(found.node.clone())
+    }
+
+    fn native_click_node(&self, text: &str) -> Result<Node, String> {
+        let nodes: Vec<Node> = self
+            .native_nodes()?
+            .into_iter()
+            .filter(|node| {
+                node.enabled
+                    && (!node.actions.is_empty()
+                        || crate::text::is_text_input(node)
+                        || matches!(
+                            node.role.as_str(),
+                            "AXLink" | "AXButton" | "AXCheckBox" | "AXRadioButton" | "AXMenuItem"
+                        ))
+            })
+            .collect();
+        let choice = resolve(&nodes, text, false)
+            .map_err(|_| format!("no element on the Safari page matches {text:?}"))?;
+        Ok(choice.node.clone())
+    }
+
+    fn native_target(&self, node: &Node) -> Result<crate::native::SafariTarget, String> {
+        self.native_target_scoped(node, true)
+    }
+
+    fn native_target_scoped(
+        &self,
+        node: &Node,
+        web_only: bool,
+    ) -> Result<crate::native::SafariTarget, String> {
+        if self.navigation_pending {
+            return Err("Safari navigation is still unsettled — no native event sent".into());
+        }
+        crate::native::capture_target(&self.handle, self.pid, node, web_only)
+    }
+
+    fn native_node_id(&self, id: NodeId) -> Result<(Node, bool), String> {
+        let tree = self
+            .tree
+            .as_ref()
+            .ok_or_else(|| "no native tree read — nothing clicked".to_string())?;
+        let node = tree
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .cloned()
+            .ok_or_else(|| "node not in the native tree — nothing clicked".to_string())?;
+        let web_only = tree.web_node_ids.contains(&id);
+        Ok((node, web_only))
+    }
+
+    fn native_apply_click(
+        &mut self,
+        node: &Node,
+        web_only: bool,
+    ) -> Result<PageClickOutcome, String> {
+        let target = self.native_target_scoped(node, web_only)?;
+        if crate::text::is_text_input(node) {
+            let after =
+                crate::native::focus_target(&self.handle, self.pid, &target, self.scale.factor)?;
+            let label = if after.element.node.label.trim().is_empty() {
+                "field".to_string()
+            } else {
+                after.element.node.label.clone()
+            };
+            self.native_metadata = Some(after.metadata.clone());
+            self.native_pending = Some(crate::native::PendingTyping {
+                target: after,
+                before_value: None,
+            });
+            self.tree = None;
+            return Ok(PageClickOutcome {
+                note: format!("focused native Safari field {label:?}"),
+                focused: true,
+            });
+        }
+        match crate::native::click_target(&self.handle, self.pid, &target, self.scale.factor)? {
+            crate::native::NativeClickOutcome::Same(after) => {
+                self.native_metadata = Some(after.metadata.clone());
+                self.native_pending = None;
+                self.tree = None;
+                Ok(PageClickOutcome {
+                    note: format!("clicked native Safari control {:?}", node.label),
+                    focused: false,
+                })
+            }
+            crate::native::NativeClickOutcome::Navigated(metadata) => {
+                let url = metadata.url.clone();
+                self.native_metadata = Some(metadata);
+                self.native_pending = None;
+                self.tree = None;
+                Ok(PageClickOutcome {
+                    note: format!("native Safari navigation to {url:?} verified"),
+                    focused: false,
+                })
+            }
+        }
+    }
+
+    fn native_apply_key(&mut self, key: &str) -> Result<Press, String> {
+        let pending = self
+            .native_pending
+            .clone()
+            .ok_or_else(|| "no exact native Safari field is pending — no key sent".to_string())?;
+        match crate::native::key_target(&self.handle, self.pid, &pending, key)? {
+            crate::native::NativeClickOutcome::Same(after) => {
+                self.native_metadata = Some(after.metadata.clone());
+                self.native_pending = Some(crate::native::PendingTyping {
+                    target: *after,
+                    before_value: None,
+                });
+                self.tree = None;
+            }
+            crate::native::NativeClickOutcome::Navigated(metadata) => {
+                self.native_metadata = Some(metadata);
+                self.native_pending = None;
+                self.tree = None;
+            }
+        }
+        Ok(Press {
+            action: format!("native Safari key {key} verified"),
+            performed: true,
+        })
+    }
+
     /// What the blind-post gate needs to know about the machine, read now.
     ///
     /// Read at the moment of the post and not at the start of the step: the
@@ -1378,32 +1230,110 @@ impl MacHost {
     /// rectangle to test against, so an unreadable window refuses the post
     /// instead of aiming blind.
     fn reach(&self) -> rustdive_mac::input::Reach {
+        let window = rustdive_mac::screen::focused_window(self.pid).ok();
         rustdive_mac::input::Reach {
             pid: self.pid,
             frontmost: rustdive_mac::ax::frontmost_pid(),
             braked: crate::serve::brake_is_set(),
-            window: rustdive_mac::screen::focused_window(self.pid)
-                .ok()
+            window: window
+                .as_ref()
                 .map(|w| rustdive_core::Rect::new(w.origin.x, w.origin.y, w.size.0, w.size.1)),
+            window_id: window.map(|w| w.id),
         }
     }
 
     pub fn attach(pid: i32, scale: rustdive_core::Scale) -> Result<MacHost, String> {
-        AppHandle::attach(pid, scale)
-            .map(|handle| MacHost {
-                pid,
-                scale,
-                handle,
-                tree: None,
-                menus: Vec::new(),
-            })
-            .map_err(|e| e.to_string())
+        let safari_attached = crate::native::safari_pids_checked()?.contains(&pid);
+        let handle = AppHandle::attach(pid, scale).map_err(|e| e.to_string())?;
+        // Native Safari metadata is captured with the first strict page generation.
+        Ok(MacHost {
+            pid,
+            scale,
+            safari_attached,
+            handle,
+            tree: None,
+            menus: Vec::new(),
+            navigation_pending: false,
+            native_metadata: None,
+            native_pending: None,
+        })
     }
+}
+
+fn navigation_commit_matches(
+    candidate: &crate::native::PageStateSnapshot,
+    fresh: &crate::native::PageStateSnapshot,
+) -> bool {
+    let Some(expected) = candidate.metadata.as_ref() else {
+        return false;
+    };
+    candidate.ready
+        && fresh.ready
+        && !candidate.url.trim().is_empty()
+        && expected.window > 0
+        && expected.tab > 0
+        && expected.tab_pid > 0
+        && fresh.url == candidate.url
+        && fresh.metadata.as_ref() == Some(expected)
 }
 
 impl Host for MacHost {
     fn capture(&mut self) -> Result<SceneSnapshot, String> {
-        let tree = self.handle.capture().map_err(|e| e.to_string())?;
+        let safari = self.native_safari();
+        let pending = if safari {
+            self.native_pending.clone()
+        } else {
+            None
+        };
+        if safari {
+            // Keep a pending target only until the fresh generation has been
+            // read. A failed capture below invalidates it; a successful one
+            // must prove the same exact target before it can survive.
+            self.tree = None;
+            self.native_metadata = None;
+        }
+        let (tree, metadata) = if safari {
+            match crate::native::capture_page(&self.handle, self.pid) {
+                Ok((tree, metadata)) => (tree, Some(metadata)),
+                Err(error) => {
+                    let had_pending = pending.is_some();
+                    self.native_pending = None;
+                    if had_pending {
+                        return Err(format!(
+                            "{}: pending native page could not be captured: {error}",
+                            crate::native::NATIVE_SENT_UNVERIFIED
+                        ));
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            (self.handle.capture().map_err(|e| e.to_string())?, None)
+        };
+        if let Some(pending) = pending {
+            match crate::native::refresh_target(
+                &self.handle,
+                self.pid,
+                &pending.target,
+                pending.target.web_only,
+            ) {
+                Ok(target) => {
+                    self.native_pending = Some(crate::native::PendingTyping {
+                        target,
+                        before_value: pending.before_value,
+                    });
+                }
+                Err(error) => {
+                    self.native_pending = None;
+                    return Err(format!(
+                        "{}: pending native target could not be revalidated: {error}",
+                        crate::native::NATIVE_SENT_UNVERIFIED
+                    ));
+                }
+            }
+        } else if !safari {
+            self.native_pending = None;
+        }
         // The nodes are cloned because the tree is needed beyond this:
         // it holds the handles with which the press manages without a second
         // walk. A clone over 124 nodes costs microseconds, the
@@ -1415,6 +1345,7 @@ impl Host for MacHost {
             tree.degraded || tree.truncated,
         );
         self.tree = Some(tree);
+        self.native_metadata = metadata;
         Ok(snapshot)
     }
 
@@ -1437,6 +1368,14 @@ impl Host for MacHost {
         // next step and one that only stops the next command.
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        if self.native_safari() {
+            let (node, web_only) = self.native_node_id(id)?;
+            let outcome = self.native_apply_click(&node, web_only)?;
+            return Ok(Press {
+                action: outcome.note,
+                performed: true,
+            });
         }
         // The node stands in the tree of the last access, and the handle to
         // it in the handle. If one of the two is missing, that is a failure
@@ -1486,6 +1425,20 @@ impl Host for MacHost {
         if text.is_empty() || text.chars().count() > 4096 {
             return Err("text must contain 1..4096 characters".into());
         }
+        if self.native_safari() {
+            let pending = self.native_pending.as_mut().ok_or_else(|| {
+                "no exact native Safari field is pending — nothing typed".to_string()
+            })?;
+            crate::native::type_text(&self.handle, self.pid, pending, text)
+                .map_err(crate::native::sent)?;
+            return Ok(Press {
+                action: format!(
+                    "type {} chars into the pending native field",
+                    text.chars().count()
+                ),
+                performed: true,
+            });
+        }
         if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
             return Err("target app is not frontmost — nothing typed".into());
         }
@@ -1499,6 +1452,9 @@ impl Host for MacHost {
     fn press_key(&mut self, key: &str) -> Result<Press, String> {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        if self.native_safari() {
+            return self.native_apply_key(key);
         }
         let chord = key.contains('+');
         if chord {
@@ -1525,6 +1481,14 @@ impl Host for MacHost {
     }
 
     fn click(&mut self, id: NodeId) -> Result<Press, String> {
+        if self.native_safari() {
+            let (node, web_only) = self.native_node_id(id)?;
+            let outcome = self.native_apply_click(&node, web_only)?;
+            return Ok(Press {
+                action: outcome.note,
+                performed: true,
+            });
+        }
         let (x, y) = self.clickable_point(id)?;
         let ok = rustdive_mac::input::click_at(x, y);
         Ok(Press {
@@ -1533,7 +1497,83 @@ impl Host for MacHost {
         })
     }
 
+    fn click_expected(
+        &mut self,
+        id: NodeId,
+        expectation: &crate::native::ClickExpectation,
+        interrupted: &mut dyn FnMut() -> bool,
+    ) -> Result<Press, String> {
+        if crate::serve::brake_is_set() {
+            return Err("stopped — clear it with `rustdive stop --clear`".into());
+        }
+        if !self.native_safari() {
+            return Err("expected click needs the strict native Safari binding — no event sent".into());
+        }
+        if self.navigation_pending {
+            return Err(NAVIGATION_SENT_UNVERIFIED.into());
+        }
+        let (action_node, action_web_only) = self.native_node_id(id)?;
+        if !crate::native::selector_matches(
+            &expectation.action,
+            &action_node,
+            action_web_only,
+        ) {
+            return Err("native Safari action selector does not match the resolved click — no event sent".into());
+        }
+        let (observe_node, observe_web_only) = {
+            let tree = self
+                .tree
+                .as_ref()
+                .ok_or_else(|| "no native tree read — nothing clicked".to_string())?;
+            let node = tree
+                .nodes
+                .iter()
+                .find(|node| node.id.0 == expectation.observe.id)
+                .cloned()
+                .ok_or_else(|| {
+                    "native Safari observation selector is absent from the current tree — no event sent"
+                        .to_string()
+                })?;
+            let web_only = tree.web_node_ids.contains(&node.id);
+            if !crate::native::selector_matches(&expectation.observe, &node, web_only) {
+                return Err("native Safari observation selector mismatch — no event sent".into());
+            }
+            (node, web_only)
+        };
+        match crate::native::click_target_expected(
+            &self.handle,
+            self.pid,
+            &action_node,
+            action_web_only,
+            &observe_node,
+            observe_web_only,
+            expectation,
+            self.scale.factor,
+            interrupted,
+        ) {
+            Ok(after) => {
+                self.native_metadata = Some(after.metadata.clone());
+                self.native_pending = None;
+                self.tree = None;
+                Ok(Press {
+                    action: "native Safari expected click and declared observation verified".into(),
+                    performed: true,
+                })
+            }
+            Err(error) => {
+                self.tree = None;
+                self.invalidate_native();
+                Err(error)
+            }
+        }
+    }
+
     fn double_click(&mut self, id: NodeId) -> Result<Press, String> {
+        if self.native_safari() {
+            return Err(
+                "native Safari double click is not yet target-checked — no event sent".into(),
+            );
+        }
         let (x, y) = self.clickable_point(id)?;
         let ok = rustdive_mac::input::double_click_at(x, y);
         Ok(Press {
@@ -1543,17 +1583,16 @@ impl Host for MacHost {
     }
 
     fn scroll(&mut self, id: NodeId, dx: i32, dy: i32) -> Result<Press, String> {
+        if self.native_safari() {
+            return Err("native Safari scroll is not yet target-checked — no event sent".into());
+        }
         let c = self
             .tree
             .as_ref()
             .and_then(|t| t.nodes.iter().find(|n| n.id == id))
             .map(|n| n.bounds.center())
             .ok_or_else(|| "node not in the tree of this step — nothing scrolled".to_string())?;
-        let factor = if self.scale.factor > 0.0 {
-            self.scale.factor
-        } else {
-            1.0
-        };
+        let factor = self.scale.validate()?.factor;
         // The decision and the post in one call: brake, frontmost app, a window
         // that can be named, and the point inside it. A refusal is the reason,
         // not a `false` the caller has to translate.
@@ -1566,6 +1605,9 @@ impl Host for MacHost {
     }
 
     fn drag(&mut self, from: NodeId, to: NodeId) -> Result<Press, String> {
+        if self.native_safari() {
+            return Err("native Safari drag is not yet target-checked — no event sent".into());
+        }
         // Both centres first, from one borrow of the tree — the tree used to be
         // cloned here, which is a whole window's nodes copied to read two
         // rectangles.
@@ -1586,11 +1628,7 @@ impl Host for MacHost {
                 .ok_or_else(|| "drag end not in tree".to_string())?;
             (a.bounds.center(), b.bounds.center())
         };
-        let factor = if self.scale.factor > 0.0 {
-            self.scale.factor
-        } else {
-            1.0
-        };
+        let factor = self.scale.validate()?.factor;
         // Both ends in the same window, and no third case: a drag that ends over
         // another app is a drop into an app the person did not name.
         rustdive_mac::input::drag(
@@ -1617,6 +1655,9 @@ impl Host for MacHost {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
         }
+        if self.navigation_pending {
+            return Err(NAVIGATION_SENT_UNVERIFIED.into());
+        }
         let app = app.trim();
         if app.is_empty()
             || app.len() > 80
@@ -1637,17 +1678,10 @@ impl Host for MacHost {
                 performed: false,
             });
         }
-        // Follow the app that just came forward: a plan that opens Mail and
-        // then reads its window has to look at Mail, not at the app the run
-        // started in. The next step reads the new tree over a fresh handle.
-        if let Some(pid) = self.wait_for_launch(&target)
-            && let Ok(handle) = AppHandle::attach(pid, self.scale)
-        {
-            self.pid = pid;
-            self.handle = handle;
-            self.tree = None;
-            self.menus.clear();
-        }
+        // Follow only the app whose identity actually matches the request.
+        // `open` may already have fired when no matching frontmost app appears
+        // or the new handle cannot be attached: that is uncertain, not a retry.
+        self.attach_launched_target(&target)?;
         Ok(Press {
             action: format!("launch {app}"),
             performed: true,
@@ -1658,6 +1692,12 @@ impl Host for MacHost {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
         }
+        if self.navigation_pending {
+            return Err(NAVIGATION_SENT_UNVERIFIED.into());
+        }
+        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+            return Err("target app is not frontmost — no URL opened".into());
+        }
         let url = url.trim();
         if url.is_empty()
             || url.len() > 800
@@ -1667,6 +1707,7 @@ impl Host for MacHost {
             return Err("open_url needs a plain http(s) URL".into());
         }
         let mut cmd = std::process::Command::new("/usr/bin/open");
+        let mut target_app = None;
         if let Some(app) = app.map(str::trim).filter(|a| !a.is_empty()) {
             if app.len() > 80
                 || app.starts_with('-')
@@ -1675,16 +1716,59 @@ impl Host for MacHost {
                 return Err("invalid app name".into());
             }
             let target = crate::intent::resolve_app(app).unwrap_or_else(|| app.to_string());
-            cmd.arg("-a").arg(target);
+            require_attached_app(self.pid, &rustdive_mac::ax::apps(), &target)?;
+            cmd.arg("-a").arg(&target);
+            target_app = Some(target);
         }
         let status = cmd
             .arg(url)
             .status()
             .map_err(|e| format!("open failed: {e}"))?;
+        let performed = status.success();
+        if performed {
+            if let Some(target) = target_app {
+                self.attach_launched_target(&target)?;
+            } else if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+                return Err(self.unverified_switch_error(
+                    "the default browser changed to an unverified app".into(),
+                ));
+            }
+            // Do not adopt whatever URL happens to be visible on the first
+            // poll. Only finish_navigation may commit a settled result.
+            self.navigation_pending = true;
+            self.invalidate_native();
+            self.tree = None;
+        }
         Ok(Press {
             action: format!("open {url}"),
-            performed: status.success(),
+            performed,
         })
+    }
+
+    fn finish_navigation(&mut self, settled: Option<crate::native::PageStateSnapshot>) -> bool {
+        if !self.navigation_pending {
+            return false;
+        }
+        self.tree = None;
+        self.native_pending = None;
+        let Some(candidate) = settled else {
+            self.native_metadata = None;
+            return false;
+        };
+        // Re-read the complete generation at commit time. A window/tab/process
+        // switch, URL change, metadata change, or unreadable AX tree since the
+        // stability polls keeps every native effect blocked.
+        match crate::native::page_state_snapshot(&self.handle, self.pid) {
+            Ok(fresh) if navigation_commit_matches(&candidate, &fresh) => {
+                self.native_metadata = fresh.metadata;
+                self.navigation_pending = false;
+                true
+            }
+            _ => {
+                self.native_metadata = None;
+                false
+            }
+        }
     }
 
     fn screen_lines(&mut self) -> Vec<String> {
@@ -1737,17 +1821,19 @@ impl Host for MacHost {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
         }
+        if self.native_safari() {
+            return Err(
+                "pixel fallback is disabled for native Safari — resolve an exact AX element instead"
+                    .into(),
+            );
+        }
         if !bounds.area().is_finite() || bounds.area() <= 0.0 {
             return Err("pixel node has no clickable frame".into());
         }
         if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
             return Err("target app is not frontmost — nothing clicked".into());
         }
-        let factor = if self.scale.factor > 0.0 {
-            self.scale.factor
-        } else {
-            1.0
-        };
+        let factor = self.scale.validate()?.factor;
         let c = bounds.center();
         let (x, y) = (c.x / factor, c.y / factor);
         let ok = rustdive_mac::input::click_at(x, y);
@@ -1766,12 +1852,16 @@ impl Host for MacHost {
     }
 
     fn focus_window(&mut self, title: &str) -> Result<String, String> {
+        if self.navigation_pending {
+            return Err(NAVIGATION_SENT_UNVERIFIED.into());
+        }
         let focused = self
             .handle
             .raise_window(title)
             .map_err(|e| format!("focus_window: {e}"))?;
         self.tree = None;
         self.menus.clear();
+        self.invalidate_native();
         Ok(format!("focused window {focused:?}"))
     }
 
@@ -1792,36 +1882,86 @@ impl Host for MacHost {
     }
 
     fn read_page(&mut self) -> Result<String, String> {
-        // DOM text is cleaner than the HTML source; the source path stays as
-        // the fallback when Safari refuses JavaScript from Apple Events.
-        safari_dom_text().or_else(|_| safari_page())
+        if !self.native_safari() {
+            return Err("page_read target is not Safari — no native read sent".into());
+        }
+        crate::native::page_text(&self.handle, self.pid)
     }
 
     fn page_dom(&mut self) -> Result<String, String> {
-        safari_dom_text()
+        Err("DOM JavaScript is disabled; use the native AX page read".into())
     }
 
-    fn page_click(&mut self, text: &str) -> Result<String, String> {
-        safari_dom_click(text)
+    fn page_click(&mut self, text: &str) -> Result<PageClickOutcome, String> {
+        if !self.native_safari() {
+            return Err("page_click target is not Safari — no native event sent".into());
+        }
+        let node = self.native_click_node(text)?;
+        self.native_apply_click(&node, true)
     }
 
     fn page_focus_for_goal(&mut self, goal: &str, text: &str) -> Result<Option<String>, String> {
-        match safari_dom_focus_goal(goal, text) {
-            Ok(label) => Ok(Some(label)),
-            Err(e) if e.starts_with("no page input") || e.starts_with("more than one") => Ok(None),
-            Err(e) => Err(e),
+        if !self.native_safari() {
+            return Ok(None);
         }
+        let wanted = if goal.trim().is_empty() { text } else { goal };
+        let node = self.native_field(wanted)?;
+        let target = self.native_target(&node)?;
+        let after =
+            crate::native::focus_target(&self.handle, self.pid, &target, self.scale.factor)?;
+        let label = if after.element.node.label.trim().is_empty() {
+            "field".to_string()
+        } else {
+            after.element.node.label.clone()
+        };
+        self.native_metadata = Some(after.metadata.clone());
+        self.native_pending = Some(crate::native::PendingTyping {
+            target: after,
+            before_value: None,
+        });
+        self.tree = None;
+        Ok(Some(label))
     }
 
-    fn page_type_verified(&mut self, text: &str) -> Option<bool> {
-        if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
+    fn page_focused_field(&mut self) -> Option<String> {
+        if !self.native_safari() {
             return None;
         }
-        safari_dom_type_check(text).ok().flatten()
+        let pending = self.native_pending.as_ref()?;
+        crate::native::focused_field_label(&self.handle, self.pid, pending)
+    }
+
+    fn page_type_verified(&mut self, text: &str) -> Result<Option<bool>, String> {
+        if !self.native_safari() {
+            return Ok(None);
+        }
+        let pending = self.native_pending.clone().ok_or_else(|| {
+            "no exact native Safari field is pending — typing is unverified".to_string()
+        })?;
+        // Keep the exact target for a possible following Return/Tab key. The
+        // repeat guard, not deletion of this state, prevents a blind second
+        // typing post; every later key still needs a fresh focus proof.
+        crate::native::verify_typing(&self.handle, self.pid, &pending, text)
+    }
+
+    fn requires_page_type_verification(&mut self) -> bool {
+        self.native_safari()
+    }
+
+    fn single_attempt_native_effects(&mut self) -> bool {
+        self.native_safari()
     }
 
     fn page_state(&mut self) -> Option<(String, bool)> {
-        safari_navigation_state().ok()
+        self.page_state_snapshot()
+            .map(|snapshot| (snapshot.url, snapshot.ready))
+    }
+
+    fn page_state_snapshot(&mut self) -> Option<crate::native::PageStateSnapshot> {
+        if !self.native_safari() {
+            return None;
+        }
+        crate::native::page_state_snapshot(&self.handle, self.pid).ok()
     }
 
     fn navigation_wait_ms(&mut self) -> u64 {
@@ -1933,47 +2073,107 @@ impl Host for MacHost {
     }
 }
 
+/// Canonical app identity: bundle paths lose their directories and only a
+/// terminal `.app` suffix, then aliases apply symmetrically. Other dotted name
+/// components remain significant. Only exact canonical names match; a substring
+/// such as Mail in MailMate is never identity evidence.
+fn app_identity(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let file_name = std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(trimmed)
+        .to_lowercase();
+    let stem = file_name.strip_suffix(".app").unwrap_or(file_name.as_str());
+    crate::intent::app_alias(stem)
+        .unwrap_or(stem)
+        .to_lowercase()
+}
+
 /// Does a window owner name denote the app the model asked for?
 fn same_app(wanted: &str, listed: &str) -> bool {
-    let a = wanted.trim().to_lowercase();
-    let b = listed.trim().to_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
+    let wanted = app_identity(wanted);
+    let listed = app_identity(listed);
+    !wanted.is_empty() && wanted == listed
+}
+
+fn matching_launched_app(front: Option<i32>, apps: &[(i32, String)], target: &str) -> Option<i32> {
+    let pid = front?;
+    let listed = apps
+        .iter()
+        .find(|(candidate, _)| *candidate == pid)?
+        .1
+        .as_str();
+    same_app(target, listed).then_some(pid)
+}
+
+fn require_attached_app(pid: i32, apps: &[(i32, String)], target: &str) -> Result<(), String> {
+    if matching_launched_app(Some(pid), apps, target).is_some() {
+        return Ok(());
     }
-    let alias_is = |spoken: &str, display: &str| {
-        crate::intent::app_alias(spoken).is_some_and(|c| c.to_lowercase() == display)
-    };
-    a == b || a.contains(&b) || b.contains(&a) || alias_is(&a, &b) || alias_is(&b, &a)
+    Err(format!(
+        "open_url target {target:?} is not the attached app; use a separate launch/switch_app step first — no URL opened"
+    ))
 }
 
 impl MacHost {
-    /// Waits for a launched app to hold the front window, and returns its pid.
-    ///
-    /// Bounded: `open -a` returns before the new process has a window, and a
-    /// plan must not race the app's first frame. When no name matches in time
-    /// the frontmost app that is not the old target is taken — `open` has just
-    /// activated it — and failing that the host stays where it was.
+    /// Waits for the requested app to hold the front window, and returns its pid.
+    /// A different frontmost app is never adopted as a fallback: that could aim
+    /// every later action at a bystander window.
     fn wait_for_launch(&self, target: &str) -> Option<i32> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
-        let mut candidate = None;
         while std::time::Instant::now() < deadline {
             let front = rustdive_mac::ax::frontmost_pid();
-            if let Some(pid) = front
-                && pid != self.pid
-            {
-                let listed = rustdive_mac::ax::apps()
-                    .into_iter()
-                    .find(|(p, _)| *p == pid)
-                    .map(|(_, name)| name)
-                    .unwrap_or_default();
-                if same_app(target, &listed) {
-                    return Some(pid);
-                }
-                candidate = Some(pid);
+            let apps = rustdive_mac::ax::apps();
+            if let Some(pid) = matching_launched_app(front, &apps, target) {
+                return Some(pid);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        candidate
+        None
+    }
+
+    fn attach_launched_target(&mut self, target: &str) -> Result<(), String> {
+        let Some(pid) = self.wait_for_launch(target) else {
+            return Err(self.unverified_switch_error(format!(
+                "no matching frontmost app appeared for {target:?}"
+            )));
+        };
+        let safari_attached = match crate::native::safari_pids_checked() {
+            Ok(pids) => pids.contains(&pid),
+            Err(error) => {
+                return Err(self.unverified_switch_error(format!(
+                    "launched app identity could not be checked: {error}"
+                )));
+            }
+        };
+        let handle = match AppHandle::attach(pid, self.scale) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(self.unverified_switch_error(format!(
+                    "launched app handle could not be attached: {error}"
+                )));
+            }
+        };
+        self.pid = pid;
+        self.safari_attached = safari_attached;
+        self.handle = handle;
+        self.tree = None;
+        self.menus.clear();
+        self.navigation_pending = false;
+        self.invalidate_native();
+        Ok(())
+    }
+
+    fn unverified_switch_error(&mut self, detail: String) -> String {
+        self.tree = None;
+        self.menus.clear();
+        self.navigation_pending = true;
+        self.invalidate_native();
+        format!("{APP_SWITCH_SENT_UNVERIFIED}: {detail}")
     }
 
     /// The window point at the centre of a node this host may click right now.
@@ -1993,11 +2193,7 @@ impl MacHost {
         if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
             return Err("target app is not frontmost — nothing clicked".into());
         }
-        let factor = if self.scale.factor > 0.0 {
-            self.scale.factor
-        } else {
-            1.0
-        };
+        let factor = self.scale.validate()?.factor;
         let c = node.bounds.center();
         Ok((c.x / factor, c.y / factor))
     }
@@ -2314,7 +2510,13 @@ impl Summary {
 /// `rustdive task --pid P GOAL GOAL ...` — the entry from the command line.
 pub fn run(pid: i32, goals: &[String], confirm: bool) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     let mut host = match MacHost::attach(pid, scale) {
         Ok(h) => h,
@@ -3744,6 +3946,122 @@ mod tests {
         }
     }
 
+    #[test]
+    fn public_dom_wrappers_refuse_without_an_applescript_path() {
+        let expected = "Safari DOM JavaScript is disabled — no page action sent".to_string();
+        assert_eq!(
+            safari_dom_focus_goal("goal", "field"),
+            Err(expected.clone())
+        );
+        assert_eq!(safari_dom_type_check("text"), Err(expected.clone()));
+        assert_eq!(safari_dom_text(), Err(expected.clone()));
+        assert_eq!(safari_dom_click("Save"), Err(expected));
+    }
+
+    #[test]
+    fn expected_click_default_refuses_without_inventing_proof() {
+        let expectation = crate::native::parse_click_expectation(
+            r#"{
+                "action":{"id":1,"role":"AXButton","label":"Save","identifier":"","web_only":true},
+                "observe":{"id":2,"role":"AXStaticText","label":"","identifier":"","web_only":true},
+                "before":{"kind":"value","value":"0"},
+                "after":{"kind":"value","value":"1"}
+            }"#,
+        )
+        .expect("valid expectation");
+        let mut host = Attrappe::neu(Vec::new(), Vec::new());
+        let mut interrupted = || false;
+        let result = host.click_expected(NodeId(1), &expectation, &mut interrupted);
+        assert!(result.is_err());
+        assert!(host.gedrueckt.is_empty());
+    }
+
+    #[test]
+    fn launch_identity_never_falls_back_to_a_bystander_app() {
+        let apps = vec![
+            (42, "Safari".to_string()),
+            (77, "Mail".to_string()),
+            (78, "MailMate".to_string()),
+            (88, "Safari Technology Preview".to_string()),
+        ];
+        assert_eq!(matching_launched_app(Some(42), &apps, "Safari"), Some(42));
+        assert_eq!(matching_launched_app(Some(42), &apps, "safari"), Some(42));
+        assert_eq!(matching_launched_app(Some(77), &apps, "Safari"), None);
+        assert_eq!(matching_launched_app(Some(42), &apps, "Mail"), None);
+        assert_eq!(matching_launched_app(Some(99), &apps, "Safari"), None);
+        assert_eq!(matching_launched_app(None, &apps, "Safari"), None);
+        assert_eq!(matching_launched_app(Some(78), &apps, "Mail"), None);
+        assert_eq!(matching_launched_app(Some(77), &apps, "Mail"), Some(77));
+        assert_eq!(matching_launched_app(Some(88), &apps, "Safari"), None);
+        assert_eq!(
+            matching_launched_app(Some(88), &apps, "Safari Technology Preview"),
+            Some(88)
+        );
+
+        assert!(require_attached_app(78, &apps, "Mail").is_err());
+        assert!(require_attached_app(77, &apps, "Mail").is_ok());
+        assert!(require_attached_app(88, &apps, "Safari").is_err());
+        assert!(require_attached_app(88, &apps, "Safari Technology Preview").is_ok());
+
+        let dotted = vec![(89, "Foo.bar".to_string()), (90, "zoom.us".to_string())];
+        assert_eq!(matching_launched_app(Some(89), &dotted, "Foo"), None);
+        assert!(require_attached_app(89, &dotted, "Foo").is_err());
+        assert!(require_attached_app(89, &dotted, "/Applications/Foo.app").is_err());
+        assert!(require_attached_app(89, &dotted, "Foo.bar").is_ok());
+        assert!(require_attached_app(90, &dotted, "/Applications/zoom.us.app").is_ok());
+        assert!(require_attached_app(90, &dotted, "zoom.us").is_ok());
+    }
+
+    #[test]
+    fn navigation_commit_requires_the_same_complete_bound_generation() {
+        let metadata = |url: &str| crate::native::SafariMetadata {
+            window: 11,
+            tab: 1,
+            url: url.into(),
+            tab_pid: 99,
+            tab_title: "Example".into(),
+            tab_count: 1,
+            window_title: "Example".into(),
+            bounds: Rect::new(10.0, 20.0, 800.0, 600.0),
+            visible: true,
+        };
+        let bound = |url: &str| crate::native::PageStateSnapshot::bound(metadata(url), true);
+        let candidate = bound("https://new.example/");
+        assert!(navigation_commit_matches(&candidate, &candidate));
+
+        let mut not_ready = candidate.clone();
+        not_ready.ready = false;
+        assert!(!navigation_commit_matches(&not_ready, &candidate));
+        assert!(!navigation_commit_matches(&candidate, &not_ready));
+        assert!(!navigation_commit_matches(
+            &candidate,
+            &bound("https://other.example/")
+        ));
+
+        for (window, tab, tab_pid) in [(12, 1, 99), (11, 2, 99), (11, 1, 100)] {
+            let mut changed = metadata("https://new.example/");
+            changed.window = window;
+            changed.tab = tab;
+            changed.tab_pid = tab_pid;
+            let fresh = crate::native::PageStateSnapshot::bound(changed, true);
+            assert!(!navigation_commit_matches(&candidate, &fresh));
+        }
+
+        let mut changed = metadata("https://new.example/");
+        changed.tab_title = "Changed".into();
+        let fresh = crate::native::PageStateSnapshot::bound(changed, true);
+        assert!(!navigation_commit_matches(&candidate, &fresh));
+
+        let unbound =
+            crate::native::PageStateSnapshot::unbound("https://new.example/".into(), true);
+        assert!(!navigation_commit_matches(&unbound, &unbound));
+
+        let mut invalid = metadata("https://new.example/");
+        invalid.window = 0;
+        let invalid = crate::native::PageStateSnapshot::bound(invalid, true);
+        assert!(!navigation_commit_matches(&invalid, &invalid));
+    }
+
     /// The stub: the same tree on every access, a given verdict
     /// per step, and a log of the presses. That makes the chain testable
     /// without a machine and without an app.
@@ -4263,6 +4581,20 @@ mod tests {
         n.bounds = Rect::new(60.0, y, 300.0, 20.0);
         n.id = NodeId::derive("app", "win", "AXTextField", "", &[y as u32]);
         n
+    }
+
+    #[test]
+    fn role_qualified_duplicate_fields_still_refuse() {
+        let mut first = knopf("Note");
+        first.role = "AXTextField".into();
+        first.id = NodeId(101);
+        let mut second = first.clone();
+        second.id = NodeId(102);
+        second.bounds.y += 40.0;
+        match outcome(&[first, second], "TextField \"Note\"", false) {
+            Outcome::Shared(tie) => assert_eq!(tie.total, 2),
+            other => panic!("identical field names must remain ambiguous: {other:?}"),
+        }
     }
 
     /// Several elements at one score: the ranker does not choose, and neither
@@ -4798,11 +5130,19 @@ mod tests {
     #[test]
     fn app_names_match_across_spellings() {
         assert!(same_app("Notes", "Notizen"));
+        assert!(same_app("Notizen", "Notes"));
         assert!(same_app("notes", "Notizen"));
         assert!(same_app("TextEdit", "TextEdit"));
         assert!(same_app("Safari", "Safari"));
+        assert!(same_app("/Applications/Mail.app", "Mail"));
+        assert!(same_app("Mail", "/Applications/Mail.app"));
+        assert!(same_app("/Applications/Safari.app", "Safari"));
         assert!(!same_app("Notes", "Finder"));
         assert!(!same_app("", "Finder"));
+        assert!(!same_app("Mail", "MailMate"));
+        assert!(!same_app("MailMate", "Mail"));
+        assert!(!same_app("Safari", "Safari Technology Preview"));
+        assert!(!same_app("Safari Technology Preview", "Safari"));
     }
 
     #[test]
@@ -5093,83 +5433,5 @@ mod tests {
         assert!(scoped_path(&tmp.display().to_string(), false).is_ok());
         assert!(scoped_path("/etc/passwd", false).is_err());
         assert!(scoped_path("relative/path", false).is_err());
-    }
-
-    #[test]
-    fn page_click_js_refuses_ambiguity_and_returns_state() {
-        let js = page_click_js("Weiter").expect("js");
-        assert!(js.contains("\"ambiguous\""), "ambiguity outcome missing");
-        assert!(js.contains("fpState"), "pre-action state missing");
-        assert!(js.contains("hit.click()"));
-        assert!(js.contains("field.focus()"));
-        assert!(dom_state_js().contains("fpState()"));
-    }
-
-    #[test]
-    fn click_outcomes_are_parsed_and_ambiguous_matches_are_refused() {
-        let clicked = parse_click_outcome(
-            r#"{"status":"clicked","mode":"exact","count":1,"target":"button weiter","state":"abc:12"}"#,
-        )
-        .expect("clicked");
-        assert_eq!(
-            clicked,
-            ClickOutcome::Clicked {
-                target: "button weiter".into(),
-                mode: "exact".into(),
-                state: "abc:12".into()
-            }
-        );
-        let ambiguous = parse_click_outcome(
-            r#"{"status":"ambiguous","mode":"substring","count":2,"targets":["button next","a next page"],"state":""}"#,
-        )
-        .expect("ambiguous");
-        assert_eq!(
-            ambiguous,
-            ClickOutcome::Ambiguous {
-                count: 2,
-                targets: vec!["button next".into(), "a next page".into()]
-            }
-        );
-        assert_eq!(
-            parse_click_outcome(
-                r#"{"status":"not_found","mode":"","count":0,"targets":[],"state":""}"#
-            )
-            .expect("not found"),
-            ClickOutcome::NotFound
-        );
-        assert!(parse_click_outcome(r#"{"status":"weird"}"#).is_err());
-
-        let mut verified = false;
-        let err = finish_click_outcome("next", ambiguous, |_| {
-            verified = true;
-            Ok(())
-        })
-        .expect_err("ambiguous is refused");
-        assert!(err.contains("ambiguous"), "{err}");
-        assert!(err.contains("nothing clicked"), "{err}");
-        assert!(
-            !verified,
-            "an ambiguous match must never trigger the action/verifier"
-        );
-
-        // A clicked outcome whose page state never changed is not a success.
-        let noop = ClickOutcome::Clicked {
-            target: "button next".into(),
-            mode: "exact".into(),
-            state: "same:10".into(),
-        };
-        let err = finish_click_outcome("next", noop, |before| {
-            assert_eq!(before, "same:10");
-            Err("the page did not change".into())
-        })
-        .expect_err("no-op is refused");
-        assert!(err.contains("did not change"), "{err}");
-    }
-
-    #[test]
-    fn state_comparison_treats_identical_fingerprints_as_unchanged() {
-        assert!(!state_changed("abc:12", "abc:12"));
-        assert!(!state_changed("abc:12\n", " abc:12 "));
-        assert!(state_changed("abc:12", "abd:12"));
     }
 }

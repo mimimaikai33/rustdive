@@ -11,7 +11,13 @@ use rustdive_core::{Node, Platform, SceneSnapshot};
 
 pub fn run(limit: Option<usize>, pid: Option<i32>, a11y: bool, repeat: usize, all: bool) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     // Repeat in the same process separates connection setup from real work.
     // A daemon pays the setup once, a CLI on every call.

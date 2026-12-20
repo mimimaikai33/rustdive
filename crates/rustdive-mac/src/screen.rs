@@ -77,6 +77,15 @@ impl WindowRef {
     }
 }
 
+/// A window-server entry in front-to-back order, including its layer. Native
+/// target binding uses the layer and the order to prove which window is actually
+/// hit at a point; a rectangle alone cannot provide that proof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowInfo {
+    pub window: WindowRef,
+    pub layer: i32,
+}
+
 /// One text line the system recognized, with the rectangle it stands in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLine {
@@ -256,6 +265,21 @@ pub fn focused_window(pid: i32) -> Result<WindowRef, SourceError> {
     }
 }
 
+/// All readable on-screen window-server entries, front to back. This is a
+/// geometry/identity read only; it does not capture pixels or page contents.
+pub fn window_infos() -> Result<Vec<WindowInfo>, SourceError> {
+    #[cfg(target_os = "macos")]
+    {
+        imp::window_infos()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(SourceError::Unsupported(
+            "window identity exists only on macOS",
+        ))
+    }
+}
+
 /// Captures the front window of one app.
 pub fn capture(pid: i32) -> Result<Capture, SourceError> {
     #[cfg(target_os = "macos")]
@@ -363,7 +387,7 @@ impl Drop for Ref {
 mod imp {
     use super::{
         CFRelease, CFTypeRef, CGImageRef, Capture, Image, Point, Rect, Ref, SourceError, TextLine,
-        WindowRef,
+        WindowInfo, WindowRef,
     };
     use std::ffi::{CString, c_char, c_void};
 
@@ -740,6 +764,41 @@ mod imp {
             let kept = super::CFRetain(p);
             if kept.is_null() { p } else { kept }
         }
+    }
+
+    pub fn window_infos() -> Result<Vec<WindowInfo>, SourceError> {
+        // SAFETY: pure reads of an owned window list; every dictionary is
+        // retained by window_list and released after its fields are copied.
+        let windows = unsafe { window_list() }.ok_or_else(permission_or_os)?;
+        let mut out = Vec::new();
+        for w in windows {
+            let parsed = (|| unsafe {
+                let owner = dict_i32(&w, "kCGWindowOwnerPID")?;
+                let layer = dict_i32(&w, "kCGWindowLayer")?;
+                let id = dict_i32(&w, "kCGWindowNumber")?;
+                let (origin, size) = dict_frame(&w, "kCGWindowBounds")?;
+                if owner <= 0 || id <= 0 || !size.0.is_finite() || !size.1.is_finite() {
+                    return None;
+                }
+                Some(WindowInfo {
+                    window: WindowRef {
+                        pid: owner,
+                        id: id as u32,
+                        title: dict_string(&w, "kCGWindowName").unwrap_or_default(),
+                        origin,
+                        size,
+                    },
+                    layer,
+                })
+            })();
+            if let Some(info) = parsed {
+                out.push(info);
+            }
+        }
+        if out.is_empty() {
+            return Err(SourceError::Os("no readable window-server entries".into()));
+        }
+        Ok(out)
     }
 
     pub fn focused_window(pid: i32) -> Result<WindowRef, SourceError> {

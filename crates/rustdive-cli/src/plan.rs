@@ -184,7 +184,13 @@ pub struct Candidate<'a> {
 
 pub fn run(pid: i32, goal: &str, top: usize, semantic: bool) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Connection to app {pid} failed");
@@ -550,6 +556,55 @@ pub fn semantic_scan_with(
 
 // ------------------------------------------------------------------ Path 1
 
+/// Remove only an unambiguous display locator: matching outer double quotes,
+/// optionally preceded by one recognized AX role qualifier. Compound goals and
+/// unquoted labels remain byte-for-byte unchanged.
+fn locator_text(goal: &str) -> &str {
+    let trimmed = goal.trim();
+    if trimmed.len() < 2 || !trimmed.ends_with('"') {
+        return trimmed;
+    }
+    let Some(open) = trimmed.find('"') else {
+        return trimmed;
+    };
+    let inner = &trimmed[open + 1..trimmed.len() - 1];
+    if open == 0 {
+        return inner;
+    }
+    let qualifier = trimmed[..open].trim();
+    let normalized: String = qualifier
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let role = normalized.strip_prefix("ax").unwrap_or(&normalized);
+    const ROLES: &[&str] = &[
+        "button",
+        "textfield",
+        "textarea",
+        "searchfield",
+        "checkbox",
+        "radiobutton",
+        "link",
+        "menuitem",
+        "tab",
+        "slider",
+        "statictext",
+        "image",
+        "cell",
+        "row",
+        "popupbutton",
+        "combobox",
+        "disclosuretriangle",
+        "webarea",
+    ];
+    if ROLES.contains(&role) {
+        inner
+    } else {
+        trimmed
+    }
+}
+
 /// Does token occur in the lowercased text? Short tokens (up to 3 chars) must
 /// match a whole word/number token, avoiding false positives like "in" inside
 /// "Fenster". Longer tokens keep substring matching for compound labels.
@@ -564,7 +619,8 @@ fn text_matches(low: &str, token: &str) -> bool {
 
 /// Ranks the nodes against the goal. No model, no random numbers.
 pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
-    let tokens: Vec<String> = goal
+    let locator = locator_text(goal);
+    let tokens: Vec<String> = locator
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-')
         // Keep two-character words too: in German ("zu", "im", "an"), French
@@ -573,7 +629,7 @@ pub fn rank<'a>(nodes: &'a [Node], goal: &str) -> Vec<Candidate<'a>> {
         .filter(|t| !t.is_empty() && (t.chars().count() >= 2 || t.chars().any(|c| c.is_numeric())))
         .map(|t| t.to_string())
         .collect();
-    let wanted = goal.trim().to_lowercase();
+    let wanted = locator.to_lowercase();
 
     let mut out: Vec<Candidate> = Vec::new();
     // Once for the whole tree: whether a dialog is open and whether there is
@@ -1053,6 +1109,61 @@ mod tests {
         let nodes = [long, short];
         let r = rank(&nodes, "txt");
         assert_eq!(r[0].name, "b.txt");
+    }
+
+    #[test]
+    fn role_qualified_note_prefers_the_exact_field_without_hiding_ties() {
+        let field = node("AXTextField", "Note", &["AXPress"], true);
+        let button = node("AXButton", "Save note", &["AXPress"], true);
+        let nodes = [button, field.clone()];
+        for goal in ["Note", "\"Note\"", "TextField \"Note\""] {
+            let ranked = rank(&nodes, goal);
+            assert_eq!(ranked.len(), 2, "{goal}");
+            assert_eq!(ranked[0].node.role, "AXTextField", "{goal}");
+            assert_eq!(ranked[0].score, 125, "{goal}");
+            assert_eq!(ranked[1].score, 65, "{goal}");
+            assert!(ranked[0].reasons.contains(&"name is exact"));
+        }
+
+        let second = node("AXTextField", "Note", &["AXPress"], true);
+        let pair = [field, second];
+        let tied = rank(&pair, "TextField \"Note\"");
+        assert_eq!(tied.len(), 2);
+        assert_eq!(tied[0].score, tied[1].score, "a real tie remains a tie");
+    }
+
+    #[test]
+    fn role_wrapper_does_not_create_identifier_hits() {
+        let mut identifier = node("AXButton", "", &["AXPress"], true);
+        identifier.identifier = "textfield".into();
+        assert!(rank(std::slice::from_ref(&identifier), "TextField \"Note\"").is_empty());
+        assert!(rank(std::slice::from_ref(&identifier), "Button \"\"").is_empty());
+
+        identifier.identifier = "saveButton".into();
+        let partial = rank(std::slice::from_ref(&identifier), "save");
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].score, 55);
+        let exact = rank(std::slice::from_ref(&identifier), "saveButton");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].score, 115);
+    }
+
+    #[test]
+    fn compound_goals_and_unquoted_role_names_are_unchanged() {
+        let field = node("AXTextField", "Note", &["AXPress"], true);
+        let button = node("AXButton", "Save note", &["AXPress"], true);
+        let pair = [field, button];
+        let ranked = rank(&pair, "Save note");
+        assert_eq!(ranked[0].node.role, "AXButton");
+        assert_eq!(ranked[0].score, 165);
+        assert_eq!(ranked[1].score, 65);
+
+        let literal = node("AXTextField", "Text field", &["AXPress"], true);
+        let single = [literal];
+        let ranked = rank(&single, "Text field");
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].score, 165);
+        assert!(ranked[0].reasons.contains(&"name is exact"));
     }
 
     #[test]

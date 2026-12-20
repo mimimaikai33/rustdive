@@ -51,9 +51,13 @@ pub fn run(pid: i32, raw_ids: &[String], runs: usize) -> bool {
         return false;
     }
 
-    let scale = rustdive_mac::display_info()
-        .map(|d| d.scale)
-        .unwrap_or_default();
+    let scale = match rustdive_mac::display_scale_checked() {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Connection to program {pid} failed.");

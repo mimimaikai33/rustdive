@@ -5,6 +5,45 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [0.0.25] – 2026-12-20
+
+Safari without JavaScript: page content and input move to native Accessibility
+and guarded mouse/keyboard events, and one trusted click can carry its own
+proof.
+
+### Added
+
+- **Native Safari path.** `read_page` reads visible page content through
+  native Accessibility; `page_click` resolves an exact AX target and acts with
+  guarded native input (phased focus/geometry guards around every CGEvent).
+  Safari JavaScript from Apple Events is disabled and unnecessary; Apple
+  Events remain only for window/tab metadata and Mail scripting. Live
+  Safari/Mail runs stay gated on independent security approval; behaviour is
+  covered by native unit tests and the fake host.
+- **One trusted click (`--expect-click JSON`).** A run-scoped CLI payload —
+  never model output, never durable state — declares an action selector, an
+  observation selector and a before/after value pair. The planner refuses
+  every combination that could persist or multiply it (`--dry-run`, `--job`,
+  `--resume`, `--prefetch`, `--done`, `--max-steps > 1`, planner seed), the
+  model may propose exactly one `click` (done claims, questions and all other
+  actions are refused before anything is pressed), the click runs through
+  `click_expected` with the baseline captured at `BeforeDown`, and only the
+  declared observation is polled afterwards — no generic tree hash, no second
+  click, no settle budget. A sent-but-unverified outcome stops fail-closed.
+- **Planner screenshots are text-first.** A Set-of-Mark screenshot is attached
+  for visual goals; `RUSTDIVE_PLANNER_VISION=auto` also attaches one on thin
+  trees, `on` forces it, `off` keeps a run text-only.
+- **Frontmost mismatch reports name the observed PID and application**, so a
+  real focus change is distinguishable from a harness or timing problem
+  without being auto-"repaired".
+
+### Fixed
+
+- **Role-qualified locators keep the exact-name bonus.** `TextField "Note"`
+  and `"Note"` no longer lose the exact match through the quotation marks and
+  tie at 65:65 against a similarly named button; real ties and compound names
+  are unchanged.
+
 ## [0.0.24] – 2026-12-17
 
 A separate planner role, a grounding model for one-point screen answers,

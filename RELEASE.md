@@ -63,8 +63,8 @@ release (see Rollback).
 - [ ] Run `doctor`, then perform one real task.
 - [ ] Go through all four dialogs: Accessibility, Screen Recording, Microphone,
       Speech Recognition. Each one is a place where a stranger gives up.
-- [ ] Trigger one Safari DOM read and one Mail action; macOS shows the
-      Automation prompt for each and lists RustDive under Privacy & Security.
+- [ ] Trigger one native Safari page read and one Mail action; Safari metadata
+      and Mail can show the Automation prompt and list RustDive under Privacy & Security.
 
 ## What notarization cannot do
 
@@ -87,7 +87,7 @@ Four areas, four keys:
 | Microphone | `NSMicrophoneUsageDescription` | present |
 | Speech recognition | `NSSpeechRecognitionUsageDescription` | present |
 | Screen Recording | none | there is none; the dialog comes from the system |
-| Automation | `NSAppleEventsUsageDescription` | present — RustDive sends Apple Events to Safari and Mail for DOM and Mail scripting (`osascript`/AppleScript) |
+| Automation | `NSAppleEventsUsageDescription` | present — Safari window/tab metadata and Mail scripting use Apple Events; page content and input use native AX/CGEvent, never JavaScript from Apple Events |
 
 Adding `NSScreenCaptureUsageDescription` adds a key that does not exist. It has
 no effect, but in a review it looks like a promise.

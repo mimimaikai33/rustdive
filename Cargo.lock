@@ -104,6 +104,7 @@ dependencies = [
  "blake3",
  "rustdive-core",
  "rustdive-mac",
+ "serde",
  "serde_json",
 ]
 

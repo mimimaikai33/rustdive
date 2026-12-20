@@ -164,6 +164,23 @@ fn valid_address(to: &str) -> Result<&str, String> {
     Ok(t)
 }
 
+/// The one recipient representation used by policy, journals and the Mail
+/// operation. Validation still rejects whitespace inside the address.
+pub fn normalize_recipient(to: &str) -> Result<String, String> {
+    valid_address(to).map(str::to_string)
+}
+
+/// CLI and planner spell their mail actions differently; policy identity may not.
+pub fn canonical_action(action: &str) -> &str {
+    match action {
+        "mail_list" | "list" => "list",
+        "mail_read" | "read" => "read",
+        "mail_draft" | "draft" => "draft",
+        "mail_send" | "send" => "send",
+        other => other,
+    }
+}
+
 fn checked_subject(subject: &str) -> Result<&str, String> {
     let s = subject.trim();
     if s.is_empty() || s.chars().count() > 300 || s.chars().any(|c| c.is_control()) {
@@ -296,5 +313,26 @@ mod tests {
         // returns an error even on a machine without Mail.
         assert!(draft("bad", "s", "b").is_err());
         assert!(send("a@b.c", "", "b").is_err());
+    }
+
+    #[test]
+    fn recipient_and_action_identities_are_canonical_at_the_boundary() {
+        assert_eq!(
+            normalize_recipient("  a@example.com  ").as_deref(),
+            Ok("a@example.com")
+        );
+        assert!(normalize_recipient(" a @example.com ").is_err());
+        for (alias, canonical) in [
+            ("mail_list", "list"),
+            ("list", "list"),
+            ("mail_read", "read"),
+            ("read", "read"),
+            ("mail_draft", "draft"),
+            ("draft", "draft"),
+            ("mail_send", "send"),
+            ("send", "send"),
+        ] {
+            assert_eq!(canonical_action(alias), canonical);
+        }
     }
 }

@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use rustdive::{
     bench, config, doctor, dump, latency, live, models, plan, press, replay, run, see, serve,
-    stream, task, watch,
+    session, stream, task, watch,
 };
 
 /// Exit codes, so a caller can tell three states apart that all used to be 1.
@@ -34,6 +34,7 @@ USAGE
                                  window, OCR, one JSON line per text change
                                  (--once, --seconds S, --hz N, --json)
     rustdive serve               Service: keeps connections and the cache warm
+    rustdive quit                Quit this app session: service, menu, HUD and helpers
     rustdive status              Is the service running, and what does it know
     rustdive trust [--ask]       What the service may do; --ask asks the system
     rustdive latency --pid P ID  How late the system reports a change
@@ -85,11 +86,11 @@ USAGE
                                  scripting interface
     rustdive mail read INDEX|TERM [--json]
                                  One inbox message by index or subject/sender term
-    rustdive mail draft --to ADDR --subject S --body TEXT
+    rustdive mail draft --to ADDR --subject S --body TEXT --confirm
                                  Save a draft in Mail.app; never sends
     rustdive mail send --to ADDR --subject S --body TEXT --confirm
                                  Send through Mail.app; without --confirm only a
-                                 preview is printed and nothing leaves
+                                 preview is printed and nothing leaves or is saved
     rustdive scroll --pid P --confirm [--dy -5] [--dx 0] [--at X,Y]
                                  post a wheel event in that window; the middle of
                                  the window unless --at says where
@@ -120,7 +121,10 @@ USAGE
                                  grounding model when the tree has no match. A
                                  step whose goal names several elements is
                                  retried once, then refused, not guessed. --job ID
-                                 or --resume continues a durable task
+                                 or --resume continues a durable task.
+                                 --expect-click JSON runs one trusted native click
+                                 with an exact action/observation proof; it cannot
+                                 be combined with dry-run, jobs, resume or replay
     rustdive rate --pid P GOAL   Clicks per minute: resolve, press, verdict, with
                                  per-stage percentiles. --cold is the control that
                                  drops the tree generation, --no-act presses nothing
@@ -294,41 +298,29 @@ fn mail_cmd(args: &[String]) -> Result<(), u8> {
             let to = flag_value(&args[1..], "--to").unwrap_or_default();
             let subject = flag_value(&args[1..], "--subject").unwrap_or_default();
             let body = flag_value(&args[1..], "--body").unwrap_or_default();
-            if sub == "send" {
-                if !args.iter().any(|a| a == "--confirm") {
-                    eprintln!(
-                        "Without --confirm nothing is sent. Preview: to {to} · subject {subject:?} · {} chars",
-                        body.chars().count()
-                    );
-                    return Err(1);
-                }
-                if serve::brake_is_set() {
-                    eprintln!("Stopped — nothing sent. Clear it with `rustdive stop --clear`.");
-                    return Err(EX_STOPPED);
-                }
-                let outcome =
-                    mail_send_guarded(&to, &subject, &body, &serve::journal_path(), || {
-                        rustdive::mail::send(&to, &subject, &body)
-                    })
-                    .map_err(|e| {
-                        eprintln!("{e}");
-                        1
-                    })?;
-                println!("{outcome}");
-                return Ok(());
-            }
-            let outcome = rustdive::mail::draft(&to, &subject, &body).map_err(|e| {
-                eprintln!("{e}");
-                1
-            })?;
-            let _ = rustdive_core::journal::append_to(
+            let kind = if sub == "send" {
+                MailEffect::Send
+            } else {
+                MailEffect::Draft
+            };
+            let confirm = args.iter().any(|a| a == "--confirm");
+            let outcome = mail_effect_guarded(
+                &to,
+                &subject,
+                &body,
                 &serve::journal_path(),
-                rustdive_core::Kind::Decide,
-                format!(
-                    "mail draft to={to} subject={subject:?} chars={}",
-                    body.chars().count()
-                ),
-            );
+                kind,
+                confirm,
+                |to| match kind {
+                    MailEffect::Send => rustdive::mail::send(to, &subject, &body),
+                    MailEffect::Draft => rustdive::mail::draft(to, &subject, &body),
+                },
+            )
+            .map_err(|e| {
+                let code = e.exit_code();
+                eprintln!("{}", e.message());
+                code
+            })?;
             println!("{outcome}");
             Ok(())
         }
@@ -340,34 +332,162 @@ fn mail_cmd(args: &[String]) -> Result<(), u8> {
     }
 }
 
-/// Journals the intent before a send, then the outcome after the attempt.
-///
-/// The order is the point: an unwritable journal refuses before `send` runs, and
-/// an outcome entry that cannot be appended is reported without turning a
-/// delivered message into an error that reads like it never left.
-fn mail_send_guarded(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MailEffect {
+    Draft,
+    Send,
+}
+
+impl MailEffect {
+    fn tag(self) -> &'static str {
+        match self {
+            MailEffect::Draft => "draft",
+            MailEffect::Send => "send",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            MailEffect::Draft => "drafted",
+            MailEffect::Send => "sent",
+        }
+    }
+
+    fn base_risk(self) -> rustdive_core::Risk {
+        match self {
+            MailEffect::Draft => rustdive_core::Risk::Unknown,
+            MailEffect::Send => rustdive_core::Risk::Irreversible,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum MailError {
+    Stopped(String),
+    Failed(String),
+}
+
+impl MailError {
+    fn message(&self) -> &str {
+        match self {
+            MailError::Stopped(message) | MailError::Failed(message) => message,
+        }
+    }
+
+    fn exit_code(&self) -> u8 {
+        match self {
+            MailError::Stopped(_) => EX_STOPPED,
+            MailError::Failed(_) => 1,
+        }
+    }
+
+    fn from_guard(error: rustdive::guard::GuardError) -> MailError {
+        match error.kind {
+            rustdive::guard::GuardErrorKind::Brake => MailError::Stopped(error.message),
+            rustdive::guard::GuardErrorKind::Gate | rustdive::guard::GuardErrorKind::Journal => {
+                MailError::Failed(error.message)
+            }
+        }
+    }
+}
+
+/// Applies the same policy/brake/intent order to drafts and sends, then journals
+/// the outcome. The body is used only by the effect itself: neither its text nor
+/// an error that could echo it is written to the journal.
+fn mail_effect_guarded(
     to: &str,
     subject: &str,
     body: &str,
     journal: &std::path::Path,
-    send: impl FnOnce() -> Result<String, String>,
-) -> Result<String, String> {
-    let chars = body.chars().count();
-    rustdive_core::journal::append_to(
+    kind: MailEffect,
+    confirm: bool,
+    operation: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, MailError> {
+    mail_effect_guarded_with(
+        to,
+        subject,
+        body,
         journal,
-        rustdive_core::Kind::Decide,
-        format!("intent mail send to={to} subject={subject:?} chars={chars}"),
+        rustdive_core::Policy::active(),
+        kind,
+        confirm,
+        rustdive::guard::brake_clear,
+        operation,
     )
-    .map_err(|e| format!("Journal not writable ({e}) — nothing sent."))?;
-    let outcome = send();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mail_effect_guarded_with(
+    to: &str,
+    subject: &str,
+    body: &str,
+    journal: &std::path::Path,
+    policy: &rustdive_core::Policy,
+    kind: MailEffect,
+    confirm: bool,
+    brake: impl Fn(&str) -> Result<(), String>,
+    operation: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, MailError> {
+    let to = rustdive::mail::normalize_recipient(to).map_err(MailError::Failed)?;
+    let to = to.as_str();
+    let chars = body.chars().count();
+    if !confirm {
+        return Err(MailError::Failed(format!(
+            "Without --confirm nothing is {}. Preview: to {to} · subject {subject:?} · {chars} chars",
+            kind.what()
+        )));
+    }
+    let actions = Vec::new();
+    let input = rustdive_core::RiskInput {
+        role: "Mail",
+        subrole: kind.tag(),
+        label: kind.tag(),
+        value: to,
+        actions: &actions,
+        dialog_open: false,
+        undo_available: false,
+    };
+    let risk = policy.adjust(&input, kind.base_risk());
+    let decision = rustdive_core::decide_with(policy, &input, risk);
+    let intent = format!(
+        "intent mail {} to={to} subject={subject:?} chars={chars} risk={} decision={}",
+        kind.tag(),
+        risk.tag(),
+        decision.tag()
+    );
+    let write_intent = |payload: String, what: &str| {
+        rustdive_core::journal::append_to(journal, rustdive_core::Kind::Decide, payload)
+            .map(|_| ())
+            .map_err(|e| format!("Journal not writable ({e}) — nothing {what}."))
+    };
+    rustdive::guard::before_with(risk, decision, kind.what(), intent, brake, write_intent)
+        .map_err(MailError::from_guard)?;
+
+    // AppleScript errors can echo the script, including the message body. Keep
+    // the failure visible without copying that stderr into the terminal or a
+    // caller's error value; the journal records only the bounded metadata.
+    let outcome = operation(to).map_err(|_| {
+        MailError::Failed(format!(
+            "mail {} failed; no outcome was verified — nothing was retried",
+            kind.tag()
+        ))
+    });
     let result = match &outcome {
-        Ok(_) => format!("mail send to={to} subject={subject:?} chars={chars} result=sent"),
-        Err(e) => {
-            format!("mail send to={to} subject={subject:?} chars={chars} result=failed error={e:?}")
-        }
+        Ok(_) => format!(
+            "mail {} to={to} subject={subject:?} chars={chars} result={}",
+            kind.tag(),
+            kind.what()
+        ),
+        Err(_) => format!(
+            "mail {} to={to} subject={subject:?} chars={chars} result=failed",
+            kind.tag()
+        ),
     };
     if let Err(e) = rustdive_core::journal::append_to(journal, rustdive_core::Kind::Act, result) {
-        eprintln!("Journal outcome not written ({e}) — the send attempt already happened.");
+        eprintln!(
+            "Journal outcome not written ({e}) — the mail {} attempt already happened.",
+            kind.tag()
+        );
     }
     outcome
 }
@@ -576,6 +696,20 @@ fn main() -> ExitCode {
             let prefetch = flag_value(&args, "--prefetch");
             let job = flag_value(&args, "--job");
             let resume = args.iter().any(|a| a == "--resume");
+            let expect_click = match single_flag_value(&args, "--expect-click") {
+                Ok(Some(raw)) => match rustdive::native::parse_click_expectation(&raw) {
+                    Ok(expectation) => Some(expectation),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        return ExitCode::from(64);
+                    }
+                },
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::from(64);
+                }
+            };
             let goal = positional(
                 &args,
                 &[
@@ -586,26 +720,33 @@ fn main() -> ExitCode {
                     "--done",
                     "--prefetch",
                     "--job",
+                    "--expect-click",
                 ],
             )
             .cloned()
             .collect::<Vec<_>>()
             .join(" ");
+            let job_requested = job.is_some();
+            let options = rustdive::planner::Options {
+                confirm,
+                dry,
+                json,
+                budget_ms: settle,
+                max_steps,
+                budget_s,
+                ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
+                done,
+                prefetch,
+                job,
+                resume,
+                expect_click,
+            };
+            if let Err(error) = rustdive::planner::validate_expected_options(&options) {
+                eprintln!("{error}");
+                return ExitCode::from(64);
+            }
             match pid {
-                Some(p) if !goal.trim().is_empty() || resume || job.is_some() => {
-                    let options = rustdive::planner::Options {
-                        confirm,
-                        dry,
-                        json,
-                        budget_ms: settle,
-                        max_steps,
-                        budget_s,
-                        ask_stdin: args.iter().any(|a| a == "--ask-stdin"),
-                        done,
-                        prefetch,
-                        job,
-                        resume,
-                    };
+                Some(p) if !goal.trim().is_empty() || resume || job_requested => {
                     if rustdive::planner::run(p, goal.trim(), &options) {
                         ExitCode::SUCCESS
                     } else {
@@ -616,7 +757,7 @@ fn main() -> ExitCode {
                     eprintln!(
                         "Usage: rustdive do --pid N GOAL [--confirm] [--dry-run] [--json] \
                          [--max-steps 0=auto] [--budget-s 0=off] [--ask-stdin] [--settle 180] [--done STEP]… \
-                         [--job ID | --resume]"
+                         [--job ID | --resume] [--expect-click JSON]"
                     );
                     ExitCode::from(64)
                 }
@@ -725,6 +866,16 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        Some("quit") => match session::quit_current_bundle() {
+            Ok(count) => {
+                println!("RustDive session quit ({count} process(es) signalled).");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("RustDive could not finish quitting: {e}");
+                ExitCode::from(1)
+            }
+        },
         Some("status") => {
             if serve::status_cmd() {
                 ExitCode::SUCCESS
@@ -1580,6 +1731,31 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
+/// Value of a flag that may occur only once, in either spelling. Unlike the
+/// compatibility helpers above, duplicates and a missing value are errors.
+fn single_flag_value(args: &[String], name: &str) -> Result<Option<String>, String> {
+    let mut value = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let next = if arg == name {
+            Some(
+                it.next()
+                    .cloned()
+                    .ok_or_else(|| format!("{name} needs one JSON value"))?,
+            )
+        } else {
+            arg.strip_prefix(&format!("{name}=")).map(str::to_string)
+        };
+        if let Some(next) = next {
+            if value.is_some() {
+                return Err(format!("{name} may be supplied only once"));
+            }
+            value = Some(next);
+        }
+    }
+    Ok(value)
+}
+
 /// Every value of a repeatable flag, in order: `--done A --done B`.
 fn flag_values(args: &[String], name: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1693,12 +1869,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut called = false;
-        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &dir, || {
-            called = true;
-            Ok("sent".into())
-        });
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Hello",
+            &dir,
+            &rustdive_core::Policy::default(),
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |_to| {
+                called = true;
+                Ok("sent".into())
+            },
+        );
         let err = out.expect_err("unwritable journal refuses");
-        assert!(err.contains("Journal not writable"), "{err}");
+        assert!(err.message().contains("Journal not writable"), "{err:?}");
         assert!(
             !called,
             "send must not run when the journal cannot be written"
@@ -1711,31 +1897,254 @@ mod tests {
         let path = temp_path("ok.jsonl");
         let _ = std::fs::remove_file(&path);
         let mut seen = String::new();
-        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &path, || {
-            seen = std::fs::read_to_string(&path).unwrap_or_default();
-            Ok("sent to a@example.com".into())
-        });
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Hello",
+            &path,
+            &rustdive_core::Policy::default(),
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |_to| {
+                seen = std::fs::read_to_string(&path).unwrap_or_default();
+                Ok("sent to a@example.com".into())
+            },
+        );
         assert_eq!(out.unwrap(), "sent to a@example.com");
         assert!(
             seen.contains("intent mail send to=a@example.com")
                 && seen.contains("chars=5")
+                && seen.contains("risk=irreversible")
+                && seen.contains("decision=preview")
                 && seen.contains("\"kind\":\"decide\""),
             "intent must be on disk before send runs: {seen}"
         );
         let all = std::fs::read_to_string(&path).unwrap();
         assert!(all.contains("result=sent"), "{all}");
+        assert!(
+            !all.contains("Hello"),
+            "mail body leaked into journal: {all}"
+        );
 
         let failed_path = temp_path("fail.jsonl");
         let _ = std::fs::remove_file(&failed_path);
-        let out = mail_send_guarded("a@example.com", "Subject", "Hello", &failed_path, || {
-            Err("Mail refused".into())
-        });
-        assert_eq!(out.unwrap_err(), "Mail refused");
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Hello",
+            &failed_path,
+            &rustdive_core::Policy::default(),
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |_to| Err("Mail refused Hello".into()),
+        );
+        let error = out.expect_err("the operation failed");
+        assert!(error.message().contains("mail send failed"), "{error:?}");
+        assert!(
+            !error.message().contains("Hello"),
+            "operation stderr echoed the body: {error:?}"
+        );
         let all = std::fs::read_to_string(&failed_path).unwrap();
         assert!(all.contains("intent mail send"), "{all}");
         assert!(all.contains("result=failed"), "{all}");
+        assert!(!all.contains("Hello"), "error echoed the body: {all}");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&failed_path);
+    }
+
+    #[test]
+    fn mail_draft_uses_the_same_guard_without_journaling_the_body() {
+        let path = temp_path("draft.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut seen = String::new();
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Draft body secret",
+            &path,
+            &rustdive_core::Policy::default(),
+            MailEffect::Draft,
+            true,
+            |_| Ok(()),
+            |_to| {
+                seen = std::fs::read_to_string(&path).unwrap_or_default();
+                Ok("draft saved".into())
+            },
+        );
+        assert_eq!(out.unwrap(), "draft saved");
+        assert!(
+            seen.contains("intent mail draft")
+                && seen.contains("risk=unknown")
+                && seen.contains("decision=ask")
+                && seen.contains("\"kind\":\"decide\""),
+            "draft intent must precede the effect: {seen}"
+        );
+        let all = std::fs::read_to_string(&path).unwrap();
+        assert!(all.contains("result=drafted"), "{all}");
+        assert!(!all.contains("Draft body secret"), "{all}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mail_policy_deny_refuses_before_the_effect() {
+        let path = temp_path("denied.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let policy =
+            rustdive_core::Policy::from_json(r#"{"deny":[{"role":"Mail","label":"send"}]}"#)
+                .expect("policy");
+        let mut called = false;
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Hello",
+            &path,
+            &policy,
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |_to| {
+                called = true;
+                Ok("sent".into())
+            },
+        );
+        assert!(out.expect_err("denied").message().contains("policy"));
+        assert!(!called, "a policy denial must prevent the effect");
+        assert!(!path.exists(), "a denied effect writes no intent");
+    }
+
+    #[test]
+    fn mail_recipient_is_normalized_before_policy_and_operation() {
+        let denied_path = temp_path("denied-whitespace.jsonl");
+        let _ = std::fs::remove_file(&denied_path);
+        let denied = rustdive_core::Policy::from_json(
+            r#"{"deny":[{"role":"Mail","value":"a@example.com"}]}"#,
+        )
+        .expect("policy");
+        let mut called = false;
+        let out = mail_effect_guarded_with(
+            "  a@example.com  ",
+            "Subject",
+            "Hello",
+            &denied_path,
+            &denied,
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |_to| {
+                called = true;
+                Ok("sent".into())
+            },
+        );
+        assert!(
+            out.expect_err("whitespace must not bypass deny")
+                .message()
+                .contains("policy")
+        );
+        assert!(!called);
+
+        let path = temp_path("normalized.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut seen = String::new();
+        let out = mail_effect_guarded_with(
+            "  a@example.com  ",
+            "Subject",
+            "Hello",
+            &path,
+            &rustdive_core::Policy::default(),
+            MailEffect::Send,
+            true,
+            |_| Ok(()),
+            |to| {
+                seen = to.to_string();
+                Ok("sent".into())
+            },
+        );
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(seen, "a@example.com");
+        let journal = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(journal.contains("to=a@example.com"), "{journal}");
+        assert!(!journal.contains("to=  a@example.com"), "{journal}");
+        let _ = std::fs::remove_file(&denied_path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mail_second_brake_stops_before_the_effect() {
+        let path = temp_path("second-brake.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let brakes = std::cell::Cell::new(0);
+        let brake = |what: &str| {
+            let n = brakes.get() + 1;
+            brakes.set(n);
+            if n == 2 {
+                Err(format!("Stopped — nothing {what}"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut called = false;
+        let out = mail_effect_guarded_with(
+            "a@example.com",
+            "Subject",
+            "Hello",
+            &path,
+            &rustdive_core::Policy::default(),
+            MailEffect::Send,
+            true,
+            brake,
+            |_to| {
+                called = true;
+                Ok("sent".into())
+            },
+        );
+        let error = out.expect_err("second brake");
+        assert!(error.message().contains("Stopped"));
+        assert_eq!(error.exit_code(), EX_STOPPED);
+        assert!(!called, "the effect must wait for the second brake");
+        let all = std::fs::read_to_string(&path).unwrap();
+        assert!(all.contains("intent mail send"), "{all}");
+        assert!(!all.contains("result=sent"), "{all}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mail_draft_and_send_both_require_confirmation() {
+        for sub in ["draft", "send"] {
+            let args = vec![
+                sub.to_string(),
+                "--to".into(),
+                "a@example.com".into(),
+                "--subject".into(),
+                "Subject".into(),
+                "--body".into(),
+                "Hello".into(),
+            ];
+            assert_eq!(mail_cmd(&args), Err(1), "{sub} ran without --confirm");
+        }
+        for kind in [MailEffect::Draft, MailEffect::Send] {
+            let path = temp_path(&format!("confirm-{}", kind.tag()));
+            let _ = std::fs::remove_file(&path);
+            let mut called = false;
+            let out = mail_effect_guarded_with(
+                "a@example.com",
+                "Subject",
+                "Hello",
+                &path,
+                &rustdive_core::Policy::default(),
+                kind,
+                false,
+                |_| Ok(()),
+                |_to| {
+                    called = true;
+                    Ok("effect".into())
+                },
+            );
+            assert!(!called, "{} ran inside the helper", kind.tag());
+            assert_eq!(out.expect_err("confirmation required").exit_code(), 1);
+            assert!(!path.exists());
+        }
     }
 }

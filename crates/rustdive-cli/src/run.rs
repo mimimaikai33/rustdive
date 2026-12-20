@@ -111,13 +111,15 @@ fn click_node_centre(
     if !in_front(rustdive_mac::ax::frontmost_pid(), pid) {
         return None;
     }
-    let factor = if scale.factor > 0.0 {
-        scale.factor
-    } else {
-        1.0
+    let Ok(scale) = scale.validate() else {
+        return None;
     };
+    let factor = scale.factor;
     let c = node.bounds.center();
     let (x, y) = (c.x / factor, c.y / factor);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
     let sent = rustdive_mac::input::click_at(x, y);
     let _ = crate::serve::journal_direct(
         rustdive_core::journal::Kind::Act,
@@ -144,7 +146,13 @@ pub fn run_with(pid: i32, goal: &str, confirm: bool, settle_ms: u64, pixels: boo
     }
 
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         eprintln!("Connection to app {pid} failed");

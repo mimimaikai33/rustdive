@@ -423,14 +423,19 @@ reported above.
 
 Measured 2026-12-18 on the same M4 with the release binary, local Ollama
 `qwen3.5:4b` as `planner`/`llm` and `ahmadwaqar/holo-3.1:4b-q4` as `vision`.
-The planner asks the endpoint's model capabilities once per connection
-(`/api/show` on Ollama, `/v1/models` on OpenAI-compatible servers) and attaches
-a downscaled screenshot (long edge 1280 px) with numbered boxes at the same
-elements the prompt lists; a `#N` goal resolves to that exact node.
+These historical runs used the old thin-tree automatic screenshot behavior.
+The current default is text-first for ordinary control goals; visual goals
+still attach a screenshot, explicit `RUSTDIVE_PLANNER_VISION=auto` retains the
+old thin-tree behavior, and `on` forces it. The planner asks the endpoint's
+model capabilities once per connection (`/api/show` on Ollama, `/v1/models` on
+OpenAI-compatible servers) and attaches a downscaled screenshot (long edge
+1280 px) with numbered boxes at the same elements the prompt lists; a `#N` goal
+resolves to that exact node.
 
 * One dry step in Notes with the annotated screenshot: 4.4–10.7 s model time
-  across runs; the same first step text-only: 4.6–5.3 s. A failed image request
-  falls back to the text-only prompt in the same step.
+  across runs; the same first step text-only: 4.6–5.3 s. In the current tree,
+  image-to-text repair is covered through `FallbackModel`, including the case
+  with no secondary model; that is a regression test, not a new timing measurement.
 * Real Notes run, goal "erstelle eine neue Notiz mit einem Satz über Katzen",
   `--confirm --max-steps 8 --settle 2500`: 3 steps (2 green, 1 typed),
   stop `done`, 45.6 s total (35.0 s model). The note was verified through
@@ -477,12 +482,13 @@ annotated screenshot and the model proposed `press Save`, `press Clear`,
 file. A separate `--dry-run --max-steps 1` step took 6.0 s model time and
 proposed `press "Save"` with the screenshot attached.
 
-The local 4B model remains faster on the simple three-click fixture (section 8);
-Spark is the stronger planner for harder goals and brings native vision into
-the same step. The typing variant "Type Ada into the Name field, then press
-Save" is not scored: the plan and screenshot path ran, but in this standalone
-debug check the oracle `name` stayed empty because keystroke typing belongs to
-the signed bundle service, which was not running.
+The local 4B model remains faster on the simple three-click fixture (section 8).
+Spark brings native vision into the same step, but these runs did not score a
+harder goal, so they do not establish a quality win over the local planner.
+The typing variant "Type Ada into the Name field, then press Save" is not
+scored: the plan and screenshot path ran, but in this standalone debug check
+the oracle `name` stayed empty because keystroke typing belongs to the signed
+bundle service, which was not running.
 
 ## 11. Fallback, taint, budgets and live checks (2026-12-18)
 

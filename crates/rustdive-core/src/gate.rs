@@ -559,14 +559,20 @@ pub fn decide(risk: Risk) -> Decision {
     }
 }
 
-/// The decision for one concrete element: the table's verdict, unless the
-/// policy refuses that element, which always wins.
-pub fn decide_with_policy(input: &RiskInput<'_>, risk: Risk) -> Decision {
-    if crate::policy::Policy::active().forbids(input) {
+/// The decision for one concrete element under an explicit policy. This is the
+/// testable core of [`decide_with_policy`]; a deny rule or broken policy wins.
+pub fn decide_with(policy: &crate::policy::Policy, input: &RiskInput<'_>, risk: Risk) -> Decision {
+    if policy.forbids(input) {
         Decision::Forbidden
     } else {
         decide(risk)
     }
+}
+
+/// The decision for one concrete element: the table's verdict, unless the
+/// active policy refuses that element, which always wins.
+pub fn decide_with_policy(input: &RiskInput<'_>, risk: Risk) -> Decision {
+    decide_with(crate::policy::Policy::active(), input, risk)
 }
 
 /// An action is only speculative if it may run without asking. Speculation means:
@@ -593,6 +599,27 @@ mod tests {
 
     fn press() -> Vec<String> {
         vec!["AXPress".to_string()]
+    }
+
+    #[test]
+    fn an_explicit_policy_decides_without_global_state() {
+        let actions = press();
+        let input = input("AXButton", "Send", &actions);
+        assert_eq!(
+            decide_with(
+                &crate::policy::Policy::default(),
+                &input,
+                Risk::Irreversible
+            ),
+            Decision::Preview
+        );
+        let denied =
+            crate::policy::Policy::from_json(r#"{"deny":[{"role":"AXButton","label":"Send"}]}"#)
+                .expect("policy");
+        assert_eq!(
+            decide_with(&denied, &input, Risk::Reversible),
+            Decision::Forbidden
+        );
     }
 
     #[test]

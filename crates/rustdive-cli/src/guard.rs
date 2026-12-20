@@ -41,14 +41,47 @@ pub fn journal_intent(payload: String, what: &str) -> Result<(), String> {
         .map_err(|e| format!("Journal not writable ({e}) — nothing {what}."))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardErrorKind {
+    Gate,
+    Brake,
+    Journal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardError {
+    pub kind: GuardErrorKind,
+    pub message: String,
+}
+
+impl GuardError {
+    fn new(kind: GuardErrorKind, message: String) -> GuardError {
+        GuardError { kind, message }
+    }
+}
+
+/// The injectable core of [`before`]: gate, brake, journal the intent, then the
+/// brake once more. The error kind lets a caller preserve a stopped exit code or
+/// distinguish an unwritable journal without parsing English messages.
+pub fn before_with(
+    risk: Risk,
+    decision: Decision,
+    what: &str,
+    payload: String,
+    brake: impl Fn(&str) -> Result<(), String>,
+    journal: impl FnOnce(String, &str) -> Result<(), String>,
+) -> Result<(), GuardError> {
+    gate(risk, decision, what).map_err(|e| GuardError::new(GuardErrorKind::Gate, e))?;
+    brake(what).map_err(|e| GuardError::new(GuardErrorKind::Brake, e))?;
+    journal(payload, what).map_err(|e| GuardError::new(GuardErrorKind::Journal, e))?;
+    brake(what).map_err(|e| GuardError::new(GuardErrorKind::Brake, e))
+}
+
 /// The checks immediately around a side effect, in order: gate, brake, journal
 /// the intent, then the brake once more — a stop that arrived while the journal
 /// was being written still counts.
 pub fn before(risk: Risk, decision: Decision, what: &str, payload: String) -> Result<(), String> {
-    gate(risk, decision, what)?;
-    brake_clear(what)?;
-    journal_intent(payload, what)?;
-    brake_clear(what)
+    before_with(risk, decision, what, payload, brake_clear, journal_intent).map_err(|e| e.message)
 }
 
 #[cfg(test)]
@@ -68,5 +101,73 @@ mod tests {
 
         let refusal = gate(Risk::Unknown, Decision::Forbidden, "sent").expect_err("refused");
         assert!(refusal.contains("nothing sent"), "{refusal}");
+    }
+
+    #[test]
+    fn before_with_orders_brake_intent_and_second_brake() {
+        let events = std::cell::RefCell::new(Vec::new());
+        before_with(
+            Risk::Reversible,
+            Decision::Allow,
+            "scrolled",
+            "intent".into(),
+            |_| {
+                events.borrow_mut().push("brake");
+                Ok(())
+            },
+            |_, _| {
+                events.borrow_mut().push("decide");
+                Ok(())
+            },
+        )
+        .expect("guard passes");
+        assert_eq!(events.into_inner(), vec!["brake", "decide", "brake"]);
+    }
+
+    #[test]
+    fn before_with_preserves_the_refusal_kind() {
+        let called = std::cell::Cell::new(false);
+        let err = before_with(
+            Risk::Unknown,
+            Decision::Forbidden,
+            "sent",
+            "intent".into(),
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+            |_, _| {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("policy refuses");
+        assert_eq!(err.kind, GuardErrorKind::Gate);
+        assert!(
+            !called.get(),
+            "a gate refusal has no brake or journal side effect"
+        );
+
+        let err = before_with(
+            Risk::Unknown,
+            Decision::Ask,
+            "sent",
+            "intent".into(),
+            |_| Err("stopped".into()),
+            |_, _| Ok(()),
+        )
+        .expect_err("brake refuses");
+        assert_eq!(err.kind, GuardErrorKind::Brake);
+
+        let err = before_with(
+            Risk::Unknown,
+            Decision::Ask,
+            "sent",
+            "intent".into(),
+            |_| Ok(()),
+            |_, _| Err("journal failed".into()),
+        )
+        .expect_err("journal refuses");
+        assert_eq!(err.kind, GuardErrorKind::Journal);
     }
 }

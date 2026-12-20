@@ -15,6 +15,24 @@ pub mod screen;
 
 pub use imp::*;
 
+/// Validate an already-read display generation without replacing missing or
+/// invalid geometry with a guessed 1x scale.
+pub fn checked_display_scale(display: Option<DisplayInfo>) -> Result<Scale, String> {
+    let scale = display
+        .ok_or_else(|| {
+            "display geometry is unavailable — no native coordinates guessed".to_string()
+        })?
+        .scale;
+    scale
+        .validate()
+        .map_err(|error| format!("{error} — no native coordinates guessed"))
+}
+
+/// Read and validate the current main-display scale as one generation.
+pub fn display_scale_checked() -> Result<Scale, String> {
+    checked_display_scale(display_info())
+}
+
 /// Reads the state through the Accessibility tree.
 pub struct MacSource {
     pub scale: Scale,
@@ -25,10 +43,11 @@ impl MacSource {
         Self { scale }
     }
 
-    /// Takes the scale from the main display when none is set.
-    pub fn detect() -> Self {
-        let scale = display_info().map(|d| d.scale).unwrap_or_default();
-        Self { scale }
+    /// Takes the scale from the main display, or refuses if it cannot be read.
+    pub fn detect() -> Result<Self, String> {
+        Ok(Self {
+            scale: display_scale_checked()?,
+        })
     }
 }
 
@@ -152,8 +171,6 @@ mod imp {
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         fn CGMainDisplayID() -> CGDirectDisplayID;
-        fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
-        fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
         fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
         fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
         fn CGDisplayModeGetPixelWidth(mode: CGDisplayModeRef) -> usize;
@@ -221,19 +238,20 @@ mod imp {
             let id = CGMainDisplayID();
             let bounds = CGDisplayBounds(id);
             let logical_w = bounds.size.width;
-            if logical_w <= 0.0 {
+            let logical_h = bounds.size.height;
+            if logical_w <= 0.0 || logical_h <= 0.0 {
                 return None;
             }
 
             let mode = CGDisplayCopyDisplayMode(id);
-            let (pw, ph) = if mode.is_null() {
-                (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id))
-            } else {
-                let w = CGDisplayModeGetPixelWidth(mode);
-                let h = CGDisplayModeGetPixelHeight(mode);
-                CGDisplayModeRelease(mode);
-                (w, h)
-            };
+            if mode.is_null() {
+                // CGDisplayPixelsWide/High are point-sized in HiDPI modes and
+                // would silently forge an accepted 1x geometry on Retina.
+                return None;
+            }
+            let pw = CGDisplayModeGetPixelWidth(mode);
+            let ph = CGDisplayModeGetPixelHeight(mode);
+            CGDisplayModeRelease(mode);
             if pw == 0 || ph == 0 {
                 return None;
             }
@@ -386,5 +404,29 @@ mod imp {
 
     pub fn request_screen_capture() -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_scale_never_defaults_when_geometry_is_missing_or_invalid() {
+        assert!(checked_display_scale(None).is_err());
+        for factor in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let display = DisplayInfo {
+                physical_w: 100,
+                physical_h: 100,
+                scale: Scale::new(factor),
+            };
+            assert!(checked_display_scale(Some(display)).is_err());
+        }
+        let display = DisplayInfo {
+            physical_w: 200,
+            physical_h: 100,
+            scale: Scale::new(2.0),
+        };
+        assert_eq!(checked_display_scale(Some(display)), Ok(Scale::new(2.0)));
     }
 }

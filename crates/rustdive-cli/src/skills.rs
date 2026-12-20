@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::store::{StoreLock, write_atomically};
 use crate::workflows::{SkillMeta, Workflow, WorkflowStep};
 
 /// Placeholders are `{name}` where the name is non-empty and made of ASCII
@@ -74,6 +75,7 @@ fn step_fields(s: &WorkflowStep) -> Vec<(&'static str, Option<&str>)> {
         ("text", s.text.as_deref()),
         ("query", s.query.as_deref()),
         ("url", s.url.as_deref()),
+        ("path", s.path.as_deref()),
         ("app", s.app.as_deref()),
         ("to", s.to.as_deref()),
         ("key", s.key.as_deref()),
@@ -101,6 +103,10 @@ fn map_step_fields(
     };
     out.url = match s.url.as_deref() {
         Some(v) => Some(f("url", Some(v))?),
+        None => None,
+    };
+    out.path = match s.path.as_deref() {
+        Some(v) => Some(f("path", Some(v))?),
         None => None,
     };
     out.app = match s.app.as_deref() {
@@ -505,24 +511,29 @@ pub fn derive_goal_replacements(
     if old_tokens.len() != new_tokens.len() || old_lits != new_lits {
         return None;
     }
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut replacements: BTreeMap<String, String> = BTreeMap::new();
     let mut differs = false;
     for (old, new) in old_tokens.iter().zip(new_tokens.iter()) {
         if old.kind != new.kind {
             return None;
         }
+        // Check every occurrence, including an unchanged one. Otherwise
+        // `old -> old` followed by `old -> new` would look consistent while
+        // global replacement silently rewrites the first occurrence too.
+        if seen
+            .get(&old.text)
+            .is_some_and(|existing| existing != &new.text)
+        {
+            return None;
+        }
+        seen.insert(old.text.clone(), new.text.clone());
         if old.text != new.text {
             differs = true;
-            match map.get(&old.text) {
-                Some(existing) if existing != &new.text => return None,
-                Some(_) => {}
-                None => {
-                    map.insert(old.text.clone(), new.text.clone());
-                }
-            }
+            replacements.insert(old.text.clone(), new.text.clone());
         }
     }
-    differs.then_some(map)
+    differs.then_some(replacements)
 }
 
 fn replace_whole(text: &str, keys: &[&String], replacements: &BTreeMap<String, String>) -> String {
@@ -547,8 +558,8 @@ fn replace_whole(text: &str, keys: &[&String], replacements: &BTreeMap<String, S
 }
 
 /// Replaces whole occurrences of every old value in the workflow goal and step
-/// fields (goal, why, text, query, url, app, to, key). Errors on an empty key
-/// or value and when a replacement would leave a literal `{slot}` placeholder.
+/// fields (goal, why, text, query, url, path, app, to, key). Errors on an empty
+/// key or value and when a replacement would leave a literal `{slot}` placeholder.
 pub fn apply_replacements(
     workflow: &Workflow,
     replacements: &BTreeMap<String, String>,
@@ -584,18 +595,47 @@ pub fn apply_replacements(
     Ok(Workflow { goal, steps })
 }
 
+/// Final guard for every instantiated replay: no placeholder may survive and
+/// the prefix walker must be able to instantiate every step, not just the
+/// first few. This keeps direct callers as safe as the planner.
+fn verified_instantiation(inst: Workflow) -> Option<Workflow> {
+    if !detect_slots(&inst).is_empty() {
+        return None;
+    }
+    let prefix = replay_prefix(&inst, None, |_| false);
+    if !prefix.complete() {
+        return None;
+    }
+    Some(inst)
+}
+
 /// Instantiates a recorded workflow for a new goal. A workflow whose goal has
 /// `{slot}` placeholders is matched only by its template (a non-matching goal
 /// never falls back to replaying literal placeholders); a workflow without
 /// placeholder slots is replayed when the two goals differ only in
-/// deterministic value tokens.
+/// deterministic value tokens. The resulting goal and every action field are
+/// checked before any step is returned.
 pub fn replay_for_goal(workflow: &Workflow, new_goal: &str) -> Option<Workflow> {
     if !slots_in_text(&workflow.goal).is_empty() {
         let values = goal_template_values(&workflow.goal, new_goal)?;
-        return workflow.instantiate(&values).ok();
+        let inst = workflow.instantiate(&values).ok()?;
+        // Template literals are intentionally case-insensitive. Verify the
+        // captured values by matching the instantiated goal back against the
+        // same template instead of imposing byte equality on its literals.
+        let recaptured = goal_template_values(&workflow.goal, &inst.goal)?;
+        if recaptured != values {
+            return None;
+        }
+        return verified_instantiation(inst);
     }
     let replacements = derive_goal_replacements(&workflow.goal, new_goal)?;
-    apply_replacements(workflow, &replacements).ok()
+    let inst = apply_replacements(workflow, &replacements).ok()?;
+    // Literal structure already matched during derivation; exact equality
+    // catches an incorrect global substitution in any goal token.
+    if inst.goal != new_goal {
+        return None;
+    }
+    verified_instantiation(inst)
 }
 
 /// Convenience for slot maps from borrowed pairs.
@@ -695,7 +735,9 @@ impl NegativeMemory {
         self.save_to(&negative_path())
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+    /// Encodes and atomically writes the store. The caller holds the store
+    /// lock when this write is the second half of a read-modify-write.
+    fn write_to(&self, path: &Path) -> Result<(), String> {
         let encoded: Vec<Value> = self
             .entries
             .iter()
@@ -708,13 +750,19 @@ impl NegativeMemory {
                 })
             })
             .collect();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        std::fs::write(&tmp, json!({"entries": encoded}).to_string())
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        write_atomically(path, &json!({"entries": encoded}).to_string())
+    }
+
+    /// Writes this whole memory to `path`, replacing the store. The write is
+    /// serialized against other writers by the store lock and is atomic.
+    ///
+    /// This replaces the on-disk state with `self`: a caller that loaded the
+    /// store earlier and edited the copy can clobber entries another process
+    /// added meanwhile. Long-running writers should use [`update_negative_at`]
+    /// instead, which re-loads under the lock at update time.
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        let _lock = StoreLock::acquire(path)?;
+        self.write_to(path)
     }
 
     /// Records a failed step. Returns false for an empty key. The store stays
@@ -793,12 +841,37 @@ impl NegativeMemory {
     }
 }
 
-/// Persisted convenience: record one failed step in the store at `path`.
-pub fn record_failure_at(path: &Path, key: &str, reason: &str) -> Result<(), String> {
+/// Locked read-modify-write update of the negative-memory store at `path`.
+///
+/// The store lock is held while the current on-disk state is loaded, while
+/// `f` runs against that fresh copy, and while the result is written back
+/// atomically — concurrent processes therefore merge their failures instead
+/// of clobbering each other with a stale whole copy. The write is skipped
+/// when `f` left the memory unchanged. Returns `f`'s result.
+///
+/// Long-running writers (the planner) should use this instead of loading once
+/// with [`NegativeMemory::load_from`] and later calling
+/// [`NegativeMemory::save_to`]: the load happens under the lock at update
+/// time, never from a stale snapshot.
+pub fn update_negative_at<T>(
+    path: &Path,
+    f: impl FnOnce(&mut NegativeMemory) -> T,
+) -> Result<T, String> {
+    let _lock = StoreLock::acquire(path)?;
     let mut memory = NegativeMemory::load_from(path);
-    if memory.record(key, reason) {
-        memory.save_to(path)?;
+    let before = memory.clone();
+    let out = f(&mut memory);
+    if memory != before {
+        memory.write_to(path)?;
     }
+    Ok(out)
+}
+
+/// Persisted convenience: record one failed step in the store at `path`. The
+/// load-record-store cycle runs under the store lock, so concurrent recorders
+/// merge instead of losing each other's entries.
+pub fn record_failure_at(path: &Path, key: &str, reason: &str) -> Result<(), String> {
+    update_negative_at(path, |memory| memory.record(key, reason))?;
     Ok(())
 }
 
@@ -855,6 +928,7 @@ fn template_step(
     let text = template_field(a.text.as_deref(), b.text.as_deref(), "text", slots)?;
     let query = template_field(a.query.as_deref(), b.query.as_deref(), "query", slots)?;
     let url = template_field(a.url.as_deref(), b.url.as_deref(), "url", slots)?;
+    let path = template_field(a.path.as_deref(), b.path.as_deref(), "path", slots)?;
     let app = template_field(a.app.as_deref(), b.app.as_deref(), "app", slots)?;
     let to = template_field(a.to.as_deref(), b.to.as_deref(), "to", slots)?;
     let key = template_field(a.key.as_deref(), b.key.as_deref(), "key", slots)?;
@@ -879,6 +953,7 @@ fn template_step(
         to,
         query,
         url,
+        path,
     })
 }
 
@@ -1216,6 +1291,15 @@ mod tests {
             derive_goal_replacements("Add \"Milk\" and \"Milk\"", "Add \"Bread\" and \"Eggs\"")
                 .is_none()
         );
+        // An unchanged occurrence must not hide a conflicting later mapping.
+        assert!(
+            derive_goal_replacements("Add \"Milk\" and \"Milk\"", "Add \"Milk\" and \"Bread\"")
+                .is_none()
+        );
+        assert!(
+            derive_goal_replacements("Add \"Milk\" and \"Milk\"", "Add \"Bread\" and \"Milk\"")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1229,6 +1313,7 @@ mod tests {
                 text: Some("Buy \"Milk\"".into()),
                 query: Some("q \"Milk\"".into()),
                 url: Some("https://x.test/\"Milk\"".into()),
+                path: Some("/tmp/\"Milk\".txt".into()),
                 app: Some("\"Milk\" app".into()),
                 to: Some("\"Milk\"".into()),
                 key: Some("\"Milk\"".into()),
@@ -1243,6 +1328,7 @@ mod tests {
         assert_eq!(s.text.as_deref(), Some("Buy \"Bread\""));
         assert_eq!(s.query.as_deref(), Some("q \"Bread\""));
         assert_eq!(s.url.as_deref(), Some("https://x.test/\"Bread\""));
+        assert_eq!(s.path.as_deref(), Some("/tmp/\"Bread\".txt"));
         assert_eq!(s.app.as_deref(), Some("\"Bread\" app"));
         assert_eq!(s.to.as_deref(), Some("\"Bread\""));
         assert_eq!(s.key.as_deref(), Some("\"Bread\""));
@@ -1364,5 +1450,68 @@ mod tests {
         let mut missing_field = b.clone();
         missing_field.steps[0].app = None;
         assert!(induce_template(&a, &missing_field).is_none());
+    }
+
+    #[test]
+    fn concurrent_record_failure_at_merges_instead_of_clobbering() {
+        let path = temp("concurrent-negative");
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    record_failure_at(&path, &format!("app: step {t}"), "failed").unwrap();
+                });
+            }
+        });
+        let mem = NegativeMemory::load_from(&path);
+        assert_eq!(mem.len(), 8, "no recorded failure may be lost");
+        for t in 0..8 {
+            assert!(mem.query(&format!("app: step {t}")).is_some());
+        }
+
+        // The same key from many threads: every increment survives.
+        let path = temp("concurrent-negative-count");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    record_failure_at(&path, "app: shared", "failed").unwrap();
+                });
+            }
+        });
+        let mem = NegativeMemory::load_from(&path);
+        assert_eq!(mem.query("app: shared").unwrap().count, 8);
+    }
+
+    #[test]
+    fn update_negative_at_reloads_under_the_lock_and_skips_noop_writes() {
+        let path = temp("update-negative");
+        // A closure that changes nothing neither creates nor rewrites the store.
+        let changed = update_negative_at(&path, |m| m.record("   ", "empty")).unwrap();
+        assert!(!changed);
+        assert!(!path.exists(), "a no-op update writes nothing");
+
+        // The closure sees the fresh on-disk state, not a stale snapshot.
+        record_failure_at(&path, "app: one", "first").unwrap();
+        let saw_fresh = update_negative_at(&path, |m| {
+            let fresh = m.query("app: one").is_some();
+            m.record("app: two", "second");
+            fresh
+        })
+        .unwrap();
+        assert!(saw_fresh, "closure ran against the freshly loaded store");
+        assert_eq!(NegativeMemory::load_from(&path).len(), 2);
+
+        // Concurrent updaters merge instead of clobbering.
+        let path = temp("update-negative-concurrent");
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    update_negative_at(&path, |m| m.record(&format!("key {t}"), "r")).unwrap();
+                });
+            }
+        });
+        assert_eq!(NegativeMemory::load_from(&path).len(), 8);
     }
 }

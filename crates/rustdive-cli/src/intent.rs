@@ -2812,17 +2812,17 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
                 let pid = front_pid();
                 match pid {
                     None => (false, "No window: no app in front".into()),
-                    Some(pid) => {
-                        let scale = rustdive_mac::display_info()
-                            .map(|d| d.scale)
-                            .unwrap_or_default();
-                        match rustdive_mac::ax::AppHandle::attach(pid, scale)
-                            .and_then(|h| h.raise_window(title))
-                        {
-                            Ok(shown) => (true, format!("Window {shown}")),
-                            Err(e) => (false, format!("Window {title}: {e}")),
+                    Some(pid) => match rustdive_mac::display_scale_checked() {
+                        Ok(scale) => {
+                            match rustdive_mac::ax::AppHandle::attach(pid, scale)
+                                .and_then(|h| h.raise_window(title))
+                            {
+                                Ok(shown) => (true, format!("Window {shown}")),
+                                Err(e) => (false, format!("Window {title}: {e}")),
+                            }
                         }
-                    }
+                        Err(error) => (false, format!("Window {title}: {error}")),
+                    },
                 }
             }
             Step::Show { goal, shape, color } => {
@@ -2939,9 +2939,13 @@ pub fn execute_steps(steps: &[Step], summary: &str, prefix: Vec<Done>) -> Outcom
 /// cannot land in a search box; answered from the tree, fail-closed when the
 /// window cannot be read.
 fn focused_text_field(pid: i32) -> bool {
-    let scale = rustdive_mac::display_info()
-        .map(|d| d.scale)
-        .unwrap_or_default();
+    let scale = match rustdive_mac::display_scale_checked() {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
     let Ok(handle) = rustdive_mac::ax::AppHandle::attach(pid, scale) else {
         return false;
     };

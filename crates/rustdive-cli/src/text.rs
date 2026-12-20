@@ -20,7 +20,8 @@
 //! has to be in front, so it goes through the service. What proves that it
 //! arrived is a second, fresh tree — the same read the first question uses.
 
-use rustdive_core::{DisplayInfo, Node, NodeId};
+use rustdive_core::{DisplayInfo, Node};
+use rustdive_mac::ax::native::FocusProof;
 use rustdive_mac::ax::{AppHandle, AxTree, Cf};
 
 /// Roles that can hold typed text.
@@ -45,7 +46,13 @@ const LISTED_FIELDS: usize = 8;
 /// so the convenience costs nothing. Typing always needs a pid.
 pub fn run(pid: Option<i32>, focus_only: bool, json: bool, limit: Option<usize>) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     let started = std::time::Instant::now();
     let captured = match pid {
@@ -367,8 +374,11 @@ impl Hit {
 }
 
 /// Can this node take typed text?
-fn is_text_input(node: &Node) -> bool {
-    TEXT_ROLES.contains(&node.role.as_str())
+pub(crate) fn is_text_input(node: &Node) -> bool {
+    // Secure role-form fields must resolve as fields so the caller reaches the
+    // explicit secure refusal instead of treating them as generic controls.
+    node.is_secure()
+        || TEXT_ROLES.contains(&node.role.as_str())
         // `AXSearchField` as a subrole on some other role is a search field on
         // most systems — but not on all: measured in the Finder toolbar, the
         // button that *opens* the search field carries exactly this subrole, and
@@ -661,6 +671,19 @@ fn verify(before: Option<&str>, after: Option<&str>, text: &str) -> Verified {
     compare(before, after, text)
 }
 
+/// Tri-state verification for native typing: unreadable stays `None`, a real
+/// negative comparison is `Some(false)`, and only proof is `Some(true)`.
+pub(crate) fn verification_outcome(
+    before: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+) -> Option<bool> {
+    match verify(before, after, text) {
+        Verified::Unreadable(_) => None,
+        result => Some(result.passed()),
+    }
+}
+
 /// Prints the comparison and says whether it passed.
 fn report(before: Option<&str>, after: Option<&str>, text: &str) -> bool {
     println!(
@@ -738,10 +761,13 @@ impl Way {
 struct FocusAttempt {
     /// What was tried, in order, with the reason for every refusal.
     how: String,
-    confirmed: bool,
+    proof: FocusProof,
     /// The sequence ended because the tool is stopped — not because a way in
     /// failed. The caller has a different sentence for that.
     stopped: bool,
+    /// Whether any write, press, or click may already have fired. This decides
+    /// between a repairable refusal and a sent-but-unverified outcome.
+    effect_attempted: bool,
 }
 
 /// The three ways in, as one interface.
@@ -755,8 +781,9 @@ trait Seat {
     fn write(&self, node: &Node) -> Step;
     fn press(&self, node: &Node) -> Step;
     fn click(&self, node: &Node) -> Step;
-    /// Does this node hold the keyboard focus now?
-    fn confirms(&self, node: &Node) -> bool;
+    /// Does this exact element hold the keyboard focus now? Unknown is not
+    /// false: it stops the sequence instead of authorizing another event.
+    fn proof(&self, node: &Node) -> FocusProof;
     /// Is the tool stopped? Asked before every way in, because each of them
     /// changes something on the person's screen.
     fn stopped(&self) -> bool;
@@ -783,50 +810,64 @@ trait Seat {
 /// action on an element that is gone and a click that missed all look alike from
 /// the return value. A focus that cannot be confirmed is not typed into.
 fn focus_with(seat: &dyn Seat, node: &Node) -> FocusAttempt {
-    // Asked, not assumed. A node's `focused` flag is what the app says about its
-    // own elements, and it can be a lie about the keyboard: measured in Safari,
-    // the web view reported its text area as focused while the address field of
-    // the same window held the keyboard, and the characters meant for the text
-    // area landed in the address bar. The check costs two round trips and closes
-    // that hole, because "already focused" is only believed when the app names
-    // this element as the one that has the focus.
-    if seat.confirms(node) {
+    // The application must name this exact element. A tree flag, a role, or a
+    // label is not a focus proof. Unknown stops before another way in; a known
+    // Different element may be followed by a fresh, guarded way in.
+    let initial = seat.proof(node);
+    if initial == FocusProof::Confirmed {
         return FocusAttempt {
             how: "already focused".to_string(),
-            confirmed: true,
+            proof: initial,
             stopped: false,
+            effect_attempted: false,
+        };
+    }
+    if initial == FocusProof::Unknown {
+        return FocusAttempt {
+            how: "focus unknown".to_string(),
+            proof: initial,
+            stopped: false,
+            effect_attempted: false,
         };
     }
 
     let mut tried: Vec<String> = Vec::new();
+    let mut effect_attempted = false;
     for way in [Way::Write, Way::Press, Way::Click] {
-        // Asked before every step, not once at the top. A stop can arrive
-        // between the walk that named the field and the event that focuses it —
-        // and a click is a real event on the person's screen, while a press and
-        // a focus write change it too. Before this, the stop reached only the
-        // typing, so a stopped system still took the click and then refused the
-        // keystrokes.
         if seat.stopped() {
-            // What was tried stays in the line: "AXFocused write, then AXPress
-            // refused" says where the stop arrived, and a bare "refused" would
-            // not.
             let mut how = tried.clone();
             how.push(format!("{} refused — the brake is set", way.word()));
             return FocusAttempt {
                 how: how.join(", then "),
-                confirmed: false,
+                proof: FocusProof::Different,
                 stopped: true,
+                effect_attempted,
             };
         }
-        let Some(word) = way.take(seat, node).word(way.word()) else {
+        let step = way.take(seat, node);
+        if !matches!(step, Step::Unavailable) {
+            effect_attempted = true;
+        }
+        let Some(word) = step.word(way.word()) else {
             continue;
         };
         tried.push(word);
-        if seat.confirms(node) {
+        let proof = seat.proof(node);
+        if proof == FocusProof::Confirmed {
             return FocusAttempt {
                 how: tried.join(", then "),
-                confirmed: true,
+                proof,
                 stopped: false,
+                effect_attempted,
+            };
+        }
+        if proof == FocusProof::Unknown {
+            tried.push("focus unknown — no further event".to_string());
+            return FocusAttempt {
+                how: tried.join(", then "),
+                proof,
+                stopped: false,
+                effect_attempted,
             };
         }
     }
@@ -836,8 +877,9 @@ fn focus_with(seat: &dyn Seat, node: &Node) -> FocusAttempt {
         } else {
             tried.join(", then ")
         },
-        confirmed: false,
+        proof: FocusProof::Different,
         stopped: false,
+        effect_attempted,
     }
 }
 
@@ -913,35 +955,18 @@ impl Seat for Live<'_> {
         crate::serve::brake_is_set()
     }
 
-    fn confirms(&self, node: &Node) -> bool {
-        if let Some(state) = self.handle.focused_state() {
-            if state.is_the_node(node) {
-                return true;
+    fn proof(&self, node: &Node) -> FocusProof {
+        let Some(element) = self.element(node) else {
+            return FocusProof::Unknown;
+        };
+        let identity = match self.handle.focused_handle() {
+            Ok(Some(focused)) if focused.owner_pid() == Some(self.handle.pid()) => {
+                Some(focused.same_object(&element))
             }
-            if state.role != node.role || state.label != node.label {
-                // Something else holds the focus. That is an answer, and a walk
-                // would only confirm it.
-                return false;
-            }
-            // Same role and name in another place, or the same element after the
-            // focus moved it: the cheap read cannot separate those, and the tree
-            // can — by node ID, which is a path, not a name.
-        }
-        reports_focus(self.handle, node.id)
+            Ok(Some(_)) | Ok(None) | Err(_) => None,
+        };
+        FocusProof::from_identity(identity)
     }
-}
-
-/// Whether the node with this id carries `AXFocused` now.
-///
-/// A fresh walk, not the last one: whether an element took the focus is
-/// something to observe, not to assume from the action's return value — a press
-/// the system acknowledges and drops looks exactly like one that worked. It is
-/// the fallback, not the first check: `Live::confirms` asks the app which element
-/// holds the focus, which costs two round trips instead of a tree.
-fn reports_focus(handle: &AppHandle, id: NodeId) -> bool {
-    handle
-        .capture()
-        .is_ok_and(|tree| tree.nodes.iter().any(|n| n.id == id && n.focused))
 }
 
 /// `rustdive type --pid P --field NAME --text … [--verify]`.
@@ -956,7 +981,13 @@ pub fn type_into_field(pid: i32, name: &str, text: &str, verify_text: bool) -> b
     }
 
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     // Before anything is touched. Typing only lands in the app in front — the
     // service refuses otherwise — and focusing a field in a background window
@@ -1042,17 +1073,31 @@ pub fn type_into_field(pid: i32, name: &str, text: &str, verify_text: bool) -> b
         scale: scale.factor,
     };
     let focus = focus_with(&seat, node);
-    println!("Focus    {} · confirmed {}", focus.how, focus.confirmed);
+    println!(
+        "Focus    {} · confirmed {}",
+        focus.how,
+        focus.proof == FocusProof::Confirmed
+    );
     if focus.stopped {
-        // The same sentence the rest of the tool uses for a stop, and the step
-        // that was refused is the one named on the line above.
-        eprintln!("Stopped — nothing typed. Clear it with `rustdive stop --clear`.");
+        if focus.effect_attempted {
+            eprintln!(
+                "Stopped after a focus effect may have fired — outcome unverified; re-observe before any retry."
+            );
+        } else {
+            eprintln!("Stopped — nothing typed. Clear it with `rustdive stop --clear`.");
+        }
         return false;
     }
-    if !focus.confirmed {
-        eprintln!("The field did not take the focus — nothing typed: the keystroke");
-        eprintln!("would go to whatever holds it now.");
-        eprintln!("Focus it by hand and use: rustdive type --pid {pid} --text … --verify");
+    if focus.proof != FocusProof::Confirmed {
+        if focus.effect_attempted {
+            eprintln!(
+                "The focus effect was sent but not confirmed — no typing and no blind retry; re-observe first."
+            );
+        } else {
+            eprintln!("The field did not take the focus — nothing typed: the keystroke");
+            eprintln!("would go to whatever holds it now.");
+            eprintln!("Focus it by hand and use: rustdive type --pid {pid} --text … --verify");
+        }
         return false;
     }
 
@@ -1198,8 +1243,15 @@ pub struct FocusBefore {
 
 /// Reads the focused element's value. Used by the plain `type --verify`.
 pub fn read_focus(pid: i32) -> FocusBefore {
-    let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::display_scale_checked() {
+        Ok(scale) => scale,
+        Err(error) => {
+            return FocusBefore {
+                what: error,
+                value: None,
+            };
+        }
+    };
     let Ok(handle) = AppHandle::attach(pid, scale) else {
         return FocusBefore {
             what: "no connection".to_string(),
@@ -1417,6 +1469,15 @@ mod tests {
                 "{role} has to be a target"
             );
         }
+    }
+
+    #[test]
+    fn secure_role_form_resolves_as_a_field_for_the_explicit_refusal() {
+        let mut secure = field("AXSecureTextField", "Password", "secret", "");
+        secure.subrole.clear();
+        assert!(is_text_input(&secure));
+        assert!(secure.is_secure());
+        assert_eq!(secure.public_value(), "");
     }
 
     #[test]
@@ -1658,6 +1719,15 @@ mod tests {
         assert_eq!(verify(None, None, "hallo").tag(), "unverified");
         assert_eq!(verify(Some(""), Some("hallo"), "hallo").tag(), "true");
         assert_eq!(verify(Some(""), Some(""), "hallo").tag(), "false");
+        assert_eq!(verification_outcome(None, Some("hallo"), "hallo"), None);
+        assert_eq!(
+            verification_outcome(Some(""), Some("hallo"), "hallo"),
+            Some(true)
+        );
+        assert_eq!(
+            verification_outcome(Some("hallo"), Some("hallo"), "hallo"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1796,6 +1866,8 @@ mod tests {
         /// `Some(n)`: the brake comes down from the n-th attempt on. `0` is a
         /// stop that was already set before the first way in.
         stop_from: Option<usize>,
+        /// `Some(n)`: focus becomes unreadable from the n-th attempt on.
+        unknown_from: Option<usize>,
         attempts: std::cell::Cell<usize>,
         looks: std::cell::Cell<usize>,
     }
@@ -1806,6 +1878,7 @@ mod tests {
                 steps: [write, press, click],
                 takes,
                 stop_from: None,
+                unknown_from: None,
                 attempts: Default::default(),
                 looks: Default::default(),
             }
@@ -1817,6 +1890,10 @@ mod tests {
         /// The brake is set from the n-th attempt on.
         fn stopping_from(mut self, n: usize) -> Self {
             self.stop_from = Some(n);
+            self
+        }
+        fn unknown_from(mut self, n: usize) -> Self {
+            self.unknown_from = Some(n);
             self
         }
     }
@@ -1834,9 +1911,15 @@ mod tests {
             self.attempts.set(self.attempts.get() + 1);
             self.steps[2].clone()
         }
-        fn confirms(&self, _: &Node) -> bool {
+        fn proof(&self, _: &Node) -> FocusProof {
             self.looks.set(self.looks.get() + 1);
-            matches!(self.takes, Some(n) if self.attempts.get() >= n)
+            if matches!(self.unknown_from, Some(n) if self.attempts.get() >= n) {
+                FocusProof::Unknown
+            } else if matches!(self.takes, Some(n) if self.attempts.get() >= n) {
+                FocusProof::Confirmed
+            } else {
+                FocusProof::Different
+            }
         }
         fn stopped(&self) -> bool {
             matches!(self.stop_from, Some(n) if self.attempts.get() >= n)
@@ -1848,7 +1931,7 @@ mod tests {
     fn a_write_that_lands_ends_the_search() {
         let seat = Cue::writing();
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(attempt.confirmed);
+        assert!(attempt.proof == FocusProof::Confirmed);
         assert_eq!(attempt.how, "AXFocused write");
         assert_eq!(seat.attempts.get(), 1, "nothing else was tried");
         assert_eq!(
@@ -1869,7 +1952,10 @@ mod tests {
             Some(3),
         );
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(attempt.confirmed, "the click was confirmed");
+        assert!(
+            attempt.proof == FocusProof::Confirmed,
+            "the click was confirmed"
+        );
         assert!(
             attempt
                 .how
@@ -1892,7 +1978,7 @@ mod tests {
     fn a_press_is_not_offered_where_it_is_missing() {
         let seat = Cue::new(Step::Unavailable, Step::Unavailable, Step::Done, Some(3));
         let attempt = focus_with(&seat, &field("AXTextField", "probe.txt", "", ""));
-        assert!(attempt.confirmed);
+        assert!(attempt.proof == FocusProof::Confirmed);
         assert_eq!(attempt.how, "click");
     }
 
@@ -1902,12 +1988,30 @@ mod tests {
     fn a_focus_nobody_confirms_is_not_a_focus() {
         let seat = Cue::new(Step::Done, Step::Done, Step::Done, None);
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(!attempt.confirmed);
+        assert!(attempt.proof != FocusProof::Confirmed);
         assert_eq!(attempt.how, "AXFocused write, then AXPress, then click");
         assert_eq!(
             seat.looks.get(),
             4,
             "one look before, and one after every way in"
+        );
+    }
+
+    #[test]
+    fn unknown_focus_stops_before_any_further_way() {
+        let seat = Cue::new(Step::Done, Step::Done, Step::Done, None).unknown_from(0);
+        let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
+        assert_eq!(attempt.proof, FocusProof::Unknown);
+        assert_eq!(seat.attempts.get(), 0, "unknown focus authorizes no event");
+        assert_eq!(seat.looks.get(), 1);
+
+        let after_write = Cue::new(Step::Done, Step::Done, Step::Done, None).unknown_from(1);
+        let attempt = focus_with(&after_write, &field("AXTextField", "Search", "", ""));
+        assert_eq!(attempt.proof, FocusProof::Unknown);
+        assert_eq!(
+            after_write.attempts.get(),
+            1,
+            "no press or click after unknown"
         );
     }
 
@@ -1921,7 +2025,7 @@ mod tests {
         let mut node = field("AXTextField", "Search", "", "");
         node.focused = true;
         let attempt = focus_with(&seat, &node);
-        assert!(attempt.confirmed);
+        assert!(attempt.proof == FocusProof::Confirmed);
         assert_eq!(attempt.how, "already focused");
         assert_eq!(seat.attempts.get(), 0, "nothing was attempted");
         assert_eq!(seat.looks.get(), 1, "and it was looked at once");
@@ -1934,7 +2038,7 @@ mod tests {
     fn a_stopped_tool_does_not_even_focus() {
         let seat = Cue::writing().stopping_from(0);
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(!attempt.confirmed);
+        assert!(attempt.proof != FocusProof::Confirmed);
         assert!(attempt.stopped, "the caller needs a stop, not a miss");
         assert_eq!(attempt.how, "AXFocused write refused — the brake is set");
         assert_eq!(seat.attempts.get(), 0, "no write, no press, no click");
@@ -1951,7 +2055,7 @@ mod tests {
     fn the_brake_is_asked_again_before_the_press() {
         let seat = Cue::new(Step::Done, Step::Done, Step::Done, None).stopping_from(1);
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(!attempt.confirmed);
+        assert!(attempt.proof != FocusProof::Confirmed);
         assert!(attempt.stopped);
         assert_eq!(
             attempt.how, "AXFocused write, then AXPress refused — the brake is set",
@@ -1970,7 +2074,7 @@ mod tests {
             Some(3),
         );
         let attempt = focus_with(&seat, &field("AXTextField", "Search", "", ""));
-        assert!(attempt.confirmed);
+        assert!(attempt.proof == FocusProof::Confirmed);
         assert!(!attempt.stopped);
         assert_eq!(attempt.how, "AXFocused write refused: no, then click");
     }
@@ -1983,7 +2087,10 @@ mod tests {
         let mut node = field("AXTextField", "Search", "", "");
         node.focused = true;
         let attempt = focus_with(&seat, &node);
-        assert!(!attempt.confirmed, "nothing confirmed the focus");
+        assert!(
+            attempt.proof != FocusProof::Confirmed,
+            "nothing confirmed the focus"
+        );
         assert_eq!(attempt.how, "AXFocused write, then click");
     }
 

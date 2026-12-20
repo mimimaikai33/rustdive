@@ -126,6 +126,12 @@ fn main() -> ExitCode {
     let mut naechste_abfrage = Instant::now();
 
     loop {
+        if objc::nimm_quit() {
+            match rustdive::session::quit_current_bundle() {
+                Ok(_) => return ExitCode::SUCCESS,
+                Err(e) => eprintln!("RustDive could not finish quitting: {e}"),
+            }
+        }
         #[cfg(target_os = "macos")]
         if let Some(r) = ring.as_mut() {
             r.tick(&ring_path);

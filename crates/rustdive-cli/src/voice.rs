@@ -106,24 +106,66 @@ fn kokoro_python() -> Option<PathBuf> {
     python_for("RUSTDIVE_KOKORO_PYTHON", "kokoro-v4")
 }
 
-/// The worker script: in the bundle's Resources, next to the binary, or the
-/// source tree's `scripts/voice_worker.py`.
-pub fn worker_script() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUSTDIVE_TTS_SCRIPT") {
-        let p = PathBuf::from(p);
-        return exists(&p).then_some(p);
+fn is_app_bundle(bundle: &Path) -> bool {
+    let Some(macos) = bundle.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !macos.eq_ignore_ascii_case("MacOS") {
+        return false;
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("../Resources/voice_worker.py"));
-        candidates.push(dir.join("voice_worker.py"));
+    let Some(contents) = bundle.parent() else {
+        return false;
+    };
+    if contents.file_name().and_then(|name| name.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents
+        .parent()
+        .and_then(Path::extension)
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+}
+
+fn explicit_worker_script() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("RUSTDIVE_TTS_SCRIPT")?);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    if !exists(&absolute) {
+        return None;
+    }
+    Some(absolute.canonicalize().unwrap_or(absolute))
+}
+
+/// Worker script locations derived from the running executable, never from a
+/// relative path or a compile-time checkout. Session quit uses this same list.
+pub fn worker_script_candidates(bundle: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        bundle.join("../Resources/voice_worker.py"),
+        bundle.join("voice_worker.py"),
+    ];
+    if let Some(explicit) = explicit_worker_script() {
+        candidates.push(explicit);
+    }
+    if !is_app_bundle(bundle) {
+        candidates.push(bundle.join("../../scripts/voice_worker.py"));
     }
     candidates
-        .push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/voice_worker.py"));
-    candidates.push(PathBuf::from("scripts/voice_worker.py"));
-    candidates.into_iter().find(|c| exists(c))
+}
+
+/// The worker script: in the bundle's Resources, next to the binary, or the
+/// source tree derived from that binary's runtime location.
+pub fn worker_script() -> Option<PathBuf> {
+    if std::env::var_os("RUSTDIVE_TTS_SCRIPT").is_some() {
+        return explicit_worker_script();
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    worker_script_candidates(dir)
+        .into_iter()
+        .find(|candidate| exists(candidate))
 }
 
 fn engine_ready(engine: Engine) -> bool {

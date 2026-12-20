@@ -1,5 +1,10 @@
 # Local planner A/B: qwen3.5:4b vs ahmadwaqar/holo-3.1:4b-q4 on TaskFixture
 
+The earlier runs below are historical: at that binary, an unset vision variable
+meant thin-tree `auto`. The current default is text-first for ordinary control
+goals; explicit `auto` retains the old behavior. The latest small-sample
+comparison and the no-secondary fallback fix are recorded at the end.
+
 Measured on 2026-12-19 on the local M4 MacBook (16 GB), macOS 27.2.1, with
 `rustdive 0.0.24` (`target/release/rustdive`, built at HEAD `57bbab3`) and the
 AppKit fixture `bench/.build/TaskFixture` from `bench/fixture.swift`.
@@ -51,8 +56,8 @@ RUSTDIVE_PLANNER_FALLBACK=off
 ```
 
 No remote endpoint was configured or used; `RUSTDIVE_PLANNER_SHOT` was unset;
-`RUSTDIVE_PLANNER_VISION` was unset (auto), so the thin fixture tree could
-attach the local Set-of-Mark screenshot path. The real journal mtime was
+At that binary `RUSTDIVE_PLANNER_VISION` was unset, which then meant `auto`, so
+the thin fixture tree could attach the local Set-of-Mark screenshot path. The real journal mtime was
 verified unchanged; temporary dirs were removed and fixtures terminated.
 
 ## Per-run results
@@ -187,3 +192,33 @@ unrequested text into the focused `Name` field (`"New Task"`), so exact-state
 cleanliness still fails even though the minimal oracle passes; holo no longer
 timed out here but still began with a red `Name` click. Prompt/model
 compatibility remains the decisive factor.
+
+## Current working-tree check (2026-12-19)
+
+The current debug binary was measured through the same isolated
+`bench/planner_ab.py` run function, with a fresh fixture and state file per run,
+`RUSTDIVE_PLANNER_FALLBACK=off`, local `127.0.0.1:11434` only, and the external
+oracle `count == 1 && saved == true`. These are small, sequential samples on one
+fixture; model warmth and endpoint load varied, so they are not a statistically
+valid speed or quality ranking.
+
+| Binary / vision mode | qwen3.5:4b | ahmadwaqar/holo-3.1:4b-q4 |
+|---|---|---|
+| Before the latest fixes, explicit `auto` | 0/3 oracle successes; invented type refusals | 0/1; no-secondary image-fallback error |
+| Before the latest fixes, explicit `off` | 3/3 successes, `done` | 1/1 success, `done` |
+| Fallback fix plus the later-reverted repair-prompt experiment, explicit `auto` | 0/2 successes; invented type refusals | 0/1; red steps, but no fallback crash |
+| New unset, text-first default | 2/2 successes, `done`; wall 20724.0 / 4935.3 ms | 0/1; local text request timed out after 20370.1 ms with fallback disabled |
+
+The no-secondary image failure was fixed in `FallbackModel`: it no longer
+latches the primary off when no secondary exists, so the planner's text repair
+can ask the primary. The full-loop regression is
+`image_failure_without_a_secondary_still_repairs_with_primary_text`. The default
+change is deliberately narrow: unset vision attaches screenshots for explicit
+visual goals, explicit `auto` retains thin-tree screenshots, `on` forces them,
+and `off` disables them. The holo timeout is retained as a negative result, not
+hidden by a success claim.
+
+A 256-vs-512 output-token A/B was **not** run: `llm.rs` hardcodes 512 for text,
+image and `/completion`, with no planner-scoped control. Changing those lines
+would alter every model role, so no token-limit or speedup claim is made. Real
+Safari/Mail Automation consent flows and a 30-minute daily-use soak were not run.

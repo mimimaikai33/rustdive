@@ -20,6 +20,8 @@ use std::collections::HashMap;
 
 use rustdive_core::{Node, NodeId, Rect, Scale, SourceError};
 
+pub mod native;
+
 type CFTypeRef = *const std::ffi::c_void;
 type CFStringRef = *const std::ffi::c_void;
 type CFArrayRef = *const std::ffi::c_void;
@@ -75,6 +77,7 @@ struct CGSize {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     pub(crate) fn AXUIElementCreateApplication(pid: Pid) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut Pid) -> AXError;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, seconds: f32) -> AXError;
     fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
@@ -107,6 +110,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFArrayGetTypeID() -> CFTypeID;
@@ -151,6 +155,18 @@ unsafe extern "C" {
 /// A CFTypeRef that is released on drop.
 pub struct Cf(CFTypeRef);
 
+impl Clone for Cf {
+    fn clone(&self) -> Self {
+        self.retained()
+    }
+}
+
+impl std::fmt::Debug for Cf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cf").field(&(self.0 as usize)).finish()
+    }
+}
+
 // SAFETY: a CFTypeRef is a reference-counted, immutable handle. The
 // Accessibility functions we call on it are allowed from any thread according
 // to Apple's documentation; they do not demand the main thread like AppKit
@@ -182,6 +198,21 @@ impl Cf {
 
     pub(crate) fn raw(&self) -> CFTypeRef {
         self.0
+    }
+
+    /// Whether two retained handles denote the same CF object. This is an
+    /// identity comparison, not a comparison of role, label, or frame.
+    pub fn same_object(&self, other: &Cf) -> bool {
+        // SAFETY: both handles are live and retained by their owners.
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+
+    /// The process that owns an AX element. Non-AX CF objects return None.
+    pub fn owner_pid(&self) -> Option<Pid> {
+        let mut pid = 0;
+        // SAFETY: the handle is live; AXUIElementGetPid writes one integer.
+        let code = unsafe { AXUIElementGetPid(self.0, &mut pid) };
+        (code == 0 && pid > 0).then_some(pid)
     }
 
     fn type_id(&self) -> CFTypeID {
@@ -300,6 +331,59 @@ unsafe fn attr(element: AXUIElementRef, name: &str) -> Option<Cf> {
 
 unsafe fn attr_string(element: AXUIElementRef, name: &str) -> Option<String> {
     unsafe { attr(element, name).and_then(|v| v.as_string()) }
+}
+
+/// The three successful outcomes of a strict attribute read. In particular,
+/// `kAXErrorNoValue` is authoritative absence, while a successful null return
+/// is anomalous and must not be silently treated as proof that an attribute is
+/// absent. Native security decisions need that distinction.
+pub(crate) enum StrictAttr {
+    Absent,
+    Present(Cf),
+    Null,
+}
+
+/// A strict attribute read: an AX error is not the same thing as an attribute
+/// that is absent. Native guards use this so an unreadable focus or window can
+/// never turn into a fallback tree or a successful-looking empty value.
+pub(crate) unsafe fn attr_strict(
+    element: AXUIElementRef,
+    name: &str,
+) -> Result<StrictAttr, SourceError> {
+    unsafe {
+        let key = cfstring(name)
+            .ok_or_else(|| SourceError::Os(format!("{name} cannot be represented")))?;
+        let mut value: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(element, key.raw(), &mut value);
+        if err == -25212 {
+            // kAXErrorNoValue: the attribute exists but has no value. This is
+            // deliberately different from an empty CFString and from an AX
+            // messaging/permission failure.
+            return Ok(StrictAttr::Absent);
+        }
+        if err != 0 {
+            return Err(SourceError::Os(format!(
+                "AX attribute {name} failed with error {err}"
+            )));
+        }
+        if value.is_null() {
+            return Ok(StrictAttr::Null);
+        }
+        Cf::new(value)
+            .map(StrictAttr::Present)
+            .ok_or_else(|| SourceError::Os(format!("AX attribute {name} returned no value")))
+    }
+}
+
+/// Compatibility view for readers that only need value-or-absent. Security
+/// decisions use `attr_strict` directly so successful null stays distinguishable.
+unsafe fn attr_result(element: AXUIElementRef, name: &str) -> Result<Option<Cf>, SourceError> {
+    unsafe {
+        match attr_strict(element, name)? {
+            StrictAttr::Absent | StrictAttr::Null => Ok(None),
+            StrictAttr::Present(value) => Ok(Some(value)),
+        }
+    }
 }
 
 /// Reads several attributes in ONE XPC round trip.
@@ -469,6 +553,17 @@ const CF_NUMBER_FLOAT64: i32 = 6;
 /// anchor anyway: it is sorted from front to back, and the first normal window
 /// (layer 0) belongs to the app the user is looking at.
 unsafe fn frontmost_app() -> Option<(Pid, String)> {
+    unsafe { frontmost_app_matching(false) }
+}
+
+/// The application that is actually in front. Unlike the picker, a security
+/// guard must not skip this process: if RustDive's own panel is frontmost, a
+/// target app behind it is not a valid destination for mouse or keyboard input.
+unsafe fn frontmost_app_for_guard() -> Option<(Pid, String)> {
+    unsafe { frontmost_app_matching(true) }
+}
+
+unsafe fn frontmost_app_matching(include_own: bool) -> Option<(Pid, String)> {
     unsafe {
         let list = Cf::new(CGWindowListCopyWindowInfo(
             CG_WINDOW_LIST_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP,
@@ -482,7 +577,7 @@ unsafe fn frontmost_app() -> Option<(Pid, String)> {
             ) else {
                 continue;
             };
-            if layer != 0 || pid <= 0 || pid == std::process::id() as Pid {
+            if layer != 0 || pid <= 0 || (!include_own && pid == std::process::id() as Pid) {
                 continue;
             }
             if !is_real_window(dict_size(&w, KCG_WINDOW_BOUNDS)) {
@@ -624,6 +719,10 @@ pub enum WindowScope {
     Focused,
     /// Every window of the app.
     All,
+    /// Only the application-reported focused AX window. Missing attributes,
+    /// AX errors, and empty window lists are errors; there is deliberately no
+    /// all-windows or application-root fallback in this scope.
+    FocusedStrict,
 }
 
 /// Result of a walk.
@@ -631,6 +730,9 @@ pub struct AxTree {
     pub app_id: String,
     pub pid: Pid,
     pub nodes: Vec<Node>,
+    /// Nodes inside an `AXWebArea`, including the web root itself. Browser
+    /// chrome such as the address and find bars is deliberately not included.
+    pub web_node_ids: Vec<NodeId>,
     /// Was cut off by the depth or node cap?
     pub truncated: bool,
     /// Did an element die or fail to answer during the walk? An incomplete tree
@@ -646,6 +748,43 @@ pub struct AxTree {
     /// Nodes without a role and without area: pure logic nodes, not a defect.
     pub blank: usize,
     pub timings: Timings,
+    /// The exact focused AX window root for a `FocusedStrict` capture. Normal
+    /// captures leave this None; native effects require a retained root handle
+    /// and compare it with CFEqual on every fresh guard.
+    pub ax_root: Option<Cf>,
+}
+
+fn is_web_area(role: &str, subrole: &str) -> bool {
+    role == "AXWebArea" || subrole == "AXWebArea"
+}
+
+fn web_context(ancestor: bool, role: &str, subrole: &str) -> bool {
+    ancestor || is_web_area(role, subrole)
+}
+
+impl AxTree {
+    /// The captured nodes that belong to web content, not browser chrome.
+    pub fn web_nodes(&self) -> Vec<&Node> {
+        let ids: std::collections::HashSet<NodeId> = self.web_node_ids.iter().copied().collect();
+        self.nodes
+            .iter()
+            .filter(|node| ids.contains(&node.id))
+            .collect()
+    }
+
+    /// Whether this capture proves readable web content in one complete window.
+    /// This is an AX readiness statement, not `document.readyState`.
+    pub fn web_content_ready(&self) -> bool {
+        !self.degraded
+            && !self.truncated
+            && self.windows == 1
+            && self.windows_read == 1
+            && self.ax_root.is_some()
+            && self
+                .web_nodes()
+                .into_iter()
+                .any(|node| is_web_area(&node.role, &node.subrole) && node.bounds.area() > 0.0)
+    }
 }
 
 // `AXChildren` travels with the rest on purpose. It was a separate call per
@@ -949,6 +1088,36 @@ fn live_state(element: &Cf, scale: Scale) -> Option<NodeState> {
     Some(state)
 }
 
+/// Bulk AX reads collapse an unreadable optional subrole to an empty string.
+/// Strict native trees therefore never expose bulk values for text-input
+/// roles: a secure field must not become readable merely because its subrole
+/// was temporarily unavailable. The exact native target reads its value later
+/// through the strict security gate in `ax::native` instead.
+fn bulk_text_input(role: &str, subrole: &str) -> bool {
+    ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+        .iter()
+        .any(|candidate| role.eq_ignore_ascii_case(candidate))
+        || role.eq_ignore_ascii_case("AXSecureTextField")
+        || subrole.eq_ignore_ascii_case("AXSecureTextField")
+        || (subrole.eq_ignore_ascii_case("AXSearchField") && !role.eq_ignore_ascii_case("AXButton"))
+}
+
+fn redact_strict_node(node: &mut Node) {
+    // An empty role is also unreadable evidence, not proof that a value is
+    // safe to publish. Non-text values with an established role remain useful
+    // for ordinary page observation. Secure role and subrole forms both count.
+    if node.role.trim().is_empty() || node.is_secure() || bulk_text_input(&node.role, &node.subrole)
+    {
+        node.value.clear();
+    }
+}
+
+fn redact_strict_tree(tree: &mut AxTree) {
+    for node in &mut tree.nodes {
+        redact_strict_node(node);
+    }
+}
+
 pub struct AppHandle {
     pid: Pid,
     app: Cf,
@@ -970,6 +1139,7 @@ pub struct AppHandle {
 impl AppHandle {
     /// Opens the connection. This is the expensive part.
     pub fn attach(pid: Pid, scale: Scale) -> Result<Self, SourceError> {
+        let scale = scale.validate().map_err(SourceError::Os)?;
         // SAFETY: pure construction plus setting the timeout.
         unsafe {
             let app_id = app_path(pid);
@@ -1031,7 +1201,10 @@ impl AppHandle {
         // The last walk is the only one whose handles count. After a failure
         // nothing stays behind: half trees are no foundation.
         match tree {
-            Ok(t) => {
+            Ok(mut t) => {
+                if scope == WindowScope::FocusedStrict {
+                    redact_strict_tree(&mut t);
+                }
                 *self.last_elements.borrow_mut() = elements;
                 Ok(t)
             }
@@ -1041,6 +1214,68 @@ impl AppHandle {
             }
         }
     }
+
+    /// Capture only the application-reported focused window, with no fallback.
+    pub fn capture_strict(&self) -> Result<AxTree, SourceError> {
+        self.capture_scoped(false, WindowScope::FocusedStrict)
+    }
+
+    /// Capture one exact element in the same strict walk that supplies its
+    /// window root. The returned handle is retained and belongs to this tree;
+    /// callers must not substitute a handle found by a later, looser walk.
+    pub fn capture_element_strict(&self, target: NodeId) -> Result<(AxTree, Cf), SourceError> {
+        let mut timings = Timings::default();
+        let mut elements = HashMap::new();
+        let mut found = None;
+        let mut tree = unsafe {
+            read_windows(
+                self,
+                false,
+                WindowScope::FocusedStrict,
+                &mut timings,
+                Some(target),
+                &mut found,
+                &mut elements,
+            )
+        }?;
+        redact_strict_tree(&mut tree);
+        let element = found.ok_or_else(|| {
+            SourceError::Os(format!(
+                "target node {target:?} was not present in the strict AX walk"
+            ))
+        })?;
+        *self.last_elements.borrow_mut() = elements;
+        Ok((tree, element))
+    }
+
+    /// The application-reported keyboard-focus element, preserving the
+    /// difference between missing and unreadable. `Ok(None)` is unknown focus,
+    /// not proof that another element has it.
+    pub fn focused_handle(&self) -> Result<Option<Cf>, SourceError> {
+        unsafe { attr_result(self.app.raw(), "AXFocusedUIElement") }
+    }
+}
+
+/// Decode a strict AXValue read. Only authoritative absence becomes `None`;
+/// an anomalous successful null is an error, never a post-effect state delta.
+fn value_from_strict(value: StrictAttr) -> Result<Option<String>, SourceError> {
+    match value {
+        StrictAttr::Absent => Ok(None),
+        StrictAttr::Null => Err(SourceError::Os(
+            "AXValue returned anomalous null; native value read refused".into(),
+        )),
+        StrictAttr::Present(value) => value
+            .as_string()
+            .map(Some)
+            .ok_or_else(|| SourceError::Os("AXValue is not a string".into())),
+    }
+}
+
+/// Read an AXValue for a native target without collapsing an empty string, an
+/// authoritative missing value, an anomalous null, and an AX error together.
+pub fn value_of(element: &Cf) -> Result<Option<String>, SourceError> {
+    let value = unsafe { attr_strict(element.raw(), "AXValue")? };
+    value_from_strict(value)
 }
 
 /// Picks the one window title that means `want`.
@@ -1190,11 +1425,26 @@ unsafe fn read_windows(
         // Windows are the scope: a node ID only counts within a window,
         // otherwise the same buttons collide across two windows.
         let t_windows = std::time::Instant::now();
-        let windows = attr(app.raw(), "AXWindows")
-            .and_then(|v| v.as_array_owned())
-            .unwrap_or_default();
+        let strict = scope == WindowScope::FocusedStrict;
+        let windows = if strict {
+            match attr_result(app.raw(), "AXWindows")? {
+                Some(value) => value
+                    .as_array_owned()
+                    .ok_or_else(|| SourceError::Os("AXWindows is not an array".into()))?,
+                None => Vec::new(),
+            }
+        } else {
+            attr(app.raw(), "AXWindows")
+                .and_then(|v| v.as_array_owned())
+                .unwrap_or_default()
+        };
         timings.windows_ms = t_windows.elapsed().as_secs_f64() * 1000.0;
         let windows_len = windows.len();
+        if strict && windows_len == 0 {
+            return Err(SourceError::Os(format!(
+                "{app_id} ({pid}) has no readable AXWindows; native capture refused"
+            )));
+        }
 
         // One extra call, and only for the scope that needs it: the focused
         // window is the one the person is looking at. Without a focused window —
@@ -1213,9 +1463,21 @@ unsafe fn read_windows(
                 Some(focused) => vec![focused],
                 None => windows,
             },
+            WindowScope::FocusedStrict => {
+                let focused = attr_result(app.raw(), "AXFocusedWindow")?.ok_or_else(|| {
+                    SourceError::Os("AXFocusedWindow is missing; native capture refused".into())
+                })?;
+                vec![focused]
+            }
         };
+        if strict && windows.len() != 1 {
+            return Err(SourceError::Os(
+                "native capture did not resolve exactly one focused AX window".into(),
+            ));
+        }
 
-        // No windows is no defect: the Dock and menu bar apps simply have none.
+        // No windows is no defect for ordinary reads: the Dock and menu bar
+        // apps simply have none. The strict scope returned above instead.
         let roots: Vec<(String, Cf)> = if windows.is_empty() {
             vec![(
                 "app".to_string(),
@@ -1238,10 +1500,16 @@ unsafe fn read_windows(
                 .collect()
         };
 
+        let ax_root = if strict {
+            roots.first().map(|(_, root)| root.retained())
+        } else {
+            None
+        };
         let t_walk = std::time::Instant::now();
         let window_count = windows_len;
         let roots_count = roots.len();
         let mut nodes = Vec::new();
+        let mut web_node_ids = Vec::new();
         let mut truncated = false;
         let mut depth_reached = 0usize;
         let mut blank = 0usize;
@@ -1254,6 +1522,8 @@ unsafe fn read_windows(
                 scope,
                 scale,
                 include_menus,
+                false,
+                &mut web_node_ids,
                 &mut path,
                 &mut nodes,
                 &mut truncated,
@@ -1279,6 +1549,7 @@ unsafe fn read_windows(
             app_id,
             pid,
             nodes,
+            web_node_ids,
             truncated,
             // A cut-off tree is incomplete. Nodes without a role and without
             // area, by contrast, are normal and are only counted.
@@ -1291,6 +1562,7 @@ unsafe fn read_windows(
                 walk_ms: t_walk.elapsed().as_secs_f64() * 1000.0,
                 ..*timings
             },
+            ax_root,
         })
     }
 }
@@ -1303,6 +1575,8 @@ unsafe fn walk(
     scope: &str,
     scale: Scale,
     include_menus: bool,
+    web_ancestor: bool,
+    web_node_ids: &mut Vec<NodeId>,
     path: &mut Vec<u32>,
     out: &mut Vec<Node>,
     truncated: &mut bool,
@@ -1326,6 +1600,11 @@ unsafe fn walk(
             .as_ref()
             .and_then(|c| c.as_string())
             .unwrap_or_default();
+        let subrole = vals[A_SUBROLE]
+            .as_ref()
+            .and_then(|c| c.as_string())
+            .unwrap_or_default();
+        let web_ancestor = web_context(web_ancestor, &role, &subrole);
 
         if skip_subtree(&role, include_menus) {
             return;
@@ -1359,17 +1638,16 @@ unsafe fn walk(
         } else {
             let id = NodeId::derive(app_id, scope, &role, &label, path);
             let actionable = !actions.is_empty();
-            let subrole = vals[A_SUBROLE]
-                .as_ref()
-                .and_then(|c| c.as_string())
-                .unwrap_or_default();
             let mut value = vals[A_VALUE]
                 .as_ref()
                 .and_then(|c| c.as_string())
                 .unwrap_or_default();
             // A password field's value is a secret; macOS masks it to bullets,
             // and it still has no business in a tree, a prompt or a journal.
-            if subrole.eq_ignore_ascii_case("AXSecureTextField") {
+            // Providers may report the secure marker as either role or subrole.
+            if role.eq_ignore_ascii_case("AXSecureTextField")
+                || subrole.eq_ignore_ascii_case("AXSecureTextField")
+            {
                 value.clear();
             }
             out.push(Node {
@@ -1393,6 +1671,9 @@ unsafe fn walk(
                     .and_then(|c| c.as_bool())
                     .unwrap_or(false),
             });
+            if web_ancestor {
+                web_node_ids.push(id);
+            }
 
             // Every element that carries an action is taken along — the handle
             // is in hand here, and finding it again later through the node ID
@@ -1452,6 +1733,8 @@ unsafe fn walk(
                 scope,
                 scale,
                 include_menus,
+                web_ancestor,
+                web_node_ids,
                 path,
                 out,
                 truncated,
@@ -1517,8 +1800,16 @@ pub fn enable_enhanced_ui(pid: Pid) -> bool {
 /// visible in the tree of the target app — a Dock click changes the focus, not
 /// the Dock.
 pub fn frontmost_pid() -> Option<Pid> {
-    // SAFETY: a pure query of the window list.
-    unsafe { frontmost_app().map(|(pid, _)| pid) }
+    // SAFETY: a pure query of the window list. This is a security guard, not
+    // the app picker: our own frontmost window must count as frontmost too.
+    unsafe { frontmost_app_for_guard().map(|(pid, _)| pid) }
+}
+
+/// Frontmost PID and owner name for diagnostics. Authorization still compares
+/// only the PID through `frontmost_pid`; a name never proves app identity.
+pub fn frontmost_app_info() -> Option<(Pid, String)> {
+    // SAFETY: a pure query of the same guard-oriented window list.
+    unsafe { frontmost_app_for_guard() }
 }
 
 /// The apps that have a normal window on screen, front to back.
@@ -2211,6 +2502,38 @@ mod tests {
         }
     }
 
+    fn tree(nodes: Vec<Node>, web_node_ids: Vec<NodeId>) -> AxTree {
+        AxTree {
+            app_id: "test".into(),
+            pid: 1,
+            nodes,
+            web_node_ids,
+            truncated: false,
+            degraded: false,
+            depth_reached: 0,
+            windows: 1,
+            windows_read: 1,
+            blank: 0,
+            timings: Timings::default(),
+            ax_root: cf("synthetic-axis-root"),
+        }
+    }
+
+    fn web_tree() -> AxTree {
+        let mut root = node();
+        root.id = NodeId(1);
+        root.role = "AXWebArea".into();
+        root.subrole = String::new();
+        let mut field = node();
+        field.id = NodeId(2);
+        field.role = "AXTextField".into();
+        let mut chrome = node();
+        chrome.id = NodeId(3);
+        chrome.role = "AXTextField".into();
+        chrome.label = "Address".into();
+        tree(vec![root, field, chrome], vec![NodeId(1), NodeId(2)])
+    }
+
     /// The state a revalidation reads back for that node, unchanged.
     fn state() -> NodeState {
         NodeState {
@@ -2221,6 +2544,55 @@ mod tests {
             has_frame: true,
             actions: vec!["AXPress".into()],
         }
+    }
+
+    #[test]
+    fn native_value_null_is_an_error_not_an_absent_baseline() {
+        assert_eq!(value_from_strict(StrictAttr::Absent).unwrap(), None);
+        assert!(value_from_strict(StrictAttr::Null).is_err());
+        let empty = cf("").map(StrictAttr::Present).unwrap();
+        assert_eq!(value_from_strict(empty).unwrap(), Some(String::new()));
+        let present = cf("value").map(StrictAttr::Present).unwrap();
+        assert_eq!(
+            value_from_strict(present).unwrap(),
+            Some("value".to_string())
+        );
+    }
+
+    #[test]
+    fn strict_tree_redaction_does_not_trust_a_missing_subrole() {
+        let mut ordinary_field = node();
+        ordinary_field.role = "AXTextField".into();
+        ordinary_field.subrole.clear();
+        ordinary_field.value = "secret-like bulk value".into();
+        redact_strict_node(&mut ordinary_field);
+        assert_eq!(ordinary_field.value, "");
+
+        let mut secure_field = ordinary_field.clone();
+        secure_field.subrole = "AXSecureTextField".into();
+        secure_field.value = "masked secret".into();
+        redact_strict_node(&mut secure_field);
+        assert_eq!(secure_field.value, "");
+
+        let mut secure_role = node();
+        secure_role.role = "axsecuretextfield".into();
+        secure_role.subrole.clear();
+        secure_role.value = "role-form secret".into();
+        redact_strict_node(&mut secure_role);
+        assert_eq!(secure_role.value, "");
+        assert_eq!(secure_role.public_value(), "");
+
+        let mut unknown_role = node();
+        unknown_role.role.clear();
+        unknown_role.value = "unclassified value".into();
+        redact_strict_node(&mut unknown_role);
+        assert_eq!(unknown_role.value, "");
+
+        let mut static_text = node();
+        static_text.role = "AXStaticText".into();
+        static_text.value = "visible page text".into();
+        redact_strict_node(&mut static_text);
+        assert_eq!(static_text.value, "visible page text");
     }
 
     #[test]
@@ -2286,6 +2658,45 @@ mod tests {
         without.has_frame = false;
         without.bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
         assert_eq!(without.drift_from(&node()), Drift::Same);
+    }
+
+    #[test]
+    fn web_context_includes_the_root_and_its_descendants_only() {
+        assert!(!web_context(false, "AXTextField", ""));
+        assert!(web_context(false, "AXWebArea", ""));
+        assert!(web_context(false, "AXGroup", "AXWebArea"));
+        assert!(web_context(true, "AXTextField", ""));
+    }
+
+    #[test]
+    fn web_nodes_exclude_browser_chrome_and_a_visible_root_is_ready() {
+        let tree = web_tree();
+        let ids: Vec<NodeId> = tree.web_nodes().into_iter().map(|node| node.id).collect();
+        assert_eq!(ids, vec![NodeId(1), NodeId(2)]);
+        assert!(tree.web_content_ready());
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_web_captures_are_not_ready() {
+        let mut chrome_only = web_tree();
+        chrome_only.web_node_ids = vec![NodeId(3)];
+        assert!(!chrome_only.web_content_ready());
+
+        let mut no_root_frame = web_tree();
+        no_root_frame.nodes[0].bounds = Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert!(!no_root_frame.web_content_ready());
+
+        let mut degraded = web_tree();
+        degraded.degraded = true;
+        assert!(!degraded.web_content_ready());
+
+        let mut truncated = web_tree();
+        truncated.truncated = true;
+        assert!(!truncated.web_content_ready());
+
+        let mut multiple_windows = web_tree();
+        multiple_windows.windows_read = 2;
+        assert!(!multiple_windows.web_content_ready());
     }
 
     /// The default is the window the person is in, and it is a test because the
@@ -2447,7 +2858,7 @@ mod tests {
             None,
             None,
         ];
-        let state = state_from(&vals, Scale::default()).expect("four of eight is an answer");
+        let state = state_from(&vals, Scale::one()).expect("four of eight is an answer");
         assert_eq!(state.role, "AXTextField");
         assert_eq!(state.label, "Search", "the prompt is the name");
         assert!(state.enabled, "an absent AXEnabled means enabled");
@@ -2460,8 +2871,8 @@ mod tests {
     #[test]
     fn no_answer_is_no_state() {
         let empty: Vec<Option<Cf>> = vec![None, None, None, None, None, None, None, None];
-        assert!(state_from(&empty, Scale::default()).is_none());
-        assert!(state_from(&[], Scale::default()).is_none());
+        assert!(state_from(&empty, Scale::one()).is_none());
+        assert!(state_from(&[], Scale::one()).is_none());
     }
 
     /// Two fields with the same name stand in different places: the focused one

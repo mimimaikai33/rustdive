@@ -36,7 +36,13 @@ impl Stats {
 
 pub fn run(pid: Option<i32>, seconds: f64) -> bool {
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     // The daemon path: one connection, many measurements.
     let handle = match pid {

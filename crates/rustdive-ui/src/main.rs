@@ -122,6 +122,15 @@ fn main() -> std::process::ExitCode {
 
     let mut ticks = 0u32;
     loop {
+        if objc::nimm_quit() {
+            match rustdive::session::quit_current_bundle() {
+                Ok(_) => {
+                    stream.shutdown();
+                    return std::process::ExitCode::SUCCESS;
+                }
+                Err(e) => eprintln!("RustDive could not finish quitting: {e}"),
+            }
+        }
         if !fenster.offen() {
             // Before anything else: a producer must not outlive the window that
             // shows it. The one exit that cannot do this is the process being
@@ -393,9 +402,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(target_os = "macos")]
 fn plan_for(pid: i32, goal: &str) -> Result<serde_json::Value, String> {
-    let scale = rustdive_mac::display_info()
-        .map(|d| d.scale)
-        .unwrap_or_default();
+    let scale = rustdive_mac::display_scale_checked()?;
     let handle = rustdive_mac::ax::AppHandle::attach(pid, scale).map_err(|e| e.to_string())?;
     let tree = handle.capture().map_err(|e| e.to_string())?;
     let menus = handle.menu_nodes().unwrap_or_default();

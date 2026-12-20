@@ -95,8 +95,7 @@ pub fn normalize_answer(raw: &str) -> String {
         let rest = rest.trim_start_matches(['\r', '\n']);
         trimmed = rest.strip_suffix("```").unwrap_or(rest).trim();
     }
-    let unwrapped = unwrap_tool_call(trimmed).unwrap_or_else(|| trimmed.to_string());
-    unwrapped
+    unwrap_tool_call(trimmed).unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Some models answer in a tool-call envelope instead of the flat step object:

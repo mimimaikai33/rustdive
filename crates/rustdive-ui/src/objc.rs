@@ -14,6 +14,7 @@
 //! dev server, bundler) is here a few hundred lines of this file.
 
 use std::ffi::{CString, c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type Id = *const c_void;
 pub type Sel = *const c_void;
@@ -28,6 +29,14 @@ const REGULAR: i64 = 0;
 const STYLE: usize = 1 | 2 | 4 | 8;
 /// NSBackingStoreBuffered.
 const BACKING: usize = 2;
+
+/// Cmd+Q is consumed by the hand-driven loops, not by `[NSApp run]`.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Takes a pending Cmd+Q request.
+pub fn nimm_quit() -> bool {
+    QUIT.swap(false, Ordering::AcqRel)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -271,6 +280,28 @@ pub fn run_js(web: Id, code: &str) {
         js.id(),
         std::ptr::null()
     );
+}
+
+/// Is this the Command-Q key-down event? The custom event loops never call
+/// `[NSApp run]`, so the default application termination path is not enough.
+fn is_cmd_q(event: Id) -> bool {
+    if event.is_null() {
+        return false;
+    }
+    let kind = send!(unsafe extern "C" fn(Id, Sel) -> usize, event, "type");
+    if kind != 10 {
+        return false;
+    }
+    let flags = send!(
+        unsafe extern "C" fn(Id, Sel) -> usize,
+        event,
+        "modifierFlags"
+    );
+    if flags & (1 << 20) == 0 {
+        return false;
+    }
+    let characters = s_id(event, "charactersIgnoringModifiers");
+    s_string(characters).is_some_and(|s| s.eq_ignore_ascii_case("q"))
 }
 
 /// The application, one window, one webview.
@@ -713,7 +744,11 @@ impl Fenster {
             true as i8
         );
         if !event.is_null() {
-            s_void_id(self.app, "sendEvent:", event);
+            if is_cmd_q(event) {
+                QUIT.store(true, Ordering::Release);
+            } else {
+                s_void_id(self.app, "sendEvent:", event);
+            }
         }
         s_void(self.app, "updateWindows");
         unsafe { objc_autoreleasePoolPop(pool) };

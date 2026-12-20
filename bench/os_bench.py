@@ -16,10 +16,12 @@ then
     RUSTDIVE_PLANNER_FALLBACK=off
 
 The harness creates only its own dedicated window/app instance for TextEdit,
-its own temp folder window for Finder, and one uniquely named note for Notes,
-then removes what it created (file/folder are temp; the unique note is deleted;
-a Notes process started by the harness is quit again). It never reads or
-navigates user documents.
+its own uniquely named temp folder window for Finder, and one uniquely tagged
+note for Notes, then removes only what it created. For Notes it records existing
+note IDs without reading their bodies, inspects only notes created during the
+run, and deletes only new IDs whose body contains that run's random token.
+Existing note bodies are never read; an interrupted run can leave its uniquely
+tagged note behind rather than risking a global cleanup.
 
 Usage:
   python3 bench/os_bench.py
@@ -33,6 +35,7 @@ import glob
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -48,7 +51,6 @@ OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MODELS = ["qwen3.5:4b"]
 DEFAULT_MAX_STEPS = 8
 DEFAULT_TIMEOUT = 120.0
-NOTE_TOKEN = "Harbor Note 4711"
 
 
 def rustdive_bin(explicit):
@@ -305,16 +307,13 @@ on run argv
 end run
 """
 
-NOTES_FIND = r"""
+NOTES_IDS = r"""
 on run argv
-  set token to item 1 of argv
   set ids to {}
   tell application "Notes"
     repeat with n in notes
       try
-        if (body of n) contains token then
-          set end of ids to (id of n as string)
-        end if
+        set end of ids to (id of n as string)
       end try
     end repeat
   end tell
@@ -323,16 +322,53 @@ on run argv
 end run
 """
 
+NOTES_BODY = r"""
+on run argv
+  set noteId to item 1 of argv
+  tell application "Notes"
+    return body of note id noteId
+  end tell
+end run
+"""
+
 NOTES_DELETE = r"""
 on run argv
   set noteId to item 1 of argv
   tell application "Notes"
-    try
-      delete note id noteId
-    end try
+    delete note id noteId
   end tell
 end run
 """
+
+
+def note_ids():
+    out, err = osascript(NOTES_IDS, timeout=12.0)
+    if err:
+        return None, err
+    return {line.strip() for line in (out or "").splitlines() if line.strip()}, ""
+
+
+def refresh_created_notes(task):
+    """Read bodies only for notes created after this run's setup snapshot."""
+    ctx = task.setdefault("ctx", {})
+    current, err = note_ids()
+    if err:
+        return err
+    before = set(ctx.get("before_note_ids", []))
+    new_ids = sorted(current - before)
+    token = ctx.get("note_token", "")
+    if not token:
+        return "notes setup has no per-run token"
+    matching = []
+    for note_id in new_ids:
+        body, body_err = osascript(NOTES_BODY, note_id, timeout=8.0)
+        if body_err:
+            return body_err
+        if token in (body or ""):
+            matching.append(note_id)
+    ctx["new_note_ids"] = new_ids
+    ctx["created_note_ids"] = matching
+    return ""
 
 
 def textedit_oracle(ctx, summary, steps):
@@ -353,11 +389,13 @@ def finder_oracle(ctx, summary, steps):
 
 
 def notes_oracle(ctx, summary, steps):
-    out, err = osascript(NOTES_FIND, NOTE_TOKEN, timeout=12.0)
+    task = {"ctx": ctx}
+    err = refresh_created_notes(task)
     if err:
         return False, f"Notes AppleScript error: {err}"
-    ids = [line for line in (out or "").splitlines() if line.strip()]
-    return bool(ids), f"notes containing token={len(ids)}"
+    ids = ctx.get("created_note_ids", [])
+    new_count = len(ctx.get("new_note_ids", []))
+    return len(ids) == 1, f"matching notes created by this run={len(ids)}; all new notes={new_count}"
 
 
 def setup_textedit(task, bench_root):
@@ -390,7 +428,8 @@ def cleanup_textedit(task, bench_root):
 
 
 def setup_finder(task, bench_root):
-    folder = os.path.join(bench_root, "finder-folder")
+    folder_name = f"finder-folder-{os.path.basename(bench_root)}"
+    folder = os.path.join(bench_root, folder_name)
     os.makedirs(folder, exist_ok=True)
     # Finder is a singleton; open a dedicated window for our temp folder.
     subprocess.run(["/usr/bin/open", "-a", "Finder", folder], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -398,7 +437,7 @@ def setup_finder(task, bench_root):
     if not found:
         raise RuntimeError("Finder is not running")
     pid = found[-1]
-    task["ctx"] = {"folder": folder, "window_name": os.path.basename(folder)}
+    task["ctx"] = {"folder": folder, "window_name": folder_name}
     time.sleep(1.2)
     activate_pid(pid)
     return pid
@@ -424,28 +463,47 @@ def setup_notes(task, bench_root):
         time.sleep(0.1)
     if pid is None:
         raise RuntimeError("Notes is not running after open")
-    task["ctx"] = {"notes_started_by_harness": not before_proc}
+    before_ids, err = note_ids()
+    if err:
+        raise RuntimeError(f"cannot snapshot existing note IDs: {err}")
+    token = f"Harbor Note {secrets.token_hex(8)}"
+    task["ctx"] = {
+        "notes_started_by_harness": not before_proc,
+        "before_note_ids": sorted(before_ids),
+        "note_token": token,
+        "created_note_ids": [],
+        "new_note_ids": [],
+    }
+    task["goal"] = f"Create a new note in Notes with the exact text {token}."
     time.sleep(1.5)
     activate_pid(pid)
-    # Clean any stale note with our unique token from an interrupted earlier run.
-    out, _ = osascript(NOTES_FIND, NOTE_TOKEN, timeout=12.0)
-    for line in (out or "").splitlines():
-        if line.strip():
-            osascript(NOTES_DELETE, line.strip(), timeout=8.0)
     return pid
 
 
 def cleanup_notes(task, bench_root):
-    out, err = osascript(NOTES_FIND, NOTE_TOKEN, timeout=12.0)
+    ctx = task.get("ctx", {})
+    err = refresh_created_notes(task)
     deleted = 0
-    for line in (out or "").splitlines():
-        if line.strip():
-            osascript(NOTES_DELETE, line.strip(), timeout=8.0)
-            deleted += 1
-    started = task.get("ctx", {}).get("notes_started_by_harness")
+    errors = [err] if err else []
+    if not err:
+        for note_id in ctx.get("created_note_ids", []):
+            body, body_err = osascript(NOTES_BODY, note_id, timeout=8.0)
+            if body_err or ctx.get("note_token", "") not in (body or ""):
+                errors.append(body_err or f"token no longer matches note {note_id}; not deleted")
+                continue
+            _, delete_err = osascript(NOTES_DELETE, note_id, timeout=8.0)
+            if delete_err:
+                errors.append(delete_err)
+            else:
+                deleted += 1
+    started = ctx.get("notes_started_by_harness")
     if started:
         osascript('tell application "Notes" to quit', timeout=6.0)
-    return {"notes_deleted": deleted, "notes_quit": bool(started), "notes_error": err or None}
+    return {
+        "notes_deleted": deleted,
+        "notes_quit": bool(started),
+        "notes_error": "; ".join(errors) or None,
+    }
 
 
 TASKS = [
@@ -470,8 +528,8 @@ TASKS = [
     {
         "id": "notes_new_note",
         "app": "Notes",
-        "goal": "Create a new note in Notes with the text Harbor Note 4711.",
-        "oracle_doc": "Notes' AppleScript store contains a note whose body contains 'Harbor Note 4711'",
+        "goal": "Create a new note in Notes with a per-run token supplied by setup.",
+        "oracle_doc": "exactly one note created after the ID snapshot has a body containing this run's random token",
         "oracle": notes_oracle,
         "setup": setup_notes,
         "cleanup": cleanup_notes,
@@ -492,8 +550,8 @@ def summarize(runs, models, tasks):
             if not rows:
                 continue
             out.setdefault(task["id"], {})[model] = {
-                "goal": task["goal"],
-                "oracle": task["oracle_doc"],
+                "goal": rows[0]["goal"],
+                "oracle": rows[0]["oracle"],
                 "runs": len(rows),
                 "successes": sum(1 for r in rows if r["oracle_ok"]),
                 "median_wall_ms": median([r["wall_ms"] for r in rows]),
@@ -555,18 +613,20 @@ def main():
         for task in tasks:
             for model in models:
                 for rep in range(1, args.reps + 1):
+                    run_task = dict(task)
+                    run_task["ctx"] = {}
                     pid = None
                     setup_err = None
                     try:
-                        pid = task["setup"](task, bench_root)
+                        pid = run_task["setup"](run_task, bench_root)
                     except Exception as exc:  # noqa: BLE001
                         setup_err = str(exc)
                     if pid is None:
                         runs.append(
                             {
-                                "task_id": task["id"],
-                                "goal": task["goal"],
-                                "oracle": task["oracle_doc"],
+                                "task_id": run_task["id"],
+                                "goal": run_task["goal"],
+                                "oracle": run_task["oracle_doc"],
                                 "oracle_ok": False,
                                 "oracle_detail": f"setup failed: {setup_err}",
                                 "model": model,
@@ -590,7 +650,7 @@ def main():
                     try:
                         runs.append(
                             run_product(
-                                task,
+                                run_task,
                                 model,
                                 rep,
                                 binary,
@@ -602,9 +662,9 @@ def main():
                         )
                     finally:
                         try:
-                            cleanup_log.setdefault(task["id"], []).append(task["cleanup"](task, bench_root))
+                            cleanup_log.setdefault(run_task["id"], []).append(run_task["cleanup"](run_task, bench_root))
                         except Exception as exc:  # noqa: BLE001
-                            cleanup_log.setdefault(task["id"], []).append({"cleanup_error": str(exc)})
+                            cleanup_log.setdefault(run_task["id"], []).append({"cleanup_error": str(exc)})
                     if args.goal_delay > 0:
                         time.sleep(args.goal_delay)
     finally:

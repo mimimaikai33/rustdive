@@ -1306,6 +1306,17 @@ pub fn run() -> std::process::ExitCode {
     let mut ticks: u32 = 0;
 
     loop {
+        if crate::objc::nimm_quit() {
+            match rustdive::session::quit_current_bundle() {
+                Ok(_) => {
+                    if let Some(mut l) = listener.take() {
+                        l.stop();
+                    }
+                    return std::process::ExitCode::SUCCESS;
+                }
+                Err(e) => eprintln!("RustDive could not finish quitting: {e}"),
+            }
+        }
         if !fenster.offen() {
             if let Some(mut l) = listener.take() {
                 l.stop();

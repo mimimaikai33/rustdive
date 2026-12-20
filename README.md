@@ -21,7 +21,7 @@ Perception is the cost; doing is nearly free. A 989-element window reads in ~76 
 ~/Applications/RustDive.app/Contents/MacOS/rustdive-cli run --pid "$(pgrep -x Notes)" "New Note"
 ```
 
-Opening `RustDive.app` starts the background service, the menu bar item and the floating composer. `run` previews without `--confirm`. The planner route is `do --pid P "goal" --confirm` (add `--budget-s N` for a wall-clock limit); `rustdive ui` opens the workspace; `rustdive bar` runs the menu bar and HUD. `⌥⌘D` stops everything, `⌥⌘R` shows or hides the composer, and `⌃Space` toggles it too (change with `config set --hotkey`, or use `--hotkey-hold on` for hold-to-talk). `rustdive mail list|read|draft|send` uses Mail.app's scripting interface, and the planner can read the live Safari DOM and click elements in a logged-in tab.
+Opening `RustDive.app` starts the background service, the menu bar item and the floating composer. `run` previews without `--confirm`. The planner route is `do --pid P "goal" --confirm` (add `--budget-s N` for a wall-clock limit); `rustdive ui` opens the workspace; `rustdive bar` runs the menu bar and HUD. `⌥⌘D` stops everything, `⌥⌘R` shows or hides the composer, and `⌃Space` toggles it too (change with `config set --hotkey`, or use `--hotkey-hold on` for hold-to-talk). `rustdive mail list|read|draft|send` uses Mail.app's scripting interface. The planner reads logged-in Safari tabs through native Accessibility and acts with real mouse/keyboard input; Safari JavaScript from Apple Events is neither required nor used.
 
 Build from source:
 

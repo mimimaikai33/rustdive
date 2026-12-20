@@ -7,8 +7,16 @@
 //! a replayed step that does not resolve falls back to the model.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::time::Duration;
 
 use serde_json::{Value, json};
+
+#[cfg(test)]
+use crate::store::lock_path;
+use crate::store::{StoreLock, write_atomically};
 
 /// How many earlier successful workflows are kept on disk.
 pub const MAX_WORKFLOWS: usize = 20;
@@ -28,6 +36,8 @@ pub struct WorkflowStep {
     pub to: Option<String>,
     pub query: Option<String>,
     pub url: Option<String>,
+    /// File or directory path for the file tools.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -226,7 +236,7 @@ pub fn replay_match(goal: &str, all: &[Workflow]) -> Option<Workflow> {
     best.map(|(_, w)| w.clone())
 }
 
-fn step_from_json(v: &Value) -> Option<WorkflowStep> {
+pub(crate) fn step_from_json(v: &Value) -> Option<WorkflowStep> {
     let action = v.get("action")?.as_str()?.trim().to_string();
     let goal = v.get("goal")?.as_str()?.trim().to_string();
     if action.is_empty() || goal.is_empty() {
@@ -254,10 +264,11 @@ fn step_from_json(v: &Value) -> Option<WorkflowStep> {
         to: string("to"),
         query: string("query"),
         url: string("url"),
+        path: string("path"),
     })
 }
 
-fn step_to_json(s: &WorkflowStep) -> Value {
+pub(crate) fn step_to_json(s: &WorkflowStep) -> Value {
     let mut out = json!({"action": s.action, "goal": s.goal});
     if let Some(obj) = out.as_object_mut() {
         let mut put = |key: &str, value: Value| {
@@ -277,6 +288,7 @@ fn step_to_json(s: &WorkflowStep) -> Value {
         put("to", json!(s.to));
         put("query", json!(s.query));
         put("url", json!(s.url));
+        put("path", json!(s.path));
     }
     out
 }
@@ -353,6 +365,8 @@ pub fn meta_for(path: &Path, goal: &str) -> Option<SkillMeta> {
 }
 
 /// Writes the entries atomically: a crash cannot leave half a workflow behind.
+/// When this write is the second half of a mutation, the caller holds the
+/// store lock across the preceding read as well.
 fn store_entries(path: &Path, entries: &[(Workflow, SkillMeta)]) -> Result<(), String> {
     let encoded: Vec<Value> = entries
         .iter()
@@ -364,17 +378,12 @@ fn store_entries(path: &Path, entries: &[(Workflow, SkillMeta)]) -> Result<(), S
             })
         })
         .collect();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json!({"workflows": encoded}).to_string())
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    write_atomically(path, &json!({"workflows": encoded}).to_string())
 }
 
-/// Writes a plain workflow list, preserving existing metadata for kept goals.
-fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
+/// Merges a plain workflow list with the metadata already on disk and writes
+/// the result. The caller holds the store lock.
+fn store_under_lock(path: &Path, all: &[Workflow]) -> Result<(), String> {
     let existing = load_entries_from(path);
     let entries: Vec<(Workflow, SkillMeta)> = all
         .iter()
@@ -390,6 +399,19 @@ fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
     store_entries(path, &entries)
 }
 
+/// Writes a plain workflow list, preserving existing metadata for kept goals.
+/// The lock is held across the whole read-modify-write, not just the write.
+///
+/// The mutating entry points (`save_to`, `delete_from`, `clear_from`,
+/// `record_outcome_at`, `set_slots_at`) take the lock themselves and write
+/// through `store_under_lock`; this wrapper is the locked whole-list write
+/// for full-list replacement in tests.
+#[cfg(test)]
+fn store(path: &Path, all: &[Workflow]) -> Result<(), String> {
+    let _lock = StoreLock::acquire(path)?;
+    store_under_lock(path, all)
+}
+
 /// Appends or replaces a workflow with the same goal (case-insensitive) and
 /// keeps at most `MAX_WORKFLOWS` entries, oldest dropped first. Existing skill
 /// metadata for a replaced goal is kept.
@@ -397,6 +419,9 @@ pub fn save_to(path: &Path, workflow: &Workflow) -> Result<(), String> {
     if workflow.goal.trim().is_empty() || workflow.steps.is_empty() {
         return Err("a workflow needs a goal and at least one step".into());
     }
+    // The lock covers the read below and the write after it, so concurrent
+    // savers merge instead of losing each other's workflows.
+    let _lock = StoreLock::acquire(path)?;
     let mut entries = load_entries_from(path);
     let key = workflow.goal.to_lowercase();
     let meta = entries
@@ -420,6 +445,7 @@ pub fn save(workflow: &Workflow) -> Result<(), String> {
 /// Records one outcome for the workflow with this goal: success or failure
 /// increments, `last_used` is set to now (Unix seconds).
 pub fn record_outcome_at(path: &Path, goal: &str, success: bool) -> Result<SkillMeta, String> {
+    let _lock = StoreLock::acquire(path)?;
     let key = goal.trim().to_lowercase();
     let mut entries = load_entries_from(path);
     let Some((_, meta)) = entries
@@ -446,6 +472,7 @@ pub fn record_outcome_at(path: &Path, goal: &str, success: bool) -> Result<Skill
 
 /// Stores parameter slot names for a recorded workflow.
 pub fn set_slots_at(path: &Path, goal: &str, slots: Vec<String>) -> Result<SkillMeta, String> {
+    let _lock = StoreLock::acquire(path)?;
     let key = goal.trim().to_lowercase();
     let mut entries = load_entries_from(path);
     let Some((_, meta)) = entries
@@ -460,25 +487,37 @@ pub fn set_slots_at(path: &Path, goal: &str, slots: Vec<String>) -> Result<Skill
     Ok(updated)
 }
 
-/// Forgets one workflow by its goal. `Ok(false)` when nothing matched.
-pub fn delete(goal: &str) -> Result<bool, String> {
-    let path = path();
-    let mut all = load_from(&path);
+/// Forgets one workflow by its goal in the store at `path`, holding the lock
+/// across the read-modify-write. `Ok(false)` when nothing matched.
+fn delete_from(path: &Path, goal: &str) -> Result<bool, String> {
+    let _lock = StoreLock::acquire(path)?;
+    let mut all = load_from(path);
     let before = all.len();
     all.retain(|w| w.goal.to_lowercase() != goal.trim().to_lowercase());
     if all.len() == before {
         return Ok(false);
     }
-    store(&path, &all)?;
+    store_under_lock(path, &all)?;
     Ok(true)
 }
 
-pub fn clear() -> Result<usize, String> {
-    let path = path();
-    let all = load_from(&path);
+/// Forgets one workflow by its goal. `Ok(false)` when nothing matched.
+pub fn delete(goal: &str) -> Result<bool, String> {
+    delete_from(&path(), goal)
+}
+
+/// Empties the store at `path` under the lock; returns how many workflows
+/// were dropped.
+fn clear_from(path: &Path) -> Result<usize, String> {
+    let _lock = StoreLock::acquire(path)?;
+    let all = load_from(path);
     let count = all.len();
-    store(&path, &[])?;
+    store_under_lock(path, &[])?;
     Ok(count)
+}
+
+pub fn clear() -> Result<usize, String> {
+    clear_from(&path())
 }
 
 /// Does a speculative plan made while the sentence was still partial still
@@ -546,6 +585,13 @@ mod tests {
                     goal: "news".into(),
                     query: Some("heute Nachrichten".into()),
                     app: Some("Safari".into()),
+                    ..Default::default()
+                },
+                WorkflowStep {
+                    action: "write_file".into(),
+                    goal: "note".into(),
+                    path: Some("/tmp/rustdive-note.txt".into()),
+                    text: Some("saved".into()),
                     ..Default::default()
                 },
             ],
@@ -749,5 +795,123 @@ mod tests {
         store(&path, &all).unwrap();
         assert!(meta_for(&path, "one").is_none());
         assert_eq!(meta_for(&path, "two").unwrap().failures, 1);
+    }
+
+    #[test]
+    fn concurrent_saves_keep_every_workflow_and_reads_see_valid_json() {
+        let path = temp("concurrent-save");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // A reader parsing the raw file whenever it exists: atomic
+            // replacement means it never sees half-written JSON.
+            let reader = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        let parsed: Result<Value, _> = serde_json::from_str(&raw);
+                        assert!(parsed.is_ok(), "torn write visible to a reader");
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let mut writers = Vec::new();
+            for t in 0..8 {
+                let path = path.clone();
+                writers.push(scope.spawn(move || {
+                    for i in 0..2 {
+                        save_to(&path, &simple_wf(&format!("concurrent goal {t}-{i}"))).unwrap();
+                    }
+                }));
+            }
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
+        let all = load_from(&path);
+        assert_eq!(all.len(), 16, "no save may be lost: {all:?}");
+        for t in 0..8 {
+            for i in 0..2 {
+                assert!(
+                    all.iter()
+                        .any(|w| w.goal == format!("concurrent goal {t}-{i}")),
+                    "missing goal {t}-{i}"
+                );
+            }
+        }
+        assert!(
+            lock_path(&path).exists(),
+            "the stable sidecar remains, but is unlocked after every mutation"
+        );
+        StoreLock::acquire_within(&path, Duration::ZERO).expect("lock after concurrent saves");
+    }
+
+    #[test]
+    fn concurrent_outcome_records_do_not_lose_increments() {
+        let path = temp("concurrent-outcome");
+        save_to(&path, &simple_wf("shared goal")).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    record_outcome_at(&path, "shared goal", true).unwrap();
+                });
+            }
+        });
+        let meta = meta_for(&path, "shared goal").unwrap();
+        assert_eq!(meta.successes, 8, "every increment must survive");
+    }
+
+    #[test]
+    fn store_lock_excludes_other_holders_and_the_wait_is_bounded() {
+        let path = temp("lock");
+        let guard = StoreLock::acquire(&path).unwrap();
+        assert!(lock_path(&path).exists());
+        // The same file excludes a second holder even within one process.
+        let second = StoreLock::acquire_within(&path, Duration::from_millis(150));
+        assert!(second.is_err(), "a held lock excludes other holders");
+        drop(guard);
+        assert!(lock_path(&path).exists(), "the sidecar is stable");
+        let again = StoreLock::acquire_within(&path, Duration::from_millis(150)).unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn an_old_unlocked_sidecar_does_not_block_the_store() {
+        let path = temp("stale-lock");
+        let sidecar = lock_path(&path);
+        std::fs::write(&sidecar, "pid 999999").unwrap();
+        // Age is irrelevant: only the OS lock state matters, never mtime.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sidecar)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        drop(file);
+        let guard = StoreLock::acquire_within(&path, Duration::from_millis(500)).unwrap();
+        drop(guard);
+        assert!(sidecar.exists());
+        StoreLock::acquire_within(&path, Duration::ZERO).expect("old sidecar is inert");
+    }
+
+    #[test]
+    fn delete_from_and_clear_from_mutate_under_the_lock() {
+        let path = temp("delete-clear");
+        save_to(&path, &simple_wf("one")).unwrap();
+        save_to(&path, &simple_wf("two")).unwrap();
+        record_outcome_at(&path, "two", false).unwrap();
+        assert!(delete_from(&path, "ONE").unwrap(), "case-insensitive");
+        assert!(!delete_from(&path, "one").unwrap(), "already gone");
+        assert!(meta_for(&path, "one").is_none());
+        assert_eq!(
+            meta_for(&path, "two").unwrap().failures,
+            1,
+            "kept entries keep their metadata"
+        );
+        assert_eq!(clear_from(&path).unwrap(), 1);
+        assert!(load_from(&path).is_empty());
+        assert_eq!(clear_from(&path).unwrap(), 0);
+        assert!(lock_path(&path).exists());
     }
 }

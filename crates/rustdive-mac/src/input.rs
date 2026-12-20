@@ -414,7 +414,15 @@ fn single_keycode(low: &str) -> Option<u16> {
     })
 }
 
-/// Posts either half of a shortcut down and up with the modifier flags held.
+fn chord_event_flags(current: u64, simulated: u64, down: bool) -> u64 {
+    if down {
+        current | simulated
+    } else {
+        current & !simulated
+    }
+}
+
+/// Posts a shortcut down with its modifiers and up without the simulated ones.
 pub fn press_chord(spec: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -504,6 +512,10 @@ pub struct Reach {
     /// that app can be read: a window that cannot be named is not a place to
     /// post a blind coordinate into.
     pub window: Option<rustdive_core::Rect>,
+    /// The window-server identity belonging to `window`. A rectangle alone
+    /// cannot distinguish a moved window from a different window at the same
+    /// coordinates, so native clicks must check this as well.
+    pub window_id: Option<u32>,
 }
 
 /// Why an event was not posted.
@@ -525,8 +537,21 @@ pub enum Refused {
     TooLarge,
     /// The point is outside the window the event was meant for.
     OutsideWindow,
+    /// The window identity changed after the target was resolved. Posting at
+    /// the old coordinates could hit a different window or application.
+    WindowChanged,
+    /// The application now names a different keyboard-focus element.
+    FocusChanged,
+    /// Focus could not be proved; this is not permission to send input.
+    FocusUnknown,
     /// The system did not accept the event — Accessibility is the usual reason.
     NotPosted,
+    /// One or more earlier pieces may already have been posted. This is not a
+    /// repairable refusal: the caller must re-observe and must not retry blindly.
+    SentUnverified,
+    /// The person braked after an event may already have been posted. The stop
+    /// is preserved, but the uncertain effect still forbids a blind retry.
+    BrakedSentUnverified,
     /// This platform has no mouse injection at all.
     Unsupported,
 }
@@ -541,7 +566,12 @@ impl Refused {
             Refused::NotFinite => "not_finite",
             Refused::TooLarge => "too_large",
             Refused::OutsideWindow => "outside_window",
+            Refused::WindowChanged => "window_changed",
+            Refused::FocusChanged => "focus-changed",
+            Refused::FocusUnknown => "focus-unknown",
             Refused::NotPosted => "not_posted",
+            Refused::SentUnverified => "sent-unverified",
+            Refused::BrakedSentUnverified => "braked-sent-unverified",
             Refused::Unsupported => "unsupported",
         }
     }
@@ -555,8 +585,19 @@ impl Refused {
             Refused::NotFinite => "the coordinate is not a number",
             Refused::TooLarge => "the scroll amount is larger than any wheel produces",
             Refused::OutsideWindow => "the point is outside the window the event was meant for",
+            Refused::WindowChanged => {
+                "the target window changed or moved — nothing posted; observe it again"
+            }
+            Refused::FocusChanged => "the keyboard focus moved to a different element",
+            Refused::FocusUnknown => "keyboard focus is unknown — no input was authorized",
             Refused::NotPosted => {
                 "the system did not accept the event — Accessibility is the usual reason"
+            }
+            Refused::SentUnverified => {
+                "an event may already have been posted — re-observe before any retry"
+            }
+            Refused::BrakedSentUnverified => {
+                "stopped after an event may already have been posted — clear the brake and re-observe before any retry"
             }
             Refused::Unsupported => "this platform has no mouse injection",
         }
@@ -601,6 +642,46 @@ pub fn may_scroll(reach: Reach, x: f64, y: f64, dx: i32, dy: i32) -> Result<(), 
     let Some(window) = reach.window else {
         return Err(Refused::NoWindow);
     };
+    if !inside(window, x, y) {
+        return Err(Refused::OutsideWindow);
+    }
+    Ok(())
+}
+
+/// May a native click be posted at this point in the expected window?
+///
+/// The caller supplies the window from the capture that named the target. The
+/// `Reach` is read again immediately before the post. Comparing only rectangles
+/// would accept a different window that happens to occupy the same place;
+/// comparing only IDs would accept a moved window whose old node coordinates
+/// now describe something else. Both facts are therefore required.
+pub fn may_click(
+    reach: Reach,
+    expected: &crate::screen::WindowRef,
+    x: f64,
+    y: f64,
+) -> Result<(), Refused> {
+    if reach.braked {
+        return Err(Refused::Braked);
+    }
+    if reach.frontmost != Some(reach.pid) || reach.pid != expected.pid {
+        return Err(Refused::NotFrontmost);
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return Err(Refused::NotFinite);
+    }
+    let Some(window) = reach.window else {
+        return Err(Refused::NoWindow);
+    };
+    let expected_rect = rustdive_core::Rect::new(
+        expected.origin.x,
+        expected.origin.y,
+        expected.size.0,
+        expected.size.1,
+    );
+    if reach.window_id != Some(expected.id) || window.quantized() != expected_rect.quantized() {
+        return Err(Refused::WindowChanged);
+    }
     if !inside(window, x, y) {
         return Err(Refused::OutsideWindow);
     }
@@ -661,6 +742,224 @@ where
         Ok(())
     } else {
         Err(Refused::NotPosted)
+    }
+}
+
+#[cfg(test)]
+fn click_with<F>(
+    reach: Reach,
+    expected: &crate::screen::WindowRef,
+    x: f64,
+    y: f64,
+    post: F,
+) -> Result<(), Refused>
+where
+    F: FnOnce(f64, f64) -> bool,
+{
+    may_click(reach, expected, x, y)?;
+    if post(x, y) {
+        Ok(())
+    } else {
+        Err(Refused::NotPosted)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckedClickPhase {
+    Move,
+    Click,
+}
+
+/// The guard position in a checked mouse pair. Effect baselines may be
+/// captured at `BeforeDown`, never at `AfterDown` where the effect may already
+/// have changed the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickGuardPhase {
+    BeforeMove,
+    AfterMove,
+    BeforeDown,
+    AfterDown,
+}
+
+/// Guard positions for keys and Unicode chunks. `BeforeDown` is the only
+/// position where an effect baseline may be captured; `AfterDown` is already
+/// potentially affected by the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyGuardPhase {
+    BeforeInput,
+    BeforeChunk,
+    BeforeDown,
+    AfterDown,
+}
+
+/// Once an event may have been posted, an ordinary refusal is no longer proof
+/// that nothing happened. Keep a brake visible, but mark its outcome uncertain
+/// as well; every other post-effect error becomes SentUnverified.
+fn post_move_refusal(error: Refused) -> Refused {
+    match error {
+        Refused::Braked => Refused::BrakedSentUnverified,
+        Refused::SentUnverified | Refused::BrakedSentUnverified => error,
+        _ => Refused::SentUnverified,
+    }
+}
+
+/// The shared checked-click state machine. The production driver and the
+/// synthetic tests use this same ordering: guard before pointer movement,
+/// guard again after the glide/hover, and only then the button pair.
+fn click_checked_with<G, P>(mut guard: G, mut post: P) -> Result<(), Refused>
+where
+    G: FnMut(ClickGuardPhase) -> Result<(), Refused>,
+    P: FnMut(CheckedClickPhase, &mut G) -> Result<(), Refused>,
+{
+    guard(ClickGuardPhase::BeforeMove)?;
+    // The move driver returns SentUnverified itself if any pointer event may
+    // already have been posted. A pre-move refusal remains a plain refusal.
+    post(CheckedClickPhase::Move, &mut guard)?;
+    guard(ClickGuardPhase::AfterMove).map_err(post_move_refusal)?;
+    post(CheckedClickPhase::Click, &mut guard).map_err(post_move_refusal)
+}
+
+/// Type with a fresh guard before every Unicode chunk. Once any chunk may have
+/// been posted, every later error is `SentUnverified`; no caller can mistake it
+/// for a safe retry.
+fn type_checked_with<G, P>(text: &str, mut guard: G, mut post: P) -> Result<(), Refused>
+where
+    G: FnMut(KeyGuardPhase) -> Result<(), Refused>,
+    P: FnMut(&str, &mut G) -> Result<(), Refused>,
+{
+    if text.is_empty() {
+        return Err(Refused::NotPosted);
+    }
+    let mut posted = false;
+    for piece in chunks(text, 20) {
+        if let Err(error) = guard(KeyGuardPhase::BeforeChunk) {
+            return Err(if posted {
+                post_move_refusal(error)
+            } else {
+                error
+            });
+        }
+        if let Err(error) = post(piece, &mut guard) {
+            return Err(if posted {
+                post_move_refusal(error)
+            } else {
+                error
+            });
+        }
+        posted = true;
+    }
+    Ok(())
+}
+
+fn key_checked_with<G, P>(mut guard: G, mut post: P) -> Result<(), Refused>
+where
+    G: FnMut(KeyGuardPhase) -> Result<(), Refused>,
+    P: FnMut(&mut G) -> Result<(), Refused>,
+{
+    guard(KeyGuardPhase::BeforeInput)?;
+    post(&mut guard)
+}
+
+/// Press one key with a fresh guard immediately before the key pair.
+pub fn press_key_checked<G>(key: Key, mut guard: G) -> Result<(), Refused>
+where
+    G: FnMut() -> Result<(), Refused>,
+{
+    press_key_checked_phased(key, move |_| guard())
+}
+
+/// Phase-aware key press for effect baselines captured immediately before Down.
+pub fn press_key_checked_phased<G>(key: Key, guard: G) -> Result<(), Refused>
+where
+    G: FnMut(KeyGuardPhase) -> Result<(), Refused>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        sys::press_checked(key.code(), guard)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (key, guard);
+        Err(Refused::Unsupported)
+    }
+}
+
+/// Press a chord with a fresh guard immediately before the key pair.
+pub fn press_chord_checked<G>(spec: &str, mut guard: G) -> Result<(), Refused>
+where
+    G: FnMut() -> Result<(), Refused>,
+{
+    press_chord_checked_phased(spec, move |_| guard())
+}
+
+/// Phase-aware chord press for effect baselines captured before Down.
+pub fn press_chord_checked_phased<G>(spec: &str, guard: G) -> Result<(), Refused>
+where
+    G: FnMut(KeyGuardPhase) -> Result<(), Refused>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        match chord(spec) {
+            Some((flags, keycode)) => sys::press_chord_checked(flags, keycode, guard),
+            None => Err(Refused::NotPosted),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (spec, guard);
+        Err(Refused::Unsupported)
+    }
+}
+
+/// Click at a point with a caller-supplied fresh guard. The guard must check
+/// the expected CGWindow/AX identity and the current hit target; this function
+/// calls it before the move and again after the glide/hover before the button.
+pub fn click_at_checked<G>(x: f64, y: f64, mut guard: G) -> Result<(), Refused>
+where
+    G: FnMut() -> Result<(), Refused>,
+{
+    click_at_checked_phased(x, y, move |_| guard())
+}
+
+/// Phase-aware checked click for callers that must distinguish the last
+/// pre-Down observation from observations after the button may have fired.
+pub fn click_at_checked_phased<G>(x: f64, y: f64, guard: G) -> Result<(), Refused>
+where
+    G: FnMut(ClickGuardPhase) -> Result<(), Refused>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        sys::click_checked(x, y, guard)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (x, y, guard);
+        Err(Refused::Unsupported)
+    }
+}
+
+/// Type text with a caller-supplied fresh guard before every Unicode chunk.
+pub fn type_text_checked<G>(text: &str, mut guard: G) -> Result<(), Refused>
+where
+    G: FnMut() -> Result<(), Refused>,
+{
+    type_text_checked_phased(text, move |_| guard())
+}
+
+/// Phase-aware typing for a baseline captured immediately before the first
+/// Unicode Down, rather than before an earlier observation guard.
+pub fn type_text_checked_phased<G>(text: &str, guard: G) -> Result<(), Refused>
+where
+    G: FnMut(KeyGuardPhase) -> Result<(), Refused>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        sys::type_text_checked(text, guard)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, guard);
+        Err(Refused::Unsupported)
     }
 }
 
@@ -815,6 +1114,7 @@ mod sys {
         -> CGEventRef;
         fn CGEventKeyboardSetUnicodeString(event: CGEventRef, length: usize, units: *const u16);
         fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
         fn CGEventPost(tap: u32, event: CGEventRef);
         fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
         fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
@@ -1018,6 +1318,95 @@ mod sys {
         }
     }
 
+    /// Mouse down/up with a fresh guard before Down and after the completed
+    /// pair. Up is posted before AfterDown can block, so a held button is never
+    /// left behind; a post-pair guard failure is SentUnverified.
+    unsafe fn click_pair_checked(
+        source: CGEventSourceRef,
+        at: CGPoint,
+        count: i64,
+        guard: &mut dyn FnMut(super::ClickGuardPhase) -> Result<(), super::Refused>,
+    ) -> Result<(), super::Refused> {
+        unsafe {
+            let down = CGEventCreateMouseEvent(source, LEFT_DOWN, at, LEFT_BUTTON);
+            let up = CGEventCreateMouseEvent(source, LEFT_UP, at, LEFT_BUTTON);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down as *const c_void);
+                }
+                if !up.is_null() {
+                    CFRelease(up as *const c_void);
+                }
+                return Err(super::Refused::NotPosted);
+            }
+            if count > 1 {
+                CGEventSetIntegerValueField(down, CLICK_STATE, count);
+                CGEventSetIntegerValueField(up, CLICK_STATE, count);
+            }
+            tag(down);
+            tag(up);
+            if let Err(error) = guard(super::ClickGuardPhase::BeforeDown) {
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+                return Err(super::post_move_refusal(error));
+            }
+            CGEventPost(HID_TAP, down);
+            std::thread::sleep(super::click_dwell());
+            // Release first: a slow or failed AfterDown read must never leave
+            // the physical button held. The guard now observes a completed pair.
+            CGEventPost(HID_TAP, up);
+            note_own_post();
+            if let Err(error) = guard(super::ClickGuardPhase::AfterDown) {
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+                return Err(super::post_move_refusal(error));
+            }
+            CFRelease(down as *const c_void);
+            CFRelease(up as *const c_void);
+            Ok(())
+        }
+    }
+
+    /// Checked click: the shared state machine supplies a fresh guard before
+    /// the glide and again after it, immediately before the button pair.
+    pub(super) fn click_checked<G>(x: f64, y: f64, mut guard: G) -> Result<(), super::Refused>
+    where
+        G: FnMut(super::ClickGuardPhase) -> Result<(), super::Refused>,
+    {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(super::Refused::NotFinite);
+        }
+        if !allowed() {
+            return Err(super::Refused::NotPosted);
+        }
+        let point = CGPoint { x, y };
+        // SAFETY: source created and released once; every event is released in
+        // its helper. Posting copies the event into the system.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return Err(super::Refused::NotPosted);
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            let result = super::click_checked_with(&mut guard, |phase, guard| match phase {
+                super::CheckedClickPhase::Move => {
+                    glide(source, point);
+                    let hover = super::hover_dwell();
+                    if !hover.is_zero() {
+                        std::thread::sleep(hover);
+                    }
+                    Ok(())
+                }
+                super::CheckedClickPhase::Click => click_pair_checked(source, point, 1, guard),
+            });
+            CFRelease(source as *const c_void);
+            if result.is_ok() {
+                note_own_post();
+            }
+            result
+        }
+    }
+
     /// One glide, two pairs: the second pair marks click state 2 the way the
     /// system reports a double click.
     pub(super) fn double_click(x: f64, y: f64) -> bool {
@@ -1181,6 +1570,54 @@ mod sys {
         }
     }
 
+    /// Keyboard down/up with a fresh guard before Down and after the completed
+    /// pair. Up is posted before AfterDown can block; a post-pair guard failure
+    /// returns SentUnverified and never leaves the key held.
+    unsafe fn post_pair_checked(
+        source: CGEventSourceRef,
+        key: u16,
+        text: Option<&[u16]>,
+        guard: &mut dyn FnMut(super::KeyGuardPhase) -> Result<(), super::Refused>,
+    ) -> Result<(), super::Refused> {
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(source, key, true);
+            let up = CGEventCreateKeyboardEvent(source, key, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down as *const c_void);
+                }
+                if !up.is_null() {
+                    CFRelease(up as *const c_void);
+                }
+                return Err(super::Refused::NotPosted);
+            }
+            if let Some(units) = text {
+                CGEventKeyboardSetUnicodeString(down, units.len(), units.as_ptr());
+                CGEventKeyboardSetUnicodeString(up, units.len(), units.as_ptr());
+            }
+            tag(down);
+            tag(up);
+            if let Err(error) = guard(super::KeyGuardPhase::BeforeDown) {
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+                return Err(error);
+            }
+            CGEventPost(HID_TAP, down);
+            std::thread::sleep(super::key_dwell());
+            // The key is always released before a potentially slow target read.
+            CGEventPost(HID_TAP, up);
+            note_own_post();
+            if let Err(error) = guard(super::KeyGuardPhase::AfterDown) {
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+                return Err(super::post_move_refusal(error));
+            }
+            CFRelease(down as *const c_void);
+            CFRelease(up as *const c_void);
+            Ok(())
+        }
+    }
+
     /// The permission without which every event lands in nowhere.
     pub(super) fn allowed() -> bool {
         crate::tcc_status().accessibility
@@ -1201,8 +1638,16 @@ mod sys {
             let up = CGEventCreateKeyboardEvent(source, key, false);
             let ok = !down.is_null() && !up.is_null();
             if ok {
-                CGEventSetFlags(down, flags);
-                CGEventSetFlags(up, flags);
+                // The chord belongs to key-down. Key-up clears the simulated
+                // modifiers so the next text event is not another chord.
+                CGEventSetFlags(
+                    down,
+                    super::chord_event_flags(CGEventGetFlags(down), flags, true),
+                );
+                CGEventSetFlags(
+                    up,
+                    super::chord_event_flags(CGEventGetFlags(up), flags, false),
+                );
                 tag(down);
                 tag(up);
                 CGEventPost(HID_TAP, down);
@@ -1218,6 +1663,69 @@ mod sys {
             }
             CFRelease(source as *const c_void);
             ok
+        }
+    }
+
+    pub(super) fn press_chord_checked<G>(
+        flags: u64,
+        key: u16,
+        mut guard: G,
+    ) -> Result<(), super::Refused>
+    where
+        G: FnMut(super::KeyGuardPhase) -> Result<(), super::Refused>,
+    {
+        if !allowed() {
+            return Err(super::Refused::NotPosted);
+        }
+        // SAFETY: source and both events are released exactly once.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return Err(super::Refused::NotPosted);
+            }
+            let result = super::key_checked_with(&mut guard, |guard| {
+                let down = CGEventCreateKeyboardEvent(source, key, true);
+                let up = CGEventCreateKeyboardEvent(source, key, false);
+                if down.is_null() || up.is_null() {
+                    if !down.is_null() {
+                        CFRelease(down as *const c_void);
+                    }
+                    if !up.is_null() {
+                        CFRelease(up as *const c_void);
+                    }
+                    return Err(super::Refused::NotPosted);
+                }
+                CGEventSetFlags(
+                    down,
+                    super::chord_event_flags(CGEventGetFlags(down), flags, true),
+                );
+                CGEventSetFlags(
+                    up,
+                    super::chord_event_flags(CGEventGetFlags(up), flags, false),
+                );
+                tag(down);
+                tag(up);
+                if let Err(error) = guard(super::KeyGuardPhase::BeforeDown) {
+                    CFRelease(down as *const c_void);
+                    CFRelease(up as *const c_void);
+                    return Err(error);
+                }
+                CGEventPost(HID_TAP, down);
+                std::thread::sleep(super::key_dwell());
+                // Modifier and key are both released before the target read.
+                CGEventPost(HID_TAP, up);
+                note_own_post();
+                if let Err(error) = guard(super::KeyGuardPhase::AfterDown) {
+                    CFRelease(down as *const c_void);
+                    CFRelease(up as *const c_void);
+                    return Err(super::post_move_refusal(error));
+                }
+                CFRelease(down as *const c_void);
+                CFRelease(up as *const c_void);
+                Ok(())
+            });
+            CFRelease(source as *const c_void);
+            result
         }
     }
 
@@ -1239,6 +1747,28 @@ mod sys {
                 CFRelease(source as *const c_void);
             }
             ok
+        }
+    }
+
+    pub(super) fn press_checked<G>(key: u16, mut guard: G) -> Result<(), super::Refused>
+    where
+        G: FnMut(super::KeyGuardPhase) -> Result<(), super::Refused>,
+    {
+        if !allowed() {
+            return Err(super::Refused::NotPosted);
+        }
+        // SAFETY: source and both events are released exactly once.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return Err(super::Refused::NotPosted);
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            let result = super::key_checked_with(&mut guard, |guard| {
+                post_pair_checked(source, key, None, guard)
+            });
+            CFRelease(source as *const c_void);
+            result
         }
     }
 
@@ -1273,6 +1803,48 @@ mod sys {
             }
         }
         ok
+    }
+
+    /// Checked typing uses the same chunk state machine as the synthetic tests;
+    /// the caller's guard runs before each piece, including the first one.
+    pub(super) fn type_text_checked<G>(text: &str, mut guard: G) -> Result<(), super::Refused>
+    where
+        G: FnMut(super::KeyGuardPhase) -> Result<(), super::Refused>,
+    {
+        if text.is_empty() {
+            return Err(super::Refused::NotPosted);
+        }
+        if !allowed() {
+            return Err(super::Refused::NotPosted);
+        }
+        // SAFETY: the source lives across all pieces and is released once.
+        unsafe {
+            let source = CGEventSourceCreate(HID_STATE);
+            if source.is_null() {
+                return Err(super::Refused::NotPosted);
+            }
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            let gap = super::type_gap();
+            let mut first = true;
+            let result = super::type_checked_with(
+                text,
+                |phase| {
+                    // The pause belongs before the guard, not between the
+                    // guard and CGEventPost: the proof must be fresh at post.
+                    if !first && !gap.is_zero() {
+                        std::thread::sleep(gap);
+                    }
+                    first = false;
+                    guard(phase)
+                },
+                |piece, guard| {
+                    let units: Vec<u16> = piece.encode_utf16().collect();
+                    post_pair_checked(source, 0, Some(&units), guard)
+                },
+            );
+            CFRelease(source as *const c_void);
+            result
+        }
     }
 }
 
@@ -1373,7 +1945,96 @@ mod tests {
             frontmost: Some(42),
             braked: false,
             window: Some(rustdive_core::Rect::new(100.0, 200.0, 800.0, 600.0)),
+            window_id: Some(7),
         }
+    }
+
+    fn window() -> crate::screen::WindowRef {
+        crate::screen::WindowRef {
+            pid: 42,
+            id: 7,
+            title: String::new(),
+            origin: rustdive_core::Point::new(100.0, 200.0),
+            size: (800.0, 600.0),
+        }
+    }
+
+    #[test]
+    fn a_click_posts_only_for_the_same_window_at_the_same_place() {
+        let mut posts = 0;
+        assert_eq!(
+            click_with(reach(), &window(), 300.0, 300.0, |x, y| {
+                posts += 1;
+                assert_eq!((x, y), (300.0, 300.0));
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(posts, 1);
+
+        let moved = Reach {
+            window: Some(rustdive_core::Rect::new(120.0, 200.0, 800.0, 600.0)),
+            ..reach()
+        };
+        assert_eq!(
+            click_with(moved, &window(), 300.0, 300.0, |_, _| {
+                posts += 1;
+                true
+            }),
+            Err(Refused::WindowChanged)
+        );
+        let other = Reach {
+            window_id: Some(8),
+            ..reach()
+        };
+        assert_eq!(
+            click_with(other, &window(), 300.0, 300.0, |_, _| {
+                posts += 1;
+                true
+            }),
+            Err(Refused::WindowChanged)
+        );
+        assert_eq!(posts, 1, "a changed window never reaches the poster");
+    }
+
+    #[test]
+    fn a_click_refuses_brake_frontmost_and_geometry_before_posting() {
+        let mut posts = 0;
+        let mut post = |_, _| {
+            posts += 1;
+            true
+        };
+        assert_eq!(
+            click_with(
+                Reach {
+                    braked: true,
+                    ..reach()
+                },
+                &window(),
+                300.0,
+                300.0,
+                &mut post,
+            ),
+            Err(Refused::Braked)
+        );
+        assert_eq!(
+            click_with(
+                Reach {
+                    frontmost: Some(99),
+                    ..reach()
+                },
+                &window(),
+                300.0,
+                300.0,
+                &mut post,
+            ),
+            Err(Refused::NotFrontmost)
+        );
+        assert_eq!(
+            click_with(reach(), &window(), 1000.0, 300.0, &mut post),
+            Err(Refused::OutsideWindow)
+        );
+        assert_eq!(posts, 0);
     }
 
     #[test]
@@ -1587,6 +2248,179 @@ mod tests {
     }
 
     #[test]
+    fn checked_click_rechecks_after_the_move_before_the_button() {
+        let mut guards = 0;
+        let mut phases = Vec::new();
+        let result = click_checked_with(
+            |_phase| {
+                guards += 1;
+                if guards == 2 {
+                    Err(Refused::WindowChanged)
+                } else {
+                    Ok(())
+                }
+            },
+            |phase, _guard| {
+                phases.push(phase);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Refused::SentUnverified));
+        assert_eq!(guards, 2);
+        assert_eq!(phases, vec![CheckedClickPhase::Move]);
+    }
+
+    #[test]
+    fn post_move_errors_are_uncertain_and_a_brake_remains_visible() {
+        assert_eq!(
+            post_move_refusal(Refused::WindowChanged),
+            Refused::SentUnverified
+        );
+        assert_eq!(
+            post_move_refusal(Refused::NotFrontmost),
+            Refused::SentUnverified
+        );
+        assert_eq!(
+            post_move_refusal(Refused::Braked),
+            Refused::BrakedSentUnverified
+        );
+        assert_eq!(
+            post_move_refusal(Refused::SentUnverified),
+            Refused::SentUnverified
+        );
+
+        let mut guards = 0;
+        let result = click_checked_with(
+            |_phase| {
+                guards += 1;
+                if guards == 2 {
+                    Err(Refused::Braked)
+                } else {
+                    Ok(())
+                }
+            },
+            |_phase, _guard| Ok(()),
+        );
+        assert_eq!(result, Err(Refused::BrakedSentUnverified));
+        assert!(Refused::BrakedSentUnverified.message().contains("stopped"));
+        assert!(
+            Refused::BrakedSentUnverified
+                .message()
+                .contains("re-observe")
+        );
+    }
+
+    #[test]
+    fn checked_click_distinguishes_pre_down_from_post_down() {
+        let mut phases = Vec::new();
+        let result = click_checked_with(
+            |phase| {
+                phases.push(phase);
+                Ok(())
+            },
+            |phase, guard| {
+                if phase == CheckedClickPhase::Click {
+                    guard(ClickGuardPhase::BeforeDown)?;
+                    guard(ClickGuardPhase::AfterDown)?;
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            phases,
+            vec![
+                ClickGuardPhase::BeforeMove,
+                ClickGuardPhase::AfterMove,
+                ClickGuardPhase::BeforeDown,
+                ClickGuardPhase::AfterDown,
+            ]
+        );
+    }
+
+    #[test]
+    fn checked_click_maps_post_move_creation_failure_to_sent_unverified() {
+        let result = click_checked_with(
+            |_phase| Ok(()),
+            |phase, _guard| {
+                if phase == CheckedClickPhase::Click {
+                    Err(Refused::NotPosted)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err(Refused::SentUnverified));
+    }
+
+    #[test]
+    fn checked_text_guards_every_chunk_and_never_retries_a_partial_post() {
+        let text = "a".repeat(45);
+        let mut guards = 0;
+        let mut posted = Vec::new();
+        let result = type_checked_with(
+            &text,
+            |_phase| {
+                guards += 1;
+                if guards == 3 {
+                    Err(Refused::NotFrontmost)
+                } else {
+                    Ok(())
+                }
+            },
+            |piece, _guard| {
+                posted.push(piece.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Refused::SentUnverified));
+        assert_eq!(guards, 3);
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted.concat(), "a".repeat(40));
+
+        let mut first_post = false;
+        let first = type_checked_with(
+            "abc",
+            |_phase| Err(Refused::Braked),
+            |_piece, _guard| {
+                first_post = true;
+                Ok(())
+            },
+        );
+        assert_eq!(first, Err(Refused::Braked));
+        assert!(!first_post, "a refused first guard posts no text");
+    }
+
+    #[test]
+    fn checked_key_releases_up_before_the_post_pair_guard() {
+        let mut guards = 0;
+        let mut posts = 0;
+        let result = key_checked_with(
+            |_phase| {
+                guards += 1;
+                if guards == 3 {
+                    Err(Refused::FocusUnknown)
+                } else {
+                    Ok(())
+                }
+            },
+            |guard| {
+                // Synthetic Down and Up both precede the potentially slow read.
+                guard(KeyGuardPhase::BeforeDown)?;
+                posts += 1;
+                posts += 1;
+                if guard(KeyGuardPhase::AfterDown).is_err() {
+                    return Err(Refused::SentUnverified);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(Refused::SentUnverified));
+        assert_eq!(guards, 3);
+        assert_eq!(posts, 2, "Down and Up precede the AfterDown guard");
+    }
+
+    #[test]
     fn every_refusal_has_its_own_word_and_its_own_sentence() {
         let all = [
             Refused::Braked,
@@ -1595,7 +2429,12 @@ mod tests {
             Refused::NotFinite,
             Refused::TooLarge,
             Refused::OutsideWindow,
+            Refused::WindowChanged,
+            Refused::FocusChanged,
+            Refused::FocusUnknown,
             Refused::NotPosted,
+            Refused::SentUnverified,
+            Refused::BrakedSentUnverified,
             Refused::Unsupported,
         ];
         let mut tags: Vec<&str> = all.iter().map(|r| r.tag()).collect();
@@ -1628,6 +2467,22 @@ mod tests {
         assert_eq!(super::chord("t"), None, "a bare key is no chord");
         assert_eq!(super::chord("cmd+"), None);
         assert_eq!(super::chord("hyper+t"), None);
+    }
+
+    #[test]
+    fn chord_key_up_clears_only_the_simulated_modifiers() {
+        let command = super::FLAG_COMMAND;
+        let shift = super::FLAG_SHIFT;
+        assert_eq!(
+            super::chord_event_flags(shift, command, true),
+            shift | command
+        );
+        assert_eq!(
+            super::chord_event_flags(shift | command, command, false),
+            shift,
+            "unrelated held modifiers stay intact"
+        );
+        assert_eq!(super::chord_event_flags(0, command, false), 0);
     }
 
     #[test]

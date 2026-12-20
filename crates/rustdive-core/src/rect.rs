@@ -29,20 +29,22 @@ pub struct Scale {
 }
 
 impl Scale {
+    /// Construct without silently repairing the input. Input boundaries must
+    /// call `validate` before using the factor for coordinates or input.
     pub fn new(factor: f64) -> Self {
-        Self {
-            factor: factor.max(0.1),
+        Self { factor }
+    }
+
+    /// Accept only a finite, positive pixels-per-point factor.
+    pub fn validate(self) -> Result<Self, String> {
+        if !self.factor.is_finite() || self.factor <= 0.0 {
+            return Err("display scale must be finite and greater than zero".into());
         }
+        Ok(self)
     }
 
     pub const fn one() -> Self {
         Self { factor: 1.0 }
-    }
-}
-
-impl Default for Scale {
-    fn default() -> Self {
-        Self::one()
     }
 }
 
@@ -128,7 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn scale_clamps_zero_away() {
-        assert_eq!(Scale::new(0.0).factor, 0.1);
+    fn scale_validation_rejects_instead_of_silently_changing_coordinates() {
+        assert_eq!(Scale::new(0.0).factor, 0.0);
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Scale::new(invalid).validate().is_err(), "{invalid}");
+        }
+        assert_eq!(Scale::new(2.0).validate().expect("valid").factor, 2.0);
     }
 }

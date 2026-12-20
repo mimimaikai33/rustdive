@@ -6,8 +6,10 @@
 //! lives beside the journal and is written atomically, so a crash cannot leave
 //! a half task behind.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -44,7 +46,9 @@ impl Status {
     }
 
     pub fn is_resumable(self) -> bool {
-        matches!(self, Status::Running | Status::Paused | Status::Blocked)
+        // A running job has a live execution owner. It becomes resumable only
+        // after that owner pauses it or `pause_stale_running_at` proves it dead.
+        matches!(self, Status::Paused | Status::Blocked)
     }
 }
 
@@ -57,6 +61,11 @@ pub struct JobStep {
     pub note: String,
     /// The step ran on an untrusted/tainted observation; survives resume.
     pub tainted: bool,
+    /// The browser DOM confirmed an editable-field focus; old jobs default false.
+    pub page_focused: bool,
+    /// Complete proposal payload for workflow recording. `None` is a legacy
+    /// identity-only checkpoint; it must never be treated as a full replay.
+    pub recorded: Option<crate::workflows::WorkflowStep>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,18 +219,30 @@ fn step_from_json(v: &Value) -> Option<JobStep> {
             .unwrap_or("")
             .to_string(),
         tainted: v.get("tainted").and_then(Value::as_bool).unwrap_or(false),
+        page_focused: v
+            .get("page_focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        recorded: v.get("recorded").and_then(crate::workflows::step_from_json),
     })
 }
 
 fn step_to_json(s: &JobStep) -> Value {
-    json!({
+    let mut out = json!({
         "index": s.index,
         "action": s.action,
         "goal": s.goal,
         "result": s.result,
         "note": s.note,
         "tainted": s.tainted,
-    })
+        "page_focused": s.page_focused,
+    });
+    if let Some(recorded) = &s.recorded
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("recorded".into(), crate::workflows::step_to_json(recorded));
+    }
+    out
 }
 
 fn strings(v: &Value, key: &str) -> Vec<String> {
@@ -319,74 +340,115 @@ pub fn load() -> Vec<Job> {
     load_from(&path())
 }
 
-/// Writes the list atomically: a crash cannot leave half a job behind.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_path(path: &Path) -> PathBuf {
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("tmp.{}.{sequence}", std::process::id()))
+}
+
+/// Writes the list atomically and durably: a crash cannot leave half a job
+/// behind or acknowledge a rename that never reached the disk.
 fn store(path: &Path, all: &[Job]) -> Result<(), String> {
     let encoded: Vec<Value> = all.iter().map(job_to_json).collect();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json!({"jobs": encoded}).to_string())
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let tmp = temp_path(path);
+    let result = (|| -> Result<(), String> {
+        let mut file = crate::store::open_replacement(&tmp, path)?;
+        file.write_all(json!({"jobs": encoded}).to_string().as_bytes())
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        drop(file);
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            File::open(dir)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
-fn trim(all: &mut Vec<Job>) {
+fn trim(all: &mut Vec<Job>) -> Result<(), String> {
     while all.len() > MAX_JOBS {
         if let Some(pos) = all.iter().position(|j| j.status == Status::Done) {
             all.remove(pos);
+        } else if let Some(pos) = all
+            .iter()
+            .position(|j| matches!(j.status, Status::Paused | Status::Blocked))
+        {
+            all.remove(pos);
+        } else if let Some(pos) = all
+            .iter()
+            .position(|j| j.status == Status::Running && !j.owner_pid.is_some_and(owner_alive))
+        {
+            all.remove(pos);
         } else {
-            all.remove(0);
+            return Err("job store is full of live running jobs; nothing evicted".into());
         }
     }
+    Ok(())
 }
 
 const LOCK_RETRY: Duration = Duration::from_millis(5);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Cross-process exclusive lock beside `jobs.json`, held across each
-/// read-modify-write mutation. Created atomically with `create_new`, removed
-/// on drop. A crash that leaves the lock behind makes later mutations time
-/// out with an explicit error rather than silently losing updates.
+/// read-modify-write mutation. The sidecar is stable and never deleted: the OS
+/// releases `try_lock` when the process dies, so a leftover file after a crash
+/// is inert instead of permanently blocking the store.
 struct StoreLock {
-    file: PathBuf,
+    _file: File,
 }
 
 impl StoreLock {
     fn acquire(target: &Path) -> Result<StoreLock, String> {
-        let file = target.with_extension("lock");
-        if let Some(dir) = file.parent() {
+        Self::acquire_wait(target, LOCK_TIMEOUT)
+    }
+
+    fn acquire_wait(target: &Path, wait: Duration) -> Result<StoreLock, String> {
+        let path = target.with_extension("lock");
+        if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let deadline = Instant::now() + wait;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file)
-            {
-                Ok(mut handle) => {
-                    let _ = write!(handle, "{}", std::process::id());
-                    return Ok(StoreLock { file });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(format!(
                             "{}: job store is busy (lock held elsewhere)",
-                            file.display()
+                            path.display()
                         ));
                     }
                     std::thread::sleep(LOCK_RETRY);
                 }
-                Err(e) => return Err(format!("{}: {e}", file.display())),
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("{}: {e}", path.display()));
+                }
             }
         }
-    }
-}
-
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+        file.set_len(0)
+            .and_then(|()| write!(file, "{}", std::process::id()))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(StoreLock { _file: file })
     }
 }
 
@@ -416,13 +478,14 @@ pub fn start_new_at(path: &Path, goal: &str) -> Result<Job, String> {
         owner_pid: Some(std::process::id()),
     };
     all.push(job.clone());
-    trim(&mut all);
+    trim(&mut all)?;
     store(path, &all)?;
     Ok(job)
 }
 
-/// Resumes a job by id (or the most recent resumable job, optionally matching
-/// `goal`). Marks it running and records the resume as a decision.
+/// Resumes a paused/blocked job by id (or the most recent one, optionally
+/// matching `goal`). A done job stays done, a live owner is never stolen, and
+/// only a proven stale running job can be taken over.
 pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Job, String> {
     let _lock = StoreLock::acquire(path)?;
     let mut all = load_from(path);
@@ -447,6 +510,28 @@ pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Jo
             None => "no resumable job".into(),
         });
     };
+    let current_pid = std::process::id();
+    let job_id = all[pos].id.clone();
+    {
+        let job = &mut all[pos];
+        match job.status {
+            Status::Done => return Err(format!("job {job_id:?} is done; start a new job")),
+            Status::Running => match job.owner_pid {
+                Some(pid) if pid == current_pid => return Ok(job.clone()),
+                Some(pid) if owner_alive(pid) => {
+                    return Err(format!("job {job_id:?} is running in pid {pid}"));
+                }
+                previous => {
+                    let decision = match previous {
+                        Some(pid) => format!("took over stale running owner pid {pid}"),
+                        None => "took over legacy running job without an owner".into(),
+                    };
+                    job.decisions.push(decision);
+                }
+            },
+            Status::Paused | Status::Blocked => {}
+        }
+    }
     let now = now_secs().max(
         all.iter()
             .map(|j| j.updated_at)
@@ -459,7 +544,7 @@ pub fn resume_at(path: &Path, id: Option<&str>, goal: Option<&str>) -> Result<Jo
         job.status = Status::Running;
         job.phase = "resuming".into();
         job.updated_at = now;
-        job.owner_pid = Some(std::process::id());
+        job.owner_pid = Some(current_pid);
         job.decisions.push(format!(
             "resumed at step {}",
             job.steps.iter().map(|s| s.index).max().unwrap_or(0)
@@ -485,10 +570,30 @@ pub fn update_at<F: FnOnce(&mut Job)>(path: &Path, id: &str, f: F) -> Result<Job
     let Some(job) = all.iter_mut().find(|j| j.id == id) else {
         return Err(format!("no job {id:?}"));
     };
-    let was_running = job.status == Status::Running;
+    let current_pid = std::process::id();
+    let previous_status = job.status;
+    let previous_owner = job.owner_pid;
+    if previous_status == Status::Running {
+        match previous_owner {
+            Some(pid) if pid == current_pid => {}
+            Some(pid) if owner_alive(pid) => {
+                return Err(format!("job {:?} is running in pid {pid}", job.id));
+            }
+            _ => job.owner_pid = Some(current_pid),
+        }
+    }
     f(job);
-    if job.status == Status::Running && !was_running {
-        job.owner_pid = Some(std::process::id());
+    if job.status == Status::Running && previous_status != Status::Running {
+        if previous_status == Status::Done {
+            return Err(format!("job {:?} is done; start a new job", job.id));
+        }
+        if let Some(pid) = previous_owner
+            && pid != current_pid
+            && owner_alive(pid)
+        {
+            return Err(format!("job {:?} is owned by live pid {pid}", job.id));
+        }
+        job.owner_pid = Some(current_pid);
     }
     job.updated_at = next;
     let out = job.clone();
@@ -544,7 +649,8 @@ pub fn add_artifacts_at(path: &Path, id: &str, artifacts: &[String]) -> Result<J
     })
 }
 
-/// The most recent paused/blocked/running job, for a restart.
+/// The most recent paused/blocked job, for a restart. Running jobs are
+/// excluded until their owner pauses them or they are proven stale.
 pub fn latest_resumable_at(path: &Path) -> Option<Job> {
     load_from(path)
         .into_iter()
@@ -644,6 +750,8 @@ mod tests {
                 result: "green".into(),
                 note: String::new(),
                 tainted: false,
+                page_focused: false,
+                recorded: None,
             },
         )
         .expect("step");
@@ -664,6 +772,47 @@ mod tests {
     }
 
     #[test]
+    fn recorded_payload_round_trips_without_changing_legacy_fields() {
+        let path = tmp("recorded-payload");
+        let job = start_new_at(&path, "write a note").expect("start");
+        let recorded = crate::workflows::WorkflowStep {
+            action: "write_file".into(),
+            goal: "note".into(),
+            why: "save the text".into(),
+            text: Some("hello".into()),
+            url: Some("https://example.com/note".into()),
+            path: Some("/tmp/note.txt".into()),
+            ..Default::default()
+        };
+        record_step_at(
+            &path,
+            &job.id,
+            JobStep {
+                index: 1,
+                action: recorded.action.clone(),
+                goal: recorded.goal.clone(),
+                result: "green".into(),
+                note: "saved".into(),
+                tainted: true,
+                page_focused: false,
+                recorded: Some(recorded.clone()),
+            },
+        )
+        .expect("step");
+        let loaded = load_from(&path);
+        let step = &loaded[0].steps[0];
+        assert_eq!(step.action, "write_file");
+        assert_eq!(step.result, "green");
+        assert!(step.tainted);
+        assert_eq!(step.recorded, Some(recorded));
+        let raw = std::fs::read_to_string(&path).expect("raw job store");
+        assert!(raw.contains("\"recorded\""));
+        assert!(raw.contains("\"path\""));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
     fn resume_picks_the_latest_resumable_job_and_marks_it_running() {
         let path = tmp("resume");
         let a = start_new_at(&path, "first goal").expect("start a");
@@ -674,7 +823,7 @@ mod tests {
         assert_eq!(resumed.id, a.id);
         assert_eq!(resumed.status, Status::Running);
         assert!(resumed.decisions.iter().any(|d| d.contains("resumed")));
-        assert_eq!(latest_resumable_at(&path).map(|j| j.id), Some(a.id));
+        assert_eq!(latest_resumable_at(&path).map(|j| j.id), Some(b.id));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -747,6 +896,8 @@ mod tests {
                 result: "sent".into(),
                 note: String::new(),
                 tainted: true,
+                page_focused: false,
+                recorded: None,
             },
         )
         .expect("step");
@@ -775,10 +926,13 @@ mod tests {
                 result: "read".into(),
                 note: String::new(),
                 tainted: true,
+                page_focused: true,
+                recorded: None,
             },
         )
         .expect("step");
         assert!(load_from(&path)[0].steps[0].tainted);
+        assert!(load_from(&path)[0].steps[0].page_focused);
 
         let legacy = tmp("legacy-taint");
         let raw = json!({"jobs": [{
@@ -788,23 +942,26 @@ mod tests {
             "steps": [{"index": 1, "action": "launch", "goal": "goal", "result": "green"}]
         }]});
         std::fs::write(&legacy, raw.to_string()).expect("write");
-        assert!(!load_from(&legacy)[0].steps[0].tainted);
+        let old = load_from(&legacy);
+        assert!(!old[0].steps[0].tainted);
+        assert!(!old[0].steps[0].page_focused);
+        assert!(old[0].steps[0].recorded.is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&legacy);
     }
 
     #[test]
-    fn owner_pid_follows_resume_and_restart_updates_but_is_preserved_otherwise() {
+    fn owner_pid_follows_stale_takeover_resume_and_restart() {
         let path = tmp("owner-update");
         let job = start_new_at(&path, "goal").expect("start");
         let mut all = load_from(&path);
         all[0].owner_pid = Some(999_999);
         store(&path, &all).expect("store");
         add_decision_at(&path, &job.id, "kept").expect("decision");
-        assert_eq!(load_from(&path)[0].owner_pid, Some(999_999));
+        assert_eq!(load_from(&path)[0].owner_pid, Some(std::process::id()));
 
         set_status_at(&path, &job.id, Status::Paused, "paused", None).expect("pause");
-        assert_eq!(load_from(&path)[0].owner_pid, Some(999_999));
+        assert_eq!(load_from(&path)[0].owner_pid, Some(std::process::id()));
 
         let resumed = resume_at(&path, Some(&job.id), None).expect("resume");
         assert_eq!(resumed.owner_pid, Some(std::process::id()));
@@ -816,6 +973,161 @@ mod tests {
         set_status_at(&path, &job.id, Status::Running, "restarted", None).expect("restart");
         assert_eq!(load_from(&path)[0].owner_pid, Some(std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn a_done_job_cannot_be_resumed_or_restarted() {
+        let path = tmp("done-resume");
+        let job = start_new_at(&path, "goal").expect("start");
+        set_status_at(&path, &job.id, Status::Done, "done", None).expect("done");
+        let error = resume_at(&path, Some(&job.id), None).expect_err("done resume");
+        assert!(error.contains("done"), "{error}");
+        let error = set_status_at(&path, &job.id, Status::Running, "restart", None)
+            .expect_err("done restart");
+        assert!(error.contains("done"), "{error}");
+        assert_eq!(load_from(&path)[0].status, Status::Done);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn same_owner_resume_is_idempotent() {
+        let path = tmp("same-owner");
+        let job = start_new_at(&path, "goal").expect("start");
+        let before = load_from(&path);
+        let resumed = resume_at(&path, Some(&job.id), None).expect("same owner");
+        assert_eq!(resumed.owner_pid, Some(std::process::id()));
+        assert_eq!(resumed.updated_at, before[0].updated_at);
+        assert_eq!(resumed.decisions, before[0].decisions);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn a_stale_running_job_can_be_taken_over() {
+        let path = tmp("stale-takeover");
+        let job = start_new_at(&path, "goal").expect("start");
+        let mut all = load_from(&path);
+        all[0].owner_pid = Some(u32::MAX);
+        store(&path, &all).expect("store");
+        let resumed = resume_at(&path, Some(&job.id), None).expect("stale takeover");
+        assert_eq!(resumed.owner_pid, Some(std::process::id()));
+        assert!(resumed.decisions.iter().any(|d| d.contains("stale")));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[cfg(unix)]
+    fn live_other_process() -> std::process::Child {
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep child")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_other_owner_cannot_be_stolen_or_mutated() {
+        let path = tmp("live-other");
+        let job = start_new_at(&path, "goal").expect("start");
+        let mut child = live_other_process();
+        let mut all = load_from(&path);
+        all[0].owner_pid = Some(child.id());
+        store(&path, &all).expect("store");
+
+        let resume = resume_at(&path, Some(&job.id), None);
+        let mutation = add_decision_at(&path, &job.id, "must not land");
+        child.kill().expect("kill child");
+        child.wait().expect("wait child");
+
+        assert!(resume.expect_err("live resume").contains("running in pid"));
+        assert!(
+            mutation
+                .expect_err("live mutation")
+                .contains("running in pid")
+        );
+        assert!(
+            !load_from(&path)[0]
+                .decisions
+                .iter()
+                .any(|d| d == "must not land")
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn trim_never_evicts_a_live_running_job() {
+        let path = tmp("trim-live");
+        let job = start_new_at(&path, "goal").expect("start");
+        let mut all = vec![job; MAX_JOBS + 1];
+        let error = trim(&mut all).expect_err("live jobs are not evictable");
+        assert!(error.contains("live running"), "{error}");
+        assert_eq!(all.len(), MAX_JOBS + 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn lock_child() {
+        let path =
+            PathBuf::from(std::env::var("RUSTDIVE_TEST_LOCK_PATH").expect("lock path for child"));
+        let ready =
+            PathBuf::from(std::env::var("RUSTDIVE_TEST_LOCK_READY").expect("ready path for child"));
+        let _lock = StoreLock::acquire(&path).expect("child lock");
+        std::fs::write(ready, "locked").expect("ready file");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_releases_the_store_lock_without_deleting_the_file() {
+        use std::process::Stdio;
+
+        let path = tmp("lock-crash");
+        let lock_path = path.with_extension("lock");
+        let ready_path = path.with_extension("ready");
+        let exe = std::env::current_exe().expect("test executable");
+        let mut child = std::process::Command::new(exe)
+            .args(["--ignored", "--exact", "jobs::tests::lock_child"])
+            .env("RUSTDIVE_TEST_LOCK_PATH", &path)
+            .env("RUSTDIVE_TEST_LOCK_READY", &ready_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("lock child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ready_path.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait().expect("child status") {
+                panic!("lock child exited before ready: {status}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("lock child did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            StoreLock::acquire_wait(&path, Duration::ZERO).is_err(),
+            "a live child excludes the parent"
+        );
+
+        child.kill().expect("kill lock child");
+        child.wait().expect("wait lock child");
+        let lock = StoreLock::acquire_wait(&path, Duration::from_secs(1))
+            .expect("crash releases the OS lock");
+        assert!(lock_path.exists());
+        drop(lock);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(lock_path);
+        let _ = std::fs::remove_file(ready_path);
     }
 
     #[test]
@@ -851,11 +1163,14 @@ mod tests {
     }
 
     #[test]
-    fn the_lock_file_is_removed_after_each_mutation() {
+    fn the_lock_file_survives_but_is_unlocked_after_each_mutation() {
         let path = tmp("lock-cleanup");
         let lock = path.with_extension("lock");
         let job = start_new_at(&path, "goal").expect("start");
-        assert!(!lock.exists());
+        assert!(lock.exists());
+        // Drop each probe guard before the next mutation; this test measures
+        // the store's lock, not a guard retained by the probe itself.
+        drop(StoreLock::acquire_wait(&path, Duration::ZERO).expect("lock after start"));
         record_step_at(
             &path,
             &job.id,
@@ -866,14 +1181,18 @@ mod tests {
                 result: "green".into(),
                 note: String::new(),
                 tainted: false,
+                page_focused: false,
+                recorded: None,
             },
         )
         .expect("step");
-        assert!(!lock.exists());
+        drop(StoreLock::acquire_wait(&path, Duration::ZERO).expect("lock after step"));
         add_decision_at(&path, &job.id, "d").expect("decision");
-        assert!(!lock.exists());
+        drop(StoreLock::acquire_wait(&path, Duration::ZERO).expect("lock after decision"));
         pause_stale_running_at(&path).expect("pause");
-        assert!(!lock.exists());
+        drop(StoreLock::acquire_wait(&path, Duration::ZERO).expect("lock after pause"));
+        assert!(lock.exists(), "the stable sidecar is never deleted");
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(lock);
     }
 }

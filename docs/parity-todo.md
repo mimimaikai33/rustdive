@@ -152,15 +152,15 @@ has a paid Developer ID membership.
       §11). The fallback is proven against a real socket failure (primary
       accepts and closes, secondary answers a chat completion; test
       `fallback_switches_on_a_real_socket_failure`).
-- [x] **F4 — Browser DOM and Mail scripting.** `read_page` prefers the live
-      Safari DOM (`document.body.innerText`) and falls back to page source;
-      `page_click` clicks a control or focuses a field in the logged-in tab by
-      visible label/placeholder/aria-label; `rustdive mail list|read|draft|send`
-      and planner actions `mail_list`, `mail_read`, `mail_draft`, `mail_send`
-      use Mail.app's scripting interface with argv-passed text (no AppleScript
-      concatenation). Live Safari/Mail runs were not executed because they
-      trigger the macOS Automation consent dialog; behaviour is covered in unit
-      tests with the fake host.
+- [x] **F4 — Native browser path and Mail scripting (implementation).**
+      `read_page` reads visible Safari content through native Accessibility;
+      `page_click` resolves an exact AX target and uses guarded native input.
+      Safari JavaScript from Apple Events is disabled and unnecessary.
+      `rustdive mail list|read|draft|send` and planner actions `mail_list`,
+      `mail_read`, `mail_draft`, `mail_send` use Mail.app's scripting interface
+      with argv-passed text (no AppleScript concatenation). Live Safari/Mail
+      runs remain gated on independent security approval and were not executed;
+      behaviour is covered by native unit tests and the fake host.
 - [x] **F5 — Taint tracking.** Flagged observations set `Report.tainted`; the
       history prompt marks them, and any following effectful step (typed
       actions or ranked press) is refused with `denied` unless a person approves

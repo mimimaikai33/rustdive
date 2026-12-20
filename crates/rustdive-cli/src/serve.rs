@@ -450,11 +450,25 @@ fn aim_point(
         }
         None => return Err("the element no longer answers — nothing clicked"),
     };
-    if rect.area() <= 0.0 {
-        return Err("the element reports an empty rectangle — nothing clicked");
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("the display scale is invalid — nothing clicked");
     }
-    let f = scale.max(0.1);
-    Ok(((rect.x + rect.w / 2.0) / f, (rect.y + rect.h / 2.0) / f))
+    let area = rect.area();
+    if !area.is_finite()
+        || area <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+    {
+        return Err("the element reports an invalid rectangle — nothing clicked");
+    }
+    let x = (rect.x + rect.w / 2.0) / scale;
+    let y = (rect.y + rect.h / 2.0) / scale;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("the click coordinate is invalid — nothing clicked");
+    }
+    Ok((x, y))
 }
 
 /// What the next tree read is likely to cost: the cheapest read this window has
@@ -577,10 +591,11 @@ pub fn brake_path() -> PathBuf {
 ///
 /// The answer has to fail closed: an unreadable marker is a brake, not the absence
 /// of one. `exists()` did the opposite — a permission error on the directory read
-/// as "free to press" — and it also counted a directory of that name as a stop.
+/// as "free to press". Every existing object counts, including a directory or a
+/// symlink; an unexpected marker must never be treated as clearance.
 pub fn brake_marker_set_at(path: &std::path::Path) -> bool {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => !meta.is_dir(),
+        Ok(_) => true,
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
@@ -722,7 +737,13 @@ pub fn mark_goal(
         label.trim()
     };
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
     let handle = match rustdive_mac::ax::AppHandle::attach(pid, scale) {
         Ok(h) => h,
         Err(e) => {
@@ -797,7 +818,13 @@ pub fn mark_styled(pid: i32, label: &str, seconds: f64, shape: &str, color: &str
     // rectangle in pixels — wrong by the scale factor, right in relation to the
     // screen it is on.
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
     let handle = match rustdive_mac::ax::AppHandle::attach(pid, scale) {
         Ok(h) => h,
         Err(e) => {
@@ -1049,6 +1076,126 @@ fn record_any(state: Option<&mut State>, kind: Kind, payload: String) -> Result<
             Ok(())
         }
     }
+}
+
+/// Typing and keys have no AX node for the ordinary classifier to inspect.
+/// Assess the bounded action metadata instead of letting the service path bypass
+/// policy merely because it is not a pointer press.
+fn service_typing_assessment_with(
+    policy: &rustdive_core::Policy,
+    action: &str,
+) -> (Risk, Decision) {
+    let actions = Vec::new();
+    let input = rustdive_core::RiskInput {
+        role: "Service",
+        subrole: action,
+        label: action,
+        value: "",
+        actions: &actions,
+        dialog_open: false,
+        undo_available: false,
+    };
+    let risk = policy.adjust(&input, Risk::Unknown);
+    (risk, rustdive_core::decide_with(policy, &input, risk))
+}
+
+fn service_typing_assessment(action: &str) -> (Risk, Decision) {
+    service_typing_assessment_with(rustdive_core::Policy::active(), action)
+}
+
+/// Runs the service's policy/brake/intent/second-brake sequence while keeping
+/// the state borrow in one place. The caller still performs its target and
+/// confirmation checks before this helper; this helper is the last gate before
+/// the input event.
+fn before_service_typing(
+    state: &mut State,
+    action: &str,
+    pid: i32,
+    detail: &str,
+    what: &str,
+) -> Result<(Risk, Decision), Value> {
+    let (risk, decision) = service_typing_assessment(action);
+    let result = {
+        let cell = std::cell::RefCell::new(&mut *state);
+        let brake = |what: &str| {
+            let state_ref = cell.borrow();
+            if stopped_now(Some(&**state_ref)) {
+                Err(format!("Stopped — nothing {what}."))
+            } else {
+                Ok(())
+            }
+        };
+        let write_intent = |payload: String, what: &str| {
+            let mut state_ref = cell.borrow_mut();
+            record(&mut state_ref, Kind::Decide, payload)
+                .map_err(|e| format!("journal not writable: {e} — nothing {what}"))
+        };
+        crate::guard::before_with(
+            risk,
+            decision,
+            what,
+            format!(
+                "intent action={action} pid={pid} {detail} risk={} decision={}",
+                risk.tag(),
+                decision.tag()
+            ),
+            brake,
+            write_intent,
+        )
+    };
+    if let Err(error) = result {
+        if error.kind == crate::guard::GuardErrorKind::Gate {
+            let _ = record(
+                state,
+                Kind::Decide,
+                format!(
+                    "gate=stopped action={action} pid={pid} risk={} decision={} reason=policy",
+                    risk.tag(),
+                    decision.tag()
+                ),
+            );
+        }
+        return Err(json!({
+            "ok": false,
+            "stopped": error.kind == crate::guard::GuardErrorKind::Brake,
+            "risk": risk.tag(),
+            "decision": decision.tag(),
+            "error": error.message,
+        }));
+    }
+    Ok((risk, decision))
+}
+
+fn ensure_service_input_target(pid: i32, front: Option<i32>) -> Result<(), Value> {
+    if front == Some(pid) {
+        return Ok(());
+    }
+    Err(json!({
+        "ok": false,
+        // No `Some(967)`: a debug rendering is not a message. The pid and the
+        // next step are what the user can act on.
+        "error": format!(
+            "The app in front is {}, not {pid} — nothing typed. Bring {pid} to the front and try again.",
+            match front {
+                Some(p) => format!("pid {p}"),
+                None => "no app".to_string(),
+            }
+        ),
+        "front": front,
+        "pid": pid,
+    }))
+}
+
+/// Policy and intent journaling happen before this helper. Read the target once
+/// more immediately before posting, so a focus change during that work cannot
+/// turn an aimed keystroke into input for another app.
+fn with_fresh_service_input_target<T>(
+    pid: i32,
+    frontmost: impl FnOnce() -> Option<i32>,
+    input: impl FnOnce() -> T,
+) -> Result<T, Value> {
+    ensure_service_input_target(pid, frontmost())?;
+    Ok(input())
 }
 
 /// Lock-free brake entry point for other Rust binaries in this workspace.
@@ -1306,7 +1453,13 @@ pub fn serve() -> bool {
     }
 
     let display = rustdive_mac::display_info();
-    let scale = display.map(|d| d.scale).unwrap_or_default();
+    let scale = match rustdive_mac::checked_display_scale(display) {
+        Ok(scale) => scale,
+        Err(error) => {
+            eprintln!("{error}");
+            return false;
+        }
+    };
 
     println!("rustdive {} is running", env!("CARGO_PKG_VERSION"));
     println!("Socket   {}", path.display());
@@ -2484,21 +2637,8 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 });
             };
             let front = rustdive_mac::ax::frontmost_pid();
-            if front != Some(pid) {
-                return json!({
-                    "ok": false,
-                    // No `Some(967)`: a debug rendering is not a message. The pid
-                    // and the next step are what the user can act on.
-                    "error": format!(
-                        "The app in front is {}, not {pid} — nothing typed. Bring {pid} to the front and try again.",
-                        match front {
-                            Some(p) => format!("pid {p}"),
-                            None => "no app".to_string(),
-                        }
-                    ),
-                    "front": front,
-                    "pid": pid,
-                });
+            if let Err(reply) = ensure_service_input_target(pid, front) {
+                return reply;
             }
 
             if req.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
@@ -2508,37 +2648,38 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 });
             }
             if let Some(text) = req.get("text").and_then(|v| v.as_str()) {
-                if stopped_now(Some(state)) {
-                    return json!({"ok": false, "stopped": true, "error": "stopped — nothing typed"});
-                }
-                if let Err(e) = record(
-                    state,
-                    Kind::Decide,
-                    format!(
-                        "intent action=type pid={pid} chars={}",
-                        text.chars().count()
-                    ),
-                ) {
-                    return json!({"ok": false, "error": format!("journal not writable: {e} — nothing typed")});
+                let chars = text.chars().count();
+                if let Err(reply) =
+                    before_service_typing(state, "type", pid, &format!("chars={chars}"), "typed")
+                {
+                    return reply;
                 }
                 let t0 = std::time::Instant::now();
-                let ok = rustdive_mac::input::type_text(text);
+                let ok = match with_fresh_service_input_target(
+                    pid,
+                    rustdive_mac::ax::frontmost_pid,
+                    || rustdive_mac::input::type_text(text),
+                ) {
+                    Ok(ok) => ok,
+                    Err(reply) => return reply,
+                };
                 // The one action without an undo left no trace. A typed text is in
                 // no tree afterwards, so the journal is the only place it can be
                 // found at all. The text itself is not written: a journal is a
-                // file on disk, and passwords go through this path too.
-                let _ = record(
+                // file on disk, and passwords go through this path too. An outcome
+                // write happens after the event and cannot undo it; report a
+                // failure explicitly rather than silently returning clean success.
+                let journal_error = record(
                     state,
                     Kind::Act,
-                    format!(
-                        "pid={pid} action=type chars={} posted={ok}",
-                        text.chars().count()
-                    ),
-                );
+                    format!("pid={pid} action=type chars={chars} posted={ok}"),
+                )
+                .err();
                 return json!({
                     "ok": ok,
-                    "chars": text.chars().count(),
+                    "chars": chars,
                     "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                    "journal_error": journal_error,
                 });
             }
             if let Some(name) = req.get("key").and_then(|v| v.as_str()) {
@@ -2553,38 +2694,41 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                         }
                     }
                 };
-                if stopped_now(Some(state)) {
-                    return json!({"ok": false, "stopped": true, "error": "stopped — no key pressed"});
-                }
-                if let Err(e) = record(
-                    state,
-                    Kind::Decide,
-                    format!("intent action=key pid={pid} name={name}"),
-                ) {
-                    return json!({"ok": false, "error": format!("journal not writable: {e} — nothing pressed")});
+                if let Err(reply) =
+                    before_service_typing(state, "key", pid, &format!("name={name}"), "pressed")
+                {
+                    return reply;
                 }
                 let t0 = std::time::Instant::now();
-                let ok = match single {
-                    Some(key) => rustdive_mac::input::press_key(key),
-                    None => rustdive_mac::input::press_chord(name),
+                let ok = match with_fresh_service_input_target(
+                    pid,
+                    rustdive_mac::ax::frontmost_pid,
+                    || match single {
+                        Some(key) => rustdive_mac::input::press_key(key),
+                        None => rustdive_mac::input::press_chord(name),
+                    },
+                ) {
+                    Ok(ok) => ok,
+                    Err(reply) => return reply,
                 };
-                let _ = record(
+                let journal_error = record(
                     state,
                     Kind::Act,
                     format!("pid={pid} action=key name={name} posted={ok}"),
-                );
+                )
+                .err();
                 return json!({
                     "ok": ok,
                     "key": name,
                     "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                    "journal_error": journal_error,
                 });
             }
             json!({"ok": false, "error": "neither text nor key"})
         }
 
-        // A wheel event, aimed like every other blind post: brake, frontmost
-        // app, readable window, then the post itself in the service's own
-        // permission.
+        // A wheel event uses the same guarded order as the direct pointer:
+        // assessment, gate/brake/intent/second brake, then fresh reach and aim.
         "scroll" => {
             if stopped_now(Some(state)) {
                 return json!({"ok": false, "stopped": true, "error": "stopped — nothing scrolled"});
@@ -2605,68 +2749,117 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .clamp(-5000, 5000) as i32;
-            let front = rustdive_mac::ax::frontmost_pid();
-            if front != Some(pid) {
+            let (risk, decision) = crate::pointer::scroll_assessment();
+            let state_cell = std::cell::RefCell::new(state);
+            let brake = |what: &str| {
+                let state_ref = state_cell.borrow();
+                if stopped_now(Some(&**state_ref)) {
+                    Err(format!("Stopped — nothing {what}."))
+                } else {
+                    Ok(())
+                }
+            };
+            let write_intent = |payload: String, what: &str| {
+                let mut state_ref = state_cell.borrow_mut();
+                record(&mut state_ref, Kind::Decide, payload)
+                    .map_err(|e| format!("journal not writable: {e} — nothing {what}"))
+            };
+            let guarded = crate::guard::before_with(
+                risk,
+                decision,
+                "scrolled",
+                format!(
+                    "intent action=scroll pid={pid} at=default dx={dx} dy={dy} risk={} decision={}",
+                    risk.tag(),
+                    decision.tag()
+                ),
+                brake,
+                write_intent,
+            );
+            let state = state_cell.into_inner();
+            if let Err(error) = guarded {
+                if error.kind == crate::guard::GuardErrorKind::Gate {
+                    let _ = record(
+                        state,
+                        Kind::Decide,
+                        format!(
+                            "gate=stopped action=scroll pid={pid} risk={} decision={} reason=policy",
+                            risk.tag(),
+                            decision.tag()
+                        ),
+                    );
+                }
                 return json!({
                     "ok": false,
-                    "error": format!("The app in front is not {pid} — nothing scrolled."),
-                    "front": front,
+                    "stopped": error.kind == crate::guard::GuardErrorKind::Brake,
+                    "risk": risk.tag(),
+                    "decision": decision.tag(),
+                    "error": error.message,
                 });
             }
-            let window = rustdive_mac::screen::focused_window(pid)
-                .ok()
+
+            let front = rustdive_mac::ax::frontmost_pid();
+            let window_ref = rustdive_mac::screen::focused_window(pid).ok();
+            let window = window_ref
+                .as_ref()
                 .map(|f| rustdive_core::Rect::new(f.origin.x, f.origin.y, f.size.0, f.size.1));
             let reach = rustdive_mac::input::Reach {
                 pid,
                 frontmost: front,
-                braked: crate::serve::brake_is_set(),
+                braked: stopped_now(Some(state)),
                 window,
+                window_id: window_ref.map(|f| f.id),
             };
             let (x, y) = match crate::pointer::aim(window, None) {
                 Ok(p) => p,
                 Err(r) => {
-                    let _ = record(
+                    let journal_error = record(
                         state,
                         Kind::Act,
                         format!("pid={pid} event=scroll refused={}", r.tag()),
-                    );
-                    return json!({"ok": false, "error": crate::pointer::why(r)});
+                    )
+                    .err();
+                    return json!({
+                        "ok": false,
+                        "error": crate::pointer::why(r),
+                        "journal_error": journal_error,
+                    });
                 }
             };
-            if let Err(e) = record(
-                state,
-                Kind::Decide,
-                format!("intent action=scroll pid={pid} dx={dx} dy={dy}"),
-            ) {
-                return json!({"ok": false, "error": format!("journal not writable: {e} — nothing scrolled")});
-            }
             let t0 = std::time::Instant::now();
             match rustdive_mac::input::scroll_at(reach, x, y, dx, dy) {
                 Ok(()) => {
-                    let _ = record(
+                    let journal_error = record(
                         state,
                         Kind::Act,
                         format!(
                             "pid={pid} event=scroll at={x:.0},{y:.0} dx={dx} dy={dy} sent=true"
                         ),
-                    );
+                    )
+                    .err();
                     json!({
                         "ok": true,
                         "dx": dx,
                         "dy": dy,
                         "ms": t0.elapsed().as_secs_f64() * 1000.0,
+                        "journal_error": journal_error,
                     })
                 }
                 Err(r) => {
-                    let _ = record(
+                    let journal_error = record(
                         state,
                         Kind::Act,
                         format!(
                             "pid={pid} event=scroll at={x:.0},{y:.0} dx={dx} dy={dy} sent=false refused={}",
                             r.tag()
                         ),
-                    );
-                    json!({"ok": false, "error": crate::pointer::why(r)})
+                    )
+                    .err();
+                    json!({
+                        "ok": false,
+                        "error": crate::pointer::why(r),
+                        "journal_error": journal_error,
+                    })
                 }
             }
         }
@@ -3383,7 +3576,7 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                     probe_ms = probe_t0.elapsed().as_secs_f64() * 1000.0;
                     let drift = live.as_ref().map(|s| s.drift_from(node));
                     let live_rect = live.as_ref().filter(|s| s.has_frame).map(|s| s.bounds);
-                    let aim = aim_point(drift, node.bounds, live_rect, state.scale.factor.max(0.1));
+                    let aim = aim_point(drift, node.bounds, live_rect, state.scale.factor);
                     let landed = match aim {
                         Ok((x, y)) => {
                             let click_t0 = std::time::Instant::now();
@@ -5230,6 +5423,21 @@ mod tests {
             )
             .is_err()
         );
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                aim_point(Some(Drift::Same), known, Some(moved), invalid).is_err(),
+                "invalid scale {invalid} was accepted"
+            );
+        }
+        assert!(
+            aim_point(
+                Some(Drift::Same),
+                rustdive_core::Rect::new(f64::NAN, 5.0, 10.0, 10.0),
+                None,
+                1.0
+            )
+            .is_err()
+        );
     }
 
     /// The estimate is the cheapest read of the request, not the largest: a tree
@@ -5360,6 +5568,52 @@ mod tests {
         let r = dispatch(&json!({"op": "capture"}), &mut state, TOKEN);
         assert_eq!(r["ok"], json!(false));
         assert!(r["error"].as_str().unwrap_or("").contains("pid"));
+    }
+
+    #[test]
+    fn service_typing_honors_policy_without_an_ax_node() {
+        let denied =
+            rustdive_core::Policy::from_json(r#"{"deny":[{"role":"Service","label":"type"}]}"#)
+                .expect("policy");
+        let (_, decision) = service_typing_assessment_with(&denied, "type");
+        assert_eq!(decision, Decision::Forbidden);
+
+        let (_, decision) =
+            service_typing_assessment_with(&rustdive_core::Policy::default(), "key");
+        assert_eq!(decision, Decision::Ask);
+    }
+
+    #[test]
+    fn service_input_rechecks_the_target_immediately_before_posting() {
+        let front = std::cell::Cell::new(Some(42));
+        let posted = std::cell::Cell::new(0);
+        ensure_service_input_target(42, front.get()).expect("initial target");
+        front.set(Some(99)); // focus changed while policy/journal work ran
+        let reply = with_fresh_service_input_target(
+            42,
+            || front.get(),
+            || {
+                posted.set(posted.get() + 1);
+                true
+            },
+        )
+        .expect_err("the fresh target must refuse the post");
+        assert_eq!(posted.get(), 0, "input reached the wrong app");
+        assert_eq!(reply["pid"], json!(42));
+        assert_eq!(reply["front"], json!(99));
+
+        front.set(Some(42));
+        let ok = with_fresh_service_input_target(
+            42,
+            || front.get(),
+            || {
+                posted.set(posted.get() + 1);
+                true
+            },
+        )
+        .expect("unchanged target");
+        assert!(ok);
+        assert_eq!(posted.get(), 1);
     }
 
     /// The session token the tests present.
@@ -5667,14 +5921,14 @@ mod tests {
     }
 
     #[test]
-    fn a_brake_that_cannot_be_read_counts_as_set() {
+    fn a_brake_that_cannot_be_read_or_is_unexpected_counts_as_set() {
         // Failing open is the one direction that turns a permission error into a
-        // free run. A directory of that name is not a brake the user can clear.
+        // free run. A directory or other unexpected object is not clearance.
         let dir = brake_file("is-a-dir");
         std::fs::create_dir_all(&dir).expect("dir");
         let counted = brake_marker_set_at(&dir);
         let _ = std::fs::remove_dir(&dir);
-        assert!(!counted, "a directory named `stopped` is not a marker");
+        assert!(counted, "an unexpected marker object must fail closed");
         // `/dev/null` is a file, so every lookup below it fails with ENOTDIR — an
         // error that is not "not found". Only "not found" may mean "free to press".
         assert!(

@@ -87,11 +87,13 @@ impl Node {
         self.role.strip_prefix("AX").unwrap_or(&self.role)
     }
 
-    /// A password field: AppKit reports it as AXTextField with subrole
-    /// AXSecureTextField, and its value is a secret — masked characters on
-    /// macOS, but never to be printed, sent to a model or typed into by name.
+    /// A password field: AppKit commonly reports AXTextField with subrole
+    /// AXSecureTextField; some providers use AXSecureTextField as the role.
+    /// Either form is secret — masked characters on macOS, but never to be
+    /// printed, sent to a model or typed into by name.
     pub fn is_secure(&self) -> bool {
-        self.subrole.eq_ignore_ascii_case("AXSecureTextField")
+        self.role.eq_ignore_ascii_case("AXSecureTextField")
+            || self.subrole.eq_ignore_ascii_case("AXSecureTextField")
     }
 
     /// The value safe to print or send: empty for a secure field.
@@ -310,6 +312,31 @@ mod tests {
             enabled: true,
             focused: false,
         }
+    }
+
+    #[test]
+    fn secure_role_and_subrole_forms_are_always_redacted() {
+        let mut by_role = node(
+            "AXSecureTextField",
+            "Password",
+            &[0],
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        by_role.value = "secret".into();
+        assert!(by_role.is_secure());
+        assert_eq!(by_role.public_value(), "");
+        assert_eq!(by_role.redacted().value, "");
+
+        let mut by_subrole = node(
+            "AXTextField",
+            "Password",
+            &[0],
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+        );
+        by_subrole.subrole = "axsecuretextfield".into();
+        by_subrole.value = "secret".into();
+        assert!(by_subrole.is_secure());
+        assert_eq!(by_subrole.public_value(), "");
     }
 
     #[test]

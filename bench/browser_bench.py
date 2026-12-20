@@ -20,11 +20,13 @@ with a fresh temp HOME/TMPDIR and all inherited RUSTDIVE_* removed, then
     RUSTDIVE_PLANNER_MODEL=<model>
     RUSTDIVE_PLANNER_FALLBACK=off
 
-The product's browser actions (`read_page`, `page_click`) read/click the front
-Safari tab through AppleScript DOM (Safari: Develop -> Allow JavaScript from
-Apple Events). The harness probes that capability live in the dedicated window
-first; if it is blocked, the exact error is recorded and the run stops with the
-blocker instead of touching the user's Safari preferences.
+The product's browser actions (`read_page`, `page_click`) use native macOS
+Accessibility and real CGEvent mouse/keyboard input. Neither the product nor
+this harness uses Safari's JavaScript-from-Apple-Events command, and no Safari
+preference is changed. AppleScript is used only to create, navigate, inspect,
+and close the dedicated benchmark window. Readiness means that Safari reports
+the expected URL/title and, for local pages, the server observed the page GET;
+it is not a JavaScript `document.readyState` claim.
 
 Usage:
   python3 bench/browser_bench.py                         all tasks, qwen3.5:4b
@@ -405,18 +407,6 @@ on run argv
 end run
 """
 
-SAFARI_EVAL_JS = r"""
-on run argv
-  set js to item 1 of argv
-  tell application "Safari"
-    if (count of windows) = 0 then return "NO_WINDOW"
-    with timeout of 6 seconds
-      return do JavaScript js in current tab of front window
-    end timeout
-  end tell
-end run
-"""
-
 SAFARI_INFO_JS = r"""
 on run argv
   set wid to (item 1 of argv) as integer
@@ -493,10 +483,6 @@ def safari_front(wid):
     return (out == str(wid)), (err or f"front window is {out}, expected {wid}")
 
 
-def safari_eval_front(js):
-    return osascript(SAFARI_EVAL_JS, js)
-
-
 def safari_window_info(wid):
     out, err = osascript(SAFARI_INFO_JS, str(wid))
     if err:
@@ -513,23 +499,30 @@ def safari_close(wid):
     osascript(SAFARI_CLOSE_JS, str(wid))
 
 
-def wait_for_page(wid, expected_url, timeout=10.0):
-    """Wait until the dedicated window shows expected_url and document is complete."""
+def wait_for_page(wid, expected_url, timeout=10.0, store=None):
+    """Observe navigation without JavaScript; never claim DOM readiness.
+
+    Local pages additionally require their server-side GET record. The short
+    settle delay lets the page's own scripts render; the product must still
+    prove every subsequent AX read/effect independently.
+    """
     deadline = time.time() + timeout
     last = ""
+    canonical = PAGE_PATHS.get(urlparse(expected_url).path)
     while time.time() < deadline:
-        out, err = safari_eval_front("(document.readyState || '') + '|' + location.href")
+        url, title, err = safari_window_info(wid)
         if err:
             last = err
-        elif out:
-            state, _, href = out.partition("|")
-            if state == "complete" and href == expected_url:
-                # let app.js fetch /api/state and render the dynamic DOM
+        elif url == expected_url and title.strip():
+            visits = (store.read() or {}).get("visits", []) if store is not None else []
+            if canonical is None or canonical in visits:
                 time.sleep(0.4)
                 return True, ""
-            last = out
+            last = f"URL/title observed; server has not recorded GET {canonical}"
+        else:
+            last = f"window shows URL={url!r} title={title!r}, expected {expected_url!r}"
         time.sleep(0.1)
-    return False, last or "timeout waiting for page load"
+    return False, last or "timeout waiting for navigation observation"
 
 
 # --------------------------------------------------------------------------
@@ -977,7 +970,7 @@ def run_one(task, model, rep, binary, safari_pid_value, safari_wid, site, bench_
     if nav_err:
         load_note = f"navigate failed: {nav_err}"
     else:
-        load_ok, load_note = wait_for_page(safari_wid, start_url, timeout=10.0)
+        load_ok, load_note = wait_for_page(safari_wid, start_url, timeout=10.0, store=site.store)
     if not front_ok:
         front_ok, front_note = safari_front(safari_wid)
 
@@ -1178,7 +1171,13 @@ def main():
     windows_before, windows_before_err = safari_windows()
     before_ids = {w["id"] for w in windows_before}
     wid = None
-    probe = {"javascript_from_apple_events": False, "error": None, "url": None}
+    probe = {
+        "apple_events_javascript": False,
+        "product_path": "native AX/CGEvent",
+        "readiness": "Safari URL/title plus server GET for local pages",
+        "error": None,
+        "url": None,
+    }
     cleanup = {}
     runs = []
     capability_blocker = None
@@ -1201,15 +1200,16 @@ def main():
                 capability_blocker = "dedicated Safari window did not appear"
             else:
                 safari_front(wid)
-                load_ok, load_note = wait_for_page(wid, create_url, timeout=9.0)
+                load_ok, load_note = wait_for_page(
+                    wid, create_url, timeout=9.0, store=site.store
+                )
                 if not load_ok:
-                    out_js, err_js = safari_eval_front("location.href")
-                    probe["error"] = err_js or f"page not ready: {load_note}"
+                    probe["error"] = f"navigation not observed: {load_note}"
                     capability_blocker = f"dedicated window probe failed: {probe['error']}"
                 else:
-                    probe["javascript_from_apple_events"] = True
                     probe["url"] = create_url
                     probe["load_ok"] = True
+                    probe["navigation_observed"] = True
                     for task in tasks:
                         for model in models:
                             for rep in range(1, args.reps + 1):

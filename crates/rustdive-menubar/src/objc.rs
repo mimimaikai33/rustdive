@@ -54,6 +54,10 @@ static DASHBOARD: AtomicBool = AtomicBool::new(false);
 /// that is "restart" a reasoned guess.
 static GEBETEN: AtomicBool = AtomicBool::new(false);
 
+/// Was "Quit" pressed? The hand-driven event loop must consume this itself;
+/// `-[NSApplication terminate:]` does not end a loop that never calls `[NSApp run]`.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
 /// The URL of the screen recording item. Pointer equality instead of string
 /// comparison: the number is set while building and only compared in the
 /// handler.
@@ -99,11 +103,14 @@ macro_rules! msg {
 }
 
 msg!(s_id, () -> Id);
+msg!(s_usize, () -> usize);
+msg!(s_ptr, () -> *const c_char);
 msg!(s_void, () -> ());
 msg!(s_id_id, (a: Id) -> Id);
 msg!(s_id_id_id, (a: Id, b: Id) -> Id);
 msg!(s_void_id, (a: Id) -> ());
 msg!(s_void_bool, (a: bool) -> ());
+msg!(s_void_usize, (a: usize) -> ());
 msg!(s_id_f64, (a: f64) -> Id);
 msg!(s_bool_i64, (a: i64) -> i8);
 msg!(s_bool_id, (a: Id) -> i8);
@@ -173,6 +180,31 @@ unsafe extern "C" fn dashboard(_selbst: Id, _cmd: Sel, _sender: Id) {
     DASHBOARD.store(true, Ordering::Release);
 }
 
+/// The handler for "Quit". It only sets a flag; session cleanup runs in the
+/// main loop, where errors can be reported and the caller can return.
+unsafe extern "C" fn beenden(_selbst: Id, _cmd: Sel, _sender: Id) {
+    QUIT.store(true, Ordering::Release);
+}
+
+/// Is this Command-Q? The menu loop is hand-driven and must consume the key
+/// itself rather than waiting for `[NSApp run]` to process `terminate:`.
+fn is_cmd_q(event: Id) -> bool {
+    if event.is_null() {
+        return false;
+    }
+    unsafe {
+        if s_usize(event, "type") != 10 || s_usize(event, "modifierFlags") & (1 << 20) == 0 {
+            return false;
+        }
+        let characters = s_id(event, "charactersIgnoringModifiers");
+        let raw = s_ptr(characters, "UTF8String");
+        !raw.is_null()
+            && std::ffi::CStr::from_ptr(raw)
+                .to_string_lossy()
+                .eq_ignore_ascii_case("q")
+    }
+}
+
 /// The target class. Created once and kept for the rest of the process: a
 /// second `objc_registerClassPair` with the same name is an error, hence the
 /// lookup before it.
@@ -206,6 +238,12 @@ unsafe fn zielklasse() -> Id {
             dashboard as *const () as *const c_void,
             c"v@:@".as_ptr(),
         );
+        class_addMethod(
+            k,
+            sel("beenden:"),
+            beenden as *const () as *const c_void,
+            c"v@:@".as_ptr(),
+        );
         objc_registerClassPair(k);
         k
     }
@@ -219,6 +257,11 @@ pub fn nimm_stop() -> bool {
 /// Was "Open Dashboard" pressed? Takes the flag and clears it.
 pub fn nimm_dashboard() -> bool {
     DASHBOARD.swap(false, Ordering::AcqRel)
+}
+
+/// Was "Quit" pressed? Takes the flag and clears it.
+pub fn nimm_quit() -> bool {
+    QUIT.swap(false, Ordering::AcqRel)
 }
 
 /// Was the user sent away because of screen recording?
@@ -447,22 +490,26 @@ impl Menubar {
                     }
                     (eintrag, true)
                 }
-                // The last item. An explicit target instead of the responder
-                // chain: the chain ends at NSApp here anyway, but asking it
-                // costs one validation pass per item.
+                // The last item uses our own flag handler. `terminate:` on
+                // NSApp does not end this hand-driven loop, which never calls
+                // `[NSApp run]`.
                 Zeile::Beenden => {
                     let titel = text("Quit");
+                    let key = text("q");
                     let eintrag = unsafe {
                         s_id_id_sel_id(
                             s_id(klasse("NSMenuItem"), "alloc"),
                             "initWithTitle:action:keyEquivalent:",
                             titel.0,
-                            sel("terminate:"),
-                            leer.0,
+                            sel("beenden:"),
+                            key.0,
                         )
                     };
                     if !eintrag.is_null() {
-                        unsafe { s_void_id(eintrag, "setTarget:", self.app) };
+                        unsafe {
+                            s_void_id(eintrag, "setTarget:", self.ziel);
+                            s_void_usize(eintrag, "setKeyEquivalentModifierMask:", 1 << 20);
+                        }
                     }
                     (eintrag, true)
                 }
@@ -506,7 +553,11 @@ impl Menubar {
             )
         };
         if !ereignis.is_null() {
-            unsafe { s_void_id(self.app, "sendEvent:", ereignis) };
+            if is_cmd_q(ereignis) {
+                QUIT.store(true, Ordering::Release);
+            } else {
+                unsafe { s_void_id(self.app, "sendEvent:", ereignis) };
+            }
         }
         unsafe { s_void(self.app, "updateWindows") };
         unsafe { objc_autoreleasePoolPop(pool) };
