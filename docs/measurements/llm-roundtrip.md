@@ -115,3 +115,52 @@ at 25 tok/s = 2.4–4.8 s of decode alone).
 Not measured here: other inference servers (bare llama.cpp, mlx-lm) behind
 the same `/v1/chat/completions` surface — the client already speaks that
 protocol, so a faster server is a config change, not a code change.
+
+## 7. Engine comparison on this machine (2026-12-20, same evening)
+
+Same protocol as §1 (`/v1/chat/completions`, thinking off, 64-token answers),
+`qwen3.5:4b` in each engine's own format. llama.cpp numbers are the server's
+own `timings` fields; Ollama numbers are its `prompt_eval_duration` /
+`eval_duration`.
+
+| Engine | Model format | Cold prefill | Decode | Cache repeat prefill |
+|---|---|---|---|---|
+| Ollama 0.40.24 (MLX runner) | nvfp4 safetensors | ~440–510 tok/s | ~25 tok/s | 28 ms |
+| Ollama 0.40.24 (llama runner) | GGUF q4_K_M | ~276–318 tok/s | ~23–24 tok/s | 82–84 ms |
+| **bare llama-server (brew llama.cpp, Metal)** | GGUF q4_K_M | ~352–363 tok/s | **29–32 tok/s** | 50–53 ms |
+| mlx-lm 0.29.1 / 0.31.3 | MLX | — | — | **not measurable: `Model type qwen3_5 not supported`** |
+
+**Bare llama.cpp wins the decode phase by ~25% over Ollama's MLX runner**
+(29–32 vs 25 tok/s) and keeps a working prefix cache (50 ms repeat). Ollama's
+GGUF runner is the slowest of the three. mlx-lm could not be measured: both
+the installed 0.29.1 and the latest 0.31.3 refuse the qwen3.5 architecture
+(`ValueError: Model type qwen3_5 not supported`), so there is no MLX-engine
+number for this model family on this machine today. Apple's `fm` CLI exists
+(`/usr/bin/fm`) but is an interactive TUI, not scriptable for measurement.
+
+Practical consequence: RustDive already speaks `/v1/chat/completions`, so
+pointing the planner role at a bare `llama-server` is a **config change, not
+a code change** — the measured decode gain is ~25%, at the cost of giving up
+Ollama's model management.
+
+## 8. Decider role: measured and rejected small models
+
+`classify_intent` (every user sentence) and `classify_output` (before every
+shown/spoken answer) fall back to the `llm` role when no `decider` is
+configured — on this machine that is the planner's `qwen3.5:4b`. Tested as
+separate decider models, same 7-sentence set (ACTION/QUESTION/SMALLTALK),
+thinking off, warm:
+
+| Decider candidate | Correct | Warm latency | Verdict |
+|---|---|---|---|
+| `qwen3.5:0.8b` | 5/7 | 71–352 ms | too weak for a safety-relevant check |
+| `qwen3.5:2b` | 4/7 | 123–339 ms | worse, truncated words ("SMAL") |
+| `qwen3-vl:2b-instruct` | 0/7 | — | `llama-server completion error: Compute error` on this Ollama |
+
+Decision: **decider stays on the `llm` fallback (qwen3.5:4b)**; the config
+entry was removed again after measurement. Two mitigating facts measured
+along the way: the classifiers fire **before/after** a planner run, not
+between its steps, so the planner's prefix cache stays intact *within* a run;
+and `caption` was disabled in the config (it shared the planner model and
+would evict its cache during video work). All candidate models were removed
+again after measuring.
