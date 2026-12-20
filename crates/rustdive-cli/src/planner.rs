@@ -2867,6 +2867,21 @@ fn one_step(
             "  Plan     done · {} · {model_ms:.0} ms",
             quote(&proposal.why)
         );
+        // Evidence-gated completion: the accepted claim is journaled with what
+        // it was checked against — the tree it was verified on and the green
+        // steps behind it — so a reviewer can follow the claim to the record
+        // instead of trusting the model's sentence.
+        let green = round.history.iter().filter(|r| r.result == "green").count();
+        let tree_hex: String = before.hash.iter().map(|b| format!("{b:02x}")).collect();
+        record(
+            settings.journal,
+            Kind::Decide,
+            format!(
+                "do step={n}/{bound} done-evidence tree={} green_steps={green}",
+                &tree_hex[..12]
+            ),
+        )
+        .map_err(Fail::Journal)?;
         let artifacts = proposal
             .accept
             .as_ref()
@@ -10102,6 +10117,26 @@ mod tests {
         assert!(
             text.contains("reconcile prior=sent-unverified observation=fresh"),
             "the run must record that it re-observes before pressing: {text}"
+        );
+    }
+
+    #[test]
+    fn an_accepted_done_cites_the_evidence_it_was_checked_against() {
+        let path = journal("done-evidence");
+        let mut host = Attrappe::neu(vec![knopf("Next")]);
+        let mut model = Skript::neu(vec![step("Next"), done()]);
+        let settings = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(&mut host, "go on", Some(&mut model), &settings);
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+
+        let text = journal_text(&path);
+        assert!(
+            text.contains("done-evidence tree="),
+            "the done claim must cite the tree it was verified on: {text}"
+        );
+        assert!(
+            text.contains("green_steps=1"),
+            "the green step behind the claim must be cited: {text}"
         );
     }
 
