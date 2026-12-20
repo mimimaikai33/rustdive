@@ -7146,8 +7146,62 @@ fn repeat_count_near(words: &[String], start: usize, len: usize) -> Option<usize
 /// Occurrence of a target in an infinitive/purpose position: "to add Kaffee to
 /// the cart" repeats the button name as prose, not as a second action. German
 /// "zu"/"um ... zu" and "zum"/"zur" nominalized purpose mark the same.
+///
+/// The marker does not always sit directly before the target: in "to add
+/// Kaffee" the word before "Kaffee" is the verb "add". A purpose marker with
+/// exactly one action word between it and the occurrence marks the same prose
+/// position, so a plainer target name ("Kaffee") does not count the purpose
+/// clause as a second required action.
 fn is_purpose_position(words: &[String], start: usize) -> bool {
-    start > 0 && matches!(words[start - 1].as_str(), "to" | "zu" | "zum" | "zur")
+    if start > 0 && matches!(words[start - 1].as_str(), "to" | "zu" | "zum" | "zur") {
+        return true;
+    }
+    start >= 2
+        && matches!(words[start - 2].as_str(), "to" | "zu" | "zum" | "zur")
+        && is_action_word(&words[start - 1])
+}
+
+/// Verbs that can sit between a purpose marker and its object: "to add Kaffee",
+/// "zu speichern". Canonical forms plus the common English and German action
+/// verbs goals use; a word outside this set keeps the occurrence countable.
+fn is_action_word(w: &str) -> bool {
+    matches!(
+        canonical_action_word(w),
+        "add"
+            | "save"
+            | "clear"
+            | "delete"
+            | "remove"
+            | "confirm"
+            | "send"
+            | "close"
+            | "cancel"
+            | "click"
+            | "klick"
+            | "klicken"
+            | "press"
+            | "drücke"
+            | "druecke"
+            | "drücken"
+            | "druecken"
+            | "set"
+            | "setze"
+            | "type"
+            | "enter"
+            | "open"
+            | "öffne"
+            | "oeffne"
+            | "select"
+            | "choose"
+            | "wähle"
+            | "waehle"
+            | "mark"
+            | "check"
+            | "fill"
+            | "submit"
+            | "push"
+            | "hit"
+    )
 }
 
 /// How many times the goal asks for this target/action.
@@ -7331,6 +7385,15 @@ fn goal_names_target(goal: &str, target: &str) -> bool {
     !phrase_positions(&flat, &needle).is_empty()
 }
 
+/// Word-boundary phrase containment over normalized target keys: "add kaffee"
+/// contains "kaffee". Both sides are already lowercase canonical token strings
+/// from `press_goal_key`, so a plain whitespace split is the word boundary.
+fn key_phrase_contains(haystack: &str, needle: &str) -> bool {
+    let hay: Vec<String> = haystack.split_whitespace().map(str::to_string).collect();
+    let needle: Vec<String> = needle.split_whitespace().map(str::to_string).collect();
+    !needle.is_empty() && !phrase_positions(&hay, &needle).is_empty()
+}
+
 /// Checks visible targets when repetition or an empty history makes the
 /// history-only loop insufficient. Ordered clauses are handled separately by
 /// `missing_ordered_control`; ordinary one-shot goals with existing history
@@ -7361,9 +7424,23 @@ fn missing_visible_repetitions(
             continue;
         }
         let key = press_goal_key(&name);
+        // A confirmed step names the same target, not necessarily with the same
+        // words: the model reports "Add Kaffee" while the on-screen node reads
+        // "Kaffee" (or the reverse). Exact key equality never matched those and
+        // reported 0 confirmed behind a green step; word-boundary phrase
+        // containment in either direction counts the same act once.
         let confirmed = history
             .iter()
-            .filter(|r| proof(r) && press_goal_key(&r.goal) == key)
+            .filter(|r| {
+                if !proof(r) {
+                    return false;
+                }
+                let k = press_goal_key(&r.goal);
+                k == key
+                    || (!k.is_empty()
+                        && !key.is_empty()
+                        && (key_phrase_contains(&k, &key) || key_phrase_contains(&key, &k)))
+            })
             .count();
         if confirmed < budget {
             return Some(format!(
@@ -9599,6 +9676,54 @@ mod tests {
         );
         assert_eq!(summary_done.stop, Stop::Done, "{:?}", summary_done.stop);
         assert_eq!(host_done.gedrueckt.len(), 1);
+    }
+
+    /// The same goal against the plainer on-screen name: a real Safari tree
+    /// carries more than the button — the card heading reads just "Kaffee".
+    /// Measured in the browser bench: the done claim was rejected with
+    /// "the goal asks for Kaffee 2 times and only 0 is confirmed" although one
+    /// green click had already added Kaffee, because the purpose clause
+    /// "to add Kaffee" counted as a second required action and the confirmed
+    /// count compared "add kaffee" against "kaffee" by exact equality.
+    #[test]
+    fn plainer_node_name_does_not_inflate_budget_or_hide_confirmation() {
+        assert_eq!(
+            goal_action_budget("Click Add Kaffee to add Kaffee to the cart.", "Kaffee"),
+            1
+        );
+        // Genuine repetition still counts, for the plainer name too.
+        assert_eq!(goal_action_budget("Add Kaffee twice", "Kaffee"), 2);
+
+        // One green click, then done, with a second target node named just
+        // "Kaffee" next to the button: done is accepted.
+        let path = journal("kaffee-plainer-node");
+        let mut heading = knopf("Kaffee");
+        heading.role = "AXStaticText".into();
+        heading.id = NodeId::derive("app", "win", "AXStaticText", "Kaffee", &[1]);
+        let mut host = Attrappe::neu(vec![knopf("Add Kaffee"), heading]);
+        let mut model = Skript::neu(vec![step("Add Kaffee"), done()]);
+        let s = einstellungen(&path, true, false, &kein_halt);
+        let summary = drive(
+            &mut host,
+            "Click Add Kaffee to add Kaffee to the cart.",
+            Some(&mut model),
+            &s,
+        );
+        assert_eq!(summary.stop, Stop::Done, "{:?}", summary.stop);
+        assert_eq!(host.gedrueckt.len(), 1);
+
+        // Two green clicks against a genuine "twice" goal also confirm the
+        // plainer node through phrase containment, not exact key equality.
+        let path2 = journal("kaffee-plainer-twice");
+        let mut heading2 = knopf("Kaffee");
+        heading2.role = "AXStaticText".into();
+        heading2.id = NodeId::derive("app", "win", "AXStaticText", "Kaffee", &[1]);
+        let mut host2 = Attrappe::neu(vec![knopf("Add Kaffee"), heading2]);
+        let mut model2 = Skript::neu(vec![step("Add Kaffee"), step("Add Kaffee"), done()]);
+        let s2 = einstellungen(&path2, true, false, &kein_halt);
+        let summary2 = drive(&mut host2, "Add Kaffee twice", Some(&mut model2), &s2);
+        assert_eq!(summary2.stop, Stop::Done, "{:?}", summary2.stop);
+        assert_eq!(host2.gedrueckt.len(), 2);
     }
 
     /// "Add, then Add, then Save" allows two Adds and blocks a third, then the

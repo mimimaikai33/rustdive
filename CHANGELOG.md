@@ -26,6 +26,22 @@ accepts the proof the page actually offers, and model calls that stay warm.
 - **Planner timeout default 20 s → 60 s** (clamp now 5–300 s,
   `RUSTDIVE_PLANNER_TIMEOUT_S`): a cold load plus prefill exceeded 20 s and
   killed valid runs with "timeout while reading".
+- **Done-claim repeat budget counts purpose clauses correctly.** A target
+  named plainly ("Kaffee") no longer counts the prose purpose clause ("to add
+  Kaffee to the cart") as a second required action: the purpose-marker check
+  now also sees one action word between marker and target. Measured in the
+  browser bench, where a green click was followed by a rejected done claim.
+- **Confirmed steps match the on-screen name by phrase, not exact key.**
+  `missing_visible_repetitions` counted confirmations by exact normalized-key
+  equality, so a green "Add Kaffee" click never confirmed a node named
+  "Kaffee"; word-boundary phrase containment in either direction counts the
+  same act once.
+- **Transient AX not-ready no longer kills runs.** Right after typing, the
+  strict native capture refuses for a few hundred ms ("AX web content is not
+  complete and ready"); the observe path now retries that specific refusal
+  four times 150 ms apart before the fail-closed sent-unverified stop.
+  Measured: a form-fill run died before its Save click for exactly this
+  reason.
 
 ## [0.0.25] – 2026-12-20
 

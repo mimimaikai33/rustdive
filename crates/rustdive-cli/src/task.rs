@@ -1076,6 +1076,32 @@ fn proved_bounds(live: Option<rustdive_mac::ax::NodeState>, node: &Node) -> Resu
     }
 }
 
+/// Is this AX refusal a transient capture state? Right after typing or during
+/// a page load the web content is briefly incomplete, and the strict native
+/// capture refuses it for a few hundred ms. Those refusals deserve a bounded
+/// retry; every other error stays immediate and fail-closed.
+fn is_transient_ax_refusal(error: &str) -> bool {
+    error.contains("not complete and ready") || error.contains("strict element tree is incomplete")
+}
+
+/// Retry a strict AX capture through the transient not-ready window before
+/// the fail-closed refusal. Four attempts 150 ms apart cost at most ~450 ms
+/// and only ever run when the capture actually refused transiently.
+fn transient_ax_retry<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    const ATTEMPTS: u32 = 4;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match f() {
+            Err(e) if attempt < ATTEMPTS && is_transient_ax_refusal(&e) => {
+                std::thread::sleep(PAUSE);
+            }
+            other => return other,
+        }
+    }
+}
+
 impl MacHost {
     fn native_safari(&self) -> bool {
         self.safari_attached
@@ -1319,7 +1345,9 @@ impl Host for MacHost {
             self.native_metadata = None;
         }
         let (tree, metadata) = if safari {
-            match crate::native::capture_page(&self.handle, self.pid) {
+            let handle = &self.handle;
+            let pid = self.pid;
+            match transient_ax_retry(|| crate::native::capture_page(handle, pid)) {
                 Ok((tree, metadata)) => (tree, Some(metadata)),
                 Err(error) => {
                     let had_pending = pending.is_some();
@@ -1337,12 +1365,11 @@ impl Host for MacHost {
             (self.handle.capture().map_err(|e| e.to_string())?, None)
         };
         if let Some(pending) = pending {
-            match crate::native::refresh_target(
-                &self.handle,
-                self.pid,
-                &pending.target,
-                pending.target.web_only,
-            ) {
+            let handle = &self.handle;
+            let pid = self.pid;
+            match transient_ax_retry(|| {
+                crate::native::refresh_target(handle, pid, &pending.target, pending.target.web_only)
+            }) {
                 Ok(target) => {
                     self.native_pending = Some(crate::native::PendingTyping {
                         target,
@@ -3950,6 +3977,44 @@ fn print_summary(
 mod tests {
     use super::*;
     use rustdive_core::{DisplayInfo, Rect, Scale};
+
+    /// The strict AX capture refuses transiently right after typing (measured
+    /// in the browser bench: "AX web content is not complete and ready"
+    /// killed a form-fill run before its Save click). The retry rides out that
+    /// window; anything else stays immediate and fail-closed.
+    #[test]
+    fn transient_ax_retry_rides_out_the_not_ready_window_only() {
+        // Two transient refusals, then success: three calls, Ok.
+        let calls = std::cell::Cell::new(0);
+        let result = transient_ax_retry(|| {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err("operating system: AX web content is not complete and ready".to_string())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(result, Ok(7));
+        assert_eq!(calls.get(), 3);
+
+        // A non-transient error is returned on the first call.
+        let calls = std::cell::Cell::new(0);
+        let result: Result<(), String> = transient_ax_retry(|| {
+            calls.set(calls.get() + 1);
+            Err("target AX element belongs to a different process".to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
+
+        // A persistent transient refusal still fails closed after the bound.
+        let calls = std::cell::Cell::new(0);
+        let result: Result<(), String> = transient_ax_retry(|| {
+            calls.set(calls.get() + 1);
+            Err("strict element tree is incomplete; native effect refused".to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 4);
+    }
 
     fn knopf(label: &str) -> Node {
         Node {
