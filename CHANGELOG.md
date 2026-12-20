@@ -5,6 +5,28 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 Before 1.0, every minor version may break things. What breaks is written down.
 
+## [Unreleased]
+
+Bench-driven fixes from the real Safari benchmark: native verification that
+accepts the proof the page actually offers, and model calls that stay warm.
+
+### Fixed
+
+- **Native verification accepts page-state proof.** `verified_after` now
+  passes when the state fingerprint **or** the accessibility tree intent
+  changed; the old target-element-only check reported false `sent-unverified`
+  stops when a click worked but the target itself did not change.
+- **AXParent errors no longer break tree reads.** `parent()` treats error
+  -25205 (unknown object, seen after typing) as `Ok(None)`, which the existing
+  None handling already treats as fail-closed.
+- **Model calls keep the model warm.** Every LLM request body carries
+  `keep_alive` (default `30m`, opt-out `RUSTDIVE_LLM_KEEP_ALIVE=off`), so
+  Ollama no longer unloads the model between round trips; measured cold loads
+  (~13 s for a 2B) disappeared from the critical path.
+- **Planner timeout default 20 s → 60 s** (clamp now 5–300 s,
+  `RUSTDIVE_PLANNER_TIMEOUT_S`): a cold load plus prefill exceeded 20 s and
+  killed valid runs with "timeout while reading".
+
 ## [0.0.25] – 2026-12-20
 
 Safari without JavaScript: page content and input move to native Accessibility

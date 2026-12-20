@@ -155,7 +155,15 @@ fn frame(element: &Cf) -> Result<Rect, SourceError> {
 }
 
 fn parent(element: &Cf) -> Result<Option<Cf>, SourceError> {
-    unsafe { attr_result(element.raw(), "AXParent") }
+    // An element that does not support AXParent (error -25205, attribute
+    // unsupported) simply has no provable parent: the chain ends here. The
+    // callers already treat None as "not inside" / "no web root", so this
+    // stays fail-closed — but one unsupported attribute no longer crashes
+    // the whole capture with "tree not readable".
+    match unsafe { attr_result(element.raw(), "AXParent") } {
+        Err(e) if e.to_string().contains("-25205") => Ok(None),
+        other => other,
+    }
 }
 
 /// Is `element` the ancestor itself or one of its descendants? The walk is
@@ -392,6 +400,13 @@ pub struct NativeElement {
     pub node: Node,
     pub value: Option<String>,
     pub state_fingerprint: String,
+    /// Intent hash of the whole strict tree this element was captured from.
+    /// Two captures of an unchanged page hash equal (scroll-stable, like
+    /// `SceneSnapshot::intent`); a change anywhere on the page changes it.
+    /// This is the page-level evidence a post-effect proof may cite when the
+    /// target element itself did not change (an "Add to cart" button whose
+    /// cart list updated elsewhere).
+    pub tree_intent: [u8; 32],
 }
 
 impl NativeElement {
@@ -553,6 +568,13 @@ impl AppHandle {
             super::value_of(&element)
         })?;
         let state_fingerprint = target_fingerprint(&node, value.as_deref());
+        let tree_intent = rustdive_core::SceneSnapshot::seal_with(
+            rustdive_core::Platform::MacOs,
+            None,
+            tree.nodes.clone(),
+            tree.degraded || tree.truncated,
+        )
+        .intent;
         Ok(NativeElement {
             binding: Binding {
                 generation: generation(),
@@ -567,6 +589,7 @@ impl AppHandle {
             node,
             value,
             state_fingerprint,
+            tree_intent,
         })
     }
 

@@ -684,12 +684,14 @@ pub fn resolve_planner_fallback() -> Option<Model> {
 /// (default 20 s, clamped 5..120). Keeps a hung tailnet endpoint from holding
 /// the whole plan until the fallback can take over.
 pub fn planner_timeout() -> std::time::Duration {
+    // 60 s default: a cold model load (~13 s measured for a 2B) plus prefill
+    // of the planner prompt exceeded the old 20 s and killed valid runs.
     let secs = std::env::var("RUSTDIVE_PLANNER_TIMEOUT_S")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite())
-        .map(|v| v.clamp(5.0, 120.0))
-        .unwrap_or(20.0);
+        .map(|v| v.clamp(5.0, 300.0))
+        .unwrap_or(60.0);
     std::time::Duration::from_secs_f64(secs)
 }
 

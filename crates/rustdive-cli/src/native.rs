@@ -982,9 +982,17 @@ fn verified_after(
 
     let after = refresh_target(handle, pid, initial, initial.web_only)
         .map_err(|_| NATIVE_SENT_UNVERIFIED.to_string())?;
-    if after.element.state_fingerprint == initial.element.state_fingerprint {
+    // Proof may come from the target itself or from the page around it: an
+    // "Add to cart" button does not change its own AX state, but the cart
+    // list elsewhere on the page does. Both captures are strict walks of the
+    // same focused window, so an intent-hash difference is a real page change
+    // and not noise; when neither moved, nothing is proven and the outcome
+    // stays sent-unverified.
+    let target_changed = after.element.state_fingerprint != initial.element.state_fingerprint;
+    let page_changed = after.element.tree_intent != initial.element.tree_intent;
+    if !target_changed && !page_changed {
         return Err(format!(
-            "{NATIVE_SENT_UNVERIFIED}: the exact target AX state did not change; unrelated page changes are not proof"
+            "{NATIVE_SENT_UNVERIFIED}: neither the target AX state nor the page tree changed; no proof the action took effect"
         ));
     }
     Ok(NativeClickOutcome::Same(Box::new(after)))

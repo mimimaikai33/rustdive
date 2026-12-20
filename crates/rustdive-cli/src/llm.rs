@@ -80,14 +80,16 @@ impl Llm {
             Err(e) if e.contains("404") || e.contains("not found") => {
                 // The same request as a plain prompt, for a server without the
                 // chat-completions surface.
-                let prompt = json!({
+                let mut prompt = json!({
                     "prompt": format!("{system}\n\n{user}"),
                     "temperature": 0.2,
                     "n_predict": 512,
                     "stream": false,
-                })
-                .to_string();
-                self.conn.post_json("/completion", &prompt)?
+                });
+                if let Some(ka) = keep_alive() {
+                    prompt["keep_alive"] = json!(ka);
+                }
+                self.conn.post_json("/completion", &prompt.to_string())?
             }
             Err(e) => return Err(e),
         };
@@ -210,8 +212,22 @@ fn vision_in_model_list(v: &Value, model: &str) -> Option<bool> {
 /// measured on Ollama 0.40 with qwen3:1.7b, which leaves `content` empty and
 /// answers only into `reasoning` without it. Servers that do not know a field
 /// ignore it.
+///
+/// How long the server keeps the model loaded after a request: Ollama unloads
+/// a model after 5 idle minutes by default, so every cold round trip pays the
+/// full load again (measured: ~13 s for a 2B model, which also blew the old
+/// 20 s planner timeout). `keep_alive` pins it. Servers that do not know the
+/// field ignore it; `RUSTDIVE_LLM_KEEP_ALIVE=off` (or `0`) omits it.
+fn keep_alive() -> Option<String> {
+    match std::env::var("RUSTDIVE_LLM_KEEP_ALIVE") {
+        Ok(v) if v.is_empty() || v == "off" || v == "0" => None,
+        Ok(v) => Some(v),
+        Err(_) => Some("30m".to_string()),
+    }
+}
+
 fn chat_body(model: &str, system: &str, user: &str) -> String {
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -222,13 +238,16 @@ fn chat_body(model: &str, system: &str, user: &str) -> String {
         "reasoning_effort": "none",
         "max_tokens": 512,
         "stream": false,
-    })
-    .to_string()
+    });
+    if let Some(ka) = keep_alive() {
+        body["keep_alive"] = json!(ka);
+    }
+    body.to_string()
 }
 
 /// The chat-completions request with the screenshot attached as a data URI.
 fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String {
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -242,8 +261,11 @@ fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String 
         "reasoning_effort": "none",
         "max_tokens": 512,
         "stream": false,
-    })
-    .to_string()
+    });
+    if let Some(ka) = keep_alive() {
+        body["keep_alive"] = json!(ka);
+    }
+    body.to_string()
 }
 
 /// The text of one reply, in either shape: the chat-completions envelope or
