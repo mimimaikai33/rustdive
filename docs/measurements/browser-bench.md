@@ -538,3 +538,102 @@ Targeted observations:
   errors; the model reply latency for `read_back` rep 1 exceeded the harness
   timeout. This run is the pre-Phase-2 baseline; the expanded suite (new tasks
   + webmail/Gmail fixture + both models) is measured separately below.
+
+## Bench-driven fix rounds (2026-12-20, 2 reps × 3 tasks × 2 models per round)
+
+Three measured rounds on the M4, release binary rebuilt before each round,
+local Ollama only, same harness and oracles as above. Tasks: `single_click`,
+`form_fill`, `multi_step`; models: `qwen3.5:4b` (planner default) and
+`qwen3-vl:2b-instruct`. Raw JSON retained on the machine at
+`/tmp/rustdive-bench-*.jsonlog`.
+
+### Round 1 — baseline before fixes (binary `a9dca00`)
+
+1/6 oracle passes in the first probe; the full 12-run round after the first
+fix batch scored 8/12. Findings, each fixed at the source:
+
+* **False `sent-unverified` after working clicks.** `verified_after` demanded
+  a change of the target element itself; a click that worked server-side but
+  left the target unchanged was reported unverified. Fix (`86a0ab2`):
+  state-fingerprint **or** tree-intent change counts as proof.
+* **`AXParent` error -25205 after typing** broke tree reads. Fix (`86a0ab2`):
+  tolerated as `Ok(None)`, fail-closed through the existing None handling.
+* **Cold model loads inside the timeout.** Every round trip paid the Ollama
+  unload/reload (~13 s measured for the 2B) and the 2B runs died at the old
+  20 s planner timeout ("timeout while reading", 0 round trips). Fixes
+  (`86a0ab2`): `keep_alive: 30m` in every LLM request body (opt-out
+  `RUSTDIVE_LLM_KEEP_ALIVE=off`; verified live: `expires_at` +30 min in
+  `/api/ps`) and planner timeout default 20 s → 60 s (clamp 5–300 s).
+* **Rejected done claim after one green click** ("the goal asks for Kaffee 2
+  times and only 0 is confirmed"). Two mechanisms, both fixed (`a70b4af`):
+  the purpose clause "to add Kaffee to the cart" counted as a second required
+  action for a plainly named node ("Kaffee") because the purpose-marker check
+  only saw the immediately preceding word; and the confirmed count compared
+  normalized keys by exact equality ("add kaffee" ≠ "kaffee"), so a green
+  "Add Kaffee" click never confirmed a node named "Kaffee". Now: purpose
+  marker + one action word between marker and target also marks prose, and
+  confirmation matches by word-boundary phrase containment in either
+  direction. Regression tests reproduce both on the fake host.
+
+### Round 2 — after `a70b4af` (binary rebuild, 12 runs)
+
+8/12. `single_click` 4B now ends `done` with an answer in 1 step + done
+(was: `repeat` after 4 steps); `multi_step` done/done for both models.
+`form_fill` 4B still died with the same stderr, which disproved the
+transient-retry hypothesis (added in `a70b4af` as a bounded 4×150 ms retry —
+kept, it is correct for genuinely transient refusals, but it was not the
+root cause here).
+
+### Round 3 — root cause measured, then fixed (`d304c43`)
+
+A temporary diagnostic print at the refusal site, one `form_fill` run, then
+removed again. Measured tree state at the refusal:
+
+```
+degraded=false truncated=false windows=2 windows_read=1 ax_root=true
+web_nodes=31 web_areas_with_area=1 nodes=61
+```
+
+`web_content_ready()` required `windows == 1` — the **total** AXWindow count
+of the app — although the strict walk reads only the focused window
+(`FocusedStrict`) and `capture_native()` already uses `windows_read == 1` as
+its completeness criterion. With a second Safari window open (the normal
+case on this machine), every web capture was refused **persistently**; no
+retry can ride that out. Fix: readiness now describes only the window the
+walk actually read (`windows_read == 1` kept, `windows == 1` dropped).
+Regression test: `windows=2, windows_read=1` is ready; `windows_read=2`
+stays refused.
+
+### Round 4 — final measurement (binary `d304c43`, 12 runs)
+
+**10/12 oracle passes; the 4B planner pipeline is 6/6 with clean `done`
+stops and answers.**
+
+| Task | qwen3.5:4b | qwen3-vl:2b | 4B median wall / model ms | 4B round trips |
+|---|---|---|---|---|
+| single_click | 2/2 `done` | 2/2 oracle, stop `repeat` | 14.7 s / 9.0 s | 2 |
+| form_fill | 2/2 `done` | 0/2 | 29.6 s / 14.2 s | 4 |
+| multi_step | 2/2 `done` | 2/2 `done` | 38.1 s / 17.0 s | 4 |
+
+* `form_fill` 4B now runs the full chain — focus `Display name` (green),
+  `type Ada` (green, "typed text verified in the focused field"), click
+  `Save name` (green), `done` with the answer "The display name has been set
+  to Ada and saved successfully." Both reps.
+* **The two remaining failures are model weaknesses of the 2B, not code
+  defects.** `form_fill` 2B: after focusing the field the model proposes
+  another **click** instead of `type` (repeat guard correctly refuses the
+  double click, both reps). `single_click` 2B: oracle green (Kaffee is in
+  the cart) but the model never claims `done` and keeps proposing the same
+  click. The 2B can single clicks; it cannot yet run focus→type→save chains
+  or conclude cleanly. Recommendation unchanged: `qwen3.5:4b` stays the
+  planner; the 2B is not a planner candidate.
+* Warm round-trip cost on the 4B is ~3.5–4.5 s per planner call inside these
+  runs (model ms / round trips), dominated by prompt prefill, not token
+  generation — the next speed lever is prompt size, not the model.
+* One 4B `multi_step` rep opened with an unparsed answer ("answer was not
+  one JSON step") and recovered on the next round trip; the run still
+  finished `done` with the oracle green.
+
+Caveats: small n (2 reps); one local site; the 2B cold first step (~29 s in
+some reps) still includes model load despite keep-alive when another model
+evicted it between runs; gmail/webmail tasks with real logins were not run.
