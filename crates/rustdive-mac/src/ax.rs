@@ -774,10 +774,17 @@ impl AxTree {
 
     /// Whether this capture proves readable web content in one complete window.
     /// This is an AX readiness statement, not `document.readyState`.
+    ///
+    /// Completeness is about the window this walk read: `windows_read == 1`
+    /// says exactly one window was read in full. The total `windows` count is
+    /// deliberately not part of the statement — a second Safari window next to
+    /// the focused one changes nothing about the read window's completeness.
+    /// Measured in the browser bench: with two windows open the old
+    /// `windows == 1` clause refused every web capture persistently and killed
+    /// runs after typing ("AX web content is not complete and ready").
     pub fn web_content_ready(&self) -> bool {
         !self.degraded
             && !self.truncated
-            && self.windows == 1
             && self.windows_read == 1
             && self.ax_root.is_some()
             && self
@@ -2697,6 +2704,18 @@ mod tests {
         let mut multiple_windows = web_tree();
         multiple_windows.windows_read = 2;
         assert!(!multiple_windows.web_content_ready());
+    }
+
+    /// Measured in the browser bench: Safari with a second window next to the
+    /// focused one reported windows=2, windows_read=1, and the old
+    /// `windows == 1` clause refused every web capture persistently — a
+    /// form-fill run died after typing before its Save click. A bystander
+    /// window says nothing about the read window's completeness.
+    #[test]
+    fn a_bystander_window_does_not_make_the_read_window_unready() {
+        let mut two_windows = web_tree();
+        two_windows.windows = 2;
+        assert!(two_windows.web_content_ready());
     }
 
     /// The default is the window the person is in, and it is a test because the

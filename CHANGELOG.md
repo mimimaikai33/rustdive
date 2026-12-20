@@ -42,6 +42,14 @@ accepts the proof the page actually offers, and model calls that stay warm.
   four times 150 ms apart before the fail-closed sent-unverified stop.
   Measured: a form-fill run died before its Save click for exactly this
   reason.
+- **A bystander Safari window no longer refuses web captures.**
+  `web_content_ready()` required `windows == 1` — the total AXWindow count of
+  the app — although the strict walk reads only the focused window
+  (`windows_read == 1`). Measured with a temporary diagnostic in the browser
+  bench: with two Safari windows open, every web capture was refused
+  persistently (`windows=2 windows_read=1`), and a form-fill run died after
+  typing before its Save click. Readiness now describes only the window the
+  walk actually read.
 
 ## [0.0.25] – 2026-12-20
 
