@@ -1883,6 +1883,11 @@ struct PendingApproval {
     id: u64,
     risk: Risk,
     decision: Decision,
+    /// The observation the question was asked about: a fingerprint of the
+    /// target element as the tree showed it when the gate asked. An approval
+    /// covers one observed interface state — if the element is not what it was
+    /// when the person decided, the approval is stale and cannot be spent.
+    scene: [u8; 32],
     /// When the question was minted and when it stops counting. Why that number
     /// is what it is stands at [`APPROVAL_TTL_S`].
     created: u64,
@@ -1932,6 +1937,10 @@ enum ApprovalRefusal {
     NotApproved,
     /// The nonce belongs to another (pid, node id, risk, decision).
     WrongTarget,
+    /// The element is no longer what it was when the person decided: the
+    /// observation the approval was given for has changed, so the approval
+    /// covers a screen that no longer exists.
+    StaleScreen,
     /// `Preview` without `confirm_irreversible: true`.
     NeedsIrreversibleFlag,
     /// `Ask`: an action the gate could not describe cannot be approved.
@@ -1948,6 +1957,7 @@ impl ApprovalRefusal {
             ApprovalRefusal::Unknown => "unknown_nonce",
             ApprovalRefusal::NotApproved => "not_approved",
             ApprovalRefusal::WrongTarget => "wrong_target",
+            ApprovalRefusal::StaleScreen => "stale_screen",
             ApprovalRefusal::NeedsIrreversibleFlag => "needs_irreversible_flag",
             ApprovalRefusal::NotApprovable => "not_approvable",
             ApprovalRefusal::AlreadyDecided => "already_decided",
@@ -1966,6 +1976,11 @@ impl ApprovalRefusal {
             }
             ApprovalRefusal::WrongTarget => {
                 "approval nonce belongs to another target (pid, id, risk or decision differs)"
+                    .into()
+            }
+            ApprovalRefusal::StaleScreen => {
+                "the element changed since the question was asked — the approval covered \
+                 a screen that no longer exists; ask again on the current one"
                     .into()
             }
             ApprovalRefusal::NeedsIrreversibleFlag => {
@@ -2057,6 +2072,7 @@ struct Seen {
     id: u64,
     risk: Risk,
     decision: Decision,
+    scene: [u8; 32],
     answer: Option<Answer>,
 }
 
@@ -2111,12 +2127,21 @@ impl Approvals {
             id: p.id,
             risk: p.risk,
             decision: p.decision,
+            scene: p.scene,
             answer: p.answer,
         })
     }
 
     /// Mints a question and files it. The caller journals it before it is used.
-    fn request(&mut self, pid: i32, id: u64, risk: Risk, decision: Decision, now: u64) -> Approval {
+    fn request(
+        &mut self,
+        pid: i32,
+        id: u64,
+        risk: Risk,
+        decision: Decision,
+        scene: [u8; 32],
+        now: u64,
+    ) -> Approval {
         self.purge(now);
         while self.map.len() >= MAX_PENDING_APPROVALS {
             let Some(oldest) = self
@@ -2135,6 +2160,7 @@ impl Approvals {
             id,
             risk,
             decision,
+            scene,
             created: now,
             expires: now.saturating_add(APPROVAL_TTL_S),
             answer: None,
@@ -2224,6 +2250,7 @@ impl Approvals {
         id: u64,
         risk: Risk,
         decision: Decision,
+        scene: [u8; 32],
         now: u64,
     ) -> Result<Approval, ApprovalRefusal> {
         self.purge(now);
@@ -2234,6 +2261,15 @@ impl Approvals {
         // known to be about *this* element.
         if seen.pid != pid || seen.id != id || seen.risk != risk || seen.decision != decision {
             return Err(ApprovalRefusal::WrongTarget);
+        }
+        // Then the observation: an approval covers the interface state it was
+        // given for, and a person cannot agree to a screen that has since
+        // changed under them. The question is invalidated with the refusal —
+        // the observation it named no longer exists, so it must not stay
+        // spendable in the window.
+        if seen.scene != scene {
+            self.map.remove(nonce);
+            return Err(ApprovalRefusal::StaleScreen);
         }
         let Some(answer) = seen.answer else {
             return Err(ApprovalRefusal::NotApproved);
@@ -2333,12 +2369,51 @@ fn session_tag(token: &str) -> String {
     blake3::hash(token.as_bytes()).to_hex().to_string()[..12].to_string()
 }
 
+/// The observation an approval is bound to: a fingerprint of the target
+/// element as one tree showed it. The fields are the ones `drift_from`
+/// compares — role, label, enabled, the action set and the quantized frame —
+/// so an approval given for one observed state cannot be spent on another,
+/// and a scroll that moves nothing about the element's identity does not
+/// forge a difference either.
+///
+/// This is the vocabulary the press path mints and spends `scene` with when a
+/// gate refusal becomes a question in the book; until that wiring exists the
+/// book's tests are its caller.
+#[allow(dead_code)]
+pub(crate) fn node_observation(node: &rustdive_core::Node) -> [u8; 32] {
+    let mut actions = node.actions.clone();
+    actions.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"observation.v1\0");
+    hasher.update(node.role.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(node.label.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if node.enabled { b"1" } else { b"0" });
+    hasher.update(b"\0");
+    for action in &actions {
+        hasher.update(action.as_bytes());
+        hasher.update(b"\0");
+    }
+    let q = node.bounds.quantized();
+    for v in q {
+        hasher.update(&v.to_le_bytes());
+    }
+    *hasher.finalize().as_bytes()
+}
+
 /// Mints a question in the service's book.
 #[allow(dead_code)]
-fn request_approval(pid: i32, id: u64, risk: Risk, decision: Decision) -> Approval {
+fn request_approval(
+    pid: i32,
+    id: u64,
+    risk: Risk,
+    decision: Decision,
+    scene: [u8; 32],
+) -> Approval {
     let now = now_s() as u64;
     let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
-    book.request(pid, id, risk, decision, now)
+    book.request(pid, id, risk, decision, scene, now)
 }
 
 /// Forgets a nonce in the service's book.
@@ -2364,13 +2439,15 @@ fn consume_approval(
     id: u64,
     risk: Risk,
     decision: Decision,
+    scene: [u8; 32],
 ) -> Result<Option<Approval>, ApprovalRefusal> {
     let Some(nonce) = req.get("approval").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
     let now = now_s() as u64;
     let mut book = approvals().lock().unwrap_or_else(|e| e.into_inner());
-    book.consume(nonce, pid, id, risk, decision, now).map(Some)
+    book.consume(nonce, pid, id, risk, decision, scene, now)
+        .map(Some)
 }
 
 /// The `approve` operation: a person's answer to one pending question.
@@ -6073,13 +6150,20 @@ mod tests {
         id: u64,
         risk: Risk,
         decision: Decision,
+        /// The observation the question was asked about.
+        scene: [u8; 32],
     }
+
+    /// Two observations a question can be minted and spent on.
+    const SCENE_A: [u8; 32] = [0xA; 32];
+    const SCENE_B: [u8; 32] = [0xB; 32];
 
     const IRREVERSIBLE: Target = Target {
         pid: 4711,
         id: 42,
         risk: Risk::Irreversible,
         decision: Decision::Preview,
+        scene: SCENE_A,
     };
 
     /// What the press would have done, counted.
@@ -6102,6 +6186,7 @@ mod tests {
                 target.id,
                 target.risk,
                 target.decision,
+                target.scene,
                 now,
             )?;
             self.0 += 1;
@@ -6112,7 +6197,14 @@ mod tests {
     /// Minted, answered, spent — the whole cycle at one target, for tests that
     /// only care about what happens afterwards.
     fn allowed(book: &mut Approvals, target: Target) -> String {
-        let a = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        let a = book.request(
+            target.pid,
+            target.id,
+            target.risk,
+            target.decision,
+            target.scene,
+            NOW,
+        );
         book.answer(&a.nonce, Answer::allow(true), NOW)
             .expect("the irreversible flag is the price of a preview");
         a.nonce
@@ -6169,8 +6261,8 @@ mod tests {
     #[test]
     fn pending_lists_open_questions_and_hides_none_of_the_fields_a_decision_needs() {
         let mut book = fresh();
-        let a = book.request(10, 20, Risk::Unknown, Decision::Preview, NOW);
-        let b = book.request(11, 21, Risk::Irreversible, Decision::Preview, NOW + 5);
+        let a = book.request(10, 20, Risk::Unknown, Decision::Preview, SCENE_A, NOW);
+        let b = book.request(11, 21, Risk::Irreversible, Decision::Preview, SCENE_A, NOW + 5);
         book.answer(&a.nonce, Answer::allow(true), NOW)
             .expect("Preview is approvable");
         let rows = book.list(NOW + 10);
@@ -6230,7 +6322,7 @@ mod tests {
     fn an_unknown_nonce_is_refused() {
         let mut book = fresh();
         assert!(
-            book.consume("00", 1, 2, Risk::Irreversible, Decision::Preview, NOW)
+            book.consume("00", 1, 2, Risk::Irreversible, Decision::Preview, SCENE_A, NOW)
                 .is_err()
         );
         assert_eq!(
@@ -6238,6 +6330,92 @@ mod tests {
             ApprovalRefusal::Unknown
         );
         assert_eq!(ApprovalRefusal::Unknown.code(), "unknown_nonce");
+    }
+
+    /// An approval covers one observed interface state and no other: minted on
+    /// one observation, it cannot be spent on a changed screen, and the
+    /// refusal invalidates the question instead of leaving it spendable.
+    #[test]
+    fn an_approval_covers_one_observed_state_and_no_other() {
+        let mut book = fresh();
+        let a = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            SCENE_A,
+            NOW,
+        );
+        book.answer(&a.nonce, Answer::allow(true), NOW)
+            .expect("Preview is approvable with the flag");
+
+        // The screen changed under the person who decided: refused, and the
+        // question is gone rather than left offering itself.
+        let mut pressed = Pressed::default();
+        let stale = Target {
+            scene: SCENE_B,
+            ..IRREVERSIBLE
+        };
+        assert_eq!(
+            pressed.press(&mut book, &a.nonce, stale, NOW).unwrap_err(),
+            ApprovalRefusal::StaleScreen
+        );
+        assert_eq!(pressed.0, 0, "a stale approval pressed nothing");
+        assert!(
+            book.list(NOW).is_empty(),
+            "the invalidated question must not stay in the window"
+        );
+
+        // The same observation spends it, exactly once.
+        let b = book.request(
+            IRREVERSIBLE.pid,
+            IRREVERSIBLE.id,
+            IRREVERSIBLE.risk,
+            IRREVERSIBLE.decision,
+            SCENE_A,
+            NOW,
+        );
+        book.answer(&b.nonce, Answer::allow(true), NOW)
+            .expect("Preview is approvable with the flag");
+        assert!(pressed.press(&mut book, &b.nonce, IRREVERSIBLE, NOW).is_ok());
+        assert_eq!(pressed.0, 1);
+    }
+
+    /// The observation fingerprint names the element, not the moment: the same
+    /// node hashes the same, and any field `drift_from` compares changes it.
+    #[test]
+    fn the_observation_fingerprint_tracks_the_fields_drift_compares() {
+        let node = rustdive_core::Node {
+            id: rustdive_core::NodeId::derive("app", "win", "AXButton", "Save", &[0]),
+            role: "AXButton".into(),
+            subrole: String::new(),
+            label: "Save".into(),
+            value: String::new(),
+            identifier: String::new(),
+            bounds: rustdive_core::Rect::new(10.0, 100.0, 80.0, 24.0),
+            actions: vec!["AXPress".into(), "AXShowMenu".into()],
+            enabled: true,
+            focused: false,
+        };
+        let base = node_observation(&node);
+        assert_eq!(base, node_observation(&node), "the same node hashes the same");
+
+        // Action order is not a difference: the set is compared sorted.
+        let mut reordered = node.clone();
+        reordered.actions.reverse();
+        assert_eq!(base, node_observation(&reordered));
+
+        let mut renamed = node.clone();
+        renamed.label = "Delete".into();
+        assert_ne!(base, node_observation(&renamed), "a renamed element is another");
+
+        let mut moved = node.clone();
+        moved.bounds = rustdive_core::Rect::new(400.0, 300.0, 80.0, 24.0);
+        assert_ne!(base, node_observation(&moved), "a moved frame is another observation");
+
+        let mut disabled = node.clone();
+        disabled.enabled = false;
+        assert_ne!(base, node_observation(&disabled));
     }
 
     /// An expired nonce fails closed, and the entry is gone rather than asleep.
@@ -6249,6 +6427,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         assert_eq!(
@@ -6276,6 +6455,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         assert!(book.answer(&late.nonce, Answer::allow(true), NOW).is_ok());
@@ -6305,6 +6485,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         let (decided, step) = book
@@ -6334,6 +6515,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
 
@@ -6449,8 +6631,9 @@ mod tests {
             id: 6,
             risk: Risk::Unknown,
             decision: Decision::Ask,
+            scene: SCENE_A,
         };
-        let ask = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        let ask = book.request(target.pid, target.id, target.risk, target.decision, target.scene, NOW);
         assert_eq!(
             book.answer(&ask.nonce, Answer::allow(true), NOW)
                 .unwrap_err(),
@@ -6465,6 +6648,7 @@ mod tests {
                 target.id,
                 target.risk,
                 target.decision,
+                target.scene,
                 NOW
             )
             .unwrap_err(),
@@ -6472,7 +6656,7 @@ mod tests {
         );
 
         // Dismissing one is allowed — a person may always say no.
-        let ask = book.request(target.pid, target.id, target.risk, target.decision, NOW);
+        let ask = book.request(target.pid, target.id, target.risk, target.decision, target.scene, NOW);
         assert_eq!(
             book.answer(&ask.nonce, Answer::deny(), NOW)
                 .ok()
@@ -6513,6 +6697,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         let n = &a.nonce;
@@ -6542,6 +6727,7 @@ mod tests {
                 IRREVERSIBLE.id,
                 IRREVERSIBLE.risk,
                 IRREVERSIBLE.decision,
+                IRREVERSIBLE.scene,
                 NOW,
             )
             .expect("spent by the press it authorises");
@@ -6578,7 +6764,7 @@ mod tests {
         let asking = json!({"op": "press", "pid": 4711, "id": 42, "confirm": true});
         assert!(
             matches!(
-                consume_approval(&asking, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision),
+                consume_approval(&asking, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision, SCENE_A),
                 Ok(None)
             ),
             "no field means the branch that asks a person"
@@ -6586,7 +6772,7 @@ mod tests {
 
         let lying = json!({"op": "press", "pid": 4711, "id": 42, "approval": "deadbeef"});
         assert_eq!(
-            consume_approval(&lying, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision)
+            consume_approval(&lying, 4711, 42, IRREVERSIBLE.risk, IRREVERSIBLE.decision, SCENE_A)
                 .unwrap_err(),
             ApprovalRefusal::Unknown,
             "a nonce that names nothing is a refusal, not a licence to mint one"
@@ -6600,6 +6786,7 @@ mod tests {
             1,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         let b = book.request(
@@ -6607,6 +6794,7 @@ mod tests {
             1,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
             NOW,
         );
         assert_eq!(a.nonce.len(), 32);
@@ -6690,6 +6878,7 @@ mod tests {
             IRREVERSIBLE.id,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
         );
         let asked = json!({"op": "approve", "nonce": minted.nonce, "allow": true});
         let (answers, _, _) = socket_round_trips(TOKEN, &[asked], 1);
@@ -6742,11 +6931,11 @@ mod tests {
             );
             let now = now_s() as u64;
             assert!(
-                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, now)
+                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, SCENE_A, now)
                     .is_ok()
             );
             assert!(
-                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, now)
+                book.consume(&minted.nonce, target.0, target.1, target.2, target.3, SCENE_A, now)
                     .is_err(),
                 "the same nonce a second time"
             );
@@ -6761,6 +6950,7 @@ mod tests {
             43,
             IRREVERSIBLE.risk,
             IRREVERSIBLE.decision,
+            IRREVERSIBLE.scene,
         );
         let (_, approve, _) = socket_round_trips(
             TOKEN,
