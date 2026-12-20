@@ -10,6 +10,22 @@ Before 1.0, every minor version may break things. What breaks is written down.
 Bench-driven fixes from the real Safari benchmark: native verification that
 accepts the proof the page actually offers, and model calls that stay warm.
 
+### Speed (measured on the M4, 2026-12-20)
+
+- **Planner prompt blocks are ordered for the KV cache.** llama.cpp reuses the
+  longest identical prompt prefix between round trips (measured: an identical
+  repeat prefills in 28 ms instead of 13.3 s), so every block that stays
+  stable across steps — goal, elements, menu bar, search hint — now stands
+  before the blocks that change after each action (OCR text, history,
+  observations). Measured prompt geometry: reusable prefix 28% → 40% of the
+  user prompt, cold tail ~359 → ~240 tokens per step.
+- **"why" is capped at 8 words** in the planner system prompt. Decode is the
+  dominant per-step cost on this machine (~25 tok/s measured for qwen3.5:4b
+  nvfp4/MLX); shorter answers are the largest single lever. Model candidates
+  measured and rejected on this machine: qwen3.5:4b-q4_K_M (GGUF) slower than
+  nvfp4/MLX at both prefill and decode, qwen3.5:2b not faster at decode and
+  weaker JSON, qwen3.5:4b-mtp-q8_0 (speculative decoding) a net loss on Metal.
+
 ### Fixed
 
 - **Native verification accepts page-state proof.** `verified_after` now

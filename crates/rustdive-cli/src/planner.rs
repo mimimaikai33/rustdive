@@ -5341,6 +5341,8 @@ done:       {"done":true,"goal":"","why":"...","accept":{"text":["<visible value
 
 Rules:
 - One step per answer. Never describe a sequence.
+- "why" is at most 8 words. Every token costs measured milliseconds on this
+  machine; brevity is a feature, not rudeness. No prose outside the JSON.
 - For a multi-step goal you may include a short "plan":["step 1","step 2",...]
   (3-7 short items) in the same JSON object. Follow the Working plan shown in
   the prompt unless the screen or a result disagrees; then send an updated
@@ -6034,9 +6036,52 @@ pub fn user_with_layout_and_memory(
     text.push_str(&prompt_fence("elements", &elements));
     text.push('\n');
 
+    // The bar, as commands. Two sections instead of one list, because they are
+    // two different things to a planner: an element is something on the screen,
+    // a command is something the app offers. Both are resolved by the same
+    // matcher afterwards — a title is a label.
+    //
+    // Block order is cache geometry, not taste: the llama.cpp KV cache reused
+    // between round trips covers the longest identical prompt prefix, so every
+    // block that stays stable across steps (goal, elements, menus, search
+    // hint) stands before the blocks that change after each action (OCR text,
+    // history, observations). Measured on the M4: an identical repeat prompt
+    // prefills in 28 ms instead of 13.3 s; with the OCR block in the middle,
+    // only 28% of the user prompt was reusable between steps.
+    let (bar, commits) = render_menu(menus, goal);
+    if !bar.is_empty() {
+        text.push_str("\nMenu bar commands of this app:\n");
+        text.push_str(&prompt_fence("menus", &bar));
+        text.push('\n');
+    }
+
+    let low_goal = goal.to_lowercase();
+    if [
+        "nachrichten",
+        "news",
+        "suche",
+        "search",
+        "google",
+        "wetter",
+        "weather",
+        "aktuell",
+    ]
+    .iter()
+    .any(|w| low_goal.contains(w))
+    {
+        text.push_str(
+            "\nThis goal asks for web information. For the next step answer exactly this \
+             action (replace the query with the full search terms from the Goal; use \
+             open_url instead when the Goal names a web address):\n\
+             {\"action\":\"search\",\"query\":\"<search terms>\",\"app\":\"Safari\",\"why\":\"...\"}\n\
+             Do not click or type into a search field by hand.\n",
+        );
+    }
+
     // On-device OCR lines of the same window. They come from the pixels, so a
     // canvas, a web page inside a shell or a control without a name still has
-    // its text in front of the model — without a second model call.
+    // its text in front of the model — without a second model call. This block
+    // changes after most actions, so it stands behind every stable block.
     let mut screen = String::new();
     let mut shown_lines: Vec<String> = Vec::new();
     for line in screen_lines {
@@ -6053,17 +6098,6 @@ pub fn user_with_layout_and_memory(
     if !screen.is_empty() {
         text.push_str("\nText visible on screen (on-device OCR):\n");
         text.push_str(&prompt_fence("screen_text", &screen));
-        text.push('\n');
-    }
-
-    // The bar, as commands. Two sections instead of one list, because they are
-    // two different things to a planner: an element is something on the screen,
-    // a command is something the app offers. Both are resolved by the same
-    // matcher afterwards — a title is a label.
-    let (bar, commits) = render_menu(menus, goal);
-    if !bar.is_empty() {
-        text.push_str("\nMenu bar commands of this app:\n");
-        text.push_str(&prompt_fence("menus", &bar));
         text.push('\n');
     }
 
@@ -6122,28 +6156,6 @@ pub fn user_with_layout_and_memory(
         }
     }
 
-    let low_goal = goal.to_lowercase();
-    if [
-        "nachrichten",
-        "news",
-        "suche",
-        "search",
-        "google",
-        "wetter",
-        "weather",
-        "aktuell",
-    ]
-    .iter()
-    .any(|w| low_goal.contains(w))
-    {
-        text.push_str(
-            "\nThis goal asks for web information. For the next step answer exactly this \
-             action (replace the query with the full search terms from the Goal; use \
-             open_url instead when the Goal names a web address):\n\
-             {\"action\":\"search\",\"query\":\"<search terms>\",\"app\":\"Safari\",\"why\":\"...\"}\n\
-             Do not click or type into a search field by hand.\n",
-        );
-    }
     text.push_str("\nNext step? Answer one JSON object.\n");
     Prompt {
         text,
