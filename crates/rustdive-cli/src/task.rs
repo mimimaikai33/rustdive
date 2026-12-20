@@ -364,6 +364,12 @@ pub const DOM_ACTION_SENT_UNVERIFIED: &str =
 pub const DOM_CLEANUP_UNCERTAIN: &str =
     "Safari target metadata cleanup is uncertain — re-observe before further DOM effects";
 
+/// The element a cached tree named is not what answers now. Nothing was
+/// pressed; the refusal is repairable because a fresh observation can name
+/// the target again.
+pub const TARGET_DRIFTED: &str = "no longer the node the tree named";
+pub const TARGET_SILENT: &str = "the element no longer answers";
+
 fn native_display_scale() -> Result<rustdive_core::Scale, String> {
     rustdive_mac::display_scale_checked()
 }
@@ -1050,6 +1056,26 @@ pub struct MacHost {
     native_pending: Option<crate::native::PendingTyping>,
 }
 
+/// The drift decision for one press, as a pure function so it is testable
+/// without a machine: the live state of the element (or `None` when it no
+/// longer answers) against the node the cached tree named.
+fn proved_bounds(live: Option<rustdive_mac::ax::NodeState>, node: &Node) -> Result<Rect, String> {
+    match live {
+        Some(live) => match live.drift_from(node) {
+            rustdive_mac::ax::Drift::Same => Ok(node.bounds),
+            rustdive_mac::ax::Drift::Moved => {
+                if live.has_frame && live.bounds.area() > 0.0 {
+                    Ok(live.bounds)
+                } else {
+                    Err("the element moved but reports no frame — nothing pressed".into())
+                }
+            }
+            rustdive_mac::ax::Drift::Changed => Err(format!("{TARGET_DRIFTED} — nothing pressed")),
+        },
+        None => Err(format!("{TARGET_SILENT} — nothing pressed; observe again")),
+    }
+}
+
 impl MacHost {
     fn native_safari(&self) -> bool {
         self.safari_attached
@@ -1586,12 +1612,12 @@ impl Host for MacHost {
         if self.native_safari() {
             return Err("native Safari scroll is not yet target-checked — no event sent".into());
         }
-        let c = self
+        let node = self
             .tree
             .as_ref()
             .and_then(|t| t.nodes.iter().find(|n| n.id == id))
-            .map(|n| n.bounds.center())
             .ok_or_else(|| "node not in the tree of this step — nothing scrolled".to_string())?;
+        let c = self.live_bounds(node)?.center();
         let factor = self.scale.validate()?.factor;
         // The decision and the post in one call: brake, frontmost app, a window
         // that can be named, and the point inside it. A refusal is the reason,
@@ -1610,8 +1636,9 @@ impl Host for MacHost {
         }
         // Both centres first, from one borrow of the tree — the tree used to be
         // cloned here, which is a whole window's nodes copied to read two
-        // rectangles.
-        let (ca, cb) = {
+        // rectangles. Both ends are then proved live: a drag whose start moved
+        // grabs whatever sits at the old point now.
+        let (a, b) = {
             let tree = self
                 .tree
                 .as_ref()
@@ -1626,8 +1653,10 @@ impl Host for MacHost {
                 .iter()
                 .find(|n| n.id == to)
                 .ok_or_else(|| "drag end not in tree".to_string())?;
-            (a.bounds.center(), b.bounds.center())
+            (a, b)
         };
+        let ca = self.live_bounds(a)?.center();
+        let cb = self.live_bounds(b)?.center();
         let factor = self.scale.validate()?.factor;
         // Both ends in the same window, and no third case: a drag that ends over
         // another app is a drop into an app the person did not name.
@@ -2177,6 +2206,18 @@ impl MacHost {
     }
 
     /// The window point at the centre of a node this host may click right now.
+    /// The rectangle a press may use, proved live against the element now.
+    ///
+    /// The tree this node came from was read before the model round trip, and
+    /// a list that scrolled or a page that re-flowed in between would hand the
+    /// click to a neighbour. The same single-element probe `locate` pays in the
+    /// service: identity is re-read now, a moved element is clicked where it
+    /// just reported itself, and a changed or silent one is refused — never
+    /// pressed on a hunch.
+    fn live_bounds(&self, node: &Node) -> Result<Rect, String> {
+        proved_bounds(self.handle.revalidate(node.id), node)
+    }
+
     fn clickable_point(&self, id: NodeId) -> Result<(f64, f64), String> {
         if crate::serve::brake_is_set() {
             return Err("stopped — clear it with `rustdive stop --clear`".into());
@@ -2193,8 +2234,12 @@ impl MacHost {
         if rustdive_mac::ax::frontmost_pid() != Some(self.pid) {
             return Err("target app is not frontmost — nothing clicked".into());
         }
+        let bounds = self.live_bounds(node)?;
+        if !bounds.area().is_finite() || bounds.area() <= 0.0 {
+            return Err("node has no clickable frame".into());
+        }
         let factor = self.scale.validate()?.factor;
-        let c = node.bounds.center();
+        let c = bounds.center();
         Ok((c.x / factor, c.y / factor))
     }
 }
@@ -3944,6 +3989,52 @@ mod tests {
             read_ms: 1.0,
             waited_ms: 0.0,
         }
+    }
+
+    fn live(label: &str, bounds: Rect, enabled: bool) -> rustdive_mac::ax::NodeState {
+        rustdive_mac::ax::NodeState {
+            role: "AXTab".into(),
+            label: label.into(),
+            enabled,
+            bounds,
+            has_frame: bounds.area() > 0.0,
+            actions: vec!["AXPress".into()],
+        }
+    }
+
+    #[test]
+    fn an_unchanged_element_keeps_its_cached_rectangle() {
+        let node = knopf("Save");
+        let bounds = proved_bounds(Some(live("Save", node.bounds, true)), &node)
+            .expect("unchanged element presses");
+        assert_eq!(bounds, node.bounds);
+    }
+
+    #[test]
+    fn a_moved_element_is_pressed_where_it_reports_itself_now() {
+        let node = knopf("Save");
+        let moved = Rect::new(400.0, 300.0, 80.0, 24.0);
+        let bounds =
+            proved_bounds(Some(live("Save", moved, true)), &node).expect("moved element presses");
+        assert_eq!(bounds, moved, "the live rectangle wins, not the cached one");
+    }
+
+    #[test]
+    fn a_changed_element_is_refused_before_any_press() {
+        let node = knopf("Save");
+        let err = proved_bounds(Some(live("Delete", node.bounds, true)), &node)
+            .expect_err("a different label is a different element");
+        assert!(err.contains(TARGET_DRIFTED), "{err}");
+        let err = proved_bounds(Some(live("Save", node.bounds, false)), &node)
+            .expect_err("a disabled flip is drift");
+        assert!(err.contains(TARGET_DRIFTED), "{err}");
+    }
+
+    #[test]
+    fn a_silent_element_is_refused_and_named_repairable() {
+        let node = knopf("Save");
+        let err = proved_bounds(None, &node).expect_err("no answer is not an unchanged element");
+        assert!(err.contains(TARGET_SILENT), "{err}");
     }
 
     #[test]

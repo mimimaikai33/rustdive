@@ -722,6 +722,11 @@ fn action_failure_stop(action: &str, error: &str) -> (Stop, &'static str) {
         (Stop::Unverified, "unverified")
     } else if error.contains("focus-unknown") || error.contains("focus-changed") {
         (Stop::Unknown, "unknown")
+    } else if error.contains(task::TARGET_DRIFTED) || error.contains(task::TARGET_SILENT) {
+        // The cached observation stopped meaning the element before the press.
+        // Nothing was sent; a fresh observation can name the target again, so
+        // this is a repairable miss and not an infrastructure failure.
+        (Stop::NotFound, "not-found")
     } else {
         (Stop::Tree, "tree")
     }
@@ -9848,6 +9853,15 @@ mod tests {
         );
         assert_eq!(
             action_failure_stop("page_click", "no element on the Safari page matches"),
+            (Stop::NotFound, "not-found")
+        );
+        assert_eq!(
+            action_failure_stop("click", &format!("{} — nothing pressed", task::TARGET_DRIFTED)),
+            (Stop::NotFound, "not-found"),
+            "a drifted target is a repairable miss, not an infrastructure failure"
+        );
+        assert_eq!(
+            action_failure_stop("click", &format!("{} — nothing pressed", task::TARGET_SILENT)),
             (Stop::NotFound, "not-found")
         );
     }
