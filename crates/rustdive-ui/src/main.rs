@@ -364,6 +364,21 @@ fn main() -> std::process::ExitCode {
                         ws.push("system", &msg, "workflow");
                     }
                     Cmd::Refresh => {}
+                    Cmd::OnboardingDone => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match mark_onboarding_done() {
+                            Ok(()) => {
+                                ws.note = "Onboarding complete — welcome to RustDive.".to_string();
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "onboarding");
+                            }
+                            Err(e) => {
+                                ws.note = format!("Could not save onboarding state: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
                 }
             } else if let Some((pid, goal)) = auftrag(&url) {
                 // Cleared before the run starts, so the same goal cannot be read
@@ -542,6 +557,9 @@ enum Cmd {
     /// Forget every recorded workflow.
     WorkflowClear,
     Refresh,
+    /// Mark the first-run onboarding as finished. This is a flag of this
+    /// window only — it must never open a path to changing model roles.
+    OnboardingDone,
 }
 
 #[cfg(target_os = "macos")]
@@ -628,6 +646,7 @@ fn cmd(url: &str) -> Option<Cmd> {
         "workflow_clear" => Some(Cmd::WorkflowClear),
         "reset_memory" => Some(Cmd::ResetMemory),
         "refresh" => Some(Cmd::Refresh),
+        "onboarding_done" => Some(Cmd::OnboardingDone),
         _ => None,
     }
 }
@@ -754,6 +773,24 @@ fn entkodiere(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// The first-run onboarding flag lives beside the journal, not in the model
+/// config: it belongs to this window, and writing it must never become a path
+/// to changing a model role from the page.
+#[cfg(target_os = "macos")]
+fn onboarding_flag_path() -> std::path::PathBuf {
+    rustdive::serve::journal_path().with_file_name("onboarding.done")
+}
+
+#[cfg(target_os = "macos")]
+fn onboarding_done() -> bool {
+    onboarding_flag_path().exists()
+}
+
+#[cfg(target_os = "macos")]
+fn mark_onboarding_done() -> std::io::Result<()> {
+    std::fs::write(onboarding_flag_path(), b"done\n")
+}
+
 /// Everything the page shows, as one JSON object.
 #[cfg(target_os = "macos")]
 fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::Stream) -> String {
@@ -847,6 +884,7 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::St
         "brake": bremse,
         "brake_reason": bremsgrund,
         "permissions": { "accessibility": ax, "screen": screen },
+        "onboarded": onboarding_done(),
         "embed": { "label": embed.label(), "source": embed_source },
         "llm": match llm {
             Some(m) => serde_json::json!({
@@ -994,6 +1032,13 @@ mod tests {
                 goal: "a".into()
             })
         );
+    }
+
+    #[test]
+    fn onboarding_done_command_parses() {
+        // %7B%22op%22%3A%22onboarding_done%22%7D is {"op":"onboarding_done"}.
+        let done = "file:///x#rd-cmd:%7B%22op%22%3A%22onboarding_done%22%7D";
+        assert_eq!(cmd(done), Some(Cmd::OnboardingDone));
     }
 
     #[test]

@@ -102,6 +102,34 @@
   .brake.on .big i{background:var(--bad)}
   .brake .row{margin-top:8px}
   .brake button{flex:1}
+  /* First-run guide. Rust-orange accents mark the guided path; the rest of
+     the window keeps its own palette. */
+  :root{--rust:#e0793a;--rust-dim:#7a4a26}
+  .guide{max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:16px;width:100%}
+  .guide-steps{display:flex;gap:6px;align-items:center}
+  .guide-steps i{height:4px;flex:1;border-radius:2px;background:var(--line)}
+  .guide-steps i.on{background:var(--rust)}
+  .guide-step{display:none;flex-direction:column;gap:14px}
+  .guide-step.on{display:flex}
+  .guide-hero{padding:26px 22px;border:1px solid var(--rust-dim);border-radius:12px;background:linear-gradient(160deg,#1a120b,var(--panel))}
+  .guide-hero h1{margin:0 0 8px;font-size:22px;letter-spacing:-.3px}
+  .guide-hero p{margin:0;color:var(--muted);max-width:52ch}
+  .guide h3{margin:0;font-size:15px}
+  .guide .perm{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid #151a21}
+  .guide .perm:last-child{border-bottom:none}
+  .guide .perm .req{color:var(--rust);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+  .guide .perm .opt{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+  .guide kbd{font-family:"SF Mono",ui-monospace,Menlo,monospace;font-size:11px;background:var(--panel2);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 6px;color:var(--text)}
+  .guide .keys{display:grid;grid-template-columns:auto 1fr;gap:8px 14px;align-items:center}
+  .guide .keys span{color:var(--muted)}
+  .guide .cmd{display:block;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px 12px;color:var(--text);font-size:12px;white-space:pre-wrap;word-break:break-word}
+  .guide .actions{display:flex;gap:8px;align-items:center;margin-top:4px}
+  .guide .actions .spacer{flex:1}
+  .guide .primary{background:var(--rust);border:1px solid var(--rust);color:#1a0f06;font-weight:600}
+  .guide .primary:hover{background:#ea8a4f}
+  .guide .modelrow{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #151a21;font-size:12px}
+  .guide .modelrow:last-child{border-bottom:none}
+  .guide .modelrow .m{color:var(--muted);text-align:right;word-break:break-all}
 </style>
 </head>
 <body>
@@ -115,6 +143,7 @@
       <button data-view="workflows">Workflows</button>
       <button data-view="settings">Settings</button>
       <button data-view="permissions">Permissions</button>
+      <button data-view="onboarding">Guide</button>
     </nav>
     <div class="foot"><span id="ver">0.0.14</span><span>local</span></div>
   </aside>
@@ -252,6 +281,76 @@
           </div>
         </div>
       </section>
+
+      <section class="view" data-view="onboarding">
+        <div class="guide">
+          <div class="guide-steps" id="guide-steps"><i class="on"></i><i></i><i></i><i></i></div>
+
+          <div class="guide-step on" data-step="1">
+            <div class="guide-hero">
+              <h1>Welcome to RustDive</h1>
+              <p>Local computer use for your Mac. RustDive reads the accessibility tree your system already keeps, finds the control your goal names, acts on it and checks that it landed. No account, no key, no network unless you point a model role at another host on purpose.</p>
+            </div>
+            <div class="card settings">
+              <div class="hint">This short guide covers the four things worth knowing before the first goal: what RustDive may do, the permissions it needs, which models are configured, and the keys that drive it. You can reopen it anytime via <b>Guide</b> in the sidebar.</div>
+            </div>
+            <div class="actions"><span class="spacer"></span><button class="btn primary" data-guide-next="2">Get started</button></div>
+          </div>
+
+          <div class="guide-step" data-step="2">
+            <h3>Permissions</h3>
+            <div class="card settings">
+              <div class="perm">
+                <div><div>Accessibility <span class="req">required</span></div><div class="hint">Read and press controls in other apps. RustDive posts events itself; it never asks another app to do it.</div></div>
+                <span class="pill" id="guide-ax"><i></i><b>–</b></span>
+              </div>
+              <div class="perm">
+                <div><div>Screen Recording <span class="opt">optional</span></div><div class="hint">Only for the pixel fallback when a window has no readable tree, and for the second look that proves a click landed.</div></div>
+                <span class="pill" id="guide-screen"><i></i><b>–</b></span>
+              </div>
+              <div class="perm">
+                <div><div>Microphone &amp; Speech <span class="opt">optional</span></div><div class="hint">Only needed for voice input. macOS asks for these the first time you use the composer with voice.</div></div>
+                <span class="pill"><i></i><b>on first use</b></span>
+              </div>
+              <div class="hint">The buttons below open the same system prompt the menu bar uses. Granted state refreshes live every half second.</div>
+              <div class="row">
+                <button class="btn" id="guide-ask-ax">Ask for Accessibility</button>
+                <button class="btn" id="guide-ask-screen">Ask for Screen Recording</button>
+                <button class="btn" id="guide-refresh">Refresh</button>
+              </div>
+            </div>
+            <div class="actions"><button class="btn" data-guide-back="1">Back</button><span class="spacer"></span><button class="btn primary" data-guide-next="3">Continue</button></div>
+          </div>
+
+          <div class="guide-step" data-step="3">
+            <h3>Models</h3>
+            <div class="card settings">
+              <div class="hint">RustDive works with no chat model at all — the accessibility path needs none. Models are optional and stay on this Mac when you point them at a local server.</div>
+              <div class="modelrow"><span>Ranking model (embed)</span><span class="m" id="guide-embed">–</span></div>
+              <div class="modelrow"><span>Chat model (llm)</span><span class="m" id="guide-llm">–</span></div>
+              <div class="modelrow"><span>Planner model</span><span class="m" id="guide-planner">–</span></div>
+              <div class="hint">To point a role at your local Ollama, run this in Terminal (the window never changes model roles by design):</div>
+              <code class="cmd mono">rustdive config set --role llm --url 127.0.0.1:11434 --model qwen3.5:4b
+rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma</code>
+              <div class="hint">Six roles exist: embed, llm, planner, decider, vision, caption. <span class="mono">rustdive config show</span> lists what is active.</div>
+            </div>
+            <div class="actions"><button class="btn" data-guide-back="2">Back</button><span class="spacer"></span><button class="btn primary" data-guide-next="4">Continue</button></div>
+          </div>
+
+          <div class="guide-step" data-step="4">
+            <h3>Drive it</h3>
+            <div class="card settings">
+              <div class="keys">
+                <kbd>⌥⌘D</kbd><span>Stop everything — the brake. Nothing is pressed until you clear it.</span>
+                <kbd>⌥⌘R</kbd><span>Show or hide the floating composer.</span>
+                <kbd>⌃Space</kbd><span>Toggle the composer (changeable in Settings).</span>
+              </div>
+              <div class="hint">In <b>Chat</b>, name an app and a sentence. RustDive previews the plan before anything is pressed; irreversible targets ask for explicit confirmation, and a goal ends <i>done</i> only when its acceptance criteria check out.</div>
+            </div>
+            <div class="actions"><button class="btn" data-guide-back="3">Back</button><span class="spacer"></span><button class="btn primary" id="guide-finish">Finish setup</button></div>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -291,6 +390,7 @@ function sendCmd(obj) {
 
 function switchView(view) {
   currentView = view;
+  if (view === "onboarding") showGuideStep(1);
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.view === view));
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("on", v.dataset.view === view));
   if (view === "approvals") markApprovalsSeen();
@@ -498,6 +598,34 @@ function renderPermissions(p) {
   }
 }
 
+let guideStep = 1;
+let firstSnapshot = true;
+
+function showGuideStep(n) {
+  guideStep = Math.min(4, Math.max(1, n));
+  document.querySelectorAll(".guide-step").forEach(el => el.classList.toggle("on", Number(el.dataset.step) === guideStep));
+  document.querySelectorAll("#guide-steps i").forEach((el, i) => el.classList.toggle("on", i < guideStep));
+}
+
+function setGuidePill(id, granted, textGranted, textMissing) {
+  const el = $(id);
+  if (!el) return;
+  el.className = "pill " + (granted ? "ok" : "bad");
+  el.querySelector("b").textContent = granted ? textGranted : textMissing;
+}
+
+function renderGuide(s) {
+  if (!s) return;
+  const p = s.permissions || {};
+  setGuidePill("guide-ax", p.accessibility, "granted", "missing");
+  setGuidePill("guide-screen", p.screen, "granted", "not granted");
+  $("guide-embed").textContent = (s.embed ? s.embed.label : "–") + (s.embed && s.embed.source ? " · " + s.embed.source : "");
+  $("guide-llm").textContent = s.llm ? s.llm.label : "not configured";
+  const st = s.workspace && s.workspace.settings;
+  const rp = st && st.resolved_planner;
+  $("guide-planner").textContent = rp ? ((rp.url || (rp.host + ":" + rp.port)) + " · " + rp.model) : "not configured";
+}
+
 function drawStream(s) {
   if (!s || !s.stream) return;
   const st = s.stream;
@@ -556,6 +684,13 @@ window.rd = {
     renderSettings(ws.settings);
     renderWorkflows(ws);
     renderPermissions(s.permissions);
+    renderGuide(s);
+    if (firstSnapshot) {
+      firstSnapshot = false;
+      // First start without a finished guide: show it once. Afterwards it only
+      // opens through the Guide button in the sidebar.
+      if (s.onboarded === false) switchView("onboarding");
+    }
     const pending = ws.pending || [];
     $("approval-badge").textContent = String(pending.length);
     markApprovalsSeen();
@@ -615,6 +750,12 @@ $("workflow-recording").addEventListener("change", (e) => sendCmd({op: "setting"
 $("workflow-clear").addEventListener("click", () => sendCmd({op: "workflow_clear"}));
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
+document.querySelectorAll("[data-guide-next]").forEach(b => b.addEventListener("click", () => showGuideStep(Number(b.dataset.guideNext))));
+document.querySelectorAll("[data-guide-back]").forEach(b => b.addEventListener("click", () => showGuideStep(Number(b.dataset.guideBack))));
+$("guide-ask-ax").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
+$("guide-ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
+$("guide-refresh").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
+$("guide-finish").addEventListener("click", () => { sendCmd({op: "onboarding_done"}); switchView("chat"); });
 </script>
 </body>
 </html>
