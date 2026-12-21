@@ -110,6 +110,9 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
         eprintln!("{refusal}");
         return false;
     }
+    // The ring above marked the target before any gate, preview included.
+    // Every gate has passed now, so the cursor takes over and names the doing.
+    crate::serve::publish_cursor(node.bounds, scale.factor, crate::serve::STATUS_WORKING);
     let result = handle.press(target);
     let _ = crate::serve::journal_direct(
         rustdive_core::journal::Kind::Act,

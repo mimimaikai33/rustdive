@@ -1,5 +1,6 @@
 //! The overlay: a click-through window that draws the ring around the next
-//! press and a mark somebody published for a person to look at.
+//! press, a mark somebody published for a person to look at, and the agent
+//! cursor that says where the agent is working and what it is doing.
 //!
 //! `target.json` is the only input. The service writes it beside the brake;
 //! this process reads it ten times a second and paints only when something
@@ -10,7 +11,8 @@
 //!
 //! The file is written by another program, so every field is read defensively:
 //! a missing `kind` is a ring (what this overlay drew before marks existed), a
-//! missing `shape` is a rectangle, a missing `color` is the kind's own colour.
+//! missing `shape` is a rectangle, a missing `color` is the kind's own colour,
+//! a missing `status` is no status label.
 
 use std::sync::Mutex;
 
@@ -29,11 +31,18 @@ pub struct Target {
     pub hold: f64,
     pub shape: String,
     pub color: String,
+    /// What the agent is doing, drawn under a cursor ("Thinking…",
+    /// "Working…"). Empty for a ring or a mark.
+    pub status: String,
 }
 
 impl Target {
     pub fn is_mark(&self) -> bool {
         self.kind == "mark"
+    }
+
+    pub fn is_cursor(&self) -> bool {
+        self.kind == "cursor"
     }
 }
 
@@ -57,6 +66,7 @@ pub fn parse_target(raw: &str) -> Option<Target> {
         hold: f("hold").unwrap_or(0.0),
         shape: s("shape"),
         color: s("color"),
+        status: s("status"),
     };
     Some(t)
 }
@@ -65,6 +75,15 @@ pub fn parse_target(raw: &str) -> Option<Target> {
 pub const FADE_SECONDS: f64 = 0.6;
 /// How long a ring lives after the last resolution, in seconds.
 pub const RING_SECONDS: f64 = 3.0;
+/// How long a cursor lives after the last publish, in seconds.
+///
+/// Longer than a ring on purpose: a cursor is published once before a model
+/// round trip — measured at 902 ms median, but a cold model load measured at
+/// ~13 s — and a cursor that vanished mid-think would say the agent stopped
+/// when it did not. Bounded all the same: a cursor from a dead service is
+/// gone after this many seconds, not never, and the next publish (the action,
+/// the next step) brings it back.
+pub const CURSOR_SECONDS: f64 = 10.0;
 
 /// What the overlay should paint right now: the fade and the lifetime rule.
 /// `None` means clean the screen (stale, future, or empty rectangle).
@@ -72,6 +91,7 @@ pub const RING_SECONDS: f64 = 3.0;
 pub struct Paint {
     pub alpha: f64,
     pub is_mark: bool,
+    pub is_cursor: bool,
 }
 
 pub fn paint_for(t: &Target, now: f64) -> Option<Paint> {
@@ -80,13 +100,12 @@ pub fn paint_for(t: &Target, now: f64) -> Option<Paint> {
         return None;
     }
     let is_mark = t.is_mark();
-    let hold = if is_mark {
-        t.hold.max(0.2)
-    } else {
-        RING_SECONDS
-    };
+    let is_cursor = t.is_cursor();
+    let hold = if is_mark { t.hold.max(0.2) } else { 0.0 };
     let lifetime = if is_mark {
         hold + FADE_SECONDS
+    } else if is_cursor {
+        CURSOR_SECONDS
     } else {
         RING_SECONDS
     };
@@ -98,7 +117,11 @@ pub fn paint_for(t: &Target, now: f64) -> Option<Paint> {
     } else {
         1.0
     };
-    Some(Paint { alpha, is_mark })
+    Some(Paint {
+        alpha,
+        is_mark,
+        is_cursor,
+    })
 }
 
 /// A CSS-ish colour as RGB in 0..=1.
@@ -136,6 +159,8 @@ pub fn parse_color(raw: &str) -> Option<(f64, f64, f64)> {
 /// The two default colours, from the design this overlay has always had.
 pub const RING_BLUE: (f64, f64, f64) = (0.0, 0.478, 1.0);
 pub const MARK_YELLOW: (f64, f64, f64) = (1.0, 0.8, 0.0);
+/// The agent cursor's own colour: Rust orange, #e0793a.
+pub const CURSOR_ORANGE: (f64, f64, f64) = (224.0 / 255.0, 121.0 / 255.0, 58.0 / 255.0);
 
 // ------------------------------------------------------------ AppKit painting
 
@@ -210,6 +235,7 @@ mod sys {
         fn CGContextAddLineToPoint(ctx: *mut c_void, x: f64, y: f64);
         fn CGContextClosePath(ctx: *mut c_void);
         fn CGContextSetLineCap(ctx: *mut c_void, cap: i32);
+        fn CGContextSetLineJoin(ctx: *mut c_void, join: i32);
         fn CGContextFillPath(ctx: *mut c_void);
         fn CGContextStrokePath(ctx: *mut c_void);
         fn CGPathCreateWithRoundedRect(
@@ -273,6 +299,7 @@ mod sys {
     struct Canvas {
         frame: Option<CGRect>,
         is_mark: bool,
+        is_cursor: bool,
         shape: String,
         rgb: (f64, f64, f64),
         alpha: f64,
@@ -301,6 +328,32 @@ mod sys {
                 return;
             }
             let (r, g, b) = c.rgb;
+
+            if c.is_cursor {
+                // The agent cursor: an orange ring around the element the
+                // agent is working on, a pointer whose tip sits at the centre
+                // — the point the next click lands on — and the status label
+                // under it. Rust orange, so it is never confused with the
+                // blue ring of a plain resolution.
+                let r_box = inset(box_, 7.0);
+                fill_rounded(
+                    ctx,
+                    r_box,
+                    9.0,
+                    9.0,
+                    (r, g, b),
+                    0.10 * alpha,
+                    (r, g, b),
+                    0.95 * alpha,
+                    2.5,
+                );
+                draw_pointer(ctx, box_, (r, g, b), alpha);
+                if !c.label.is_empty() {
+                    let view_bounds: CGRect = send_cgrect(_view, "bounds");
+                    draw_label(ctx, box_, &c.label, alpha, view_bounds.size.height);
+                }
+                return;
+            }
 
             if !c.is_mark {
                 // The ring around the target of the next press: blue, rounded.
@@ -478,8 +531,54 @@ mod sys {
         }
     }
 
-    /// The label under a mark, with a plate behind it so it reads over any
-    /// window. Flips above the box when the bottom of the screen has no room.
+    /// The pointer of the agent cursor: a classic arrow whose tip sits at the
+    /// centre of the box — the point a click at this target lands on. A dark
+    /// underlay is stroked first and a dark edge last, so the orange reads on
+    /// light and dark windows alike.
+    unsafe fn draw_pointer(ctx: *mut c_void, box_: CGRect, rgb: (f64, f64, f64), alpha: f64) {
+        // The arrow in points relative to its tip, tall enough to see across
+        // a room and small enough to leave the target readable.
+        const ARROW: [(f64, f64); 7] = [
+            (0.0, 0.0),
+            (0.0, 17.0),
+            (4.2, 13.2),
+            (6.8, 19.2),
+            (9.4, 18.1),
+            (6.8, 12.2),
+            (12.0, 12.2),
+        ];
+        let cx = box_.origin.x + box_.size.width / 2.0;
+        let cy = box_.origin.y + box_.size.height / 2.0;
+        // Each stroke or fill consumes the context path, so the arrow is
+        // walked once per layer.
+        unsafe fn walk(ctx: *mut c_void, cx: f64, cy: f64, arrow: &[(f64, f64)]) {
+            unsafe {
+                CGContextMoveToPoint(ctx, cx + arrow[0].0, cy + arrow[0].1);
+                for (dx, dy) in &arrow[1..] {
+                    CGContextAddLineToPoint(ctx, cx + dx, cy + dy);
+                }
+                CGContextClosePath(ctx);
+            }
+        }
+        unsafe {
+            CGContextSetLineJoin(ctx, 1); // round: no miter spikes on the halo
+            CGContextSetRGBStrokeColor(ctx, 0.05, 0.06, 0.08, 0.45 * alpha);
+            CGContextSetLineWidth(ctx, 4.0);
+            walk(ctx, cx, cy, &ARROW);
+            CGContextStrokePath(ctx);
+            CGContextSetRGBFillColor(ctx, rgb.0, rgb.1, rgb.2, 0.95 * alpha);
+            walk(ctx, cx, cy, &ARROW);
+            CGContextFillPath(ctx);
+            CGContextSetRGBStrokeColor(ctx, 0.05, 0.06, 0.08, 0.9 * alpha);
+            CGContextSetLineWidth(ctx, 1.0);
+            walk(ctx, cx, cy, &ARROW);
+            CGContextStrokePath(ctx);
+        }
+    }
+
+    /// The label under a mark or a cursor, with a plate behind it so it reads
+    /// over any window. Flips above the box when the bottom of the screen has
+    /// no room.
     unsafe fn draw_label(ctx: *mut c_void, box_: CGRect, label: &str, alpha: f64, view_h: f64) {
         let ns = nsstring(label);
         if ns.is_null() {
@@ -535,7 +634,7 @@ mod sys {
     pub struct Overlay {
         window: Id,
         view: Id,
-        last_at: u64,
+        last: Option<Target>,
         last_fade: f64,
         painted: bool,
     }
@@ -629,7 +728,7 @@ mod sys {
             Some(Overlay {
                 window,
                 view,
-                last_at: u64::MAX,
+                last: None,
                 last_fade: 1.0,
                 painted: false,
             })
@@ -654,15 +753,23 @@ mod sys {
                 self.clear();
                 return;
             };
-            let key = t.at.to_bits();
-            if self.last_at == key && self.painted && (paint.alpha - self.last_fade).abs() < 0.05 {
+            // Repaint when anything the drawing reads moved — the moment, the
+            // rectangle, the kind, the status — and not only when the
+            // timestamp did: a status that changed under the same `at` would
+            // otherwise stay invisible until the next publish.
+            if self.last.as_ref() == Some(&t)
+                && self.painted
+                && (paint.alpha - self.last_fade).abs() < 0.05
+            {
                 return;
             }
-            self.last_at = key;
+            self.last = Some(t.clone());
             self.last_fade = paint.alpha;
             self.painted = true;
             let rgb = if paint.is_mark {
                 parse_color(&t.color).unwrap_or(MARK_YELLOW)
+            } else if paint.is_cursor {
+                parse_color(&t.color).unwrap_or(CURSOR_ORANGE)
             } else {
                 RING_BLUE
             };
@@ -670,11 +777,14 @@ mod sys {
             *guard = Some(Canvas {
                 frame: Some(rect(t.x, t.y, t.w, t.h)),
                 is_mark: paint.is_mark,
+                is_cursor: paint.is_cursor,
                 shape: t.shape.clone(),
                 rgb,
                 alpha: paint.alpha,
                 label: if paint.is_mark {
                     t.label.clone()
+                } else if paint.is_cursor {
+                    t.status.clone()
                 } else {
                     String::new()
                 },
@@ -691,7 +801,7 @@ mod sys {
                 return;
             }
             self.painted = false;
-            self.last_at = u64::MAX;
+            self.last = None;
             self.last_fade = 1.0;
             *CANVAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             unsafe {
@@ -717,8 +827,36 @@ mod tests {
         let t = parse_target(&json("")).expect("parses");
         assert_eq!(t.kind, "ring");
         assert!(!t.is_mark());
+        assert!(!t.is_cursor());
         assert_eq!(t.shape, "");
         assert_eq!(t.hold, 0.0);
+        assert_eq!(t.status, "");
+    }
+
+    #[test]
+    fn a_cursor_carries_its_status_and_its_own_colour() {
+        let t = parse_target(&json(r#","kind":"cursor","status":"Thinking…""#)).expect("parses");
+        assert!(t.is_cursor());
+        assert!(!t.is_mark());
+        assert_eq!(t.status, "Thinking…");
+        // The service writes no colour for a cursor; the overlay falls back to
+        // its own orange, and an explicit one parses to the same value.
+        assert_eq!(parse_color(""), None);
+        assert_eq!(parse_color("#e0793a"), Some(CURSOR_ORANGE));
+        assert_eq!(parse_color(&t.color).unwrap_or(CURSOR_ORANGE), CURSOR_ORANGE);
+    }
+
+    #[test]
+    fn a_cursor_outlives_a_ring_but_not_forever() {
+        let t = parse_target(&json(r#","kind":"cursor","status":"Working…""#)).unwrap();
+        // Past the ring's lifetime the cursor is still there …
+        let paint = paint_for(&t, 103.5).expect("a cursor lives past a ring");
+        assert!(paint.is_cursor);
+        assert!(!paint.is_mark);
+        assert_eq!(paint.alpha, 1.0);
+        // … and gone once its own lifetime has run out.
+        assert!(paint_for(&t, 100.0 + CURSOR_SECONDS + 0.1).is_none());
+        assert!(paint_for(&t, 100.0 + CURSOR_SECONDS - 0.1).is_some());
     }
 
     #[test]

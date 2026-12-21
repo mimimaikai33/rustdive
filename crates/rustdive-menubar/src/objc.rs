@@ -58,6 +58,10 @@ static GEBETEN: AtomicBool = AtomicBool::new(false);
 /// `-[NSApplication terminate:]` does not end a loop that never calls `[NSApp run]`.
 static QUIT: AtomicBool = AtomicBool::new(false);
 
+/// Was "Stop/Start screen recording" pressed? Set in the menu handler and
+/// picked up by the tick, like Pause.
+static AUFNAHME: AtomicBool = AtomicBool::new(false);
+
 /// The URL of the screen recording item. Pointer equality instead of string
 /// comparison: the number is set while building and only compared in the
 /// handler.
@@ -112,6 +116,8 @@ msg!(s_void_id, (a: Id) -> ());
 msg!(s_void_bool, (a: bool) -> ());
 msg!(s_void_usize, (a: usize) -> ());
 msg!(s_id_f64, (a: f64) -> Id);
+msg!(s_void_f64_f64, (a: f64, b: f64) -> ());
+msg!(s_id_ptr_usize, (p: *const u8, n: usize) -> Id);
 msg!(s_bool_i64, (a: i64) -> i8);
 msg!(s_bool_id, (a: Id) -> i8);
 msg!(s_id_id_sel_id, (a: Id, b: Sel, c: Id) -> Id);
@@ -149,6 +155,37 @@ fn text(s: &str) -> Text {
     Text(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
 }
 
+/// An `NSImage` from PNG bytes. Owns its one reference (alloc/init); the
+/// caller keeps it for as long as the image is needed.
+///
+/// The PNG route rather than an SF Symbol: a template symbol is tinted by the
+/// system, and the recording dot has to stay red in light and dark mode alike.
+///
+/// # Safety
+/// Called on the main thread with bytes that live through the call; the data
+/// object copies them.
+unsafe fn bild_aus_png(png: &[u8]) -> Id {
+    if png.is_empty() {
+        return std::ptr::null();
+    }
+    // SAFETY: the byte pointer and length belong together and are copied by
+    // +dataWithBytes:length: before this call returns.
+    let daten = unsafe {
+        s_id_ptr_usize(
+            klasse("NSData"),
+            "dataWithBytes:length:",
+            png.as_ptr(),
+            png.len(),
+        )
+    };
+    if daten.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: alloc/init on a class the runtime handed out; the result is
+    // checked by the caller.
+    unsafe { s_id_id(s_id(klasse("NSImage"), "alloc"), "initWithData:", daten) }
+}
+
 /// The handler for the permission lines.
 ///
 /// # Safety
@@ -184,6 +221,12 @@ unsafe extern "C" fn dashboard(_selbst: Id, _cmd: Sel, _sender: Id) {
 /// main loop, where errors can be reported and the caller can return.
 unsafe extern "C" fn beenden(_selbst: Id, _cmd: Sel, _sender: Id) {
     QUIT.store(true, Ordering::Release);
+}
+
+/// The handler for the recording toggle. Sets a flag only; the tick does the
+/// work, because a menu handler must not block.
+unsafe extern "C" fn aufnahme(_selbst: Id, _cmd: Sel, _sender: Id) {
+    AUFNAHME.store(true, Ordering::Release);
 }
 
 /// Is this Command-Q? The menu loop is hand-driven and must consume the key
@@ -244,6 +287,12 @@ unsafe fn zielklasse() -> Id {
             beenden as *const () as *const c_void,
             c"v@:@".as_ptr(),
         );
+        class_addMethod(
+            k,
+            sel("aufnahme:"),
+            aufnahme as *const () as *const c_void,
+            c"v@:@".as_ptr(),
+        );
         objc_registerClassPair(k);
         k
     }
@@ -264,6 +313,11 @@ pub fn nimm_quit() -> bool {
     QUIT.swap(false, Ordering::AcqRel)
 }
 
+/// Was the recording toggle pressed? Takes the flag and clears it.
+pub fn nimm_aufnahme() -> bool {
+    AUFNAHME.swap(false, Ordering::AcqRel)
+}
+
 /// Was the user sent away because of screen recording?
 pub fn nimm_gebeten() -> bool {
     GEBETEN.swap(false, Ordering::AcqRel)
@@ -279,6 +333,16 @@ pub struct Menubar {
     form: Option<Form>,
     /// The lines built last, as a comparison value.
     zeilen: Vec<String>,
+    /// The recording dot's own status item, present exactly while frames are
+    /// flowing. `None` means the bar carries no dot — which is the honest
+    /// state whenever nothing is captured.
+    punkt: Option<Id>,
+    /// The dot image, built once from the PNG and kept for the process
+    /// lifetime so a toggle does not leak one image per flip.
+    punkt_bild: Id,
+    /// The last dot state rendered, so a tick that changes nothing does
+    /// nothing.
+    punkt_an: bool,
 }
 
 impl Menubar {
@@ -288,14 +352,26 @@ impl Menubar {
     /// Call only from `main`, before any event is processed.
     pub unsafe fn neu() -> Menubar {
         let app = unsafe { s_id(klasse("NSApplication"), "sharedApplication") };
+        if app.is_null() {
+            // A message to nil is a silent no-op in Objective-C: without this
+            // check a broken AppKit would leave a running process with no
+            // status item and no way to see why.
+            eprintln!("menu bar: NSApplication is unavailable — no status item will appear");
+        }
         unsafe { s_bool_i64(app, "setActivationPolicy:", ACCESSORY) };
         unsafe { s_void(app, "finishLaunching") };
 
         let leiste = unsafe { s_id(klasse("NSStatusBar"), "systemStatusBar") };
+        if leiste.is_null() {
+            eprintln!("menu bar: NSStatusBar is unavailable — no status item will appear");
+        }
         let eintrag = unsafe { s_id_f64(leiste, "statusItemWithLength:", QUADRAT) };
         // +statusItemWithLength: returns an autoreleased object. The entry
         // lives as long as the process, so it is held here.
         let eintrag = unsafe { s_id(eintrag, "retain") };
+        if eintrag.is_null() {
+            eprintln!("menu bar: the status item could not be created — nothing will appear");
+        }
         let knopf = unsafe { s_id(eintrag, "button") };
 
         let titel = text("RustDive");
@@ -322,6 +398,9 @@ impl Menubar {
             ziel,
             form: None,
             zeilen: Vec::new(),
+            punkt: None,
+            punkt_bild: std::ptr::null(),
+            punkt_an: false,
         }
     }
 
@@ -375,6 +454,93 @@ impl Menubar {
         self.form = Some(form);
     }
 
+    /// Shows or removes the recording dot: a second status item carrying a red
+    /// point, present exactly while `an` is true.
+    ///
+    /// A second item and not a second image on the first: the first item's
+    /// symbol carries the service state, and one image cannot carry two
+    /// states without one of them becoming a lie. macOS indicates its own
+    /// screen recording the same way — a coloured point in the bar. The item
+    /// is added on the transition to `an` and removed on the transition away,
+    /// so "no dot" always means "no capture", never a greyed-out claim.
+    ///
+    /// The image is rendered at twice its point size and set to
+    /// `SIZE_PT` points, so it stays crisp on Retina. Not a template image:
+    /// the dot keeps its red in both appearances.
+    ///
+    /// # Safety
+    /// Main thread only.
+    pub unsafe fn aufnahme_punkt(&mut self, an: bool, hinweis: &str) {
+        if an == self.punkt_an {
+            return;
+        }
+        if an {
+            if self.punkt.is_some() {
+                // Defensive: the item exists but the flag says otherwise.
+                // Adopt the reality instead of stacking a second item.
+                self.punkt_an = true;
+                return;
+            }
+            let leiste = unsafe { s_id(klasse("NSStatusBar"), "systemStatusBar") };
+            let eintrag = unsafe { s_id_f64(leiste, "statusItemWithLength:", QUADRAT) };
+            // +statusItemWithLength: returns an autoreleased object; the item
+            // lives until it is removed, so it is held here and released when
+            // it leaves the bar.
+            let eintrag = unsafe { s_id(eintrag, "retain") };
+            if eintrag.is_null() {
+                // Leave punkt_an false: the next tick tries again rather than
+                // claiming a dot that was never added.
+                return;
+            }
+            let knopf = unsafe { s_id(eintrag, "button") };
+            if self.punkt_bild.is_null() {
+                let png = crate::dot::rot_punkt_png();
+                self.punkt_bild = unsafe { bild_aus_png(&png) };
+                if self.punkt_bild.is_null() {
+                    eprintln!("menu bar: the recording dot image could not be built from its PNG");
+                } else {
+                    // NSSize is a homogeneous pair of doubles and travels in
+                    // the floating-point registers, like the CGRect arguments
+                    // in rustdive-mac.
+                    unsafe {
+                        s_void_f64_f64(
+                            self.punkt_bild,
+                            "setSize:",
+                            crate::dot::SIZE_PT,
+                            crate::dot::SIZE_PT,
+                        )
+                    };
+                }
+            }
+            if !self.punkt_bild.is_null() {
+                let leer = text("");
+                unsafe {
+                    s_void_bool(self.punkt_bild, "setTemplate:", false);
+                    s_void_id(knopf, "setImage:", self.punkt_bild);
+                    s_void_id(knopf, "setTitle:", leer.0);
+                }
+            }
+            let beschreibung = text(hinweis);
+            unsafe {
+                s_void_id(knopf, "setToolTip:", beschreibung.0);
+                s_void_id(knopf, "setAccessibilityLabel:", beschreibung.0);
+            }
+            self.punkt = Some(eintrag);
+            self.punkt_an = true;
+        } else {
+            if let Some(eintrag) = self.punkt.take() {
+                let leiste = unsafe { s_id(klasse("NSStatusBar"), "systemStatusBar") };
+                unsafe {
+                    s_void_id(leiste, "removeStatusItem:", eintrag);
+                    // Balance the retain above; the bar released its own
+                    // reference when the item was removed.
+                    s_void(eintrag, "release");
+                }
+            }
+            self.punkt_an = false;
+        }
+    }
+
     /// Rebuilds the menu when the content has changed.
     ///
     /// # Safety
@@ -387,6 +553,7 @@ impl Menubar {
                 Zeile::Text(t) => format!("t{t}"),
                 Zeile::Freigabe { name, .. } => format!("f{name}"),
                 Zeile::Stop(t) => format!("s{t}"),
+                Zeile::Aufnahme(t) => format!("a{t}"),
                 Zeile::Dashboard => "o".to_string(),
                 Zeile::Beenden => "b".to_string(),
                 Zeile::Trenner => "-".to_string(),
@@ -466,6 +633,22 @@ impl Menubar {
                             "initWithTitle:action:keyEquivalent:",
                             titel.0,
                             sel("stopp:"),
+                            leer.0,
+                        )
+                    };
+                    if !eintrag.is_null() {
+                        unsafe { s_void_id(eintrag, "setTarget:", self.ziel) };
+                    }
+                    (eintrag, true)
+                }
+                Zeile::Aufnahme(wort) => {
+                    let titel = text(wort);
+                    let eintrag = unsafe {
+                        s_id_id_sel_id(
+                            s_id(klasse("NSMenuItem"), "alloc"),
+                            "initWithTitle:action:keyEquivalent:",
+                            titel.0,
+                            sel("aufnahme:"),
                             leer.0,
                         )
                     };

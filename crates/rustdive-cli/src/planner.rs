@@ -828,6 +828,13 @@ pub struct Settings<'a> {
     /// loop in memory only, which is what unit tests and speculative prefetch
     /// runs want.
     pub job: Option<(&'a Path, &'a str)>,
+    /// Where the agent cursor is published and the display scale that turns
+    /// the tree's pixels into the overlay's points: `(target.json, scale)`.
+    ///
+    /// `None` publishes nothing — what unit tests and speculative prefetch
+    /// runs want, the same way `job: None` keeps them in memory: a loop that
+    /// runs without a screen must not paint on one.
+    pub cursor: Option<(&'a Path, f64)>,
     /// One trusted native action/observation pair. `Some` restricts the loop to
     /// one click and prohibits model-done, replay, fallback and generic settle.
     pub expect_click: Option<&'a crate::native::ClickExpectation>,
@@ -1399,6 +1406,10 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
             Err(_) => false,
         }
     };
+    // The overlay's file, bound here so the settings can borrow it. A prefetch
+    // plans speculatively while the person is still speaking; it paints
+    // nothing.
+    let cursor_file = (!prefetch).then(crate::serve::target_path);
     let settings = Settings {
         confirm: if prefetch { false } else { options.confirm },
         dry: if prefetch { true } else { options.dry },
@@ -1427,6 +1438,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
         job: job_record
             .as_ref()
             .map(|j| (jobs_path.as_path(), j.id.as_str())),
+        cursor: cursor_file.as_deref().map(|p| (p, scale.factor)),
         expect_click: options.expect_click.as_ref(),
     };
 
@@ -2538,6 +2550,23 @@ fn mail_policy_gate(
     )
 }
 
+/// Where the agent is working while the model thinks: the focused element
+/// with a frame, else the largest frame — the same choice `mark` makes for a
+/// person. `None` when the tree has no frame at all; a cursor in a wrong
+/// place would be worse than none.
+fn work_rect(nodes: &[Node]) -> Option<rustdive_core::Rect> {
+    nodes
+        .iter()
+        .find(|n| n.focused && n.bounds.w > 0.0 && n.bounds.h > 0.0)
+        .or_else(|| {
+            nodes
+                .iter()
+                .filter(|n| n.bounds.w > 0.0 && n.bounds.h > 0.0)
+                .max_by(|a, b| a.bounds.area().total_cmp(&b.bounds.area()))
+        })
+        .map(|n| n.bounds)
+}
+
 /// Observe, propose, rank, gate, act, look.
 ///
 /// `Err` means infrastructure (tree, model transport, journal). Everything a
@@ -2670,6 +2699,15 @@ fn one_step(
             if numbered { " · screenshot" } else { "" }
         );
 
+        // The cursor shows where the agent is while the model thinks: on the
+        // element that has the focus, else on the largest frame. A tree
+        // without any frame points nowhere, and nothing is published rather
+        // than a cursor in a wrong place.
+        if let Some((path, factor)) = settings.cursor
+            && let Some(rect) = work_rect(&before.nodes)
+        {
+            crate::serve::publish_cursor_at(path, rect, factor, crate::serve::STATUS_THINKING);
+        }
         let t_model = Instant::now();
         let adapter = crate::adapter::for_model(&model.label());
         let system_prompt = crate::safety::redact_secrets(&format!(
@@ -3907,6 +3945,17 @@ fn one_step(
     } else {
         Vec::new()
     };
+    // Every gate has passed and the action runs now: the cursor moves to the
+    // target and says "Working…". The dry-run return above keeps this from
+    // ever painting an action that is not really executed.
+    if let Some((path, factor)) = settings.cursor {
+        crate::serve::publish_cursor_at(
+            path,
+            choice.node.bounds,
+            factor,
+            crate::serve::STATUS_WORKING,
+        );
+    }
     let acted = if pixel_click {
         if settings.expect_click.is_some() {
             // The trusted pair names an exact AX element; a pixel click has no
@@ -8702,6 +8751,7 @@ mod tests {
             yield_ms: 1,
             approval: None,
             job: None,
+            cursor: None,
             expect_click: None,
         }
     }

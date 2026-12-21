@@ -9,17 +9,53 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The start log, beside the journal. `open -a` only re-runs this program on
+/// a cold launch — while any process of the bundle lives, LaunchServices just
+/// activates the app and nothing here runs at all. A log line per launch and
+/// per spawn makes the difference visible after the fact: no new line means
+/// "only activated", a line with skips means "launched but something was
+/// missing". Without it, a half-dead session is indistinguishable from a
+/// broken install.
+fn log_line(text: &str) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(home).join("Library/Application Support/rustdive");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("app-start.log"))
+    {
+        let _ = writeln!(file, "{stamp} {text}");
+    }
+}
+
 fn spawn_next_to(dir: &Path, program: &str, args: &[&str]) {
     let path = dir.join(program);
     if !path.is_file() {
+        log_line(&format!("skip {program} {args:?}: not found in {}", dir.display()));
         return;
     }
-    let _ = Command::new(&path)
+    // Each spawn is safe to repeat: the service exits when one is already
+    // listening, the menu bar and the window keep single-instance locks.
+    match Command::new(&path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        Ok(_) => log_line(&format!("spawn {program} {args:?}")),
+        Err(e) => log_line(&format!("spawn {program} {args:?} failed: {e}")),
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -30,6 +66,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(1);
     };
 
+    log_line("app start");
     // The CLI service exits at once when one is already listening, so always
     // asking for it is safe and also covers a service that died earlier.
     spawn_next_to(dir, "rustdive-cli", &["serve"]);

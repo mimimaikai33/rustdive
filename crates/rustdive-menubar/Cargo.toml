@@ -8,4 +8,5 @@ description = "Menu bar: a mirror of the service. No button, no setting."
 
 [dependencies]
 rustdive.workspace = true
+rustdive-mac.workspace = true
 serde_json.workspace = true

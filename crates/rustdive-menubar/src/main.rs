@@ -15,6 +15,8 @@ mod hotkeys;
 mod objc;
 #[cfg(target_os = "macos")]
 mod overlay;
+mod dot;
+mod recording;
 mod status;
 
 use std::process::ExitCode;
@@ -34,6 +36,17 @@ const GEDULD: Duration = Duration::from_secs(3);
 const TAKT: f64 = 0.1;
 /// How often the service is asked for its state.
 const ABFRAGE: Duration = Duration::from_millis(500);
+
+/// How often the recording state file is read. The session publishes every
+/// frame (two seconds at the default rate); half a second keeps the indicator
+/// within one tick of the truth without re-reading the file on every 0.1 s
+/// tick.
+const AUFNAHME_ABFRAGE: Duration = Duration::from_millis(500);
+
+/// The dot's tooltip and VoiceOver label while it is shown. One sentence,
+/// like every other hint this bar carries.
+const AUFNAHME_HINWEIS: &str =
+    "RustDive · screen recording active — the desktop is captured on this Mac, nothing leaves it";
 
 /// Asks the service for everything the menu bar shows.
 ///
@@ -55,11 +68,22 @@ fn hole(ort: &str) -> status::Snapshot {
         angehalten: false,
         laeuft: false,
         gebeten: false,
+        aufnahme: status::Aufnahme::default(),
     }
 }
 
 fn zaehler(v: &Option<Value>) -> Option<u64> {
     v.as_ref()?.get("captures")?.as_u64()
+}
+
+/// The recording session as the bar shows it right now: the user's switch,
+/// the brake, and the session's own published state. Reads files, not the
+/// service — the session runs with or without one, and the brake is a file
+/// that the hotkey and `rustdive stop` write.
+fn lese_aufnahme() -> status::Aufnahme {
+    let an = recording::schalter_lesen();
+    let brake = rustdive::serve::brake_is_set();
+    recording::blick(an, brake, recording::zustand_lesen())
 }
 
 #[cfg(target_os = "macos")]
@@ -105,6 +129,7 @@ fn main() -> ExitCode {
         angehalten: false,
         laeuft: false,
         gebeten: false,
+        aufnahme: lese_aufnahme(),
     };
 
     let (tx, rx) = mpsc::channel::<status::Snapshot>();
@@ -123,6 +148,13 @@ fn main() -> ExitCode {
     let mut ring = unsafe { overlay::Overlay::neu() };
     #[cfg(target_os = "macos")]
     let ring_path = rustdive::serve::journal_path().with_file_name("target.json");
+    // The always-on capture session runs on its own thread; this loop only
+    // reads the small state file it publishes. Started here, after the
+    // single-instance lock, so exactly one session ever runs.
+    #[cfg(target_os = "macos")]
+    recording::start();
+    let mut letzter_punkt = false;
+    let mut naechste_aufnahme = Instant::now();
     let mut naechste_abfrage = Instant::now();
 
     loop {
@@ -167,6 +199,34 @@ fn main() -> ExitCode {
             blick.gebeten = true;
             zeichne(&mut bar, &blick);
         }
+        // The recording toggle from the menu, and the indicator refresh.
+        // Both read files, not the service: the session runs with or without
+        // one, and the brake is a file the hotkey and `rustdive stop` write.
+        if objc::nimm_aufnahme() {
+            match recording::umschalten() {
+                Ok(an) => eprintln!("Screen recording {}", if an { "on" } else { "off" }),
+                Err(e) => eprintln!("Screen recording could not be toggled: {e}"),
+            }
+            // Re-read at once: the menu should answer within this tick.
+            naechste_aufnahme = Instant::now();
+        }
+        if Instant::now() >= naechste_aufnahme {
+            naechste_aufnahme = Instant::now() + AUFNAHME_ABFRAGE;
+            let neu = lese_aufnahme();
+            if neu != blick.aufnahme {
+                blick.aufnahme = neu;
+                zeichne(&mut bar, &blick);
+            }
+            // The dot follows the view, and the view already folds in the
+            // brake: the indicator goes dark within one tick of ⌥⌘D, even
+            // while a frame is still in flight.
+            let punkt = blick.aufnahme.an && blick.aufnahme.aktiv;
+            if punkt != letzter_punkt {
+                letzter_punkt = punkt;
+                // SAFETY: main thread, as every call into the bar.
+                unsafe { bar.aufnahme_punkt(punkt, AUFNAHME_HINWEIS) };
+            }
+        }
 
         if let Ok(mut neu) = rx.try_recv() {
             // "running" means: the service has made a capture since the last
@@ -181,6 +241,9 @@ fn main() -> ExitCode {
             neu.erste_antwort = true;
             neu.angehalten = blick.angehalten;
             neu.gebeten = blick.gebeten;
+            // The recording view is local to this process; a poll answer
+            // knows nothing about it and must not wipe it.
+            neu.aufnahme = blick.aufnahme.clone();
             blick = neu;
             letzte_antwort = Instant::now();
             gemeldet = false;

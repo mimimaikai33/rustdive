@@ -141,6 +141,7 @@ name = "rustdive-menubar"
 version = "0.0.25"
 dependencies = [
  "rustdive",
+ "rustdive-mac",
  "serde_json",
 ]
 

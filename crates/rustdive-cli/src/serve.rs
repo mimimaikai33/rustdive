@@ -672,6 +672,7 @@ pub fn publish_target(node: &rustdive_core::Node, scale: f64) {
         0.0,
         "rect",
         "",
+        "",
     );
     let _ = std::fs::write(target_path(), body.to_string());
 }
@@ -711,8 +712,36 @@ pub fn publish_mark_styled(
         hold.max(0.0),
         shape,
         color,
+        "",
     );
     let _ = std::fs::write(target_path(), body.to_string());
+}
+
+/// Publishes the agent cursor: where the agent is working and what it is
+/// doing — "Thinking…" while the model answers, "Working…" while an action
+/// runs. Written through the same file the ring uses, so an overlay from
+/// before the cursor existed reads the rectangle and draws its ring: the
+/// right place in the wrong style, which is the graceful degradation this
+/// file has always had.
+///
+/// Like every writer of this file, a cursor presses nothing and passes no
+/// gate; it is a pointer for a person, and the overlay's own staleness rule
+/// erases it when the service stops publishing.
+pub fn publish_cursor(rect: rustdive_core::Rect, scale: f64, status: &str) {
+    publish_cursor_at(&target_path(), rect, scale, status);
+}
+
+/// [`publish_cursor`] to a given file. The seam the planner's settings carry,
+/// so that a loop that runs without a screen — a unit test, a speculative
+/// prefetch — paints on none.
+pub fn publish_cursor_at(
+    path: &std::path::Path,
+    rect: rustdive_core::Rect,
+    scale: f64,
+    status: &str,
+) {
+    let body = target_json(TARGET_CURSOR, "", "", rect, scale, 0.0, "rect", "", status);
+    let _ = std::fs::write(path, body.to_string());
 }
 
 /// `rustdive mark --goal TARGET`: highlight where an element is, without
@@ -890,17 +919,26 @@ pub const TARGET_RING: &str = "ring";
 /// What the overlay draws for a mark: a filled highlight with the label under it.
 pub const TARGET_MARK: &str = "mark";
 
-fn target_path() -> PathBuf {
+/// What the overlay draws for the agent cursor: a pointer at the place the
+/// agent is working, with the status label under it.
+pub const TARGET_CURSOR: &str = "cursor";
+
+/// The cursor's status label while the model is answering.
+pub const STATUS_THINKING: &str = "Thinking…";
+/// The cursor's status label while an action is being executed.
+pub const STATUS_WORKING: &str = "Working…";
+
+pub fn target_path() -> PathBuf {
     brake_path().with_file_name("target.json")
 }
 
 /// The body of `target.json`, in one place because two publishers write it.
 ///
-/// `kind` and `hold` are additions, and the file has to stay readable by an
-/// overlay from before them: such a reader takes `x`, `y`, `w`, `h` and `at` and
-/// draws a ring — the right rectangle in the right place, only not the new style.
-/// Nothing that was there changed meaning, which is why this needed no version
-/// number: an old reader is not wrong, it is uninformed.
+/// `kind`, `hold` and `status` are additions, and the file has to stay readable
+/// by an overlay from before them: such a reader takes `x`, `y`, `w`, `h` and
+/// `at` and draws a ring — the right rectangle in the right place, only not the
+/// new style. Nothing that was there changed meaning, which is why this needed
+/// no version number: an old reader is not wrong, it is uninformed.
 ///
 /// The rectangle is divided by the display scale because the tree counts in
 /// pixels and the overlay in points; a scale of zero (a display that could not be
@@ -916,6 +954,7 @@ fn target_json(
     hold: f64,
     shape: &str,
     color: &str,
+    status: &str,
 ) -> Value {
     let s = if scale.is_finite() && scale > 0.0 {
         scale
@@ -933,6 +972,7 @@ fn target_json(
         "hold": hold,
         "shape": shape,
         "color": color,
+        "status": status,
         "at": now_s(),
     })
 }
@@ -3534,6 +3574,11 @@ fn dispatch(req: &Value, state: &mut State, token: &str) -> Value {
                     "error": "stopped — nothing pressed",
                 });
             }
+            // Every gate has passed and the press is posted now: the cursor
+            // takes over from the ring above and says what is happening. A
+            // refusal further up kept the ring, which named the target and
+            // nothing else — this names the doing.
+            publish_cursor(node.bounds, state.scale.factor, STATUS_WORKING);
             let t0 = std::time::Instant::now();
             let outcome = match state.handle(pid).and_then(|h| {
                 h.press_resolved(nodes, node, &element)
@@ -6114,6 +6159,7 @@ mod tests {
             0.0,
             "rect",
             "",
+            "",
         );
 
         // What an overlay from before this round reads, unchanged in meaning.
@@ -6145,6 +6191,7 @@ mod tests {
             3.0,
             "circle",
             "#ff0000",
+            "",
         );
         assert_eq!(body["shape"].as_str(), Some("circle"));
         assert_eq!(body["color"].as_str(), Some("#ff0000"));
@@ -6162,10 +6209,38 @@ mod tests {
     fn a_broken_scale_leaves_a_drawable_rectangle() {
         let rect = rustdive_core::Rect::new(10.0, 20.0, 30.0, 40.0);
         for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let body = target_json(TARGET_MARK, "x", "", rect, scale, 1.0, "rect", "");
+            let body = target_json(TARGET_MARK, "x", "", rect, scale, 1.0, "rect", "", "");
             assert_eq!(body["x"].as_f64(), Some(10.0), "scale {scale}");
             assert_eq!(body["h"].as_f64(), Some(40.0), "scale {scale}");
         }
+    }
+
+    /// The cursor carries the status label the overlay draws under it, on the
+    /// same rectangle an older overlay would ring.
+    #[test]
+    fn a_cursor_says_where_the_agent_is_and_what_it_is_doing() {
+        let rect = rustdive_core::Rect::new(200.0, 400.0, 80.0, 30.0);
+        let body = target_json(
+            TARGET_CURSOR,
+            "",
+            "",
+            rect,
+            2.0,
+            0.0,
+            "rect",
+            "",
+            STATUS_THINKING,
+        );
+        assert_eq!(body["kind"].as_str(), Some(TARGET_CURSOR));
+        assert_eq!(body["status"].as_str(), Some(STATUS_THINKING));
+        assert_eq!(body["x"].as_f64(), Some(100.0));
+        assert_eq!(body["y"].as_f64(), Some(200.0));
+        assert_eq!(body["w"].as_f64(), Some(40.0));
+        assert_eq!(body["h"].as_f64(), Some(15.0));
+        // A ring and a mark carry no status: the field is there and empty,
+        // which an overlay from before it never reads.
+        let ring = target_json(TARGET_RING, "Save", "", rect, 2.0, 0.0, "rect", "", "");
+        assert_eq!(ring["status"].as_str(), Some(""));
     }
 
     /// The interrupt is a one-shot on disk: the answer is the same for everyone who

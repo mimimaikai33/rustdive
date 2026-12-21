@@ -31,6 +31,10 @@ pub enum Zeile {
     },
     /// Pause or resume. The word comes from here, not from the renderer.
     Stop(String),
+    /// Start or stop the screen recording session. The word comes from here,
+    /// like Pause — an item that says "Stop" while the session is off would be
+    /// a lie you only notice when you need it.
+    Aufnahme(String),
     /// Opens the workspace window on request.
     Dashboard,
     Beenden,
@@ -147,6 +151,44 @@ pub const FREIGABEN: [(&str, &str, &str); 2] = [
     ),
 ];
 
+/// The screen recording session as the menu needs it.
+///
+/// Built by `recording::blick` from the user's switch, the brake and the
+/// session's own published state — never from a hope. `aktiv` means frames
+/// are flowing right now; everything else is a reason why they are not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aufnahme {
+    /// The user's switch (default on).
+    pub an: bool,
+    /// Frames are being captured right now.
+    pub aktiv: bool,
+    /// Why not active: "off" | "brake" | "permission" | "not running" |
+    /// "error: …" | "" while active.
+    pub grund: String,
+    /// Frames captured since the session thread started.
+    pub frames: u64,
+    /// Frames whose picture (the 16x16 grid) changed. Text is not read in
+    /// this loop — see the recording module doc.
+    pub changes: u64,
+    /// The rate the session runs at.
+    pub hz: f64,
+}
+
+impl Default for Aufnahme {
+    /// The state before the first state file arrives: the switch defaults to
+    /// on, and nothing is claimed about the capture.
+    fn default() -> Self {
+        Aufnahme {
+            an: true,
+            aktiv: false,
+            grund: "not running".into(),
+            frames: 0,
+            changes: 0,
+            hz: 0.5, // matches recording::STANDARD_HZ
+        }
+    }
+}
+
 /// The state of the service as the menu bar needs it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
@@ -165,6 +207,9 @@ pub struct Snapshot {
     /// We sent the user to the settings because of screen recording. Only
     /// after that is "restart" a reasoned guess.
     pub gebeten: bool,
+    /// The screen recording session, as last read from its own state file.
+    /// Independent of the service: the session runs with or without one.
+    pub aufnahme: Aufnahme,
 }
 
 impl Snapshot {
@@ -236,6 +281,9 @@ fn zahl(v: &Value, key: &str) -> u64 {
 pub fn menue(b: &Snapshot) -> Vec<Zeile> {
     let f = form(b);
     let mut zeilen = vec![Zeile::Text(f.wort().to_string())];
+    // The recording line sits directly under the state word: it is a state,
+    // and it must be visible before any number.
+    zeilen.push(Zeile::Text(aufnahme_zeile(&b.aufnahme)));
 
     // Missing permissions sit on top because they are the reason nothing
     // happens. The counter names only what the service really reports: two
@@ -258,6 +306,7 @@ pub fn menue(b: &Snapshot) -> Vec<Zeile> {
         zeilen.push(Zeile::Text("Start it with: rustdive serve".into()));
         zeilen.push(Zeile::Trenner);
         zeilen.push(Zeile::Dashboard);
+        zeilen.push(aufnahme_knopf(b));
         zeilen.push(stop_zeile(b));
         zeilen.push(Zeile::Trenner);
         zeilen.push(Zeile::Beenden);
@@ -320,10 +369,52 @@ pub fn menue(b: &Snapshot) -> Vec<Zeile> {
 
     zeilen.push(Zeile::Trenner);
     zeilen.push(Zeile::Dashboard);
+    zeilen.push(aufnahme_knopf(b));
     zeilen.push(stop_zeile(b));
     zeilen.push(Zeile::Trenner);
     zeilen.push(Zeile::Beenden);
     zeilen
+}
+
+/// The recording line: the truth about the capture in one row. The filled
+/// dot means frames are flowing; the empty one means they are not, and the
+/// words say why. A line that always said "active" would be the claim this
+/// whole indicator exists to avoid.
+fn aufnahme_zeile(a: &Aufnahme) -> String {
+    // The switch gates everything: off means off, whatever a stale state
+    // file still claims.
+    if !a.an {
+        return "○ Screen recording off".to_string();
+    }
+    if a.aktiv {
+        return format!(
+            "● Screen recording active · {:.1} Hz · {} frames · {} changes",
+            a.hz, a.frames, a.changes
+        );
+    }
+    match a.grund.as_str() {
+        "brake" => "○ Screen recording paused — brake is set (⌥⌘D)".to_string(),
+        "permission" => {
+            "○ Screen recording blocked — Screen Recording permission missing".to_string()
+        }
+        "not running" => "○ Screen recording not running".to_string(),
+        g if g.starts_with("error") => format!("○ Screen recording stopped — {g}"),
+        _ => "○ Screen recording not active".to_string(),
+    }
+}
+
+/// The toggle item reads differently once the session is off. An item that
+/// says "Stop" and keeps recording is a mistake you only notice when you need
+/// it — the same rule the pause item lives by.
+fn aufnahme_knopf(b: &Snapshot) -> Zeile {
+    Zeile::Aufnahme(
+        if b.aufnahme.an {
+            "Stop screen recording"
+        } else {
+            "Start screen recording"
+        }
+        .to_string(),
+    )
 }
 
 /// The pause item reads differently once it is paused. An item that says
@@ -341,6 +432,7 @@ fn flach(z: &[Zeile]) -> Vec<Option<String>> {
             Zeile::Text(s) => Some(s.clone()),
             Zeile::Freigabe { name, .. } => Some(format!("Grant {name}…")),
             Zeile::Stop(t) => Some(t.clone()),
+            Zeile::Aufnahme(t) => Some(t.clone()),
             Zeile::Dashboard => Some("Open Dashboard".to_string()),
             Zeile::Beenden => Some("Quit".to_string()),
             Zeile::Trenner => None,
@@ -376,6 +468,7 @@ mod tests {
             angehalten: false,
             laeuft: false,
             gebeten: false,
+            aufnahme: Aufnahme::default(),
         }
     }
 
@@ -576,5 +669,108 @@ mod tests {
         assert!(Form::Neustart.hinweis().contains("restart"));
         // And they have to differ from each other, otherwise one is redundant.
         assert_ne!(Form::Wartet.hinweis(), Form::Neustart.hinweis());
+    }
+
+    fn mit_aufnahme(a: Aufnahme) -> Snapshot {
+        let mut b = laeuft();
+        b.aufnahme = a;
+        b
+    }
+
+    #[test]
+    fn the_recording_line_tells_the_truth_in_every_state() {
+        // Active: the filled dot and the real counters.
+        let f = flach(&menue(&mit_aufnahme(Aufnahme {
+            an: true,
+            aktiv: true,
+            grund: String::new(),
+            frames: 42,
+            changes: 7,
+            hz: 0.5,
+        })));
+        assert!(
+            hat(&f, "● Screen recording active · 0.5 Hz · 42 frames · 7 changes"),
+            "{f:?}"
+        );
+        // Off: the switch gates everything, even a state that claims active.
+        let f = flach(&menue(&mit_aufnahme(Aufnahme {
+            an: false,
+            aktiv: true,
+            grund: String::new(),
+            frames: 42,
+            changes: 7,
+            hz: 0.5,
+        })));
+        assert!(hat(&f, "○ Screen recording off"), "{f:?}");
+        assert!(!hat(&f, "● Screen recording active · 0.5 Hz · 42 frames · 7 changes"));
+        // Brake, permission, error, not running: each says why.
+        for (grund, erwartung) in [
+            ("brake", "○ Screen recording paused — brake is set (⌥⌘D)"),
+            (
+                "permission",
+                "○ Screen recording blocked — Screen Recording permission missing",
+            ),
+            ("not running", "○ Screen recording not running"),
+        ] {
+            let f = flach(&menue(&mit_aufnahme(Aufnahme {
+                grund: grund.to_string(),
+                ..Aufnahme::default()
+            })));
+            assert!(hat(&f, erwartung), "{grund}: {f:?}");
+        }
+        let f = flach(&menue(&mit_aufnahme(Aufnahme {
+            grund: "error: capture failed".to_string(),
+            ..Aufnahme::default()
+        })));
+        assert!(
+            hat(&f, "○ Screen recording stopped — error: capture failed"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn the_recording_toggle_flips_its_word() {
+        let f = flach(&menue(&laeuft()));
+        assert!(hat(&f, "Stop screen recording"), "{f:?}");
+        assert!(!hat(&f, "Start screen recording"));
+        let f = flach(&menue(&mit_aufnahme(Aufnahme {
+            an: false,
+            ..Aufnahme::default()
+        })));
+        assert!(hat(&f, "Start screen recording"), "{f:?}");
+        assert!(!hat(&f, "Stop screen recording"));
+    }
+
+    #[test]
+    fn the_recording_toggle_works_without_a_service() {
+        // The session runs in this process; a missing service must not take
+        // the toggle (or the line) with it.
+        let mut b = mit_aufnahme(Aufnahme {
+            aktiv: true,
+            grund: String::new(),
+            frames: 3,
+            changes: 1,
+            hz: 0.5,
+            ..Aufnahme::default()
+        });
+        b.erreichbar = false;
+        b.ping = None;
+        b.freigabe = None;
+        let f = flach(&menue(&b));
+        assert!(hat(&f, "Stop screen recording"), "{f:?}");
+        assert!(
+            hat(&f, "● Screen recording active · 0.5 Hz · 3 frames · 1 changes"),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn the_recording_line_sits_directly_under_the_state_word() {
+        let f = flach(&menue(&laeuft()));
+        assert_eq!(f.first(), Some(&Some("ready".to_string())));
+        assert_eq!(
+            f.get(1),
+            Some(&Some("○ Screen recording not running".to_string()))
+        );
     }
 }
