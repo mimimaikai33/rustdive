@@ -184,3 +184,86 @@ prefix cache and lands at **~1.0–1.7 s per round trip** on multi-step runs.
 Sub-second round trips (964 ms) appear when goal, page and prefix all match.
 The remaining cold-start cost is the full prompt prefill of a new goal —
 addressed by §6 levers 1–3, not by a different model (§4) or engine (§7).
+
+## 8. Speed levers: planner output cap, fast paths, and the fm question
+
+Measured on 2026-12-21, same machine, same Ollama, `qwen3.5:4b` warm.
+
+### 8.1 Planner output token cap (`RUSTDIVE_PLANNER_MAX_TOKENS`, default 64)
+
+Decode time is linear in output tokens (~40 ms/token at ~25 tok/s, §1). The
+old 512-token ceiling let a verbose model decode 36+ tokens of pretty-printed
+JSON (~1400 ms eval) where 16 tokens (~650 ms) say the same thing. Two
+changes, measured together:
+
+1. **System prompt directive**: "Answer with exactly one command line: ONE
+   compact JSON object on a single line, no explanation, no reasoning, no
+   markdown." and "why" tightened from 8 words to 5.
+2. **Token cap**: `num_predict`/`max_tokens` lowered from 512 to 64 for
+   planner connections only (`Llm::with_max_tokens`). Other roles (expand,
+   answer, draft) keep 512 — their answers are prose.
+
+| Configuration | Warm wall | Eval | Tokens | Notes |
+|---|---|---|---|---|
+| Old prompt, 512 cap | 828–2906 ms | 727–1388 ms | 17–36 | Run 3 produced multi-line JSON, 36 tokens |
+| New prompt, 512 cap | 811–816 ms | 702–712 ms | 17 | Directive alone fixes verbosity |
+| New prompt, 64 cap | 840–854 ms | 734–740 ms | 17 | Cap is a safety net, not the active lever |
+
+The prompt directive is the active lever — it makes the model consistently
+produce 17-token single-line JSON. The 64-token cap is a hard bound that
+prevents worst-case runaway generation (the old prompt occasionally produced
+36+ tokens). `RUSTDIVE_PLANNER_MAX_TOKENS=off` restores the old 512.
+
+### 8.2 Deterministic fast paths (`RUSTDIVE_FASTPATH=on`, opt-in)
+
+A pattern-match layer before the model (`crates/rustdive-cli/src/fastpath.rs`)
+handles unambiguous standard commands in ~1–5 ms instead of ~800 ms:
+
+| Command shape | Example | Latency |
+|---|---|---|
+| scroll down/up | "scroll down", "runter scrollen" | ~1–5 ms |
+| next/previous tab | "next tab", "nächster Tab" | ~1–5 ms |
+| open app | "open Safari" (single capitalized word) | ~1–5 ms |
+| press key | "press cmd+t", "drücke escape" | ~1–5 ms |
+| type quoted text | `type "hello"` | ~1–5 ms |
+| click element | "click Save" (exact unique label match) | ~1–5 ms |
+
+**Safety**: opt-in via `RUSTDIVE_FASTPATH=on` (default off). Every fast-path
+proposal flows through the same gate (`classify`/`decide_with_policy`), brake,
+repeat guard, `type_is_grounded` check and postcondition as a model proposal —
+only the round trip is skipped. Risk words (send, delete, password, purchase,
+etc.) disqualify the goal from any fast path. Element resolution uses exact
+case-insensitive label matching only — not the fuzzy `task::outcome` ranking —
+and requires exactly one match; zero or multiple matches delegate to the model.
+Any conjunction ("and", "und", "then", "danach") in a click/press goal
+delegates to the model.
+
+### 8.3 Apple on-device model (fm) for planner steps — recommendation: skip
+
+Measured `fm` (Apple Foundation Models CLI, `/usr/bin/fm`):
+
+| Task | Warm latency | Notes |
+|---|---|---|
+| One-word classification | ~250 ms | "ACTION" / "QUESTION" |
+| Simple JSON output | ~510 ms | `{"action":"scroll",...}` |
+| Complex planner goal | ~700–776 ms | About the same as 4B at 64 tokens |
+| With `--greedy --no-stream` | ~525 ms | No meaningful speedup |
+
+**Recommendation: do not integrate `fm` for planner steps.** The reasoning:
+
+1. **The fast path already covers the trivial cases at ~1–5 ms** — zero model,
+   zero process spawn. Extending the fast path patterns costs nothing.
+2. **`fm` at ~510–750 ms saves only ~100–300 ms vs the 4B at ~800 ms** (with
+   the Step 1 token cap), while adding process-spawn overhead (~100–200 ms
+   per call), a less reliable JSON output format, and another failure mode
+   (process management, output parsing, fallback chains).
+3. **The gap is narrow**: cases the fast path rejects are either genuinely
+   ambiguous (need the full ranking + gate → 4B) or slightly different
+   phrasings of fast-path commands (better covered by extending the patterns).
+4. **`fm` is already used where it fits**: as a fallback for `expand` (label
+   expansion) and `answer` (quick questions), where its speed advantage
+   matters and the output format is simple text — not structured JSON.
+
+The three-tier speed structure is therefore: fast path (~1–5 ms, opt-in) →
+4B with 64-token cap (~800 ms, default) → cloud/tailnet model for hard plans.
+`fm` has no clear slot in this structure.

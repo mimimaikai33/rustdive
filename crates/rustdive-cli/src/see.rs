@@ -60,10 +60,10 @@ const MAX_CROPS: usize = 12;
 
 /// RFC 4648 base64, the standard alphabet with padding.
 ///
-/// Hand-written because the workspace has three dependencies and this is the
-/// only place that needs it: the image goes into the request as a `data:` URI,
-/// and a data URI is base64 or nothing.
-mod base64 {
+/// Hand-written because the workspace has three dependencies and this is one
+/// of the two places that need it: the image goes into the request as a
+/// `data:` URI or as a native `images` entry, and both are base64 or nothing.
+pub(crate) mod base64 {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     pub fn encode(bytes: &[u8]) -> String {
@@ -523,14 +523,10 @@ pub fn configured_caption() -> (Option<Model>, &'static str) {
     (None, "none")
 }
 
-/// The caption request body: the prompt and the screenshot as a data URI.
-///
-/// Thinking is off under both field names servers use — llama.cpp reads
-/// `chat_template_kwargs`, Ollama's `/v1` surface reads `reasoning_effort`
-/// (measured: qwen3 with it leaves `content` empty and answers into
-/// `reasoning`). A vision model that thinks first costs more than the answer it
-/// thinks about, and the answer is a list.
-fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> String {
+/// The caption prompts: the system line and the user text, without the image.
+/// Shared by the `/v1` body and the native `/api/chat` call, so both surfaces
+/// ask the same question.
+fn caption_prompts(frame: &Frame, goal: Option<&str>) -> (&'static str, String) {
     let system = "You list the interactive elements of a screenshot of a macOS window. \
                   Answer with a JSON array and nothing else. Each element is one object: \
                   {\"role\": \"button|link|text_field|checkbox|menu_item|tab|image|text|other\", \
@@ -549,7 +545,22 @@ fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> S
     if let Some(goal) = goal {
         user.push_str(&format!("\nThe person is looking for: {goal}"));
     }
-    json!({
+    (system, user)
+}
+
+/// The caption request body on the `/v1` surface: the prompt and the
+/// screenshot as a data URI.
+///
+/// Thinking is off under both field names servers use — llama.cpp reads
+/// `chat_template_kwargs`, Ollama's `/v1` surface reads `reasoning_effort`
+/// (measured: qwen3 with it leaves `content` empty and answers into
+/// `reasoning`). A vision model that thinks first costs more than the answer it
+/// thinks about, and the answer is a list. `keep_alive` and `options.num_ctx`
+/// ride along for servers that honor them there; on Ollama the native surface
+/// is used instead (see `Vision::probe_native`).
+fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> String {
+    let (system, user) = caption_prompts(frame, goal);
+    let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -563,19 +574,19 @@ fn caption_body(model: &str, frame: &Frame, png: &[u8], goal: Option<&str>) -> S
         "reasoning_effort": "none",
         "max_tokens": 2048,
         "stream": false,
-    })
-    .to_string()
+    });
+    if let Some(ka) = crate::llm::keep_alive() {
+        body["keep_alive"] = json!(ka);
+    }
+    if let Some(nc) = crate::llm::num_ctx() {
+        body["options"] = json!({"num_ctx": nc});
+    }
+    body.to_string()
 }
 
-/// The grounding request body: one named element, asked for one JSON object
-/// with normalized `x`/`y` in `[0, 1000]`.
-///
-/// Measured with `ahmadwaqar/holo-3.1:4b-q4` behind Ollama's OpenAI endpoint:
-/// through the `tools` schema the model put a malformed pair in `content`
-/// (`"coordinate":106, 825`) and no tool call, while the plain one-object
-/// request answered clean at 0.74–0.76 s warm (15/15 on the fixture). The
-/// parser below still reads a tool-call pair when a server does return one.
-fn ground_body(model: &str, frame: &Frame, png: &[u8], goal: &str) -> String {
+/// The grounding prompts: the system line and the user text, without the
+/// image. Shared by the `/v1` body and the native `/api/chat` call.
+fn ground_prompts(frame: &Frame, goal: &str) -> (&'static str, String) {
     let system = "You locate one UI element in a screenshot of a macOS window. \
                   Answer with one JSON object and nothing else: \
                   {\"action\":\"left_click\",\"x\":<int>,\"y\":<int>} where x and y \
@@ -589,7 +600,20 @@ fn ground_body(model: &str, frame: &Frame, png: &[u8], goal: &str) -> String {
         frame.pixels.1 as f64 / frame.ratio,
         goal.trim()
     );
-    json!({
+    (system, user)
+}
+
+/// The grounding request body on the `/v1` surface: one named element, asked
+/// for one JSON object with normalized `x`/`y` in `[0, 1000]`.
+///
+/// Measured with `ahmadwaqar/holo-3.1:4b-q4` behind Ollama's OpenAI endpoint:
+/// through the `tools` schema the model put a malformed pair in `content`
+/// (`"coordinate":106, 825`) and no tool call, while the plain one-object
+/// request answered clean at 0.74–0.76 s warm (15/15 on the fixture). The
+/// parser below still reads a tool-call pair when a server does return one.
+fn ground_body(model: &str, frame: &Frame, png: &[u8], goal: &str) -> String {
+    let (system, user) = ground_prompts(frame, goal);
+    let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system},
@@ -603,8 +627,14 @@ fn ground_body(model: &str, frame: &Frame, png: &[u8], goal: &str) -> String {
         "reasoning_effort": "none",
         "max_tokens": 120,
         "stream": false,
-    })
-    .to_string()
+    });
+    if let Some(ka) = crate::llm::keep_alive() {
+        body["keep_alive"] = json!(ka);
+    }
+    if let Some(nc) = crate::llm::num_ctx() {
+        body["options"] = json!({"num_ctx": nc});
+    }
+    body.to_string()
 }
 
 /// The box around a grounded point: 24 image pixels square, clamped inside the
@@ -697,10 +727,12 @@ fn ground_pair_in_text(s: &str) -> Option<(f64, f64)> {
 /// invented out of prose would be a click nobody measured.
 pub fn parse_ground(raw: &str, frame: &Frame, label: &str) -> Result<Vec<Element>, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
+    // The chat-completions envelope, or Ollama's native {"message": …} one.
     let msg = v
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("message"))
+        .or_else(|| v.get("message"))
         .ok_or("no message in the reply")?;
     let args = msg
         .get("tool_calls")
@@ -738,6 +770,9 @@ pub struct Vision {
     conn: Conn,
     pub model: Model,
     pub kind: Kind,
+    /// Cached answer: does this endpoint speak Ollama's native API? Probed on
+    /// the first model call, the same pattern `llm::Llm` uses for chat.
+    native: Option<bool>,
 }
 
 impl Vision {
@@ -747,7 +782,24 @@ impl Vision {
             kind: Kind::of(&model),
             conn,
             model,
+            native: None,
         })
+    }
+
+    /// Ollama native or not, cached after the first look. The native surface
+    /// is the one that honors `options.num_ctx` per request (measured on Ollama
+    /// 0.40.24: `/v1/chat/completions` accepts the field and ignores it), so
+    /// vision requests take the bounded window there too — otherwise a vision
+    /// call would ask for the server's default window and force a reload at
+    /// that size. The probe opens its own connection and never touches this
+    /// one.
+    fn probe_native(&mut self) -> bool {
+        if let Some(known) = self.native {
+            return known;
+        }
+        let native = crate::llm::native_endpoint(&self.model, Duration::from_secs(8));
+        self.native = Some(native);
+        native
     }
 
     /// The elements a captioning model names, in image pixels.
@@ -757,8 +809,21 @@ impl Vision {
         frame: &Frame,
         goal: Option<&str>,
     ) -> Result<Vec<Element>, String> {
-        let body = caption_body(&self.model.model, frame, png, goal);
-        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        let raw = if self.probe_native() {
+            let (system, user) = caption_prompts(frame, goal);
+            crate::llm::native_chat(
+                &mut self.conn,
+                &self.model.model,
+                system,
+                &user,
+                Some(png),
+                2048,
+                0.0,
+            )?
+        } else {
+            let body = caption_body(&self.model.model, frame, png, goal);
+            self.conn.post_json("/v1/chat/completions", &body)?
+        };
         let text = answer_text(&raw)?;
         parse_elements(&text, frame.pixels)
     }
@@ -781,23 +846,41 @@ impl Vision {
             frame.pixels.1,
             question.trim()
         );
-        let body = json!({
-            "model": self.model.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": [
-                    {"type": "text", "text": user},
-                    {"type": "image_url", "image_url": {"url": data_uri(png)}},
-                ]},
-            ],
-            "temperature": 0.0,
-            "chat_template_kwargs": {"enable_thinking": false},
-            "reasoning_effort": "none",
-            "max_tokens": 90,
-            "stream": false,
-        })
-        .to_string();
-        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        let raw = if self.probe_native() {
+            crate::llm::native_chat(
+                &mut self.conn,
+                &self.model.model,
+                system,
+                &user,
+                Some(png),
+                90,
+                0.0,
+            )?
+        } else {
+            let mut body = json!({
+                "model": self.model.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": user},
+                        {"type": "image_url", "image_url": {"url": data_uri(png)}},
+                    ]},
+                ],
+                "temperature": 0.0,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "reasoning_effort": "none",
+                "max_tokens": 90,
+                "stream": false,
+            });
+            if let Some(ka) = crate::llm::keep_alive() {
+                body["keep_alive"] = json!(ka);
+            }
+            if let Some(nc) = crate::llm::num_ctx() {
+                body["options"] = json!({"num_ctx": nc});
+            }
+            self.conn
+                .post_json("/v1/chat/completions", &body.to_string())?
+        };
         let text = answer_text(&raw)?;
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if line.is_empty() {
@@ -814,8 +897,21 @@ impl Vision {
         frame: &Frame,
         goal: &str,
     ) -> Result<Vec<Element>, String> {
-        let body = ground_body(&self.model.model, frame, png, goal);
-        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        let raw = if self.probe_native() {
+            let (system, user) = ground_prompts(frame, goal);
+            crate::llm::native_chat(
+                &mut self.conn,
+                &self.model.model,
+                system,
+                &user,
+                Some(png),
+                120,
+                0.0,
+            )?
+        } else {
+            let body = ground_body(&self.model.model, frame, png, goal);
+            self.conn.post_json("/v1/chat/completions", &body)?
+        };
         parse_ground(&raw, frame, goal)
     }
 
@@ -842,13 +938,15 @@ impl Vision {
                 // is still in the socket and would be read as the next reply's
                 // header. A second shape needs a second connection.
                 let mut conn = connection(&self.model)?;
-                let native = json!({
+                let mut native = json!({
                     "model": self.model.model,
                     "input": [""],
                     "images": [base64::encode(png)],
-                })
-                .to_string();
-                let out = match conn.post_json("/api/embed", &native) {
+                });
+                if let Some(ka) = crate::llm::keep_alive() {
+                    native["keep_alive"] = json!(ka);
+                }
+                let out = match conn.post_json("/api/embed", &native.to_string()) {
                     Ok(raw) => embedding_of(&raw),
                     Err(second) => Err(format!("{first} · {second}")),
                 };
@@ -983,6 +1081,10 @@ fn answer_text(raw: &str) -> Result<String, String> {
         }
     }
     if let Some(text) = v["content"].as_str() {
+        return Ok(text.to_string());
+    }
+    // Ollama's native /api/chat envelope.
+    if let Some(text) = v["message"]["content"].as_str() {
         return Ok(text.to_string());
     }
     Err(format!("no text in the reply: {}", first_line(raw)))
@@ -2014,6 +2116,7 @@ mod tests {
             api_key: None,
             enabled: true,
             kind: "caption".into(),
+            provider: String::new(),
         }
     }
 

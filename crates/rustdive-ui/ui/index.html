@@ -9,6 +9,14 @@
     --bg:#0b0d10; --panel:#111419; --panel2:#0e1116; --line:#1d222a;
     --text:#e7ebf3; --muted:#8a93a3; --dim:#5d6573;
     --accent:#6ea8fe; --ok:#34d399; --warn:#f5b942; --bad:#f87171;
+    /* Apple-style design tokens */
+    --radius-sm:8px; --radius-md:12px; --radius-lg:16px; --radius-xl:20px;
+    --space-xs:4px; --space-sm:8px; --space-md:16px; --space-lg:24px; --space-xl:32px;
+    --shadow-card:0 1px 3px rgba(0,0,0,.3),0 4px 12px rgba(0,0,0,.15);
+    --shadow-card-hover:0 2px 6px rgba(0,0,0,.35),0 8px 20px rgba(0,0,0,.2);
+    --fill-tertiary:rgba(120,120,128,.12);
+    --fill-secondary:rgba(120,120,128,.16);
+    --separator:rgba(120,120,128,.2);
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -130,6 +138,127 @@
   .guide .modelrow{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid #151a21;font-size:12px}
   .guide .modelrow:last-child{border-bottom:none}
   .guide .modelrow .m{color:var(--muted);text-align:right;word-break:break-all}
+
+  /* ===== Apple-style design refinements ===== */
+  /* Cards: larger radius, subtle elevation shadow, more generous padding */
+  .card{
+    border-radius:var(--radius-md);
+    box-shadow:var(--shadow-card);
+    transition:box-shadow .2s ease;
+  }
+  .settings.card,.card.settings{
+    padding:var(--space-lg);
+    gap:var(--space-md);
+    border-radius:var(--radius-lg);
+  }
+  /* Section headers inside cards: clearer hierarchy */
+  .card h3{
+    font-size:15px;font-weight:600;letter-spacing:-.01em;
+    margin:0 0 var(--space-xs);color:var(--text);
+  }
+  .card .section-subhead{
+    font-size:12px;font-weight:500;color:var(--muted);
+    margin:var(--space-md) 0 var(--space-sm);
+    padding-top:var(--space-md);
+    border-top:1px solid var(--separator);
+  }
+  .card .section-subhead:first-child{
+    margin-top:0;padding-top:0;border-top:none;
+  }
+  /* Form fields: larger, more tappable, clearer focus */
+  .prefs label,.field label{
+    font-size:12px;font-weight:500;letter-spacing:.01em;
+    text-transform:none;color:var(--muted);
+    margin-bottom:6px;
+  }
+  .prefs select,.prefs textarea,.prefs input[type="text"],
+  .prefs input[type="password"],
+  .field input,.field select,
+  .row input,.row select{
+    border-radius:var(--radius-sm);
+    padding:9px 12px;
+    font-size:13px;
+    border:1px solid var(--separator);
+    background:var(--fill-tertiary);
+    transition:border-color .15s ease,background .15s ease;
+    width:100%;
+  }
+  .prefs .row input,.prefs .row select{
+    width:auto;
+  }
+  .prefs select:focus,.prefs textarea:focus,.prefs input:focus,
+  .field input:focus,.field select:focus,
+  .row input:focus,.row select:focus{
+    border-color:var(--accent);
+    background:var(--fill-secondary);
+    outline:none;
+    box-shadow:0 0 0 3px rgba(110,168,254,.15);
+  }
+  /* Buttons: Apple-style filled and tinted variants */
+  .btn,.composer button{
+    border-radius:var(--radius-sm);
+    padding:8px 16px;
+    font-size:13px;font-weight:500;
+    border:1px solid var(--separator);
+    background:var(--fill-secondary);
+    transition:background .15s ease,transform .1s ease;
+  }
+  .btn:hover,.composer button:hover{
+    background:rgba(120,120,128,.24);
+  }
+  .btn:active,.composer button:active{
+    transform:scale(.97);
+  }
+  .btn.primary{
+    background:var(--accent);border-color:var(--accent);
+    color:#0b0d10;font-weight:600;
+  }
+  .btn.primary:hover{
+    background:#8abaff;border-color:#8abaff;
+  }
+  /* Hints: slightly larger, better line height */
+  .hint{
+    font-size:12px;line-height:1.45;
+    color:var(--muted);
+  }
+  /* Settings grid: more breathing room */
+  .settings .grid{gap:var(--space-md);}
+  .prefs{gap:var(--space-md) var(--space-lg);}
+  /* Result banner: rounded, padded, clear */
+  #setup-result,#guide-setup-result{
+    border-radius:var(--radius-sm) !important;
+    padding:12px 16px !important;
+    font-size:13px;font-weight:500;
+    line-height:1.4;
+  }
+  /* Setup form: group related fields visually */
+  .setup-group{
+    display:flex;flex-direction:column;gap:var(--space-sm);
+    padding:var(--space-md);
+    border-radius:var(--radius-sm);
+    background:var(--fill-tertiary);
+    border:1px solid var(--separator);
+  }
+  .setup-group label{
+    font-size:12px;font-weight:500;color:var(--muted);
+    margin-bottom:2px;
+  }
+  /* Divider between form sections */
+  .form-divider{
+    height:1px;background:var(--separator);
+    margin:var(--space-sm) 0;
+    border:none;
+  }
+  /* Body: more generous outer padding */
+  .body{padding:var(--space-lg);gap:var(--space-lg);}
+  .view{gap:var(--space-lg);}
+  /* h2 section titles: larger, clearer */
+  h2{
+    font-size:13px;letter-spacing:.02em;
+    text-transform:none;font-weight:600;
+    color:var(--text);
+    margin:0 0 var(--space-sm);
+  }
 </style>
 </head>
 <body>
@@ -208,60 +337,133 @@
 
       <section class="view" data-view="settings">
         <h2>Settings</h2>
+
+        <!-- Model Setup: the primary flow for new users, placed first -->
+        <div class="card settings">
+          <h3>Model Setup</h3>
+          <div class="hint">Connect your own AI model — no Terminal needed. Pick a role, provider and model, paste your API key, and test. The key is stored in the macOS Keychain, never in the config file and never shown again.</div>
+          <div class="prefs">
+            <div class="full">
+              <label for="preset-select">Aktives Modell-Preset</label>
+              <select id="preset-select"></select>
+              <div class="hint" id="preset-status">Lädt …</div>
+              <div class="hint">Ein Klick auf eine Option schaltet die Rollen des Presets atomar um (ein Op, serverseitig gegen die Config-Allowlist geprüft). Es wird nur die Konfiguration geschrieben — kein Verbindungstest, kein Netzwerk-Kontakt. API-Keys bleiben unangetastet in der Keychain.</div>
+            </div>
+            <div>
+              <label for="setup-role">Role</label>
+              <select id="setup-role">
+                <option value="llm">llm — chat model</option>
+                <option value="planner">planner — plans steps</option>
+                <option value="decider">decider — quick checks</option>
+                <option value="embed">embed — ranking</option>
+                <option value="vision">vision — reads screen</option>
+                <option value="caption">caption — describes images</option>
+              </select>
+            </div>
+            <div>
+              <label for="setup-provider">Provider</label>
+              <select id="setup-provider">
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="ollama">Ollama (local)</option>
+                <option value="openai-compatible">OpenAI-compatible</option>
+              </select>
+            </div>
+            <div>
+              <label for="setup-model">Model</label>
+              <select id="setup-model"></select>
+            </div>
+            <div id="setup-model-custom-wrap" style="display:none">
+              <label for="setup-model-custom">Model name</label>
+              <input type="text" id="setup-model-custom" maxlength="128" placeholder="e.g. my-new-model-v2" />
+            </div>
+            <div class="full" id="setup-url-wrap" style="display:none">
+              <label for="setup-url">Endpoint URL</label>
+              <input type="text" id="setup-url" maxlength="256" placeholder="http://127.0.0.1:11434 or https://my-server.example.com/v1" />
+              <div class="hint">Only http:// or https://. For Ollama usually <span class="mono">http://127.0.0.1:11434</span>.</div>
+            </div>
+            <div class="full">
+              <label for="setup-key">API Key</label>
+              <input type="password" id="setup-key" placeholder="sk-…" autocomplete="off" />
+              <div class="hint">Stored in the macOS Keychain. Never written to the config file, never displayed again. Leave empty for local Ollama.</div>
+            </div>
+            <div class="full">
+              <div class="row">
+                <button class="btn primary" id="setup-save-test">Save &amp; Test Connection</button>
+                <button class="btn" id="setup-test-only">Test Only</button>
+                <span class="hint" id="setup-note"></span>
+              </div>
+            </div>
+            <div class="full" id="setup-result" style="display:none"></div>
+            <div class="full" id="setup-goto-chat" style="display:none">
+              <button class="btn primary" id="setup-goto-chat-btn" style="background:var(--ok);border-color:var(--ok);color:#06231a;">API funktioniert — zum Chat</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Current model configuration (read-only overview) -->
         <div class="card settings" id="settings">
-          <div class="hint">Settings are read from the service/config on this Mac. Edit with <span class="mono">rustdive config set</span>; no key is ever shown in full.</div>
+          <h3>Current Models</h3>
+          <div class="hint">Active model configuration, read from this Mac. Changes are made in Model Setup above or via <span class="mono">rustdive config set</span>.</div>
           <div class="grid" id="settings-grid"></div>
         </div>
+
+        <!-- Personal preferences -->
         <div class="card settings">
-          <div class="hint">Your preferences. They are written to the same local config file and take effect on the next sentence or plan; nothing leaves this Mac.</div>
+          <h3>Preferences</h3>
+          <div class="hint">Personal settings, stored locally on this Mac. They take effect on the next sentence or plan.</div>
           <div class="prefs" id="prefs">
             <div class="full">
-              <label for="pref-instructions">Standing instructions</label>
+              <label for="pref-instructions">Standing Instructions</label>
               <textarea id="pref-instructions" maxlength="600" placeholder="e.g. answer in German, keep replies short"></textarea>
               <div class="row">
-                <button id="pref-save">Save instructions</button>
+                <button id="pref-save" class="btn">Save Instructions</button>
                 <span class="hint" id="pref-note"></span>
               </div>
             </div>
             <div>
-              <label for="pref-pace">Mouse &amp; typing pace</label>
-              <select id="pref-pace"><option value="slow">slow</option><option value="normal">normal</option><option value="fast">fast</option></select>
+              <label for="pref-pace">Mouse &amp; Typing Pace</label>
+              <select id="pref-pace"><option value="slow">Slow</option><option value="normal">Normal</option><option value="fast">Fast</option></select>
             </div>
             <div>
-              <label for="pref-mode">Model speed</label>
-              <select id="pref-mode"><option value="fast">fast</option><option value="balanced">balanced</option><option value="accurate">accurate</option></select>
+              <label for="pref-mode">Model Speed</label>
+              <select id="pref-mode"><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="accurate">Accurate</option></select>
             </div>
             <div>
-              <label for="pref-speak">Spoken replies</label>
-              <select id="pref-speak"><option value="never">never</option><option value="asked">asked</option><option value="always">always</option></select>
+              <label for="pref-speak">Spoken Replies</label>
+              <select id="pref-speak"><option value="never">Never</option><option value="asked">When Asked</option><option value="always">Always</option></select>
             </div>
             <div>
-              <label for="pref-proactive">Proactive cards</label>
-              <select id="pref-proactive"><option value="off">off</option><option value="card">card</option><option value="voice">voice</option></select>
+              <label for="pref-proactive">Proactive Cards</label>
+              <select id="pref-proactive"><option value="off">Off</option><option value="card">Card</option><option value="voice">Voice</option></select>
             </div>
             <div>
-              <label for="pref-keep-focus">Keep focus in RustDive</label>
-              <select id="pref-keep-focus"><option value="auto">auto</option><option value="always">always</option><option value="never">never</option></select>
+              <label for="pref-keep-focus">Keep Focus in RustDive</label>
+              <select id="pref-keep-focus"><option value="auto">Auto</option><option value="always">Always</option><option value="never">Never</option></select>
             </div>
             <div class="full">
-              <label>Session memory</label>
+              <hr class="form-divider" />
+            </div>
+            <div class="full">
+              <label>Session Memory</label>
               <div class="row">
-                <button id="pref-reset-memory" class="btn">Reset memory</button>
-                <span class="hint">Same as saying "vergiss alles" — clears the composer's session context; the journal stays.</span>
+                <button id="pref-reset-memory" class="btn">Reset Memory</button>
+                <span class="hint">Clears the composer's session context. The journal stays.</span>
               </div>
             </div>
             <div class="full">
-              <label for="pref-hotkey">Activation shortcut</label>
+              <label for="pref-hotkey">Activation Shortcut</label>
               <div class="row">
-                <input id="pref-hotkey" maxlength="40" placeholder="ctrl+space" />
-                <button id="pref-hotkey-save">Save shortcut</button>
+                <input type="text" id="pref-hotkey" maxlength="40" placeholder="ctrl+space" />
+                <button id="pref-hotkey-save" class="btn">Save Shortcut</button>
                 <span class="hint">e.g. ctrl+space · takes effect at the next menu bar start</span>
               </div>
             </div>
             <div class="full">
-              <label for="pref-hotkey-hold">Shortcut behaviour</label>
+              <label for="pref-hotkey-hold">Shortcut Behaviour</label>
               <div class="row">
-                <select id="pref-hotkey-hold"><option value="off">Toggle HUD</option><option value="on">Hold to talk (needs Accessibility)</option></select>
+                <select id="pref-hotkey-hold"><option value="off">Toggle HUD</option><option value="on">Hold to Talk (needs Accessibility)</option></select>
                 <span class="hint">Hold-to-talk listens only while the shortcut is held</span>
               </div>
             </div>
@@ -329,10 +531,64 @@
               <div class="modelrow"><span>Ranking model (embed)</span><span class="m" id="guide-embed">–</span></div>
               <div class="modelrow"><span>Chat model (llm)</span><span class="m" id="guide-llm">–</span></div>
               <div class="modelrow"><span>Planner model</span><span class="m" id="guide-planner">–</span></div>
-              <div class="hint">To point a role at your local Ollama, run this in Terminal (the window never changes model roles by design):</div>
+              <div class="hint">To point a role at your local Ollama, use the setup form below or run this in Terminal:</div>
               <code class="cmd mono">rustdive config set --role llm --url 127.0.0.1:11434 --model qwen3.5:4b
 rustdive config set --role embed --url 127.0.0.1:11434 --model embeddinggemma</code>
               <div class="hint">Six roles exist: embed, llm, planner, decider, vision, caption. <span class="mono">rustdive config show</span> lists what is active.</div>
+            </div>
+            <div class="card settings">
+              <h3 style="margin:0 0 4px;font-size:13px">Model setup — no Terminal needed</h3>
+              <div class="hint">Pick a role, provider and model, paste your API key, and test — all without Terminal. The key goes to the macOS Keychain, never to the config file. You can also do this anytime in <b>Settings</b>.</div>
+              <div class="prefs" style="margin-top:8px">
+                <div>
+                  <label for="guide-setup-role">Role</label>
+                  <select id="guide-setup-role">
+                    <option value="llm">llm — chat model</option>
+                    <option value="planner">planner — plans steps</option>
+                    <option value="decider">decider — quick checks</option>
+                    <option value="embed">embed — ranking</option>
+                    <option value="vision">vision — reads screen</option>
+                    <option value="caption">caption — describes images</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="guide-setup-provider">Provider</label>
+                  <select id="guide-setup-provider">
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="ollama">Ollama (local)</option>
+                    <option value="openai-compatible">OpenAI-compatible</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="guide-setup-model">Model</label>
+                  <select id="guide-setup-model"></select>
+                </div>
+                <div id="guide-setup-model-custom-wrap" style="display:none">
+                  <label for="guide-setup-model-custom">Model name (free text)</label>
+                  <input id="guide-setup-model-custom" maxlength="128" placeholder="e.g. my-new-model-v2" style="width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:7px 9px;border-radius:8px;outline:none" />
+                </div>
+                <div class="full" id="guide-setup-url-wrap" style="display:none">
+                  <label for="guide-setup-url">Endpoint URL</label>
+                  <input id="guide-setup-url" maxlength="256" placeholder="http://127.0.0.1:11434" style="width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:7px 9px;border-radius:8px;outline:none" />
+                </div>
+                <div class="full">
+                  <label for="guide-setup-key">API key</label>
+                  <input type="password" id="guide-setup-key" placeholder="sk-…" autocomplete="off" style="width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:7px 9px;border-radius:8px;outline:none" />
+                  <div class="hint">Goes straight to the macOS Keychain. Leave empty for local Ollama.</div>
+                </div>
+                <div class="full">
+                  <div class="row">
+                    <button class="btn primary" id="guide-setup-save-test" style="background:var(--rust);border-color:var(--rust);color:#1a0f06;font-weight:600">Save &amp; test connection</button>
+                    <span class="hint" id="guide-setup-note"></span>
+                  </div>
+                </div>
+                <div class="full" id="guide-setup-result" style="display:none;border-radius:8px;padding:10px 12px;margin-top:4px"></div>
+                <div class="full" id="guide-setup-goto-chat" style="display:none">
+                  <button class="btn primary" id="guide-setup-goto-chat-btn" style="background:var(--ok);border-color:var(--ok);color:#06231a;font-weight:600">API funktioniert — zum Chat</button>
+                </div>
+              </div>
             </div>
             <div class="actions"><button class="btn" data-guide-back="2">Back</button><span class="spacer"></span><button class="btn primary" data-guide-next="4">Continue</button></div>
           </div>
@@ -524,7 +780,7 @@ function renderSettings(s) {
     const v = document.createElement("div"); v.className = "hint"; v.style.whiteSpace = "pre-wrap"; v.textContent = value || "–";
     wrap.appendChild(l); wrap.appendChild(v); grid.appendChild(wrap);
   };
-  const model = (m, resolved) => m ? `${m.url || (resolved ? resolved.host + ":" + resolved.port : "")} · ${m.model || (resolved ? resolved.model : "")}\n${m.enabled === false ? "disabled" : "enabled"} · key ${m.has_key ? "present" : "none"}${m.error ? "\n" + m.error : ""}` : (resolved ? `${resolved.url || resolved.host + ":" + resolved.port} · ${resolved.model}` : "not configured");
+  const model = (m, resolved) => m ? `${m.url || (resolved ? resolved.host + ":" + resolved.port : "")} · ${m.model || (resolved ? resolved.model : "")}${m.provider ? " · " + m.provider : ""}\n${m.enabled === false ? "disabled" : "enabled"} · key ${m.has_key ? "in Keychain" : "none"}${m.error ? "\n" + m.error : ""}` : (resolved ? `${resolved.url || resolved.host + ":" + resolved.port} · ${resolved.model}${resolved.provider ? " · " + resolved.provider : ""}` : "not configured");
   add("Ranking model", model(s.embed, s.resolved_embed), true);
   add("Chat model", model(s.llm, s.resolved_llm), true);
   add("Planner model", model(s.planner, s.resolved_planner), true);
@@ -533,6 +789,48 @@ function renderSettings(s) {
   add("Caption model", model(s.caption, null), true);
   if (s.error) add("Configuration warning", s.error, true);
   renderPrefs(s.prefs);
+}
+
+// The preset dropdown: options come from the server (settings.presets), the
+// active marker from settings.active_preset. Selecting an option sends exactly
+// one op — the server resolves the id against the config file, so the page
+// never handles a preset URL.
+function renderPresets(s) {
+  const sel = $("preset-select");
+  const status = $("preset-status");
+  if (!sel || !s) return;
+  const presets = s.presets || [];
+  const sig = presets.map(p => p.id + "=" + p.name).join("|");
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    sel.textContent = "";
+    const ph = document.createElement("option");
+    ph.value = ""; ph.textContent = "— Preset wählen —"; ph.disabled = true;
+    sel.appendChild(ph);
+    if (!presets.length) {
+      const o = document.createElement("option");
+      o.value = ""; o.textContent = "Keine Presets in der Config"; o.disabled = true;
+      sel.appendChild(o);
+    }
+    for (const p of presets) {
+      const o = document.createElement("option");
+      o.value = p.id;
+      o.textContent = p.name + (p.roles && p.roles.length ? "  · " + p.roles.join("+") : "");
+      sel.appendChild(o);
+    }
+  }
+  // Do not yank the selection while the user is interacting with it.
+  if (document.activeElement !== sel) {
+    const active = s.active_preset && presets.some(p => p.id === s.active_preset) ? s.active_preset : "";
+    sel.value = active;
+  }
+  if (status) {
+    const active = presets.find(p => p.id === s.active_preset);
+    status.textContent = active
+      ? "Aktiv: " + active.name + " (" + (active.roles || []).join("+") + ")"
+      : (presets.length ? "Kein Preset als aktiv markiert — die Rollen sind manuell konfiguriert." : "Keine Presets hinterlegt.");
+    status.style.color = active ? "var(--ok)" : "";
+  }
 }
 
 let prefsDirty = false;
@@ -682,9 +980,11 @@ window.rd = {
     renderApprovals(ws);
     renderHistory(s.journal || []);
     renderSettings(ws.settings);
+    renderPresets(ws.settings);
     renderWorkflows(ws);
     renderPermissions(s.permissions);
     renderGuide(s);
+    renderSetupResult(ws);
     if (firstSnapshot) {
       firstSnapshot = false;
       // First start without a finished guide: show it once. Afterwards it only
@@ -748,6 +1048,15 @@ $("pref-hotkey").addEventListener("keydown", (e) => {
 $("pref-hotkey-hold").addEventListener("change", (e) => sendCmd({op: "setting", key: "hotkey_hold", value: e.target.value}));
 $("workflow-recording").addEventListener("change", (e) => sendCmd({op: "setting", key: "workflow_recording", value: e.target.checked ? "on" : "off"}));
 $("workflow-clear").addEventListener("click", () => sendCmd({op: "workflow_clear"}));
+// Preset dropdown: one click = one atomic op. The id goes to the host, which
+// resolves it against the config file's presets — the page never sends a URL.
+$("preset-select").addEventListener("change", (e) => {
+  const id = e.target.value;
+  if (!id) return;
+  const status = $("preset-status");
+  if (status) { status.textContent = "Wird aktiviert …"; status.style.color = ""; }
+  sendCmd({op: "activate-preset", preset: id});
+});
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
 document.querySelectorAll("[data-guide-next]").forEach(b => b.addEventListener("click", () => showGuideStep(Number(b.dataset.guideNext))));
@@ -756,6 +1065,145 @@ $("guide-ask-ax").addEventListener("click", () => sendCmd({op: "trust", prompt: 
 $("guide-ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("guide-refresh").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
 $("guide-finish").addEventListener("click", () => { sendCmd({op: "onboarding_done"}); switchView("chat"); });
+
+// ===== Model setup flow (no Terminal needed) =====
+// The setup form sends three ops in sequence: set-model (role+provider+model+url),
+// set-key (key → Keychain), test-connection (round trip). The key field is
+// cleared immediately after sending. The result banner is driven by
+// workspace.last_test_result from the host.
+
+// Common models per provider, mirrored from config::common_models. The server
+// accepts any validated model name; this list is convenience for the dropdown.
+const COMMON_MODELS = {
+  "openai": ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini"],
+  "anthropic": ["claude-sonnet-4-20250514", "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022", "claude-3-opus-20240229"],
+  "openrouter": ["anthropic/claude-sonnet-4", "openai/gpt-4o", "openai/gpt-4o-mini", "google/gemini-2.5-pro", "meta-llama/llama-4-maverick"],
+  "ollama": ["qwen3.5:4b", "qwen3:1.7b", "qwen2.5vl:3b", "embeddinggemma:300m", "llama3.2"],
+  "openai-compatible": []
+};
+const NEEDS_URL = ["ollama", "openai-compatible"];
+const NEEDS_KEY = ["openai", "anthropic", "openrouter", "openai-compatible"];
+
+function setupModelsFor(provider) {
+  return COMMON_MODELS[provider] || [];
+}
+
+// Wires one setup form instance. `p` is the id prefix ("setup-" or "guide-setup-").
+function initSetupForm(p) {
+  const roleEl = $(p + "role");
+  const providerEl = $(p + "provider");
+  const modelEl = $(p + "model");
+  const modelCustomWrap = $(p + "model-custom-wrap");
+  const modelCustomEl = $(p + "model-custom");
+  const urlWrap = $(p + "url-wrap");
+  const urlEl = $(p + "url");
+  const keyEl = $(p + "key");
+  const noteEl = $(p + "note");
+  const resultEl = $(p + "result");
+  const gotoChatEl = $(p + "goto-chat");
+  if (!roleEl || !providerEl || !modelEl) return;
+
+  function refreshModelDropdown() {
+    const provider = providerEl.value;
+    const models = setupModelsFor(provider);
+    modelEl.textContent = "";
+    for (const m of models) {
+      const o = document.createElement("option");
+      o.value = m; o.textContent = m;
+      modelEl.appendChild(o);
+    }
+    const other = document.createElement("option");
+    other.value = "__custom__"; other.textContent = "Other… (enter name)";
+    modelEl.appendChild(other);
+    // Show/hide the custom model input.
+    modelCustomWrap.style.display = modelEl.value === "__custom__" ? "" : "none";
+    // Show/hide the URL field.
+    urlWrap.style.display = NEEDS_URL.includes(provider) ? "" : "none";
+    if (provider === "ollama" && !urlEl.value) urlEl.value = "http://127.0.0.1:11434";
+  }
+
+  providerEl.addEventListener("change", refreshModelDropdown);
+  modelEl.addEventListener("change", () => {
+    modelCustomWrap.style.display = modelEl.value === "__custom__" ? "" : "none";
+  });
+  refreshModelDropdown();
+
+  function currentModel() {
+    if (modelEl.value === "__custom__") return modelCustomEl.value.trim();
+    return modelEl.value;
+  }
+
+  function showResult(ok, text) {
+    resultEl.style.display = "";
+    resultEl.style.background = ok ? "#0d2b1f" : "#2b1215";
+    resultEl.style.border = "1px solid " + (ok ? "#265c43" : "#5e2a2e");
+    resultEl.style.color = ok ? "#a9f3cd" : "#ffb4b4";
+    resultEl.textContent = text;
+    gotoChatEl.style.display = ok ? "" : "none";
+  }
+
+  function doSaveAndTest() {
+    const role = roleEl.value;
+    const provider = providerEl.value;
+    const model = currentModel();
+    const url = urlEl.value.trim();
+    const key = keyEl.value.trim();
+    if (!model) { noteEl.textContent = "Pick or enter a model name."; return; }
+    if (NEEDS_URL.includes(provider) && !url) { noteEl.textContent = "Enter the endpoint URL."; return; }
+    if (NEEDS_KEY.includes(provider) && !key) { noteEl.textContent = "Enter the API key."; return; }
+    noteEl.textContent = "Saving & testing…";
+    resultEl.style.display = "none";
+    gotoChatEl.style.display = "none";
+    // EIN Op für alles: Config + Keychain + Test. Verhindert die
+    // location.hash-Race-Condition (mehrere synchrone sendCmd-Aufrufe
+    // würden sich überschreiben — nur der letzte überlebt).
+    const cmd = {
+      op: "setup-model",
+      role: role,
+      provider: provider,
+      model: model,
+      test: true
+    };
+    if (url) cmd.url = url;
+    if (key) cmd.key = key;
+    sendCmd(cmd);
+    // Key-Feld sofort leeren — die Page behält den Key nicht.
+    keyEl.value = "";
+  }
+
+  function doTestOnly() {
+    const role = roleEl.value;
+    noteEl.textContent = "Testing " + role + "…";
+    resultEl.style.display = "none";
+    gotoChatEl.style.display = "none";
+    sendCmd({op: "test-connection", role: role});
+  }
+
+  const saveBtn = $(p + "save-test");
+  const testBtn = $(p + "test-only");
+  const gotoBtn = $(p + "goto-chat-btn");
+  if (saveBtn) saveBtn.addEventListener("click", doSaveAndTest);
+  if (testBtn) testBtn.addEventListener("click", doTestOnly);
+  if (gotoBtn) gotoBtn.addEventListener("click", () => switchView("chat"));
+
+  // Expose for the state update handler.
+  return {showResult: showResult, noteEl: noteEl, resultEl: resultEl, gotoChatEl: gotoChatEl};
+}
+
+const setupForm = initSetupForm("setup-");
+const guideSetupForm = initSetupForm("guide-setup-");
+
+// Called from window.rd.update when a test result arrives.
+function renderSetupResult(ws) {
+  const tr = ws && ws.last_test_result;
+  if (!tr) return;
+  const ok = tr.ok === true;
+  const text = ok
+    ? "API funktioniert — " + (tr.role || "") + " antwortet" + (tr.detail ? ": " + tr.detail : "")
+    : "Verbindung fehlgeschlagen — " + (tr.role || "") + (tr.detail ? ": " + tr.detail : "");
+  if (setupForm) setupForm.showResult(ok, text);
+  if (guideSetupForm) guideSetupForm.showResult(ok, text);
+}
 </script>
 </body>
 </html>

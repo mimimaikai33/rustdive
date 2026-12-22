@@ -124,7 +124,7 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
             Err(e) => format!("pid={pid} id={} posted=false error={e}", node.id.0),
         },
     );
-    match result {
+    let ok = match result {
         Ok(done) => {
             println!(
                 "Sent {} in {:.1} ms · success {}",
@@ -136,7 +136,12 @@ pub fn run(pid: i32, raw_id: &str, confirm: bool) -> bool {
             eprintln!("Press failed: {e}");
             false
         }
-    }
+    };
+    // The press is over: the "Working…" cursor must not outlive it. The
+    // overlay's own staleness rule would keep it on screen ten more seconds,
+    // and a finished press would look like a running one.
+    let _ = std::fs::remove_file(crate::serve::target_path());
+    ok
 }
 
 /// The node's risk and the policy-aware gate decision.

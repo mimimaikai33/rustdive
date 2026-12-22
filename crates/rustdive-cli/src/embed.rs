@@ -229,7 +229,17 @@ impl Embedder {
         }
 
         // Ollama native. Replies with {"embeddings": [[...]]}.
-        let native = serde_json::json!({ "model": self.endpoint.model, "input": texts });
+        // `keep_alive` pins the model in memory between requests (one hour by
+        // default, see llm::keep_alive): without it every cold ranking pays
+        // the load again. No `num_ctx` here on purpose — an embedding model
+        // keeps its own small context (measured: embeddinggemma loads at 2048
+        // regardless of the server default), and asking for a large window
+        // would only waste memory. Servers that do not know the field ignore
+        // it.
+        let mut native = serde_json::json!({ "model": self.endpoint.model, "input": texts });
+        if let Some(ka) = crate::llm::keep_alive() {
+            native["keep_alive"] = serde_json::json!(ka);
+        }
         let body =
             serde_json::to_string(&native).map_err(|e| Unavailable::BadReply(e.to_string()))?;
 
@@ -267,10 +277,13 @@ impl Embedder {
     fn embed_legacy(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, Unavailable> {
         let mut out = Vec::with_capacity(texts.len());
         for t in texts {
-            let body = serde_json::json!({ "model": self.endpoint.model, "prompt": t }).to_string();
+            let mut body = serde_json::json!({ "model": self.endpoint.model, "prompt": t });
+            if let Some(ka) = crate::llm::keep_alive() {
+                body["keep_alive"] = serde_json::json!(ka);
+            }
             let raw = self
                 .conn
-                .post_json("/api/embeddings", &body)
+                .post_json("/api/embeddings", &body.to_string())
                 .map_err(Unavailable::NoConnection)?;
             let v: serde_json::Value =
                 serde_json::from_str(&raw).map_err(|e| Unavailable::BadReply(e.to_string()))?;

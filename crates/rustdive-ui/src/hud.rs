@@ -688,10 +688,21 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
             format!("Denied · {ms:.0} ms"),
         )
     } else {
-        (
-            format!("Plan stopped at {stop} — {green} of {count} step(s)."),
-            format!("Planner · {stop} · {ms:.0} ms"),
-        )
+        // The summary carries the reason in words when the planner could name
+        // one ("target app is not frontmost — no URL opened"); without it the
+        // stop tag is all there is, and a bare tag explains nothing.
+        let reason = summary
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let text = if reason.is_empty() {
+            format!("Plan stopped at {stop} — {green} of {count} step(s).")
+        } else {
+            let reason: String = reason.chars().take(300).collect();
+            format!("Stopped: {reason} ({green} of {count} step(s) green)")
+        };
+        (text, format!("Planner · {stop} · {ms:.0} ms"))
     };
     if let Some(items) = summary.get("artifacts").and_then(Value::as_array) {
         let mut joined = items
@@ -989,14 +1000,28 @@ fn spawn_work(
             text = outcome.text;
             note = outcome.note;
             speak = outcome.ok && intent::speaks_actions(mode);
-            if !outcome.ok
-                && let Some(run) = planner_fallback(&goal, &[], None, &tx, &trace)
-            {
-                text = run.text;
-                note = run.note;
-                trace.extend(run.trace);
-                resume_out = run.resume;
-                speak = intent::speaks_actions(mode);
+            if !outcome.ok {
+                match planner_fallback(&goal, &[], None, &tx, &trace) {
+                    Some(run) => {
+                        text = run.text;
+                        note = run.note;
+                        trace.extend(run.trace);
+                        resume_out = run.resume;
+                        speak = intent::speaks_actions(mode);
+                    }
+                    None => {
+                        // No summary line reached us — the planner stopped
+                        // before it could report. Say so instead of leaving
+                        // the card on "Working…".
+                        if text.trim().is_empty() {
+                            text = "The planner stopped without a report — nothing was pressed. The journal has the reason.".into();
+                        }
+                        if note.trim().is_empty() {
+                            note = "Planner · no report".into();
+                        }
+                        speak = false;
+                    }
+                }
             }
         } else if let Some(change) = intent::theme_request(&goal) {
             // A colour request is for the card itself: the composer applies it
@@ -1121,15 +1146,28 @@ fn spawn_work(
                     text = outcome.text;
                     note = outcome.note;
                     speak = outcome.ok && intent::speaks_actions(mode);
-                    if !outcome.ok
-                        && allow_planner
-                        && let Some(run) = planner_fallback(&goal, &[], None, &tx, &trace)
-                    {
-                        text = run.text;
-                        note = run.note;
-                        trace.extend(run.trace);
-                        resume_out = run.resume;
-                        speak = intent::speaks_actions(mode);
+                    if !outcome.ok && allow_planner {
+                        match planner_fallback(&goal, &[], None, &tx, &trace) {
+                            Some(run) => {
+                                text = run.text;
+                                note = run.note;
+                                trace.extend(run.trace);
+                                resume_out = run.resume;
+                                speak = intent::speaks_actions(mode);
+                            }
+                            None => {
+                                // No summary line reached us — the planner
+                                // stopped before it could report. Say so
+                                // instead of leaving the card on "Working…".
+                                if text.trim().is_empty() {
+                                    text = "The planner stopped without a report — nothing was pressed. The journal has the reason.".into();
+                                }
+                                if note.trim().is_empty() {
+                                    note = "Planner · no report".into();
+                                }
+                                speak = false;
+                            }
+                        }
                     }
                 }
                 Route::Stop => {
@@ -1732,13 +1770,20 @@ pub fn run() -> std::process::ExitCode {
                     resume_state = resume;
                     if text.trim().is_empty() && trace.is_empty() && note.trim().is_empty() {
                         // Nothing to show (the classifier read plain talk, or
-                        // a step produced no report): the card stays as it is.
+                        // a step produced no report): the card stays as it is —
+                        // but a finished turn must not leave the working label
+                        // standing, or a stopped run looks like a running one.
                         mode = if live && listener.is_some() {
                             "listening"
                         } else {
                             "idle"
                         };
-                        patch(&fenster, &state, |s| s.mode = mode);
+                        patch(&fenster, &state, |s| {
+                            s.mode = mode;
+                            if s.note == "Working…" || s.note == "Planning…" {
+                                s.note = String::new();
+                            }
+                        });
                         continue;
                     }
                     debug(&format!("work speak={speak}: {text}"));
@@ -2354,6 +2399,22 @@ mod tests {
         assert!(text.contains("Planned and done"), "{text}");
         assert!(note.contains("2 model call(s)"), "{note}");
         assert_eq!(trace, vec!["✓ Save".to_string()]);
+    }
+
+    #[test]
+    fn a_stopped_plan_shows_the_reason_in_words() {
+        // The summary carries the reason the planner named; the card must show
+        // it, not a bare stop tag — a stopped run has to read as stopped.
+        let out = "{\"summary\":true,\"goal\":\"x\",\"stop\":\"tree\",\"reason\":\"target app is not frontmost — no URL opened\",\"steps\":1,\"green\":0,\"ms\":500.0}\n";
+        let (text, note, _) = parse_planner_json(out).expect("parsed");
+        assert!(text.contains("not frontmost"), "{text}");
+        assert!(text.contains("Stopped"), "{text}");
+        assert!(note.contains("tree"), "{note}");
+        // Without a reason the stop tag still produces a sentence.
+        let out = "{\"summary\":true,\"goal\":\"x\",\"stop\":\"human-input\",\"steps\":0,\"green\":0,\"ms\":10.0}\n";
+        let (text, _, _) = parse_planner_json(out).expect("parsed");
+        assert!(text.contains("human-input"), "{text}");
+        assert!(!text.trim().is_empty(), "{text}");
     }
 
     #[test]

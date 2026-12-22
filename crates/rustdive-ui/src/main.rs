@@ -379,6 +379,265 @@ fn main() -> std::process::ExitCode {
                             }
                         }
                     }
+                    Cmd::SetKey {
+                        role,
+                        provider,
+                        key,
+                    } => {
+                        // The key goes straight to the Keychain. It is never
+                        // written to the config file, never included in a
+                        // workspace message, and never echoed back to the page.
+                        // The page clears its input field on send; the host
+                        // does not retain the key beyond this call.
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match rustdive::keychain::store(&role, &provider, &key) {
+                            Ok(()) => {
+                                let prov = if provider.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({provider})")
+                                };
+                                ws.note = format!("Key for {role}{prov} stored in the Keychain.");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                // The error from `security` names the service
+                                // and account, never the key.
+                                ws.note = format!("Key not stored: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                        // Drop the key from memory as soon as the store call
+                        // returns; it is not kept in any longer-lived binding.
+                        drop(key);
+                    }
+                    Cmd::TestConnection { role } => {
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.note = format!("Testing {role}…");
+                        let note = ws.note.clone();
+                        ws.push("system", &note, "setting");
+                        drop(ws);
+                        // Resolve the model (which reads the key from the
+                        // Keychain server-side) and make one short round trip.
+                        // The key never transits the page.
+                        let model = match role.as_str() {
+                            "llm" => rustdive::config::resolve_llm().0,
+                            "planner" => rustdive::config::resolve_planner().0,
+                            "decider" => rustdive::config::resolve_decider().0,
+                            "vision" => rustdive::config::resolve_vision().0,
+                            "caption" => rustdive::config::resolve_caption().0,
+                            "embed" => {
+                                let (cfg, _) = rustdive::config::Config::load();
+                                cfg.embed
+                            }
+                            _ => None,
+                        };
+                        let result = match model {
+                            Some(m) => rustdive::llm::test_connection(&m),
+                            None => Err(format!("{role} is not configured")),
+                        };
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match result {
+                            Ok(answer) => {
+                                let detail = answer.chars().take(120).collect::<String>();
+                                ws.note = format!("{role} OK · {detail}");
+                                ws.last_test_result = Some(serde_json::json!({
+                                    "ok": true,
+                                    "role": role,
+                                    "detail": detail,
+                                }));
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                let detail = e.chars().take(200).collect::<String>();
+                                ws.note = format!("{role} failed: {detail}");
+                                ws.last_test_result = Some(serde_json::json!({
+                                    "ok": false,
+                                    "role": role,
+                                    "detail": detail,
+                                }));
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
+                    Cmd::SetModel {
+                        role,
+                        provider,
+                        model,
+                        url,
+                    } => {
+                        // Validated at the bridge and again in
+                        // `set_model_from_ui`. The key is never part of this
+                        // op — it goes through `set-key` into the Keychain.
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match rustdive::config::set_model_from_ui(
+                            &role,
+                            &provider,
+                            &model,
+                            url.as_deref(),
+                        ) {
+                            Ok(what) => {
+                                ws.note = format!("Saved · {what}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                ws.note = format!("Not saved: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
+                    Cmd::SetupModel {
+                        role,
+                        provider,
+                        model,
+                        url,
+                        key,
+                        test,
+                    } => {
+                        // Atomarer Setup-Flow: Config speichern, Key in die
+                        // Keychain, Verbindung testen — in einem Op, damit
+                        // die location.hash-Race-Condition nicht zuschlägt.
+                        // Debug-Ausgaben auf stderr, damit ein still
+                        // scheiternder Schritt sichtbar wird.
+                        // Kein `continue` in diesem Handler: es würde den
+                        // Loop-Takt (fenster.takt) überspringen.
+                        eprintln!("[setup-model] start role={role} provider={provider} model={model} url={url:?} has_key={} test={test}", key.is_some());
+                        let mut step_ok = true;
+                        {
+                            let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+
+                            // Schritt 1: Config speichern (ohne Key).
+                            match rustdive::config::set_model_from_ui(
+                                &role,
+                                &provider,
+                                &model,
+                                url.as_deref(),
+                            ) {
+                                Ok(what) => {
+                                    eprintln!("[setup-model] config saved: {what}");
+                                    ws.note = format!("Saved · {what}");
+                                }
+                                Err(e) => {
+                                    eprintln!("[setup-model] config FAILED: {e}");
+                                    ws.note = format!("Not saved: {e}");
+                                    ws.last_test_result = Some(serde_json::json!({
+                                        "ok": false,
+                                        "role": role,
+                                        "detail": format!("Config nicht gespeichert: {e}"),
+                                    }));
+                                    let note = ws.note.clone();
+                                    ws.push("system", &note, "error");
+                                    step_ok = false;
+                                }
+                            }
+
+                            // Schritt 2: Key in die Keychain (falls angegeben
+                            // und Config-Save erfolgreich).
+                            if step_ok {
+                                if let Some(k) = key.as_deref() {
+                                    match rustdive::keychain::store(&role, &provider, k) {
+                                        Ok(()) => {
+                                            eprintln!("[setup-model] keychain store OK for {role}:{provider}");
+                                            ws.note = format!("Key für {role} gespeichert.");
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[setup-model] keychain FAILED: {e}");
+                                            ws.note = format!("Key nicht gespeichert: {e}");
+                                            ws.last_test_result = Some(serde_json::json!({
+                                                "ok": false,
+                                                "role": role,
+                                                "detail": format!("Keychain: {e}"),
+                                            }));
+                                            let note = ws.note.clone();
+                                            ws.push("system", &note, "error");
+                                            step_ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if step_ok {
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                        }
+
+                        // Schritt 3: Verbindung testen (falls gewünscht und
+                        // vorherige Schritte erfolgreich).
+                        if step_ok && test {
+                            eprintln!("[setup-model] running test_connection for {role}");
+                            let resolved = match role.as_str() {
+                                "llm" => rustdive::config::resolve_llm().0,
+                                "planner" => rustdive::config::resolve_planner().0,
+                                "decider" => rustdive::config::resolve_decider().0,
+                                "vision" => rustdive::config::resolve_vision().0,
+                                "caption" => rustdive::config::resolve_caption().0,
+                                "embed" => {
+                                    let (cfg, _) = rustdive::config::Config::load();
+                                    cfg.embed
+                                }
+                                _ => None,
+                            };
+                            let result = match resolved {
+                                Some(m) => {
+                                    eprintln!("[setup-model] resolved model: url={} model={} provider={} has_key={}", m.url, m.model, m.provider, m.api_key.is_some());
+                                    rustdive::llm::test_connection(&m)
+                                }
+                                None => Err(format!("{role} ist nicht konfiguriert")),
+                            };
+                            let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                            match result {
+                                Ok(answer) => {
+                                    let detail = answer.chars().take(120).collect::<String>();
+                                    eprintln!("[setup-model] test OK: {detail}");
+                                    ws.note = format!("{role} OK · {detail}");
+                                    ws.last_test_result = Some(serde_json::json!({
+                                        "ok": true,
+                                        "role": role,
+                                        "detail": detail,
+                                    }));
+                                    let note = ws.note.clone();
+                                    ws.push("system", &note, "setting");
+                                }
+                                Err(e) => {
+                                    let detail = e.chars().take(200).collect::<String>();
+                                    eprintln!("[setup-model] test FAILED: {detail}");
+                                    ws.note = format!("{role} fehlgeschlagen: {detail}");
+                                    ws.last_test_result = Some(serde_json::json!({
+                                        "ok": false,
+                                        "role": role,
+                                        "detail": detail,
+                                    }));
+                                    let note = ws.note.clone();
+                                    ws.push("system", &note, "error");
+                                }
+                            }
+                        }
+                    }
+                    Cmd::ActivatePreset { preset } => {
+                        // One atomic op: validate + apply + one save, server
+                        // side. No test connection is made here — switching a
+                        // preset only writes configuration; contacting the
+                        // endpoint is the user's explicit later action.
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match rustdive::config::activate_preset(&preset) {
+                            Ok(what) => {
+                                ws.note = format!("Preset activated · {what}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                ws.note = format!("Preset not activated: {e}");
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
                 }
             } else if let Some((pid, goal)) = auftrag(&url) {
                 // Cleared before the run starts, so the same goal cannot be read
@@ -427,15 +686,16 @@ fn plan_for(pid: i32, goal: &str) -> Result<serde_json::Value, String> {
 #[cfg(target_os = "macos")]
 fn settings_json() -> serde_json::Value {
     let (cfg, err) = rustdive::config::Config::load();
-    let mask = |m: &Option<rustdive::config::Model>| -> serde_json::Value {
+    let mask = |m: &Option<rustdive::config::Model>, role: &str| -> serde_json::Value {
         match m {
             Some(m) => serde_json::json!({
                 "url": m.url,
                 "model": m.model,
                 "enabled": m.enabled,
                 "kind": m.kind,
-                "key": m.shown_key(),
-                "has_key": m.api_key.is_some(),
+                "provider": m.provider,
+                "key": m.shown_key_for(role),
+                "has_key": m.api_key.is_some() || rustdive::keychain::exists(role, &m.provider),
             }),
             None => serde_json::Value::Null,
         }
@@ -446,18 +706,33 @@ fn settings_json() -> serde_json::Value {
     let planner_fallback = rustdive::config::resolve_planner_fallback();
     let (decider, _, _) = rustdive::config::resolve_decider();
     serde_json::json!({
-        "embed": mask(&cfg.embed),
-        "llm": mask(&cfg.llm),
-        "planner": mask(&cfg.planner),
-        "decider": mask(&cfg.decider),
-        "vision": mask(&cfg.vision),
-        "caption": mask(&cfg.caption),
+        "embed": mask(&cfg.embed, "embed"),
+        "llm": mask(&cfg.llm, "llm"),
+        "planner": mask(&cfg.planner, "planner"),
+        "decider": mask(&cfg.decider, "decider"),
+        "vision": mask(&cfg.vision, "vision"),
+        "caption": mask(&cfg.caption, "caption"),
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
-        "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
-        "resolved_planner": planner.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model, "provider": m.provider})),
+        "resolved_planner": planner.map(|m| serde_json::json!({"url": m.url, "model": m.model, "provider": m.provider})),
         "resolved_planner_fallback": planner_fallback.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
         "planner_timeout_s": rustdive::config::planner_timeout().as_secs_f64(),
-        "resolved_decider": decider.map(|m| serde_json::json!({"url": m.url, "model": m.model})),
+        "resolved_decider": decider.map(|m| serde_json::json!({"url": m.url, "model": m.model, "provider": m.provider})),
+        "keychain_available": rustdive::keychain::available(),
+        "providers": rustdive::config::PROVIDERS,
+        "roles": rustdive::config::ROLES,
+        "common_models": {
+            "openai": rustdive::config::common_models("openai"),
+            "anthropic": rustdive::config::common_models("anthropic"),
+            "openrouter": rustdive::config::common_models("openrouter"),
+            "ollama": rustdive::config::common_models("ollama"),
+            "openai-compatible": rustdive::config::common_models("openai-compatible"),
+        },
+        "provider_default_urls": {
+            "openai": rustdive::config::provider_default_url("openai"),
+            "anthropic": rustdive::config::provider_default_url("anthropic"),
+            "openrouter": rustdive::config::provider_default_url("openrouter"),
+        },
         "prefs": {
             "instructions": rustdive::config::instructions().unwrap_or_default(),
             "pace": rustdive::config::setting("pace").unwrap_or_else(|| "normal".into()),
@@ -469,6 +744,18 @@ fn settings_json() -> serde_json::Value {
             "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
             "hotkey_hold": rustdive::config::setting("hotkey_hold").unwrap_or_else(|| "off".into()),
         },
+        "presets": cfg
+            .presets
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "roles": p.roles.keys().collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
+        "active_preset": cfg.active_preset.clone(),
         "error": err,
     })
 }
@@ -560,6 +847,66 @@ enum Cmd {
     /// Mark the first-run onboarding as finished. This is a flag of this
     /// window only — it must never open a path to changing model roles.
     OnboardingDone,
+    /// Store an API key in the macOS Keychain for one role and provider.
+    ///
+    /// This is the one controlled exception to the webview lock: the page may
+    /// hand a key to the host, which writes it straight into the Keychain. The
+    /// key never reaches the config file, a log line or the workspace messages.
+    /// Role and provider are validated against fixed allowlists in `cmd()`
+    /// before this variant is constructed — a page cannot name an arbitrary
+    /// Keychain account.
+    SetKey {
+        role: String,
+        provider: String,
+        key: String,
+    },
+    /// Set one model role (role, provider, model name, URL) from the UI setup
+    /// flow. This is the second controlled loosening of the webview lock,
+    /// approved by the project owner for the API-setup flow only. Every field
+    /// is validated against fixed allowlists and shape rules in `cmd()` and
+    /// again in `config::set_model_from_ui` before anything is written. The
+    /// API key is never part of this op. All other locks (the `setting` op
+    /// refusing model roles, the explicit op allowlist) stay in force.
+    SetModel {
+        role: String,
+        provider: String,
+        model: String,
+        url: Option<String>,
+    },
+    /// Test the stored key for one role with a short round trip. The key is
+    /// read from the Keychain here, in the host — it never transits the page.
+    TestConnection {
+        role: String,
+    },
+    /// Atomarer Setup-Flow: setzt Rolle+Provider+Modell+URL in der Config,
+    /// speichert den Key (falls angegeben) in der Keychain und testet die
+    /// Verbindung — alles in EINEM Op.
+    ///
+    /// Warum ein kombinierter Op: die Page sendet Befehle über
+    /// `location.hash`, das der Host alle 50 ms liest und danach leert.
+    /// Mehrere synchrone `sendCmd`-Aufrufe überschreiben sich gegenseitig —
+    /// nur der letzte überlebt. Ein Klick auf "Save & test" muss daher genau
+    /// EINEN Befehl senden. Die Validierung ist identisch zu den Einzel-Ops
+    /// (Allowlists für Rolle/Provider, Modell-Länge/-Zeichen, URL-Schema).
+    /// Der Key geht ausschließlich an `keychain::store`, nie in die Config.
+    SetupModel {
+        role: String,
+        provider: String,
+        model: String,
+        url: Option<String>,
+        key: Option<String>,
+        test: bool,
+    },
+    /// Activate one named model preset from the settings dropdown. The page
+    /// sends only the preset id — never a URL — and the id is shape-validated
+    /// here and resolved against the presets stored in the config file, so
+    /// the page cannot redirect a role at an arbitrary host. One op, one
+    /// hash: no location.hash race. Activation only writes configuration and
+    /// makes no network request; the first contact with an endpoint happens
+    /// when a role is used, which is the user's explicit action.
+    ActivatePreset {
+        preset: String,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -647,6 +994,183 @@ fn cmd(url: &str) -> Option<Cmd> {
         "reset_memory" => Some(Cmd::ResetMemory),
         "refresh" => Some(Cmd::Refresh),
         "onboarding_done" => Some(Cmd::OnboardingDone),
+        // The one controlled exception to the webview lock: a key handoff to
+        // the Keychain. Role and provider are validated against the same
+        // allowlists the CLI uses; the key goes straight to `keychain::store`
+        // in the handler and never reaches the config file or a log line.
+        "set-key" => {
+            let role = json.get("role")?.as_str()?.trim().to_string();
+            let known_role = matches!(
+                role.as_str(),
+                "embed" | "llm" | "planner" | "decider" | "vision" | "caption"
+            );
+            if !known_role {
+                return None;
+            }
+            let provider = json
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !provider.is_empty()
+                && !rustdive::config::PROVIDERS.contains(&provider.as_str())
+            {
+                return None;
+            }
+            let key = json.get("key")?.as_str()?.to_string();
+            // Bound and validate the key here, at the bridge, before it reaches
+            // the handler: no control characters, a sane length, not empty.
+            if key.is_empty()
+                || key.chars().count() > 512
+                || key.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            Some(Cmd::SetKey {
+                role,
+                provider,
+                key,
+            })
+        }
+        "test-connection" => {
+            let role = json.get("role")?.as_str()?.trim().to_string();
+            let known_role = matches!(
+                role.as_str(),
+                "embed" | "llm" | "planner" | "decider" | "vision" | "caption"
+            );
+            if !known_role {
+                return None;
+            }
+            Some(Cmd::TestConnection { role })
+        }
+        // The second controlled loosening of the webview lock: setting one
+        // model role from the UI setup flow. Role and provider are allowlisted;
+        // model is length- and character-bounded; url is scheme-validated and
+        // only honored for ollama/openai-compatible (cloud providers fill their
+        // own well-known URL server-side). The key is never part of this op.
+        // All other locks stay: `setting` still refuses model roles, and the
+        // op allowlist still rejects everything not explicitly listed here.
+        "set-model" => {
+            let role = json.get("role")?.as_str()?.trim().to_string();
+            if !rustdive::config::ROLES.contains(&role.as_str()) {
+                return None;
+            }
+            let provider = json
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !provider.is_empty()
+                && !rustdive::config::PROVIDERS.contains(&provider.as_str())
+            {
+                return None;
+            }
+            let model = json.get("model")?.as_str()?.trim().to_string();
+            if model.is_empty()
+                || model.chars().count() > rustdive::config::MAX_MODEL_NAME
+                || model.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            // URL is optional at the bridge; the server requires it for
+            // ollama/openai-compatible and ignores it for cloud providers.
+            let url = json
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+            if let Some(u) = &url {
+                if u.chars().count() > rustdive::config::MAX_URL
+                    || u.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || (!u.starts_with("http://") && !u.starts_with("https://"))
+                {
+                    return None;
+                }
+            }
+            Some(Cmd::SetModel {
+                role,
+                provider,
+                model,
+                url,
+            })
+        }
+        // Atomarer Setup-Flow: ein Op für Config-Save + Keychain + Test.
+        // Verhindert die location.hash-Race-Condition (siehe Cmd::SetupModel).
+        // Validierung identisch zu set-model + set-key.
+        "setup-model" => {
+            let role = json.get("role")?.as_str()?.trim().to_string();
+            if !rustdive::config::ROLES.contains(&role.as_str()) {
+                return None;
+            }
+            let provider = json
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !provider.is_empty()
+                && !rustdive::config::PROVIDERS.contains(&provider.as_str())
+            {
+                return None;
+            }
+            let model = json.get("model")?.as_str()?.trim().to_string();
+            if model.is_empty()
+                || model.chars().count() > rustdive::config::MAX_MODEL_NAME
+                || model.chars().any(|c| c.is_control())
+            {
+                return None;
+            }
+            let url = json
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+            if let Some(u) = &url {
+                if u.chars().count() > rustdive::config::MAX_URL
+                    || u.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || (!u.starts_with("http://") && !u.starts_with("https://"))
+                {
+                    return None;
+                }
+            }
+            // Key is optional (local Ollama needs none). Same validation as
+            // set-key: non-empty, bounded, no control characters.
+            let key = json
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
+            if let Some(k) = &key {
+                if k.chars().count() > 512 || k.chars().any(|c| c.is_control()) {
+                    return None;
+                }
+            }
+            let test = json
+                .get("test")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            Some(Cmd::SetupModel {
+                role,
+                provider,
+                model,
+                url,
+                key,
+                test,
+            })
+        }
+        // The preset dropdown: one id, nothing else. The id is shape-validated
+        // here and resolved against the config file's presets in the handler —
+        // the page never sends a URL for this op, so it cannot aim a role at
+        // an arbitrary host. All other locks stay in force.
+        "activate-preset" => {
+            let preset = json.get("preset")?.as_str()?.trim().to_string();
+            if !rustdive::config::valid_preset_id(&preset) {
+                return None;
+            }
+            Some(Cmd::ActivatePreset { preset })
+        }
         _ => None,
     }
 }
@@ -664,6 +1188,11 @@ struct Workspace {
     last_plan: Option<serde_json::Value>,
     last_result: Option<serde_json::Value>,
     note: String,
+    /// The outcome of the last connection test from the API setup flow:
+    /// `{"ok": true, "role": "llm", "detail": "..."}` or `{"ok": false, ...}`.
+    /// Shown as a green/red banner in the setup section so a non-technical
+    /// user sees immediately whether the key works.
+    last_test_result: Option<serde_json::Value>,
 }
 
 #[cfg(target_os = "macos")]
@@ -731,6 +1260,7 @@ impl Workspace {
             "last_plan": self.last_plan,
             "last_result": self.last_result,
             "note": self.note,
+            "last_test_result": self.last_test_result,
             "history": journal,
             "settings": settings,
             "workflows": workflows,
@@ -1042,6 +1572,219 @@ mod tests {
     }
 
     #[test]
+    fn set_key_command_parses_with_validated_role_and_provider() {
+        // {"op":"set-key","role":"llm","provider":"openai","key":"sk-dummy"}
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22key%22%3A%22sk-dummy%22%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::SetKey {
+                role: "llm".into(),
+                provider: "openai".into(),
+                key: "sk-dummy".into(),
+            })
+        );
+        // Empty provider is the local/default slot.
+        let no_provider = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22key%22%3A%22sk-dummy%22%7D";
+        assert_eq!(
+            cmd(no_provider),
+            Some(Cmd::SetKey {
+                role: "llm".into(),
+                provider: "".into(),
+                key: "sk-dummy".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn set_key_rejects_unknown_roles_and_providers() {
+        // A page cannot name an arbitrary Keychain account: the role must be
+        // one of the six model roles.
+        let bad_role = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22admin%22%2C%22provider%22%3A%22openai%22%2C%22key%22%3A%22sk-x%22%7D";
+        assert_eq!(cmd(bad_role), None);
+        // The provider must be from the fixed allowlist.
+        let bad_provider = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22evil%22%2C%22key%22%3A%22sk-x%22%7D";
+        assert_eq!(cmd(bad_provider), None);
+        // An empty key is refused at the bridge.
+        let empty_key = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22key%22%3A%22%22%7D";
+        assert_eq!(cmd(empty_key), None);
+        // A missing key field is refused.
+        let no_key = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%7D";
+        assert_eq!(cmd(no_key), None);
+    }
+
+    #[test]
+    fn set_key_does_not_open_a_path_to_changing_model_roles() {
+        // The webview lock: `setting` with a model role key is still refused.
+        // `set-key` is a separate op that only writes to the Keychain — it
+        // cannot change url, model, kind or enabled.
+        assert_eq!(
+            cmd("file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22llm%22%2C%22value%22%3A%22x%22%7D"),
+            None
+        );
+        // set-key carries no url/model fields — even if a page sends them,
+        // they are ignored by the parser.
+        let with_url = "file:///x#rd-cmd:%7B%22op%22%3A%22set-key%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22key%22%3A%22sk-x%22%2C%22url%22%3A%22http%3A%2F%2Fevil.example%22%7D";
+        match cmd(with_url) {
+            Some(Cmd::SetKey { role, provider, key }) => {
+                // Only role, provider and key are captured; url is dropped.
+                assert_eq!(role, "llm");
+                assert_eq!(provider, "openai");
+                assert_eq!(key, "sk-x");
+            }
+            other => panic!("expected SetKey, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_connection_command_parses_with_validated_role() {
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22test-connection%22%2C%22role%22%3A%22llm%22%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::TestConnection {
+                role: "llm".into()
+            })
+        );
+        let bad = "file:///x#rd-cmd:%7B%22op%22%3A%22test-connection%22%2C%22role%22%3A%22admin%22%7D";
+        assert_eq!(cmd(bad), None);
+        let missing = "file:///x#rd-cmd:%7B%22op%22%3A%22test-connection%22%7D";
+        assert_eq!(cmd(missing), None);
+    }
+
+    #[test]
+    fn set_model_command_parses_with_validated_fields() {
+        // {"op":"set-model","role":"llm","provider":"openai","model":"gpt-4o"}
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::SetModel {
+                role: "llm".into(),
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                url: None,
+            })
+        );
+        // With a URL for a local provider.
+        // {"op":"set-model","role":"llm","provider":"ollama","model":"qwen3.5:4b","url":"http://127.0.0.1:11434"}
+        let with_url = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22ollama%22%2C%22model%22%3A%22qwen3.5%3A4b%22%2C%22url%22%3A%22http%3A%2F%2F127.0.0.1%3A11434%22%7D";
+        assert_eq!(
+            cmd(with_url),
+            Some(Cmd::SetModel {
+                role: "llm".into(),
+                provider: "ollama".into(),
+                model: "qwen3.5:4b".into(),
+                url: Some("http://127.0.0.1:11434".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn set_model_rejects_invalid_fields_at_the_bridge() {
+        // Unknown role.
+        let bad_role = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22admin%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%7D";
+        assert_eq!(cmd(bad_role), None);
+        // Unknown provider.
+        let bad_provider = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22evil%22%2C%22model%22%3A%22gpt-4o%22%7D";
+        assert_eq!(cmd(bad_provider), None);
+        // Empty model.
+        let empty_model = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22%22%7D";
+        assert_eq!(cmd(empty_model), None);
+        // Missing model field.
+        let no_model = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%7D";
+        assert_eq!(cmd(no_model), None);
+        // URL without http/https scheme.
+        let bad_url = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22ollama%22%2C%22model%22%3A%22qwen3.5%3A4b%22%2C%22url%22%3A%22127.0.0.1%3A11434%22%7D";
+        assert_eq!(cmd(bad_url), None);
+        // URL with a non-http scheme.
+        let ftp_url = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22ollama%22%2C%22model%22%3A%22qwen3.5%3A4b%22%2C%22url%22%3A%22ftp%3A%2F%2Fhost%22%7D";
+        assert_eq!(cmd(ftp_url), None);
+    }
+
+    #[test]
+    fn set_model_does_not_weaken_other_locks() {
+        // The `setting` op still refuses model roles — the setup-flow
+        // loosening is a separate, explicitly allowlisted op.
+        assert_eq!(
+            cmd("file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22llm%22%2C%22value%22%3A%22x%22%7D"),
+            None
+        );
+        // Unknown ops are still rejected.
+        assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+        // set-model carries no key field — even if sent, it is dropped.
+        let with_key = "file:///x#rd-cmd:%7B%22op%22%3A%22set-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%2C%22key%22%3A%22sk-secret%22%7D";
+        match cmd(with_key) {
+            Some(Cmd::SetModel { role, provider, model, url }) => {
+                assert_eq!(role, "llm");
+                assert_eq!(provider, "openai");
+                assert_eq!(model, "gpt-4o");
+                assert_eq!(url, None);
+                // The key field is not captured by SetModel — it has no key
+                // field at all, so it cannot leak into the config write.
+            }
+            other => panic!("expected SetModel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn setup_model_command_parses_atomically() {
+        // {"op":"setup-model","role":"llm","provider":"openai","model":"gpt-4o","key":"sk-dummy","test":true}
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%2C%22key%22%3A%22sk-dummy%22%2C%22test%22%3Atrue%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::SetupModel {
+                role: "llm".into(),
+                provider: "openai".into(),
+                model: "gpt-4o".into(),
+                url: None,
+                key: Some("sk-dummy".into()),
+                test: true,
+            })
+        );
+        // Without key (local Ollama) and without test flag.
+        let no_key = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22ollama%22%2C%22model%22%3A%22qwen3.5%3A4b%22%2C%22url%22%3A%22http%3A%2F%2F127.0.0.1%3A11434%22%7D";
+        assert_eq!(
+            cmd(no_key),
+            Some(Cmd::SetupModel {
+                role: "llm".into(),
+                provider: "ollama".into(),
+                model: "qwen3.5:4b".into(),
+                url: Some("http://127.0.0.1:11434".into()),
+                key: None,
+                test: true, // defaults to true
+            })
+        );
+    }
+
+    #[test]
+    fn setup_model_rejects_invalid_fields() {
+        // Unknown role.
+        let bad_role = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22admin%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%7D";
+        assert_eq!(cmd(bad_role), None);
+        // Unknown provider.
+        let bad_provider = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22evil%22%2C%22model%22%3A%22gpt-4o%22%7D";
+        assert_eq!(cmd(bad_provider), None);
+        // Empty model.
+        let empty_model = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22%22%7D";
+        assert_eq!(cmd(empty_model), None);
+        // URL without scheme.
+        let bad_url = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22ollama%22%2C%22model%22%3A%22qwen3.5%3A4b%22%2C%22url%22%3A%22127.0.0.1%3A11434%22%7D";
+        assert_eq!(cmd(bad_url), None);
+        // Key with control characters.
+        let bad_key = "file:///x#rd-cmd:%7B%22op%22%3A%22setup-model%22%2C%22role%22%3A%22llm%22%2C%22provider%22%3A%22openai%22%2C%22model%22%3A%22gpt-4o%22%2C%22key%22%3A%22sk%5Cnu0000evil%22%7D";
+        assert_eq!(cmd(bad_key), None);
+    }
+
+    #[test]
+    fn setup_model_does_not_weaken_other_locks() {
+        // The `setting` op still refuses model roles.
+        assert_eq!(
+            cmd("file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22llm%22%2C%22value%22%3A%22x%22%7D"),
+            None
+        );
+        // Unknown ops are still rejected.
+        assert_eq!(cmd("file:///x#rd-cmd:%7B%22op%22%3A%22nope%22%7D"), None);
+    }
+
+    #[test]
     fn workspace_state_is_bounded_and_pending_is_keyed() {
         let mut ws = Workspace::default();
         for i in 0..120 {
@@ -1063,5 +1806,56 @@ mod tests {
         assert_eq!(entkodiere("50%"), "50%");
         assert_eq!(entkodiere("%zz"), "%zz");
         assert_eq!(entkodiere("a+b"), "a b");
+    }
+
+    #[test]
+    fn activate_preset_parses_only_a_well_shaped_id() {
+        // {"op":"activate-preset","preset":"macbook-local"}
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22macbook-local%22%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::ActivatePreset {
+                preset: "macbook-local".into()
+            })
+        );
+        // {"op":"activate-preset","preset":"dgx-spark-deepseek"}
+        let dgx = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22dgx-spark-deepseek%22%7D";
+        assert_eq!(
+            cmd(dgx),
+            Some(Cmd::ActivatePreset {
+                preset: "dgx-spark-deepseek".into()
+            })
+        );
+        // Malformed ids never reach the handler.
+        // {"op":"activate-preset","preset":"MacBook"}
+        let upper = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22MacBook%22%7D";
+        assert_eq!(cmd(upper), None);
+        // {"op":"activate-preset","preset":"a b"}
+        let space = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22a%20b%22%7D";
+        assert_eq!(cmd(space), None);
+        // {"op":"activate-preset"} — no id at all.
+        let missing = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%7D";
+        assert_eq!(cmd(missing), None);
+        // An id past the bound.
+        let long = format!(
+            "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22{}%22%7D",
+            "x".repeat(65)
+        );
+        assert_eq!(cmd(&long), None);
+    }
+
+    #[test]
+    fn activate_preset_carries_no_url() {
+        // Even when a page smuggles a url field along, the parser captures
+        // only the preset id — the host resolves endpoints from the config
+        // file, so the page cannot aim a role at an arbitrary host.
+        // {"op":"activate-preset","preset":"macbook-local","url":"http://evil.example"}
+        let with_url = "file:///x#rd-cmd:%7B%22op%22%3A%22activate-preset%22%2C%22preset%22%3A%22macbook-local%22%2C%22url%22%3A%22http%3A%2F%2Fevil.example%22%7D";
+        match cmd(with_url) {
+            Some(Cmd::ActivatePreset { preset }) => {
+                assert_eq!(preset, "macbook-local");
+            }
+            other => panic!("expected ActivatePreset, got {other:?}"),
+        }
     }
 }

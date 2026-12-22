@@ -15,6 +15,161 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+/// The `curl` binary every macOS ships. Cloud providers speak HTTPS, and this
+/// workspace has no TLS stack — adding one would mean a tree of foreign crates
+/// the project refuses. `curl` is the one TLS-capable HTTP client that is
+/// always present, the same way `/usr/bin/fm` is always the path to Apple's
+/// on-device model. Local and tailnet endpoints keep using `Conn`, which is
+/// faster (keep-alive, no process spawn); only `https://` URLs go through
+/// `curl`.
+const CURL: &str = "/usr/bin/curl";
+
+/// POSTs a JSON body to an HTTPS URL through `curl` and returns the reply body.
+///
+/// `headers` are extra request headers (`x-api-key`, `anthropic-version`, …);
+/// the caller builds them per provider. The key never appears in an error
+/// message: `curl` errors name the URL and the status, and the response body
+/// is truncated before it reaches a caller that might log it.
+///
+/// Why a process spawn per call and not a kept connection: cloud round trips
+/// are 500–2000 ms, dominated by the provider, not by the 5 ms `curl` needs to
+/// start. The keep-alive `Conn` matters for local endpoints answering in
+/// single-digit milliseconds; for cloud endpoints the spawn is noise.
+pub fn https_post(
+    url: &str,
+    body: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<String, String> {
+    if !std::path::Path::new(CURL).exists() {
+        return Err("curl is not available at /usr/bin/curl".into());
+    }
+    if !url.starts_with("https://") {
+        return Err(format!("https_post needs an https:// URL, got {url:?}"));
+    }
+    let mut cmd = std::process::Command::new(CURL);
+    cmd.args([
+        "-sS",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json",
+        "--max-time",
+        &timeout.as_secs_f64().ceil().to_string(),
+        "--data-binary",
+        "@-",
+    ]);
+    for (name, value) in headers {
+        // Header injection: a value with CR/LF could smuggle a second header.
+        // Keys come from the Keychain and are validated on store, but the
+        // check belongs here too — this is the last line before the wire.
+        if value.chars().any(|c| c.is_control()) {
+            return Err(format!("header {name} contains control characters"));
+        }
+        cmd.arg("-H").arg(format!("{name}: {value}"));
+    }
+    cmd.arg(url);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("curl did not start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // The body goes through stdin (`--data-binary @-`), not argv: a body
+        // with a screenshot is far too large for the process list, and stdin
+        // is not recorded anywhere.
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        // curl error messages name the URL and the OS error, never headers.
+        return Err(format!(
+            "curl: {}",
+            err.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    // curl -sS does not surface the HTTP status on stdout. A provider error
+    // (401, 429, 500) arrives as a JSON body with an `error` field; the caller
+    // parses it. We prefix nothing — the body is the reply.
+    Ok(text)
+}
+
+/// POSTs with the HTTP status code, for callers that need to distinguish
+/// 401 (bad key) from 429 (rate limit) from 500 (provider down).
+///
+/// Uses `-w` to append the status code to the output, separated by a newline
+/// the body cannot contain (JSON has no raw newlines outside strings, and
+/// those are escaped).
+pub fn https_post_status(
+    url: &str,
+    body: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<(u16, String), String> {
+    if !std::path::Path::new(CURL).exists() {
+        return Err("curl is not available at /usr/bin/curl".into());
+    }
+    if !url.starts_with("https://") {
+        return Err(format!("https_post_status needs an https:// URL, got {url:?}"));
+    }
+    let mut cmd = std::process::Command::new(CURL);
+    cmd.args([
+        "-sS",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-H",
+        "Accept: application/json",
+        "--max-time",
+        &timeout.as_secs_f64().ceil().to_string(),
+        "--data-binary",
+        "@-",
+        "-w",
+        "\n%{http_code}",
+    ]);
+    for (name, value) in headers {
+        if value.chars().any(|c| c.is_control()) {
+            return Err(format!("header {name} contains control characters"));
+        }
+        cmd.arg("-H").arg(format!("{name}: {value}"));
+    }
+    cmd.arg(url);
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("curl did not start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "curl: {}",
+            err.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    // The last line is the status code curl appended via -w.
+    let Some((body, status_line)) = text.rsplit_once('\n') else {
+        return Ok((0, text));
+    };
+    let status = status_line.trim().parse::<u16>().unwrap_or(0);
+    Ok((status, body.to_string()))
+}
+
 /// An open connection to an HTTP/1.1 service.
 pub struct Conn {
     stream: TcpStream,
@@ -801,5 +956,52 @@ mod tests {
         let r = c.post_json("/x", "{}");
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("503"));
+    }
+
+    // ---------------------------------------------------- https via curl
+
+    #[test]
+    fn https_post_refuses_a_non_https_url() {
+        let r = https_post(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "{}",
+            &[],
+            Duration::from_secs(2),
+        );
+        assert!(r.is_err());
+        assert!(
+            r.unwrap_err().contains("https"),
+            "a plain-http URL must be refused by the https transport"
+        );
+    }
+
+    #[test]
+    fn https_post_status_refuses_a_non_https_url() {
+        let r = https_post_status("http://example.com/x", "{}", &[], Duration::from_secs(2));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn https_post_refuses_header_values_with_control_characters() {
+        // Header injection: a value with CR/LF could smuggle a second header
+        // past curl. The check fires before any process is spawned.
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer sk-test\r\nX-Evil: 1".to_string()),
+        ];
+        let r = https_post("https://api.openai.com/v1/chat/completions", "{}", &headers, Duration::from_secs(2));
+        assert!(r.is_err());
+        assert!(
+            r.unwrap_err().contains("control"),
+            "control characters in a header value must be refused"
+        );
+    }
+
+    #[test]
+    fn https_post_status_refuses_header_values_with_control_characters() {
+        let headers = vec![
+            ("x-api-key".to_string(), "sk-ant\u{0}test".to_string()),
+        ];
+        let r = https_post_status("https://api.anthropic.com/v1/messages", "{}", &headers, Duration::from_secs(2));
+        assert!(r.is_err());
     }
 }

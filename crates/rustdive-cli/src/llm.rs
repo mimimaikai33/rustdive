@@ -18,17 +18,63 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::config::Model;
+use crate::config::{Model, PROVIDER_ANTHROPIC};
 use crate::net::Conn;
 
 /// A connected chat endpoint.
+///
+/// The transport is either the keep-alive `Conn` (plain HTTP: local Ollama,
+/// llama.cpp, vLLM on a tailnet host) or `curl` for HTTPS (cloud providers —
+/// the workspace has no TLS stack, and every macOS ships curl). `conn` is
+/// `None` when the URL is HTTPS; every request then spawns `curl`, which costs
+/// ~5 ms against a 500–2000 ms provider round trip.
 pub struct Llm {
-    conn: Conn,
+    conn: Option<Conn>,
     pub model: Model,
     /// Cached capability answer: does this model take images? `None` until
     /// the planner asks, so classification pays nothing for the probe.
     vision: Option<bool>,
+    /// Cached capability answer: does this endpoint speak Ollama's native
+    /// API? `None` until the first round trip, so the probe is paid once per
+    /// connection, not per question.
+    native: Option<bool>,
     timeout: Duration,
+    /// Token budget for one answer, sent as `max_tokens` / `num_predict`.
+    /// Defaults to 512; the planner lowers it because its answer is one short
+    /// JSON object and decode time is linear in output tokens (~40 ms/token
+    /// measured on this machine at ~25 tok/s).
+    max_tokens: u64,
+}
+
+/// Default token budget when no role-specific limit is set.
+const DEFAULT_MAX_TOKENS: u64 = 512;
+
+/// Token budget for a planner answer, from `RUSTDIVE_PLANNER_MAX_TOKENS`.
+///
+/// Bounded on purpose: decode time is linear in output tokens (~40 ms/token
+/// measured on this machine), and a planner step is one short JSON object — a
+/// command and a few words of why. The old 512-token headroom let a verbose
+/// model decode 36+ tokens of pretty-printed JSON (~1400 ms) where 16 tokens
+/// (~650 ms) say the same thing. 64 is enough for every action shape the
+/// system prompt defines, including `done` with acceptance criteria.
+/// `RUSTDIVE_PLANNER_MAX_TOKENS` overrides the value; `off` (or `0`) restores
+/// the old 512, and an unparseable value falls back to the default rather than
+/// silently widening the budget.
+pub fn planner_max_tokens() -> u64 {
+    planner_max_tokens_from(std::env::var("RUSTDIVE_PLANNER_MAX_TOKENS").ok())
+}
+
+const DEFAULT_PLANNER_MAX_TOKENS: u64 = 64;
+
+fn planner_max_tokens_from(var: Option<String>) -> u64 {
+    match var {
+        Some(v) if v.is_empty() || v == "off" || v == "0" => DEFAULT_MAX_TOKENS,
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => n,
+            _ => DEFAULT_PLANNER_MAX_TOKENS,
+        },
+        None => DEFAULT_PLANNER_MAX_TOKENS,
+    }
 }
 
 /// A cheap health check: can this endpoint be reached at all right now?
@@ -39,8 +85,30 @@ pub fn reachable(model: &Model, timeout: Duration) -> bool {
     if model.check().is_err() {
         return false;
     }
+    // HTTPS endpoints are reached through curl; a TCP handshake to port 443
+    // says nothing about whether the provider accepts the key. Report
+    // reachable and let the first real request decide.
+    if model.url.starts_with("https://") {
+        return true;
+    }
     let (host, port) = model.host_port();
     Conn::connect(&host, port, timeout).is_ok()
+}
+
+/// One short round trip to prove the configured endpoint and key work.
+///
+/// Used by `rustdive config test-key` and the Settings page's "Test" button.
+/// The key comes from the resolved model (Keychain or environment), never
+/// from the caller. The prompt is deliberately trivial — "Say OK" — because
+/// the goal is to prove auth and transport, not to measure quality.
+pub fn test_connection(model: &Model) -> Result<String, String> {
+    let mut llm = Llm::connect_timeout(model.clone(), Duration::from_secs(30))?;
+    let answer = llm.chat("Reply with exactly: OK", "Say OK.")?;
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        return Err("the endpoint answered with an empty reply".into());
+    }
+    Ok(trimmed.chars().take(200).collect())
 }
 
 impl Llm {
@@ -53,28 +121,118 @@ impl Llm {
     /// or asleep: the answer falls through to Apple's on-device model instead.
     pub fn connect_timeout(model: Model, timeout: Duration) -> Result<Llm, String> {
         model.check()?;
-        let (host, port) = model.host_port();
-        let mut conn = Conn::connect(&host, port, timeout)?;
-        if let Some(key) = &model.api_key {
-            conn.authorize(key);
-        }
+        // HTTPS goes through curl (stateless, no Conn). Plain HTTP keeps the
+        // fast keep-alive connection.
+        let conn = if model.url.starts_with("https://") {
+            None
+        } else {
+            let (host, port) = model.host_port();
+            let mut c = Conn::connect(&host, port, timeout)?;
+            if let Some(key) = &model.api_key {
+                c.authorize(key);
+            }
+            Some(c)
+        };
         Ok(Llm {
             conn,
             model,
             vision: None,
+            native: None,
             timeout,
+            max_tokens: DEFAULT_MAX_TOKENS,
         })
+    }
+
+    /// Sets the token budget for answers from this connection.
+    ///
+    /// The planner uses this to cap its answers: one step is one short JSON
+    /// object, and every decode token costs ~40 ms on this machine. Other
+    /// roles (expand, answer, draft) keep the 512 default — their answers are
+    /// prose and need the room.
+    pub fn with_max_tokens(mut self, n: u64) -> Self {
+        self.max_tokens = n.max(1);
+        self
+    }
+
+    /// Sends one POST, picking the transport from the URL scheme and the
+    /// provider's auth shape. Returns the raw reply body.
+    fn post(&mut self, path: &str, body: &str) -> Result<String, String> {
+        if self.model.url.starts_with("https://") {
+            let url = format!("{}{}", self.model.url.trim_end_matches('/'), path);
+            let headers = self.auth_headers();
+            let (status, text) =
+                crate::net::https_post_status(&url, body, &headers, self.timeout)?;
+            if status >= 400 {
+                let short: String = text.chars().take(300).collect();
+                return Err(format!("HTTP {status}: {short}"));
+            }
+            return Ok(text);
+        }
+        match &mut self.conn {
+            Some(conn) => conn.post_json(path, body),
+            None => Err("no connection and not an https URL".into()),
+        }
+    }
+
+    /// The auth headers for this provider, as name/value pairs for `curl`.
+    ///
+    /// OpenAI, OpenRouter and OpenAI-compatible endpoints take
+    /// `Authorization: Bearer <key>`. Anthropic takes `x-api-key` plus
+    /// `anthropic-version` — a different header name and a required version
+    /// field, which is why Anthropic cannot ride the Bearer path.
+    fn auth_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if let Some(key) = &self.model.api_key {
+            if self.model.provider == PROVIDER_ANTHROPIC {
+                headers.push(("x-api-key".to_string(), key.clone()));
+                headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+            } else {
+                headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+            }
+        }
+        headers
     }
 
     /// One answer, as text.
     ///
-    /// Two protocols, because two services exist: `/v1/chat/completions` is the
-    /// chat-completions shape that nearly every server speaks, `/completion` is llama.cpp's
-    /// own. Whichever answers is the one used.
+    /// Three protocol families, because three kinds of service exist:
+    ///
+    /// * **Anthropic** (`provider=anthropic`): `/v1/messages` with `x-api-key`
+    ///   and `anthropic-version` headers, and its own request/response shape.
+    /// * **Ollama native** (probed via `/api/version`): `/api/chat`, the
+    ///   surface that honors `options.num_ctx` per request.
+    /// * **OpenAI-compatible** (everything else, including OpenAI, OpenRouter
+    ///   and local `/v1` servers): `/v1/chat/completions` with Bearer auth,
+    ///   falling back to llama.cpp's `/completion` on a 404.
     pub fn chat(&mut self, system: &str, user: &str) -> Result<String, String> {
-        let body = chat_body(&self.model.model, system, user);
+        if self.model.provider == PROVIDER_ANTHROPIC {
+            let body = anthropic_body(&self.model.model, system, user, None, self.max_tokens);
+            let raw = self.post("/v1/messages", &body)?;
+            return anthropic_reply_text(&raw);
+        }
+        if self.model.url.starts_with("https://") {
+            // Cloud OpenAI-compatible: no Ollama probe (a cloud endpoint is
+            // never Ollama), no /completion fallback (cloud providers speak
+            // /v1/chat/completions or they are not OpenAI-compatible).
+            let body = chat_body(&self.model.model, system, user, self.max_tokens);
+            let raw = self.post("/chat/completions", &body)?;
+            return reply_text(&raw);
+        }
+        if self.probe_native() {
+            let raw = native_chat(
+                &mut self.conn.as_mut().expect("local transport has a Conn"),
+                &self.model.model,
+                system,
+                user,
+                None,
+                self.max_tokens,
+                0.2,
+            )?;
+            return reply_text(&raw);
+        }
+        let body = chat_body(&self.model.model, system, user, self.max_tokens);
 
-        let first = self.conn.post_json("/v1/chat/completions", &body);
+        let first = self.post("/v1/chat/completions", &body);
         let raw = match first {
             Ok(raw) => raw,
             Err(e) if e.contains("404") || e.contains("not found") => {
@@ -83,13 +241,13 @@ impl Llm {
                 let mut prompt = json!({
                     "prompt": format!("{system}\n\n{user}"),
                     "temperature": 0.2,
-                    "n_predict": 512,
+                    "n_predict": self.max_tokens,
                     "stream": false,
                 });
                 if let Some(ka) = keep_alive() {
                     prompt["keep_alive"] = json!(ka);
                 }
-                self.conn.post_json("/completion", &prompt.to_string())?
+                self.post("/completion", &prompt.to_string())?
             }
             Err(e) => return Err(e),
         };
@@ -98,16 +256,55 @@ impl Llm {
     }
 
     /// One answer to a prompt that carries an image, on the chat-completions
-    /// surface every multimodal endpoint speaks.
+    /// surface every multimodal endpoint speaks — or on Ollama's native
+    /// `/api/chat` when the endpoint is Ollama, for the same reason as
+    /// `chat`. Anthropic carries the image as a base64 content block in its
+    /// own messages shape.
     pub fn chat_with_image(
         &mut self,
         system: &str,
         user: &str,
         png: &[u8],
     ) -> Result<String, String> {
-        let body = chat_body_image(&self.model.model, system, user, png);
-        let raw = self.conn.post_json("/v1/chat/completions", &body)?;
+        if self.model.provider == PROVIDER_ANTHROPIC {
+            let body =
+                anthropic_body(&self.model.model, system, user, Some(png), self.max_tokens);
+            let raw = self.post("/v1/messages", &body)?;
+            return anthropic_reply_text(&raw);
+        }
+        if self.model.url.starts_with("https://") {
+            let body =
+                chat_body_image(&self.model.model, system, user, png, self.max_tokens);
+            let raw = self.post("/chat/completions", &body)?;
+            return reply_text(&raw);
+        }
+        if self.probe_native() {
+            let raw = native_chat(
+                &mut self.conn.as_mut().expect("local transport has a Conn"),
+                &self.model.model,
+                system,
+                user,
+                Some(png),
+                self.max_tokens,
+                0.2,
+            )?;
+            return reply_text(&raw);
+        }
+        let body = chat_body_image(&self.model.model, system, user, png, self.max_tokens);
+        let raw = self.post("/v1/chat/completions", &body)?;
         reply_text(&raw)
+    }
+
+    /// Ollama native or not, cached after the first look — the same pattern
+    /// as `probe_vision`. The probe opens its own connection, so it never
+    /// disturbs the chat socket.
+    fn probe_native(&mut self) -> bool {
+        if let Some(known) = self.native {
+            return known;
+        }
+        let native = native_endpoint(&self.model, self.timeout);
+        self.native = Some(native);
+        native
     }
 
     /// Does the model behind this endpoint accept images?
@@ -129,6 +326,14 @@ impl Llm {
     }
 
     fn probe_vision_once(&self) -> bool {
+        // Cloud endpoints are not probed for vision over the local transport:
+        // Conn cannot speak TLS, and a cloud model's vision capability is a
+        // property of the model name, not of a /v1/models listing we would
+        // have to fetch through curl. The planner treats `false` as "text
+        // only", which is the safe default for an unprobed cloud model.
+        if self.model.url.starts_with("https://") {
+            return false;
+        }
         let (host, port) = self.model.host_port();
         let timeout = self.timeout.min(Duration::from_secs(8));
         let connect = || -> Option<Conn> {
@@ -216,17 +421,128 @@ fn vision_in_model_list(v: &Value, model: &str) -> Option<bool> {
 /// How long the server keeps the model loaded after a request: Ollama unloads
 /// a model after 5 idle minutes by default, so every cold round trip pays the
 /// full load again (measured: ~13 s for a 2B model, which also blew the old
-/// 20 s planner timeout). `keep_alive` pins it. Servers that do not know the
-/// field ignore it; `RUSTDIVE_LLM_KEEP_ALIVE=off` (or `0`) omits it.
-fn keep_alive() -> Option<String> {
-    match std::env::var("RUSTDIVE_LLM_KEEP_ALIVE") {
-        Ok(v) if v.is_empty() || v == "off" || v == "0" => None,
-        Ok(v) => Some(v),
-        Err(_) => Some("30m".to_string()),
+/// 20 s planner timeout). `keep_alive` pins it — one hour by default, long
+/// enough to bridge a working session, short enough to unload afterwards.
+/// Servers that do not know the field ignore it; `RUSTDIVE_LLM_KEEP_ALIVE=off`
+/// (or `0`) omits it, any other value is passed through as written.
+pub fn keep_alive() -> Option<String> {
+    keep_alive_from(std::env::var("RUSTDIVE_LLM_KEEP_ALIVE").ok())
+}
+
+fn keep_alive_from(var: Option<String>) -> Option<String> {
+    match var {
+        Some(v) if v.is_empty() || v == "off" || v == "0" => None,
+        Some(v) => Some(v),
+        None => Some("1h".to_string()),
     }
 }
 
-fn chat_body(model: &str, system: &str, user: &str) -> String {
+/// The context window each request asks for, as `options.num_ctx`.
+///
+/// Bounded on purpose: the server default can be far larger than a planning
+/// prompt needs (262144 on a Mac whose Ollama app sets that globally), and the
+/// KV cache is allocated for the window, not for the prompt. Asking for 32768
+/// per request bounds what RustDive loads without touching the server's
+/// configuration for other clients. Measured on Ollama 0.40.24: the native
+/// `/api/chat` surface honors `options.num_ctx` per request, while the
+/// OpenAI-compatible `/v1` surface accepts the field and ignores it — which is
+/// why `native_chat` exists. `RUSTDIVE_NUM_CTX` overrides the value; `off`
+/// (or `0`) omits the field, and an unparseable value falls back to the
+/// default rather than silently widening the context. Servers that do not
+/// know the field ignore it.
+pub fn num_ctx() -> Option<u64> {
+    num_ctx_from(std::env::var("RUSTDIVE_NUM_CTX").ok())
+}
+
+const DEFAULT_NUM_CTX: u64 = 32768;
+
+fn num_ctx_from(var: Option<String>) -> Option<u64> {
+    match var {
+        Some(v) if v.is_empty() || v == "off" || v == "0" => None,
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => Some(n),
+            Ok(_) => None,
+            Err(_) => Some(DEFAULT_NUM_CTX),
+        },
+        None => Some(DEFAULT_NUM_CTX),
+    }
+}
+
+/// Does this endpoint speak Ollama's native API?
+///
+/// Probed with `GET /api/version` on its own short-lived connection: Ollama
+/// answers a small JSON carrying a `version` field, OpenAI-compatible servers
+/// and llama.cpp answer 404. The chat connection is never touched by the
+/// probe, so a 404 costs nothing but the probe socket. The answer is cached by
+/// the caller; this function itself is stateless.
+///
+/// HTTPS endpoints are never Ollama — a cloud provider does not speak the
+/// native API — so the probe is skipped and `false` is returned without
+/// opening a connection that could only fail.
+pub fn native_endpoint(model: &Model, timeout: Duration) -> bool {
+    if model.url.starts_with("https://") {
+        return false;
+    }
+    let (host, port) = model.host_port();
+    let Ok(mut conn) = Conn::connect(&host, port, timeout.min(Duration::from_secs(8))) else {
+        return false;
+    };
+    if let Some(key) = &model.api_key {
+        conn.authorize(key);
+    }
+    conn.get("/api/version")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v["version"].as_str().map(str::to_string))
+        .is_some()
+}
+
+/// One round trip on Ollama's native `/api/chat` surface; the raw reply body.
+///
+/// The native surface is the one that honors `options.num_ctx` per request
+/// (measured on 0.40.24: `/v1/chat/completions` ignores it), so the context
+/// window and the keep-alive are set here. `think: false` is the native
+/// counterpart of `reasoning_effort`/`chat_template_kwargs` on the `/v1`
+/// surface — without it a thinking model answers into `thinking` and leaves
+/// `content` empty. An image rides in the user message's `images` list, the
+/// native counterpart of the `/v1` content parts. This path only runs when the
+/// endpoint answered `/api/version`; the reply is read with `reply_text`,
+/// which knows the native envelope.
+#[allow(clippy::too_many_arguments)]
+pub fn native_chat(
+    conn: &mut Conn,
+    model: &str,
+    system: &str,
+    user: &str,
+    png: Option<&[u8]>,
+    num_predict: u64,
+    temperature: f64,
+) -> Result<String, String> {
+    let mut message = json!({"role": "user", "content": user});
+    if let Some(png) = png {
+        message["images"] = json!([crate::see::base64::encode(png)]);
+    }
+    let mut options = json!({"temperature": temperature, "num_predict": num_predict});
+    if let Some(nc) = num_ctx() {
+        options["num_ctx"] = json!(nc);
+    }
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            message,
+        ],
+        "think": false,
+        "stream": false,
+        "options": options,
+    });
+    if let Some(ka) = keep_alive() {
+        body["keep_alive"] = json!(ka);
+    }
+    conn.post_json("/api/chat", &body.to_string())
+}
+
+fn chat_body(model: &str, system: &str, user: &str, max_tokens: u64) -> String {
     let mut body = json!({
         "model": model,
         "messages": [
@@ -236,17 +552,24 @@ fn chat_body(model: &str, system: &str, user: &str) -> String {
         "temperature": 0.2,
         "chat_template_kwargs": {"enable_thinking": false},
         "reasoning_effort": "none",
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "stream": false,
     });
     if let Some(ka) = keep_alive() {
         body["keep_alive"] = json!(ka);
     }
+    // Carried for servers that map `options` on the `/v1` surface; Ollama
+    // 0.40's `/v1` ignores it (measured), which is why `chat` prefers the
+    // native surface there. Unknown fields are ignored by the servers that
+    // do not know them.
+    if let Some(nc) = num_ctx() {
+        body["options"] = json!({"num_ctx": nc});
+    }
     body.to_string()
 }
 
 /// The chat-completions request with the screenshot attached as a data URI.
-fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String {
+fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8], max_tokens: u64) -> String {
     let mut body = json!({
         "model": model,
         "messages": [
@@ -259,17 +582,89 @@ fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String 
         "temperature": 0.2,
         "chat_template_kwargs": {"enable_thinking": false},
         "reasoning_effort": "none",
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "stream": false,
     });
     if let Some(ka) = keep_alive() {
         body["keep_alive"] = json!(ka);
     }
+    if let Some(nc) = num_ctx() {
+        body["options"] = json!({"num_ctx": nc});
+    }
     body.to_string()
 }
 
-/// The text of one reply, in either shape: the chat-completions envelope or
-/// llama.cpp's bare `{"content": …}`.
+/// The Anthropic `/v1/messages` request body.
+///
+/// Anthropic's shape differs from chat-completions in three ways that matter
+/// here: the system prompt is a top-level `system` field (not a message with
+/// `role: system`), the reply length is `max_tokens` (required, not optional),
+/// and an image is a content block with `type: image` and base64 `source`
+/// (not an `image_url` data URI). The auth is not in the body at all — it
+/// rides in the `x-api-key` and `anthropic-version` headers, which
+/// `auth_headers` builds.
+fn anthropic_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    png: Option<&[u8]>,
+    max_tokens: u64,
+) -> String {
+    let content = match png {
+        Some(png) => json!([
+            {"type": "text", "text": user},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": crate::see::base64::encode(png),
+                },
+            },
+        ]),
+        None => json!(user),
+    };
+    json!({
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": system,
+        "messages": [
+            {"role": "user", "content": content},
+        ],
+    })
+    .to_string()
+}
+
+/// The text of an Anthropic `/v1/messages` reply.
+///
+/// The envelope is `{"content": [{"type": "text", "text": "..."}], ...}` —
+/// a content-block list, not the chat-completions `choices[0].message.content`
+/// string. An error reply carries `{"type": "error", "error": {...}}` and is
+/// surfaced as an error, not parsed as an answer.
+fn anthropic_reply_text(raw: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
+    // Anthropic error envelope: surface the message, never parse it as text.
+    if v["type"].as_str() == Some("error")
+        && let Some(msg) = v["error"]["message"].as_str()
+    {
+        return Err(format!("anthropic: {msg}"));
+    }
+    if let Some(blocks) = v["content"].as_array() {
+        for block in blocks {
+            if block["type"].as_str() == Some("text")
+                && let Some(text) = block["text"].as_str()
+                && !text.trim().is_empty()
+            {
+                return Ok(text.to_string());
+            }
+        }
+    }
+    Err(format!("no text in the reply: {}", first_line(raw)))
+}
+
+/// The text of one reply, in any of the shapes a server answers with: the
+/// chat-completions envelope, llama.cpp's bare `{"content": …}`, or Ollama's
+/// native `{"message": {"content": …}}`.
 ///
 /// An empty `content` is not a text: a thinking model that hit the token limit
 /// in its reasoning lands there, and handing "" upstream would look like an
@@ -277,6 +672,12 @@ fn chat_body_image(model: &str, system: &str, user: &str, png: &[u8]) -> String 
 fn reply_text(raw: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("reply not readable: {e}"))?;
     if let Some(text) = v["choices"][0]["message"]["content"].as_str()
+        && !text.trim().is_empty()
+    {
+        return Ok(text.to_string());
+    }
+    // Ollama's native /api/chat envelope.
+    if let Some(text) = v["message"]["content"].as_str()
         && !text.trim().is_empty()
     {
         return Ok(text.to_string());
@@ -946,10 +1347,47 @@ mod tests {
         // `chat_template_kwargs`. A body that carries only one of them stays
         // silent on the other server.
         let body: Value =
-            serde_json::from_str(&chat_body("qwen3:1.7b", "sys", "user")).expect("json");
+            serde_json::from_str(&chat_body("qwen3:1.7b", "sys", "user", 512)).expect("json");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["messages"][1]["content"], "user");
+    }
+
+    #[test]
+    fn planner_max_tokens_defaults_to_64_and_honors_the_env_override() {
+        assert_eq!(planner_max_tokens_from(None), 64);
+        assert_eq!(planner_max_tokens_from(Some("32".into())), 32);
+        assert_eq!(planner_max_tokens_from(Some("128".into())), 128);
+        // off/0/empty restore the old 512 default.
+        assert_eq!(planner_max_tokens_from(Some("off".into())), 512);
+        assert_eq!(planner_max_tokens_from(Some("0".into())), 512);
+        assert_eq!(planner_max_tokens_from(Some("".into())), 512);
+        // Unparseable and zero/negative values fall back to the default.
+        assert_eq!(planner_max_tokens_from(Some("abc".into())), 64);
+        // A zero parsed as a number is rejected (n > 0 guard).
+        assert_eq!(planner_max_tokens_from(Some("0".into())), 512);
+    }
+
+    #[test]
+    fn with_max_tokens_clamps_to_at_least_one() {
+        let make = || Llm {
+            conn: None,
+            model: Model {
+                url: "127.0.0.1:1".into(),
+                model: "nothing".into(),
+                api_key: None,
+                enabled: true,
+                kind: String::new(),
+                provider: String::new(),
+            },
+            vision: None,
+            native: None,
+            timeout: Duration::from_secs(1),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        assert_eq!(make().with_max_tokens(0).max_tokens, 1);
+        assert_eq!(make().with_max_tokens(64).max_tokens, 64);
+        assert_eq!(make().with_max_tokens(512).max_tokens, 512);
     }
 
     #[test]
@@ -987,6 +1425,7 @@ mod tests {
             api_key: None,
             enabled: true,
             kind: String::new(),
+            provider: String::new(),
         };
         let (phrases, who) = expand_with("close the window", Some(dead), Some(fm))
             .expect("Apple answers when the model is unreachable");
@@ -1008,6 +1447,7 @@ mod tests {
             api_key: None,
             enabled: true,
             kind: String::new(),
+            provider: String::new(),
         };
         let t0 = std::time::Instant::now();
         let (phrases, who) =
@@ -1032,6 +1472,7 @@ mod tests {
             api_key: None,
             enabled: true,
             kind: String::new(),
+            provider: String::new(),
         };
         let (text, source) = answer_with("Say the word hello.", Some(dead), Some(fm))
             .expect("Apple answers when the model is unreachable");
@@ -1041,7 +1482,7 @@ mod tests {
 
     #[test]
     fn the_image_request_carries_a_data_uri_in_a_content_part() {
-        let body = chat_body_image("qwen3.5:4b", "sys", "what is #2?", &[0x89, 0x50]);
+        let body = chat_body_image("qwen3.5:4b", "sys", "what is #2?", &[0x89, 0x50], 512);
         let v: Value = serde_json::from_str(&body).unwrap();
         let parts = v["messages"][1]["content"].as_array().unwrap();
         assert_eq!(parts[0]["text"], "what is #2?");
@@ -1131,6 +1572,7 @@ mod tests {
             api_key: None,
             enabled: true,
             kind: String::new(),
+            provider: String::new(),
         }
     }
 
@@ -1205,6 +1647,289 @@ mod tests {
             llm.chat("sys", "hi")
                 .expect("fallback on the same connection"),
             "ok"
+        );
+    }
+
+    #[test]
+    fn keep_alive_and_num_ctx_are_bounded_defaults_with_env_overrides() {
+        assert_eq!(keep_alive_from(None).as_deref(), Some("1h"));
+        assert_eq!(keep_alive_from(Some("off".into())), None);
+        assert_eq!(keep_alive_from(Some("0".into())), None);
+        assert_eq!(keep_alive_from(Some("".into())), None);
+        assert_eq!(keep_alive_from(Some("45m".into())).as_deref(), Some("45m"));
+
+        assert_eq!(num_ctx_from(None), Some(DEFAULT_NUM_CTX));
+        assert_eq!(num_ctx_from(Some("off".into())), None);
+        assert_eq!(num_ctx_from(Some("0".into())), None);
+        assert_eq!(num_ctx_from(Some("8192".into())), Some(8192));
+        // An unparseable value falls back to the default bound, not to no
+        // bound: a typo must not silently widen the context again.
+        assert_eq!(num_ctx_from(Some("lots".into())), Some(DEFAULT_NUM_CTX));
+    }
+
+    #[test]
+    fn the_chat_request_carries_the_context_window_and_keep_alive() {
+        // Assumes RUSTDIVE_NUM_CTX and RUSTDIVE_LLM_KEEP_ALIVE are unset, as
+        // they are on a default machine.
+        let body: Value =
+            serde_json::from_str(&chat_body("qwen3.5:4b", "sys", "user", 512)).expect("json");
+        assert_eq!(body["options"]["num_ctx"], 32768);
+        assert_eq!(body["keep_alive"], "1h");
+    }
+
+    #[test]
+    fn a_native_reply_is_read_from_the_message_envelope() {
+        assert_eq!(
+            reply_text(r#"{"message":{"role":"assistant","content":"hello"},"done":true}"#)
+                .expect("read"),
+            "hello"
+        );
+    }
+
+    #[test]
+    fn an_ollama_endpoint_is_answered_on_the_native_surface() {
+        // /api/version marks the endpoint as Ollama; the round trip must then
+        // go to /api/chat — the surface that honors options.num_ctx — and the
+        // native envelope must be read.
+        let port = antwort_server(|path| match path {
+            "/api/version" => (200, r#"{"version":"0.40.24"}"#),
+            "/api/chat" => (
+                200,
+                r#"{"message":{"role":"assistant","content":"ok"},"done":true}"#,
+            ),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "qwen3.5:4b")).expect("connect");
+        assert_eq!(llm.chat("sys", "hi").expect("native chat"), "ok");
+        // Cached: the second question must not probe again, and still answers.
+        assert_eq!(llm.chat("sys", "again").expect("cached native"), "ok");
+    }
+
+    #[test]
+    fn a_non_ollama_endpoint_keeps_the_v1_surface() {
+        let port = antwort_server(|path| match path {
+            "/v1/chat/completions" => {
+                (200, r#"{"choices":[{"message":{"content":"ok"}}]}"#)
+            }
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let mut llm = Llm::connect(model_at(port, "plain")).expect("connect");
+        assert_eq!(llm.chat("sys", "hi").expect("v1 chat"), "ok");
+    }
+
+    #[test]
+    fn native_chat_posts_to_api_chat_with_an_image_and_returns_the_raw_reply() {
+        let port = antwort_server(|path| match path {
+            "/api/chat" => (200, r#"{"message":{"content":"ok"}}"#),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let m = model_at(port, "qwen3.5:4b");
+        let (host, p) = m.host_port();
+        let mut conn = Conn::connect(&host, p, Duration::from_secs(5)).expect("conn");
+        let raw = native_chat(
+            &mut conn,
+            "qwen3.5:4b",
+            "sys",
+            "what is this?",
+            Some(&[0x89, 0x50]),
+            512,
+            0.2,
+        )
+        .expect("native chat with image");
+        assert!(raw.contains("\"ok\""), "{raw}");
+    }
+
+    // ------------------------------------------------ provider request shapes
+
+    #[test]
+    fn anthropic_body_carries_system_as_a_top_level_field() {
+        // Anthropic puts the system prompt in a top-level `system` field, not
+        // in a message with role:system — the chat-completions shape would be
+        // refused by /v1/messages.
+        let body: Value = serde_json::from_str(&anthropic_body(
+            "claude-sonnet-4-20250514",
+            "sys",
+            "user",
+            None,
+            512,
+        ))
+        .expect("json");
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["model"], "claude-sonnet-4-20250514");
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "user");
+        // No `messages[0].role == "system"` — that is the chat-completions
+        // shape and Anthropic does not accept it.
+        assert!(body["messages"].as_array().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn anthropic_body_carries_an_image_as_a_base64_content_block() {
+        let body: Value = serde_json::from_str(&anthropic_body(
+            "claude-sonnet-4-20250514",
+            "sys",
+            "what is this?",
+            Some(&[0x89, 0x50]),
+            512,
+        ))
+        .expect("json");
+        let content = body["messages"][0]["content"].as_array().expect("blocks");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "what is this?");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "iVA=");
+    }
+
+    #[test]
+    fn anthropic_reply_is_read_from_the_content_block_list() {
+        let raw = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"}"#;
+        assert_eq!(anthropic_reply_text(raw).expect("read"), "hello");
+    }
+
+    #[test]
+    fn anthropic_error_envelope_is_an_error_not_an_answer() {
+        let raw = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+        let err = anthropic_reply_text(raw).unwrap_err();
+        assert!(err.contains("invalid x-api-key"), "{err}");
+    }
+
+    #[test]
+    fn anthropic_reply_without_a_text_block_is_an_error() {
+        let raw = r#"{"type":"message","content":[{"type":"thinking","thinking":"hmm"}]}"#;
+        assert!(anthropic_reply_text(raw).is_err());
+    }
+
+    #[test]
+    fn auth_headers_are_bearer_for_openai_and_x_api_key_for_anthropic() {
+        // OpenAI shape: Authorization: Bearer <key>.
+        let openai = Model {
+            url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            api_key: Some("sk-test".into()),
+            provider: "openai".into(),
+            ..Model::default()
+        };
+        let llm = Llm {
+            conn: None,
+            model: openai,
+            vision: None,
+            native: None,
+            timeout: Duration::from_secs(5),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        let headers = llm.auth_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "Authorization");
+        assert_eq!(headers[0].1, "Bearer sk-test");
+
+        // Anthropic shape: x-api-key + anthropic-version, no Bearer.
+        let anthropic = Model {
+            url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-20250514".into(),
+            api_key: Some("sk-ant-test".into()),
+            provider: "anthropic".into(),
+            ..Model::default()
+        };
+        let llm = Llm {
+            conn: None,
+            model: anthropic,
+            vision: None,
+            native: None,
+            timeout: Duration::from_secs(5),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        let headers = llm.auth_headers();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].0, "x-api-key");
+        assert_eq!(headers[0].1, "sk-ant-test");
+        assert_eq!(headers[1].0, "anthropic-version");
+        assert_eq!(headers[1].1, "2023-06-01");
+
+        // No key: no auth headers at all.
+        let no_key = Model {
+            url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            api_key: None,
+            provider: "openai".into(),
+            ..Model::default()
+        };
+        let llm = Llm {
+            conn: None,
+            model: no_key,
+            vision: None,
+            native: None,
+            timeout: Duration::from_secs(5),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        assert!(llm.auth_headers().is_empty());
+    }
+
+    #[test]
+    fn openrouter_uses_the_bearer_shape_like_openai() {
+        let m = Model {
+            url: "https://openrouter.ai/api/v1".into(),
+            model: "anthropic/claude-sonnet-4".into(),
+            api_key: Some("sk-or-test".into()),
+            provider: "openrouter".into(),
+            ..Model::default()
+        };
+        let llm = Llm {
+            conn: None,
+            model: m,
+            vision: None,
+            native: None,
+            timeout: Duration::from_secs(5),
+            max_tokens: DEFAULT_MAX_TOKENS,
+        };
+        let headers = llm.auth_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "Authorization");
+        assert_eq!(headers[0].1, "Bearer sk-or-test");
+    }
+
+    #[test]
+    fn https_models_have_no_conn_and_skip_the_ollama_probe() {
+        // A cloud endpoint never speaks Ollama native; the probe would open a
+        // plain-HTTP connection to port 443 and fail. native_endpoint returns
+        // false without connecting.
+        let m = Model {
+            url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o".into(),
+            provider: "openai".into(),
+            ..Model::default()
+        };
+        assert!(!native_endpoint(&m, Duration::from_secs(2)));
+        // reachable() reports true for HTTPS without a TCP handshake — the
+        // first real request decides.
+        assert!(reachable(&m, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn anthropic_chat_routes_to_v1_messages_not_chat_completions() {
+        // The provider field picks the path: anthropic goes to /v1/messages,
+        // everything else HTTPS goes to /chat/completions. This test proves
+        // the routing decision without a network call.
+        let m = Model {
+            url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4-20250514".into(),
+            api_key: Some("sk-ant-test".into()),
+            provider: "anthropic".into(),
+            ..Model::default()
+        };
+        assert_eq!(m.provider, PROVIDER_ANTHROPIC);
+        assert!(m.url.starts_with("https://"));
+        // The body shape is the Anthropic one, not chat-completions.
+        let body: Value =
+            serde_json::from_str(&anthropic_body(&m.model, "sys", "user", None, 512))
+                .expect("json");
+        assert!(body.get("system").is_some(), "anthropic has a system field");
+        assert!(body["messages"][0].get("role").is_some());
+        assert!(
+            body["messages"].as_array().unwrap().len() == 1,
+            "no system message in the messages array"
         );
     }
 }

@@ -167,6 +167,12 @@ const HISTORY_TAIL: usize = 8;
 const MAX_FACTS: usize = 5;
 const MAX_ARTIFACTS: usize = 4;
 
+/// How many steps of a hint workflow the prompt lists. Recorded runs are
+/// bounded by `task::MAX_STEPS`, but a hand-edited or migrated workflows file
+/// is not — the hint block must stay bounded on its own, like every other
+/// block of the prompt.
+const MAX_HINT_STEPS: usize = 8;
+
 /// How many menu commands of the app the model is shown.
 ///
 /// A menu bar delivers 116 to 176 items (the range `task` records). Listing all of
@@ -771,6 +777,11 @@ pub struct Summary {
     pub fallback: Option<String>,
     /// Paths and URLs the acceptance criteria named for the done step.
     pub artifacts: Vec<String>,
+    /// The reason the run stopped, in words, when the stop came from a failure
+    /// no step report carries ("Tree not readable: target app … is not
+    /// frontmost"). Read by `stop_reason` after the step notes; empty when no
+    /// failure named one.
+    pub reason: String,
 }
 
 impl Summary {
@@ -1109,16 +1120,40 @@ fn job_status_for(stop: Stop, dry: bool) -> crate::jobs::Status {
 
 /// `rustdive do --pid P GOAL …` — the entry from the command line.
 pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
+    // An exit before the loop would otherwise reach a `--json` reader as
+    // silence — the HUD would keep showing "Working…" forever, because no
+    // summary line ever arrives. Every early refusal therefore prints the
+    // same summary line the loop's exit prints, with the reason in words.
+    let early = |stop: Stop, reason: &str| -> bool {
+        if options.json {
+            println!(
+                "{}",
+                json!({
+                    "summary": true,
+                    "goal": crate::safety::redact_secrets(goal),
+                    "stop": stop.tag(),
+                    "reason": crate::safety::redact_secrets(reason),
+                    "steps": 0,
+                    "green": 0,
+                    "ms": 0.0,
+                    "model_round_trips": 0,
+                    "answer": "",
+                    "next": [],
+                })
+            );
+        }
+        false
+    };
     if let Err(error) = validate_expected_options(options) {
         eprintln!("{error}");
-        return false;
+        return early(Stop::Unknown, &error);
     }
     let display = rustdive_mac::display_info();
     let scale = match rustdive_mac::checked_display_scale(display) {
         Ok(scale) => scale,
         Err(error) => {
             eprintln!("{error}");
-            return false;
+            return early(Stop::Unknown, &error);
         }
     };
 
@@ -1126,7 +1161,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
         Ok(h) => h,
         Err(e) => {
             eprintln!("Connection to app {pid} failed: {e}");
-            return false;
+            return early(Stop::Tree, &format!("connection to app {pid} failed: {e}"));
         }
     };
 
@@ -1160,7 +1195,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
             }
             Err(e) => {
                 eprintln!("Job: {e}");
-                return false;
+                return early(Stop::Checkpoint, &format!("job: {e}"));
             }
         }
     } else if options.resume {
@@ -1174,7 +1209,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
             }
             Err(e) => {
                 eprintln!("Resume failed: {e}");
-                return false;
+                return early(Stop::Checkpoint, &format!("resume failed: {e}"));
             }
         }
     } else {
@@ -1199,7 +1234,7 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
                 }
                 Err(e) => {
                     eprintln!("Job: {e}");
-                    return false;
+                    return early(Stop::Checkpoint, &format!("job: {e}"));
                 }
             }
         }
@@ -1235,12 +1270,19 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
             let primary_name = model.model.clone();
             let backup_name = backup.as_ref().map(|m| m.model.clone()).unwrap_or_default();
             let healthy = backup.is_none() || llm::reachable(&model, Duration::from_secs(2));
+            // The planner's answer is one short JSON object; decode time is
+            // linear in output tokens (~40 ms/token measured), so the token
+            // budget is capped here rather than left at the 512 default.
+            let planner_tokens = llm::planner_max_tokens();
             if healthy {
-                match llm::Llm::connect_timeout(model.clone(), timeout) {
+                match llm::Llm::connect_timeout(model.clone(), timeout)
+                    .map(|l| l.with_max_tokens(planner_tokens))
+                {
                     Ok(primary) => {
                         let secondary: Option<Box<dyn Model>> = backup.as_ref().and_then(|m| {
                             llm::Llm::connect_timeout(m.clone(), Duration::from_secs(10))
                                 .ok()
+                                .map(|l| l.with_max_tokens(planner_tokens))
                                 .map(|l| Box::new(l) as Box<dyn Model>)
                         });
                         Some(FallbackModel::new(
@@ -1253,7 +1295,9 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
                     }
                     Err(e) if backup.is_some() => {
                         let fb = backup.as_ref().and_then(|m| {
-                            llm::Llm::connect_timeout(m.clone(), Duration::from_secs(10)).ok()
+                            llm::Llm::connect_timeout(m.clone(), Duration::from_secs(10))
+                                .ok()
+                                .map(|l| l.with_max_tokens(planner_tokens))
                         });
                         match fb {
                             Some(local) => Some(FallbackModel::new(
@@ -1270,7 +1314,10 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
                                 );
                                 eprintln!("Nothing read, nothing pressed.");
                                 mark_model_blocked("model not reachable");
-                                return false;
+                                return early(
+                                    Stop::Model,
+                                    &format!("planner model not reachable: {e}; fallback also unreachable"),
+                                );
                             }
                         }
                     }
@@ -1281,12 +1328,14 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
                         );
                         eprintln!("Nothing read, nothing pressed.");
                         mark_model_blocked("model not reachable");
-                        return false;
+                        return early(Stop::Model, &format!("planner model not reachable: {e}"));
                     }
                 }
             } else {
                 let fb = backup.as_ref().and_then(|m| {
-                    llm::Llm::connect_timeout(m.clone(), Duration::from_secs(10)).ok()
+                    llm::Llm::connect_timeout(m.clone(), Duration::from_secs(10))
+                        .ok()
+                        .map(|l| l.with_max_tokens(planner_tokens))
                 });
                 match fb {
                     Some(local) => Some(FallbackModel::new(
@@ -1302,7 +1351,10 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
                             primary_name
                         );
                         mark_model_blocked("planner health check failed");
-                        return false;
+                        return early(
+                            Stop::Model,
+                            "planner health check failed and no local fallback is reachable",
+                        );
                     }
                 }
             }
@@ -1472,6 +1524,14 @@ pub fn run(pid: i32, goal: &str, options: &Options) -> bool {
         &prior_reports,
         &workflows,
     );
+    // The run is over, whatever way it ended: the overlay cursor must not
+    // outlive it. Without this the last "Thinking…"/"Working…" stays on
+    // screen until the overlay's own staleness rule clears it (ten seconds) —
+    // and a stopped run looks like a running one for that time. A prefetch
+    // painted nothing, so there is nothing to clear there.
+    if let Some((path, _)) = settings.cursor {
+        let _ = std::fs::remove_file(path);
+    }
     if let Some(seed_out) = &options.prefetch {
         let _ = std::fs::remove_file(journal_path);
         let Some(step) = summary.steps.first().map(|r| r.recorded.clone()) else {
@@ -1604,6 +1664,7 @@ fn drive_inner(
         model: String::new(),
         fallback: None,
         artifacts: Vec::new(),
+        reason: String::new(),
     };
     if let Some(problem) = expected_settings_problem(settings, prior) {
         eprintln!("{problem}");
@@ -2002,6 +2063,11 @@ fn drive_inner(
                     summary.stop = Stop::NoJournal;
                     break;
                 }
+                // The failure named its reason in words; the summary carries it
+                // so a reader (the HUD above all) sees why the run stopped, not
+                // only the stop tag. No step report exists for this end, so
+                // `stop_reason` falls back to this field.
+                summary.reason = text;
                 summary.stop = stop;
                 break;
             }
@@ -2637,6 +2703,24 @@ fn one_step(
             quote(&p.why)
         );
         (p, 0.0, false)
+    } else if settings.expect_click.is_none()
+        && std::env::var("RUSTDIVE_FASTPATH").map(|v| v == "on" || v == "1").unwrap_or(false)
+        && let Some(fp) = crate::fastpath::try_fast_path(round.goal, &before.nodes)
+    {
+        // A deterministic fast path: the goal matched a known, unambiguous,
+        // low-risk pattern and any element it named resolved to exactly one
+        // node. The proposal flows through the same gate, brake, repeat guard
+        // and postcondition as a model proposal — only the round trip is
+        // skipped. model_ms is 0.0 because no model was asked.
+        say!(on, "Step {n}/{bound}  fast-path (no model round trip)");
+        say!(
+            on,
+            "  Instant  {} {:?} · {}",
+            fp.action,
+            fp.goal,
+            quote(&fp.why)
+        );
+        (fp, 0.0, false)
     } else {
         let named = before
             .nodes
@@ -5357,7 +5441,8 @@ fn pick<'a>(nodes: &'a [Node], goal: &str) -> Pick<'a> {
 /// What the model is told about its job.
 pub fn system() -> &'static str {
     r#"You plan one step at a time for a tool that acts in a macOS app.
-Answer with ONE JSON object and nothing else.
+Answer with exactly one command line: ONE compact JSON object on a single
+line, no explanation, no reasoning, no markdown, no prose before or after.
 
 press:      {"action":"press","goal":"<element name>","why":"..."}
 click:      {"action":"click","goal":"<element name>","why":"..."}
@@ -5390,8 +5475,9 @@ done:       {"done":true,"goal":"","why":"...","accept":{"text":["<visible value
 
 Rules:
 - One step per answer. Never describe a sequence.
-- "why" is at most 8 words. Every token costs measured milliseconds on this
-  machine; brevity is a feature, not rudeness. No prose outside the JSON.
+- "why" is at most 5 words. Every decode token costs ~40 ms on this machine;
+  brevity is a feature, not rudeness. No prose outside the JSON, no newlines
+  inside it.
 - For a multi-step goal you may include a short "plan":["step 1","step 2",...]
   (3-7 short items) in the same JSON object. Follow the Working plan shown in
   the prompt unless the screen or a result disagrees; then send an updated
@@ -6158,7 +6244,7 @@ pub fn user_with_layout_and_memory(
             .push_str("Earlier similar goals that worked (hints only; the live screen decides):\n");
         for w in workflows {
             history_text.push_str(&format!("- Goal: {}\n", sanitize(&w.goal, MAX_GOAL)));
-            for (i, step) in w.steps.iter().enumerate() {
+            for (i, step) in w.steps.iter().take(MAX_HINT_STEPS).enumerate() {
                 history_text.push_str(&format!(
                     "  {}. {} -> {}\n",
                     i + 1,
@@ -7914,6 +8000,57 @@ fn next_steps(s: &Summary) -> Vec<&'static str> {
     }
 }
 
+/// The readable reason a run stopped, for the summary line and the HUD.
+///
+/// A step that stopped carries the reason in its report's `note` — "target
+/// app is not frontmost — no URL opened", the gate's refusal, the
+/// postcondition that failed. When the run stopped before any step reported
+/// one, the stop tag is spelled out here, so a reader never sees a bare
+/// technical word where a sentence belongs. Empty for a finished run: `done`
+/// needs no excuse.
+fn stop_reason(s: &Summary) -> String {
+    if s.stop.is_success() {
+        return String::new();
+    }
+    if let Some(note) = s
+        .steps
+        .last()
+        .map(|r| r.note.trim())
+        .filter(|n| !n.is_empty())
+    {
+        return note.to_string();
+    }
+    if !s.reason.trim().is_empty() {
+        return s.reason.trim().to_string();
+    }
+    match s.stop {
+        Stop::Budget => "the step or time budget ran out before the goal was reached".into(),
+        Stop::Red => "the press did not take effect — nothing further was tried".into(),
+        Stop::Sent => "an effect may have fired and could not be verified".into(),
+        Stop::NotFound => "no element on screen matched the goal".into(),
+        Stop::Ambiguous => "several elements matched and none was clearly the one".into(),
+        Stop::Disabled => "the matching element is disabled".into(),
+        Stop::Irreversible => "the step was irreversible and was not approved".into(),
+        Stop::Unknown => "the run stopped for a reason no step recorded".into(),
+        Stop::Stopped => "the run was stopped (brake or stop command)".into(),
+        Stop::BargeIn => "a one-shot stop interrupt ended the run".into(),
+        Stop::HumanInput => "you typed or moved the mouse while a step was running".into(),
+        Stop::Denied => "the gate was refused — nothing was pressed".into(),
+        Stop::Unverified => "the effect could not be verified".into(),
+        Stop::SentUnverified => "an effect may have fired; it is not repaired blindly".into(),
+        Stop::CleanupUncertain => "the action ran, but its ticket metadata is uncertain".into(),
+        Stop::Unparsed => "the model's answer was unusable".into(),
+        Stop::Model => "the planner model did not answer".into(),
+        Stop::NoModel => "no planner model is configured".into(),
+        Stop::Tree => "the screen tree gave no usable candidate".into(),
+        Stop::NoJournal => "the journal could not be written — nothing was executed".into(),
+        Stop::Secret => "the goal contains a secret-looking value".into(),
+        Stop::Checkpoint => "the durable job store refused the final status".into(),
+        Stop::Question => "the planner asked a question and is waiting for an answer".into(),
+        Stop::Done | Stop::Repeat => String::new(),
+    }
+}
+
 fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
     if settings.json {
         for step in &s.steps {
@@ -7923,6 +8060,7 @@ fn print_summary(goal: &str, s: &Summary, settings: &Settings<'_>) {
             "summary": true,
             "goal": crate::safety::redact_secrets(goal),
             "stop": s.stop.tag(),
+            "reason": crate::safety::redact_secrets(&stop_reason(s)),
             "steps": s.steps.len(),
             "green": s.green,
             "dry": s.dry,
@@ -9382,6 +9520,24 @@ mod tests {
         assert_eq!(p.goal, "Set {a} to 1");
     }
 
+    /// A response truncated by the planner's 64-token budget: a complete
+    /// object within the budget parses; one cut mid-object fails closed and
+    /// the loop retries, it does not guess.
+    #[test]
+    fn a_truncated_planner_answer_fails_closed() {
+        // A complete compact object well within 64 tokens parses fine.
+        let raw = r#"{"action":"press","goal":"Save","why":"save file"}"#;
+        let p = parse_step(raw).expect("compact object parses");
+        assert_eq!(p.action, "press");
+        assert_eq!(p.goal, "Save");
+
+        // Cut mid-object (no closing brace): first_object finds no balanced
+        // object and the parse fails. The loop treats this as Unparsed and
+        // retries — it never guesses at half a command.
+        assert!(parse_step(r#"{"action":"press","goal":"Save""#).is_err());
+        assert!(parse_step(r#"{"action":"#).is_err());
+    }
+
     /// `done` may arrive as a string, and a goal without `done` is still a step.
     #[test]
     fn done_als_text_wird_gelesen() {
@@ -10349,6 +10505,7 @@ mod tests {
             model: String::new(),
             fallback: None,
             artifacts: Vec::new(),
+            reason: String::new(),
         }
     }
 
@@ -10364,6 +10521,22 @@ mod tests {
         );
         assert!(next_steps(&summary_with_stop(Stop::Irreversible))[0].contains("--ask-stdin"));
         assert!(next_steps(&summary_with_stop(Stop::Budget))[0].contains("--max-steps"));
+    }
+
+    #[test]
+    fn a_stopped_run_names_its_reason_in_words() {
+        // The summary line carries the reason so a reader — the HUD above all —
+        // sees a sentence instead of a bare stop tag.
+        assert!(stop_reason(&summary_with_stop(Stop::Done)).is_empty());
+        assert!(stop_reason(&summary_with_stop(Stop::Repeat)).is_empty());
+        assert!(
+            stop_reason(&summary_with_stop(Stop::HumanInput)).contains("typed or moved"),
+            "human-input must read as what it is"
+        );
+        assert!(stop_reason(&summary_with_stop(Stop::Tree)).contains("no usable candidate"));
+        assert!(stop_reason(&summary_with_stop(Stop::Denied)).contains("refused"));
+        assert!(stop_reason(&summary_with_stop(Stop::Model)).contains("did not answer"));
+        assert!(!stop_reason(&summary_with_stop(Stop::NotFound)).is_empty());
     }
 
     #[test]
@@ -11721,6 +11894,26 @@ mod tests {
             p.text
         );
         assert!(p.text.contains("press -> Neue Notiz"), "{}", p.text);
+    }
+
+    #[test]
+    fn a_hint_workflow_with_many_steps_stays_bounded() {
+        // A hand-edited workflows file is not bound by task::MAX_STEPS; the
+        // hint block must cap its own step list like every other prompt block.
+        let wf = Workflow {
+            goal: "katzen notiz".into(),
+            steps: (0..40)
+                .map(|i| WorkflowStep {
+                    action: "press".into(),
+                    goal: format!("Schritt {i}"),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let p = user_with_screen("katzen notiz schreiben", &[], &[], &[], &[], &[wf]);
+        let listed = p.text.matches("-> Schritt ").count();
+        assert_eq!(listed, MAX_HINT_STEPS, "{}", p.text);
+        assert!(!p.text.contains("Schritt 39"), "{}", p.text);
     }
 
     #[test]
