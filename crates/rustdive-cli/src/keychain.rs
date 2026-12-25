@@ -7,11 +7,10 @@
 //! lives in the file has already leaked; a key that lives in the Keychain has
 //! not.
 //!
-//! Why the `security` CLI and not the Security framework through FFI: the
-//! workspace has no foreign crates and intends to keep it that way. Every Mac
-//! ships `/usr/bin/security`; the project already shells out to `/usr/bin/fm`
-//! for Apple Intelligence rather than linking the framework. The first access
-//! from a new binary asks the user once — that prompt is the point, not a bug.
+//! macOS calls go directly through the Security framework. No helper process is
+//! started, so a key never appears in process arguments, shell history or a
+//! helper's stdout. Returned password buffers and item references are released
+//! with the functions required by the Security framework.
 //!
 //! One item per role and provider: the account name is `<role>:<provider>`
 //! (`llm:openai`, `planner:anthropic`), the service is always `rustdive`. A
@@ -19,18 +18,9 @@
 //! the provider name `default`. A role that falls back to another role reads
 //! the fallback's item, because the resolve functions hand over the
 //! already-resolved model.
-//!
-//! The key never appears in an error message, a log line or the config file.
-//! `security find-generic-password -w` prints it to stdout, which
-//! `Command::output` captures — it does not pass through the terminal.
-
-use std::process::Command;
 
 /// The Keychain service name every RustDive item lives under.
 const SERVICE: &str = "rustdive";
-
-/// The `security` binary. Every macOS has it at this path.
-const SECURITY: &str = "/usr/bin/security";
 
 /// The provider name used when a role names none: local endpoints share one
 /// item under `default`.
@@ -51,20 +41,16 @@ fn account(role: &str, provider: &str) -> String {
 
 /// Is the Keychain available on this system?
 ///
-/// False off macOS, where there is no `security` binary. Callers treat that
-/// as "no key stored" rather than an error: a local Ollama needs no key, and
-/// a build on Linux must not fail because the Keychain is absent.
+/// False off macOS. Callers treat that as "no key stored" rather than an
+/// error: a local Ollama needs no key, and that must not fail there.
 pub fn available() -> bool {
-    std::path::Path::new(SECURITY).exists()
+    platform::available()
 }
 
 /// Stores a key for one role and provider, replacing any previous one.
 ///
-/// The key travels as the `-w` argument, not through stdin: `security` reads
-/// `-w` directly. The argument is visible in the process list for the few
-/// milliseconds the call runs — the same exposure any Keychain CLI has. What
-/// must not happen is the key in the config file, and that is what this
-/// function exists to prevent.
+/// The key is passed as bytes directly to the Security framework. It is never
+/// placed in a process argument, environment variable, log or config file.
 pub fn store(role: &str, provider: &str, key: &str) -> Result<(), String> {
     if !available() {
         return Err("the macOS Keychain is not available on this system".into());
@@ -77,92 +63,246 @@ pub fn store(role: &str, provider: &str, key: &str) -> Result<(), String> {
         return Err("the key must not contain control characters".into());
     }
     // Delete first so a changed key replaces the old item instead of failing
-    // with "duplicate item": add-generic-password refuses a second item with
-    // the same service and account. Delete-then-add is unambiguous.
+    // with "duplicate item". Delete-then-add is unambiguous.
     let _ = delete(role, provider);
-    let account = account(role, provider);
-    let out = Command::new(SECURITY)
-        .args(["add-generic-password", "-s", SERVICE, "-a", &account, "-w", key])
-        .output()
-        .map_err(|e| format!("security did not start: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        // stderr from `security` names the service and account, never the key.
-        let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "Keychain write failed: {}",
-            err.trim().chars().take(200).collect::<String>()
-        ))
-    }
+    platform::store(&account(role, provider), key)
+        .map_err(|status| format!("Keychain write failed (OSStatus {status})"))
 }
 
 /// Reads the key for one role and provider. `None` when none is stored.
 ///
-/// The key is captured from stdout and returned to the caller; it is never
-/// printed, logged or written anywhere else. A Keychain prompt on first
-/// access appears as a non-zero exit with a user-cancelled stderr, which
-/// reads as `None` here — the caller reports "no key stored" and the user
-/// retries, which prompts again.
+/// The key is returned in memory and is never printed, logged or written
+/// anywhere else. A Keychain prompt or a user cancellation reads as `None`;
+/// the caller reports that no key is stored and the user can retry.
 pub fn read(role: &str, provider: &str) -> Option<String> {
     if !available() {
         return None;
     }
-    let account = account(role, provider);
-    let out = Command::new(SECURITY)
-        .args(["find-generic-password", "-s", SERVICE, "-a", &account, "-w"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let key = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if key.is_empty() {
-        None
-    } else {
-        Some(key)
-    }
+    platform::read(&account(role, provider))
 }
 
-/// Removes the key for one role and provider. Idempotent: a missing item is
+/// Removes a key for one role and provider. Idempotent: a missing item is
 /// not an error.
 pub fn delete(role: &str, provider: &str) -> Result<(), String> {
     if !available() {
         return Ok(());
     }
-    let account = account(role, provider);
-    let out = Command::new(SECURITY)
-        .args(["delete-generic-password", "-s", SERVICE, "-a", &account])
-        .output()
-        .map_err(|e| format!("security did not start: {e}"))?;
-    // "could not be found" is success: the goal is that no item exists.
-    if out.status.success() {
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&out.stderr);
-    if err.contains("could not be found") || err.contains("not found") {
-        return Ok(());
-    }
-    Err(format!(
-        "Keychain delete failed: {}",
-        err.trim().chars().take(200).collect::<String>()
-    ))
+    platform::delete(&account(role, provider))
+        .map_err(|status| format!("Keychain delete failed (OSStatus {status})"))
 }
 
 /// Does a key exist for this role and provider, without reading it?
 ///
-/// Cheaper than `read` when only the presence matters (the settings page shows
-/// "key present" vs "no key"), and it never moves the key through memory.
+/// Only the item reference is requested; password bytes never move through
+/// memory. The reference is released before this function returns.
 pub fn exists(role: &str, provider: &str) -> bool {
-    if !available() {
-        return false;
+    available() && platform::exists(&account(role, provider))
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::ffi::{c_char, c_void};
+    use std::ptr;
+
+    use super::SERVICE;
+
+    type OSStatus = i32;
+    type CFTypeRef = *const c_void;
+    type SecKeychainRef = *mut c_void;
+    type SecKeychainItemRef = *mut c_void;
+
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_PARAM: OSStatus = -50;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainAddGenericPassword(
+            keychain: SecKeychainRef,
+            service_name_length: u32,
+            service_name: *const c_char,
+            account_name_length: u32,
+            account_name: *const c_char,
+            password_length: u32,
+            password_data: *const c_void,
+            item_ref: *mut SecKeychainItemRef,
+        ) -> OSStatus;
+        fn SecKeychainFindGenericPassword(
+            keychain_or_array: CFTypeRef,
+            service_name_length: u32,
+            service_name: *const c_char,
+            account_name_length: u32,
+            account_name: *const c_char,
+            password_length: *mut u32,
+            password_data: *mut *mut c_void,
+            item_ref: *mut SecKeychainItemRef,
+        ) -> OSStatus;
+        fn SecKeychainItemDelete(item_ref: SecKeychainItemRef) -> OSStatus;
+        fn SecKeychainItemFreeContent(attr_list: *mut c_void, data: *mut c_void) -> OSStatus;
     }
-    let account = account(role, provider);
-    Command::new(SECURITY)
-        .args(["find-generic-password", "-s", SERVICE, "-a", &account])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// A retained keychain item reference.
+    struct Item(SecKeychainItemRef);
+
+    impl Drop for Item {
+        fn drop(&mut self) {
+            // SAFETY: `Item` is constructed only from a successful find, which
+            // returns a retained reference. It is released exactly once here.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    /// Password bytes returned by `SecKeychainFindGenericPassword`.
+    struct PasswordData(*mut c_void);
+
+    impl Drop for PasswordData {
+        fn drop(&mut self) {
+            // SAFETY: the buffer came from `SecKeychainFindGenericPassword` and
+            // is released with its matching content-free function exactly once.
+            unsafe {
+                SecKeychainItemFreeContent(ptr::null_mut(), self.0);
+            }
+        }
+    }
+
+    fn length(bytes: &[u8]) -> Result<u32, OSStatus> {
+        u32::try_from(bytes.len()).map_err(|_| ERR_SEC_PARAM)
+    }
+
+    fn find_item(account: &str) -> Result<Item, OSStatus> {
+        let service_length = length(SERVICE.as_bytes())?;
+        let account_length = length(account.as_bytes())?;
+        let mut item = ptr::null_mut();
+        // SAFETY: all strings remain alive for the call, their lengths are in
+        // bytes, optional outputs are null, and `item` is a valid out-pointer.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                ptr::null(),
+                service_length,
+                SERVICE.as_ptr().cast(),
+                account_length,
+                account.as_ptr().cast(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut item,
+            )
+        };
+        if status != ERR_SEC_SUCCESS {
+            return Err(status);
+        }
+        if item.is_null() {
+            return Err(ERR_SEC_ITEM_NOT_FOUND);
+        }
+        Ok(Item(item))
+    }
+
+    pub fn available() -> bool {
+        true
+    }
+
+    pub fn store(account: &str, key: &str) -> Result<(), OSStatus> {
+        let service_length = length(SERVICE.as_bytes())?;
+        let account_length = length(account.as_bytes())?;
+        let password_length = length(key.as_bytes())?;
+        // SAFETY: the service, account and password buffers remain alive for
+        // the call and their byte lengths match. No item reference is wanted.
+        let status = unsafe {
+            SecKeychainAddGenericPassword(
+                ptr::null_mut(),
+                service_length,
+                SERVICE.as_ptr().cast(),
+                account_length,
+                account.as_ptr().cast(),
+                password_length,
+                key.as_ptr().cast(),
+                ptr::null_mut(),
+            )
+        };
+        if status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
+
+    pub fn read(account: &str) -> Option<String> {
+        let service_length = length(SERVICE.as_bytes()).ok()?;
+        let account_length = length(account.as_bytes()).ok()?;
+        let mut password_length = 0u32;
+        let mut password_data = ptr::null_mut();
+        // SAFETY: all input strings remain alive for the call, optional item
+        // output is null, and both password outputs are valid out-pointers.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                ptr::null(),
+                service_length,
+                SERVICE.as_ptr().cast(),
+                account_length,
+                account.as_ptr().cast(),
+                &mut password_length,
+                &mut password_data,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERR_SEC_SUCCESS || password_data.is_null() {
+            return None;
+        }
+        let data = PasswordData(password_data);
+        // SAFETY: the framework returned a buffer of `password_length` bytes.
+        // `data` keeps it alive until after the copy into the Rust string.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.0.cast::<u8>(), password_length as usize) };
+        let key = String::from_utf8_lossy(bytes).trim().to_string();
+        if key.is_empty() { None } else { Some(key) }
+    }
+
+    pub fn delete(account: &str) -> Result<(), OSStatus> {
+        let item = match find_item(account) {
+            Ok(item) => item,
+            Err(ERR_SEC_ITEM_NOT_FOUND) => return Ok(()),
+            Err(status) => return Err(status),
+        };
+        // SAFETY: `item` is a live reference from `find_item`. It remains
+        // alive until after deletion and is then released by `Drop`.
+        let status = unsafe { SecKeychainItemDelete(item.0) };
+        if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
+
+    pub fn exists(account: &str) -> bool {
+        find_item(account).is_ok()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod platform {
+    pub fn available() -> bool {
+        false
+    }
+
+    pub fn store(_account: &str, _key: &str) -> Result<(), i32> {
+        Err(-1)
+    }
+
+    pub fn read(_account: &str) -> Option<String> {
+        None
+    }
+
+    pub fn delete(_account: &str) -> Result<(), i32> {
+        Ok(())
+    }
+
+    pub fn exists(_account: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

@@ -630,6 +630,29 @@ mod sys {
         }
     }
 
+    type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+    fn file_stamp(path: &std::path::Path) -> FileStamp {
+        std::fs::metadata(path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()))
+    }
+
+    pub(super) fn refresh_cached(
+        path: &std::path::Path,
+        stamp: &mut FileStamp,
+        cached: &mut Option<Target>,
+    ) {
+        let next = file_stamp(path);
+        if *stamp == next {
+            return;
+        }
+        *stamp = next;
+        *cached = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| parse_target(&raw));
+    }
+
     /// The click-through overlay window, one per menu-bar process.
     pub struct Overlay {
         window: Id,
@@ -637,6 +660,8 @@ mod sys {
         last: Option<Target>,
         last_fade: f64,
         painted: bool,
+        stamp: FileStamp,
+        cached: Option<Target>,
     }
 
     impl Overlay {
@@ -731,17 +756,16 @@ mod sys {
                 last: None,
                 last_fade: 1.0,
                 painted: false,
+                stamp: None,
+                cached: None,
             })
         }
 
-        /// Reads `target.json` and paints when something changed. Called on
-        /// the main thread about ten times a second.
+        /// Reads `target.json` when its stamp changed and paints on every tick,
+        /// so fading and staleness keep their existing timing.
         pub fn tick(&mut self, path: &std::path::Path) {
-            let Ok(raw) = std::fs::read_to_string(path) else {
-                self.clear();
-                return;
-            };
-            let Some(t) = parse_target(&raw) else {
+            refresh_cached(path, &mut self.stamp, &mut self.cached);
+            let Some(t) = self.cached.clone() else {
                 self.clear();
                 return;
             };
@@ -817,6 +841,7 @@ pub use sys::Overlay;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::sys::refresh_cached;
 
     fn json(extra: &str) -> String {
         format!(r#"{{"x":10.0,"y":20.0,"w":30.0,"h":40.0,"at":100.0{extra}}}"#)
@@ -896,6 +921,37 @@ mod tests {
         assert!(paint_for(&t, 99.0).is_none(), "future timestamp");
         let empty = parse_target(r#"{"x":0,"y":0,"w":0,"h":0,"at":100}"#).unwrap();
         assert!(paint_for(&empty, 100.5).is_none());
+    }
+
+    #[test]
+    fn unchanged_stamp_keeps_the_cache_and_delete_invalidates_it() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustdive-overlay-{}-{unique}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, json(r#","kind":"cursor","status":"Thinking…""#)).unwrap();
+        let mut stamp = None;
+        let mut cached = None;
+        refresh_cached(&path, &mut stamp, &mut cached);
+        assert_eq!(cached.as_ref().unwrap().status, "Thinking…");
+
+        // A sentinel proves that an unchanged stamp does not read the file again.
+        cached = parse_target(&json(r#","kind":"cursor","status":"Working…""#));
+        refresh_cached(&path, &mut stamp, &mut cached);
+        assert_eq!(cached.as_ref().unwrap().status, "Working…");
+
+        std::fs::remove_file(&path).unwrap();
+        refresh_cached(&path, &mut stamp, &mut cached);
+        assert!(cached.is_none());
+
+        std::fs::write(&path, json(r#","kind":"cursor","status":"Thinking…""#)).unwrap();
+        refresh_cached(&path, &mut stamp, &mut cached);
+        assert_eq!(cached.as_ref().unwrap().status, "Thinking…");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

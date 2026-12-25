@@ -431,6 +431,9 @@ pub fn allowed_setting_values(key: &str) -> Option<&'static [&'static str]> {
         "keep_focus" => Some(&["auto", "always", "never"]),
         "workflow_recording" => Some(&["on", "off"]),
         "planner_fallback" => Some(&["on", "off"]),
+        "planner_streaming" => Some(&["on", "off"]),
+        "fastpath" => Some(&["on", "off"]),
+        "read_ahead" => Some(&["off", "local", "remote"]),
         "hotkey_hold" => Some(&["on", "off"]),
         _ => None,
     }
@@ -507,7 +510,7 @@ pub fn apply_setting(key: &str, value: Option<&str>) -> Result<String, String> {
             }
         },
         "pace" | "mode" | "speak" | "proactive" | "keep_focus" | "workflow_recording"
-        | "planner_fallback" | "hotkey_hold" => {
+        | "planner_fallback" | "planner_streaming" | "fastpath" | "read_ahead" | "hotkey_hold" => {
             let allowed = allowed_setting_values(key).unwrap_or(&[]);
             match value {
                 None => {
@@ -704,6 +707,48 @@ pub fn activate_preset(id: &str) -> Result<String, String> {
         .collect::<Vec<_>>()
         .join("+");
     Ok(format!("{} · {roles}", preset.name))
+}
+
+/// Tests one named preset without activating it: the preset's planner role
+/// (or `llm` when it names none) gets one short round trip, and the answer
+/// comes back as a readable line. Nothing is written to the config file.
+///
+/// Like activation, the page sends only the preset id — the endpoint comes
+/// from the config file, never from the page — so a test cannot be aimed at
+/// an arbitrary host. The request itself happens only because a person
+/// clicked "Test": no background probe, no contact on load.
+pub fn test_preset(id: &str) -> Result<String, String> {
+    let id = id.trim();
+    if !valid_preset_id(id) {
+        return Err(format!("invalid preset id {id:?}"));
+    }
+    let (cfg, _) = Config::load();
+    let preset = cfg
+        .presets
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+        .ok_or_else(|| format!("unknown preset {id:?}"))?;
+    // The role a plan would actually use: planner first, llm as the fallback
+    // resolve_planner applies too.
+    let (role, preset_role) = preset
+        .roles
+        .get_key_value("planner")
+        .or_else(|| preset.roles.get_key_value("llm"))
+        .ok_or_else(|| format!("preset {} names no llm or planner role", preset.name))?;
+    let mut model = Model {
+        url: preset_role.url.clone(),
+        model: preset_role.model.clone(),
+        api_key: None,
+        enabled: true,
+        kind: preset_role.kind.clone(),
+        provider: preset_role.provider.clone(),
+    };
+    model.check()?;
+    model.fill_key_from_keychain(role);
+    crate::llm::test_connection(&model)
+        .map(|answer| format!("{} · {role} · {answer}", preset.name))
+        .map_err(|e| format!("{} · {role} · {e}", preset.name))
 }
 
 /// The standing instructions, trimmed and bounded, or `None` when empty.
@@ -1429,6 +1474,42 @@ pub fn planner_timeout() -> std::time::Duration {
     std::time::Duration::from_secs_f64(secs)
 }
 
+/// Opt-in streaming JSONL planner. Explicit config wins over the environment;
+/// the default is off until the incremental path has been measured.
+pub fn planner_streaming() -> bool {
+    let config = setting("planner_streaming");
+    planner_streaming_with(config.as_deref())
+}
+
+/// Resolve with an already-loaded config value for settings rendering.
+pub fn planner_streaming_with(config: Option<&str>) -> bool {
+    let environment = std::env::var("RUSTDIVE_PLANNER_STREAM").ok();
+    planner_streaming_from(config, environment.as_deref())
+}
+
+fn planner_streaming_from(config: Option<&str>, environment: Option<&str>) -> bool {
+    fn on(value: &str) -> bool {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "on" | "1" | "true"
+        )
+    }
+    match config.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => on(value),
+        None => environment.is_some_and(on),
+    }
+}
+
+/// Token budget for a bounded JSONL stream. Four short actions need more room
+/// than the 64-token single-step cap, but the stream remains tightly bounded.
+pub fn planner_stream_max_tokens() -> u64 {
+    std::env::var("RUSTDIVE_PLANNER_STREAM_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(64, 1024))
+        .unwrap_or(256)
+}
+
 /// The small decision model: the dedicated `decider` role when configured
 /// (with its own `RUSTDIVE_DECIDER_*` overrides), otherwise the `llm` role.
 pub fn resolve_decider() -> (Option<Model>, &'static str, Option<String>) {
@@ -1567,6 +1648,7 @@ pub fn cmd(args: &[String]) -> bool {
         "set-key" => set_key(args),
         "test-key" => test_key(args),
         "activate-preset" => activate_preset_cli(args),
+        "test-preset" => test_preset_cli(args),
         other => {
             eprintln!("unknown: rustdive config {other}");
             eprintln!("    rustdive config [show]");
@@ -1583,6 +1665,9 @@ pub fn cmd(args: &[String]) -> bool {
             );
             eprintln!(
                 "    rustdive config activate-preset ID   (ID aus `presets` in der Config, z.B. macbook-local|dgx-spark-deepseek)"
+            );
+            eprintln!(
+                "    rustdive config test-preset ID       (Verbindung des Presets testen, ohne zu aktivieren)"
             );
             eprintln!(
                 "    rustdive config set --instructions TEXT | --pace slow|normal|fast | \\
@@ -2149,6 +2234,30 @@ fn activate_preset_cli(args: &[String]) -> bool {
     }
 }
 
+/// `rustdive config test-preset ID` — one short round trip to the preset's
+/// planner (or llm) endpoint without activating anything. The endpoint comes
+/// from the config file; the request happens only because it was asked for.
+fn test_preset_cli(args: &[String]) -> bool {
+    let Some(id) = args.get(1) else {
+        let (cfg, _) = Config::load();
+        eprintln!("Which preset? Configured ids:");
+        for p in &cfg.presets {
+            eprintln!("  {}  ({})", p.id, p.name);
+        }
+        return false;
+    };
+    match test_preset(id) {
+        Ok(what) => {
+            println!("OK · {what}");
+            true
+        }
+        Err(e) => {
+            eprintln!("FAILED · {e}");
+            false
+        }
+    }
+}
+
 fn unset(args: &[String]) -> bool {
     // Settings that are not roles: clear them without touching the models.
     if role(args).is_none() {
@@ -2564,11 +2673,29 @@ mod tests {
         assert!(focus.contains(&"auto") && focus.contains(&"always") && focus.contains(&"never"));
         let hold = allowed_setting_values("hotkey_hold").unwrap();
         assert!(hold.contains(&"on") && hold.contains(&"off"));
+        let fastpath = allowed_setting_values("fastpath").unwrap();
+        assert!(fastpath.contains(&"on") && fastpath.contains(&"off"));
+        let read_ahead = allowed_setting_values("read_ahead").unwrap();
+        assert!(read_ahead.contains(&"local") && read_ahead.contains(&"remote"));
+        let streaming = allowed_setting_values("planner_streaming").unwrap();
+        assert!(streaming.contains(&"on") && streaming.contains(&"off"));
         // A bad value and an unknown key are refused before anything is written.
         assert!(apply_setting("pace", Some("warp")).is_err());
+        assert!(apply_setting("fastpath", Some("sometimes")).is_err());
+        assert!(apply_setting("read_ahead", Some("cloud")).is_err());
+        assert!(apply_setting("planner_streaming", Some("sometimes")).is_err());
         assert!(apply_setting("hud_bg", Some("#000000")).is_err());
         assert!(apply_setting("llm", None).is_err());
         assert!(apply_setting("instructions", Some("a\u{0}b")).is_err());
+    }
+
+    #[test]
+    fn streaming_is_opt_in_and_explicit_config_wins() {
+        assert!(!planner_streaming_from(None, None));
+        assert!(planner_streaming_from(None, Some("on")));
+        assert!(planner_streaming_from(Some("on"), Some("off")));
+        assert!(!planner_streaming_from(Some("off"), Some("on")));
+        assert!(!planner_streaming_from(Some("invalid"), Some("on")));
     }
 
     // ------------------------------------------------ set_model_from_ui
@@ -2906,6 +3033,20 @@ mod tests {
         assert!(activate_preset("a b").is_err());
         assert!(activate_preset(&"x".repeat(MAX_PRESET_ID + 1)).is_err());
         let r = activate_preset("definitely-not-a-preset");
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("unknown preset"));
+    }
+
+    #[test]
+    fn test_preset_rejects_unknown_and_malformed_ids_without_network() {
+        // Every rejection happens before any round trip: the id is validated
+        // and resolved against the file first, so these calls never touch the
+        // network and never write the config.
+        assert!(test_preset("").is_err());
+        assert!(test_preset("Nope").is_err());
+        assert!(test_preset("a b").is_err());
+        assert!(test_preset(&"x".repeat(MAX_PRESET_ID + 1)).is_err());
+        let r = test_preset("definitely-not-a-preset");
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("unknown preset"));
     }

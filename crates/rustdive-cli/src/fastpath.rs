@@ -25,15 +25,42 @@
 //! exist. The patterns below are deliberately narrow; a fast path that
 //! guesses is worse than a round trip.
 //!
-//! The fast path is **opt-in**: `RUSTDIVE_FASTPATH=on` enables it. Off by
-//! default, because a fast path that changes behavior silently is a safety
-//! regression waiting to happen. When enabled, every proposal still flows
-//! through the same gate, brake, repeat guard and postcondition as a model
-//! proposal — only the round trip is skipped.
+//! The fast path is **opt-in**: the `fastpath` setting or
+//! `RUSTDIVE_FASTPATH=on` enables it. An explicit setting wins over the
+//! environment so the Settings page always controls the behavior it displays.
+//! Off by default, because a fast path that changes behavior silently is a
+//! safety regression waiting to happen. When enabled, every proposal still
+//! flows through the same gate, brake, repeat guard and postcondition as a
+//! model proposal — only the round trip is skipped.
 
 use rustdive_core::Node;
 
 use crate::planner::Proposal;
+
+/// Whether this run may use deterministic proposals. The explicit config
+/// setting is authoritative; the environment is only a fallback for existing
+/// installations that enabled the feature before the Settings control existed.
+pub fn enabled() -> bool {
+    let config = crate::config::setting("fastpath");
+    enabled_with(config.as_deref())
+}
+
+/// Resolve with an already-loaded config value, for callers that must not
+/// read the config file again just to render or apply this setting.
+pub fn enabled_with(config: Option<&str>) -> bool {
+    let environment = std::env::var("RUSTDIVE_FASTPATH").ok();
+    enabled_from(config, environment.as_deref())
+}
+
+fn enabled_from(config: Option<&str>, environment: Option<&str>) -> bool {
+    fn on(value: &str) -> bool {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "on" | "1" | "true")
+    }
+    match config.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => on(value),
+        None => environment.is_some_and(on),
+    }
+}
 
 /// Words that make an action risk-bearing regardless of how the sentence is
 /// phrased. A goal containing any of these never takes a fast path — it goes
@@ -85,6 +112,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
     // --- scroll down / scroll up -------------------------------------------
     if let Some(direction) = match_scroll(&low) {
         return Some(Proposal {
+            source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
             goal: String::new(),
             done: false,
             why: format!("fast-path: scroll {direction}"),
@@ -108,6 +137,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
     // --- next tab / previous tab -------------------------------------------
     if let Some(key) = match_tab(&low) {
         return Some(Proposal {
+            source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
             goal: String::new(),
             done: false,
             why: format!("fast-path: key {key}"),
@@ -131,6 +162,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
     // --- open / launch <app> ------------------------------------------------
     if let Some(app) = match_open_app(trimmed, &low) {
         return Some(Proposal {
+            source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
             goal: String::new(),
             done: false,
             why: format!("fast-path: launch {app}"),
@@ -154,6 +187,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
     // --- press <key chord> --------------------------------------------------
     if let Some(key) = match_press_key(&low) {
         return Some(Proposal {
+            source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
             goal: String::new(),
             done: false,
             why: format!("fast-path: key {key}"),
@@ -177,6 +212,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
     // --- type "<text>" ------------------------------------------------------
     if let Some(text) = match_type(trimmed) {
         return Some(Proposal {
+            source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
             goal: String::new(),
             done: false,
             why: "fast-path: type".to_string(),
@@ -213,6 +250,8 @@ pub fn try_fast_path(goal: &str, nodes: &[Node]) -> Option<Proposal> {
             [single] => {
                 let label = single.label.clone();
                 return Some(Proposal {
+                    source: crate::planner::ProposalSource::FastPath,
+            model_called: false,
                     goal: label.clone(),
                     done: false,
                     why: format!("fast-path: click {label:?}"),
@@ -540,6 +579,16 @@ mod tests {
             enabled: true,
             focused: false,
         }
+    }
+
+    #[test]
+    fn explicit_setting_wins_over_the_environment() {
+        assert!(enabled_from(Some("on"), Some("off")));
+        assert!(!enabled_from(Some("off"), Some("on")));
+        assert!(enabled_from(None, Some("1")));
+        assert!(!enabled_from(None, Some("off")));
+        assert!(!enabled_from(None, None));
+        assert!(!enabled_from(Some("unexpected"), Some("on")));
     }
 
     // --- risk words ---------------------------------------------------------

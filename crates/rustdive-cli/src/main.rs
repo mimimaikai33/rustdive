@@ -125,6 +125,11 @@ USAGE
                                  --expect-click JSON runs one trusted native click
                                  with an exact action/observation proof; it cannot
                                  be combined with dry-run, jobs, resume or replay
+    rustdive read-ahead --pid P [GOAL]
+                                 Warm a trusted planner with one output token;
+                                 no action, job or journal. Cold models only;
+                                 --force measures even when warm. Local by default;
+                                 read_ahead=remote explicitly allows Tailscale
     rustdive rate --pid P GOAL   Clicks per minute: resolve, press, verdict, with
                                  per-stage percentiles. --cold is the control that
                                  drops the tree generation, --no-act presses nothing
@@ -570,7 +575,8 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("doctor") => {
             let fix = args.iter().any(|a| a == "--fix");
-            if doctor::run(fix) {
+            let speed = args.iter().any(|a| a == "--speed");
+            if doctor::run(fix, speed) {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -670,6 +676,50 @@ fn main() -> ExitCode {
                     eprintln!(
                         "Usage: rustdive run --pid N GOAL [--confirm] [--settle 180] [--pixels]"
                     );
+                    ExitCode::from(64)
+                }
+            }
+        }
+        Some("read-ahead") => {
+            let pid = flag_value(&args, "--pid").and_then(|v| v.parse::<i32>().ok());
+            let force = args.iter().any(|a| a == "--force");
+            let goal = positional(&args, &["--pid"])
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            match pid {
+                Some(p) if p > 0 => match rustdive::read_ahead::warm_up_with_force(p, goal.trim(), force) {
+                    Ok(rustdive::read_ahead::Outcome::Warm(report)) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "warm",
+                                "model": report.model,
+                                "capture_ms": report.capture_ms,
+                                "model_ms": report.model_ms,
+                                "ms": report.total_ms,
+                                "prompt_chars": report.prompt_chars,
+                                "elements": report.elements,
+                                "menu_items": report.menu_items,
+                                "max_tokens": 1,
+                            })
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Ok(rustdive::read_ahead::Outcome::Skipped(reason)) => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"status": "skipped", "reason": reason})
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("Read-ahead failed: {error}");
+                        ExitCode::from(1)
+                    }
+                },
+                _ => {
+                    eprintln!("Usage: rustdive read-ahead --pid N [GOAL] [--force]");
                     ExitCode::from(64)
                 }
             }

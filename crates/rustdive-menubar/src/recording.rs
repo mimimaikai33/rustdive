@@ -585,9 +585,9 @@ mod tests {
     fn toggling_flips_and_persists() {
         let p = pfad("toggle");
         let _ = std::fs::remove_file(&p);
-        assert_eq!(umschalten_at(&p).unwrap(), false, "default on -> off");
+        assert!(!umschalten_at(&p).unwrap(), "default on -> off");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "off\n");
-        assert_eq!(umschalten_at(&p).unwrap(), true, "off -> on");
+        assert!(umschalten_at(&p).unwrap(), "off -> on");
         assert!(schalter_lesen_at(&p));
         let _ = std::fs::remove_file(&p);
     }

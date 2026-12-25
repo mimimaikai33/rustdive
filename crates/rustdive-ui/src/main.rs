@@ -53,6 +53,67 @@ fn window_lock() -> Option<std::fs::File> {
 }
 
 #[cfg(target_os = "macos")]
+const SETTINGS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Settings are expensive to resolve but change rarely. The poll shares this
+/// cache with the command handler: every UI command invalidates it immediately,
+/// external config edits are caught by mtime, and external Keychain changes are
+/// bounded by a short TTL.
+#[cfg(target_os = "macos")]
+struct SettingsCache {
+    modified: Option<std::time::SystemTime>,
+    refreshed: std::time::Instant,
+    value: Option<std::sync::Arc<serde_json::Value>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for SettingsCache {
+    fn default() -> Self {
+        Self {
+            modified: None,
+            refreshed: std::time::Instant::now(),
+            value: None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SettingsCache {
+    fn get(&mut self) -> std::sync::Arc<serde_json::Value> {
+        let modified = std::fs::metadata(rustdive::config::config_path())
+            .and_then(|m| m.modified())
+            .ok();
+        self.get_with(modified, settings_json)
+    }
+
+    fn get_with(
+        &mut self,
+        modified: Option<std::time::SystemTime>,
+        load: impl FnOnce() -> serde_json::Value,
+    ) -> std::sync::Arc<serde_json::Value> {
+        if self.needs_refresh(modified) {
+            self.value = Some(std::sync::Arc::new(load()));
+            self.modified = modified;
+            self.refreshed = std::time::Instant::now();
+        }
+        self.value
+            .as_ref()
+            .expect("a settings load always fills the cache")
+            .clone()
+    }
+
+    fn needs_refresh(&self, modified: Option<std::time::SystemTime>) -> bool {
+        self.value.is_none()
+            || self.modified != modified
+            || self.refreshed.elapsed() >= SETTINGS_TTL
+    }
+
+    fn invalidate(&mut self) {
+        self.value = None;
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use std::sync::mpsc;
     use std::time::Duration;
@@ -96,23 +157,41 @@ fn main() -> std::process::ExitCode {
     let bericht_fuer_poll = std::sync::Arc::clone(&bericht);
     let workspace_fuer_poll = std::sync::Arc::clone(&workspace);
     let stream_fuer_poll = stream.clone();
+    let settings_cache = std::sync::Arc::new(std::sync::Mutex::new(SettingsCache::default()));
+    let settings_fuer_poll = std::sync::Arc::clone(&settings_cache);
     std::thread::spawn(move || {
         loop {
-            let mut snapshot: serde_json::Value =
-                serde_json::from_str(&zustand(&bericht_fuer_poll, &stream_fuer_poll))
-                    .unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(ws) = workspace_fuer_poll
+            let settings = settings_fuer_poll
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get();
+            // One tail per cycle, shared by the status and the workspace.
+            let journal = journal_tail();
+            let mut snapshot: serde_json::Value = serde_json::from_str(&zustand(
+                &bericht_fuer_poll,
+                &stream_fuer_poll,
+                &settings,
+                &journal,
+            ))
+            .unwrap_or_else(|_| serde_json::json!({}));
+            let active = workspace_fuer_poll
                 .lock()
                 .ok()
-                .map(|w| w.json(&journal_tail(), &settings_json()))
-            {
-                snapshot["workspace"] = ws;
-            }
+                .map(|w| {
+                    let active = w.busy();
+                    snapshot["workspace"] = w.json(&journal, &settings);
+                    active
+                })
+                .unwrap_or(false);
             let text = snapshot.to_string();
             if tx.send(text).is_err() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(if active {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(500)
+            });
         }
     });
 
@@ -143,6 +222,10 @@ fn main() -> std::process::ExitCode {
         }
         if let Some(url) = fenster.adresse() {
             if let Some(command) = cmd(&url) {
+                settings_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .invalidate();
                 fenster.js("history.replaceState(null, '', location.pathname)");
                 match command {
                     Cmd::Approve {
@@ -539,8 +622,8 @@ fn main() -> std::process::ExitCode {
 
                             // Schritt 2: Key in die Keychain (falls angegeben
                             // und Config-Save erfolgreich).
-                            if step_ok {
-                                if let Some(k) = key.as_deref() {
+                            if step_ok
+                                && let Some(k) = key.as_deref() {
                                     match rustdive::keychain::store(&role, &provider, k) {
                                         Ok(()) => {
                                             eprintln!("[setup-model] keychain store OK for {role}:{provider}");
@@ -560,7 +643,6 @@ fn main() -> std::process::ExitCode {
                                         }
                                     }
                                 }
-                            }
                             if step_ok {
                                 let note = ws.note.clone();
                                 ws.push("system", &note, "setting");
@@ -638,6 +720,43 @@ fn main() -> std::process::ExitCode {
                             }
                         }
                     }
+                    Cmd::TestPreset { preset } => {
+                        // Same shape as TestConnection: note first, one short
+                        // round trip, then the result. The endpoint comes from
+                        // the config file, never from the page, and nothing is
+                        // written to the config.
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        ws.note = format!("Testing preset {preset}…");
+                        let note = ws.note.clone();
+                        ws.push("system", &note, "setting");
+                        drop(ws);
+                        let result = rustdive::config::test_preset(&preset);
+                        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+                        match result {
+                            Ok(answer) => {
+                                let detail = answer.chars().take(160).collect::<String>();
+                                ws.note = format!("Preset OK · {detail}");
+                                ws.last_test_result = Some(serde_json::json!({
+                                    "ok": true,
+                                    "role": format!("Preset {preset}"),
+                                    "detail": detail,
+                                }));
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "setting");
+                            }
+                            Err(e) => {
+                                let detail = e.chars().take(200).collect::<String>();
+                                ws.note = format!("Preset test failed: {detail}");
+                                ws.last_test_result = Some(serde_json::json!({
+                                    "ok": false,
+                                    "role": format!("Preset {preset}"),
+                                    "detail": detail,
+                                }));
+                                let note = ws.note.clone();
+                                ws.push("system", &note, "error");
+                            }
+                        }
+                    }
                 }
             } else if let Some((pid, goal)) = auftrag(&url) {
                 // Cleared before the run starts, so the same goal cannot be read
@@ -688,20 +807,33 @@ fn settings_json() -> serde_json::Value {
     let (cfg, err) = rustdive::config::Config::load();
     let mask = |m: &Option<rustdive::config::Model>, role: &str| -> serde_json::Value {
         match m {
-            Some(m) => serde_json::json!({
-                "url": m.url,
-                "model": m.model,
-                "enabled": m.enabled,
-                "kind": m.kind,
-                "provider": m.provider,
-                "key": m.shown_key_for(role),
-                "has_key": m.api_key.is_some() || rustdive::keychain::exists(role, &m.provider),
-            }),
+            Some(m) => {
+                // One presence check per role and snapshot, not one for the
+                // masked label and another for `has_key`.
+                let keychain_has =
+                    m.api_key.is_none() && rustdive::keychain::exists(role, &m.provider);
+                let key = if m.api_key.is_some() {
+                    m.shown_key()
+                } else if keychain_has {
+                    "set".to_string()
+                } else {
+                    "none".to_string()
+                };
+                serde_json::json!({
+                    "url": m.url,
+                    "model": m.model,
+                    "enabled": m.enabled,
+                    "kind": m.kind,
+                    "provider": m.provider,
+                    "key": key,
+                    "has_key": m.api_key.is_some() || keychain_has,
+                })
+            }
             None => serde_json::Value::Null,
         }
     };
-    let (embed, _, _) = rustdive::config::resolve_embed();
-    let (llm, _, _) = rustdive::config::resolve_llm();
+    let (embed, embed_source, _) = rustdive::config::resolve_embed();
+    let (llm, llm_source, _) = rustdive::config::resolve_llm();
     let (planner, _, _) = rustdive::config::resolve_planner();
     let planner_fallback = rustdive::config::resolve_planner_fallback();
     let (decider, _, _) = rustdive::config::resolve_decider();
@@ -712,6 +844,14 @@ fn settings_json() -> serde_json::Value {
         "decider": mask(&cfg.decider, "decider"),
         "vision": mask(&cfg.vision, "vision"),
         "caption": mask(&cfg.caption, "caption"),
+        "embed_status": {"label": embed.label(), "source": embed_source},
+        "llm_status": match &llm {
+            Some(m) => serde_json::json!({
+                "label": format!("{} · {}", m.url, m.model),
+                "source": llm_source,
+            }),
+            None => serde_json::Value::Null,
+        },
         "resolved_embed": {"host": embed.host, "port": embed.port, "model": embed.model},
         "resolved_llm": llm.map(|m| serde_json::json!({"url": m.url, "model": m.model, "provider": m.provider})),
         "resolved_planner": planner.map(|m| serde_json::json!({"url": m.url, "model": m.model, "provider": m.provider})),
@@ -741,6 +881,19 @@ fn settings_json() -> serde_json::Value {
             "proactive": rustdive::config::setting("proactive").unwrap_or_else(|| "card".into()),
             "keep_focus": rustdive::config::setting("keep_focus").unwrap_or_else(|| "auto".into()),
             "workflow_recording": rustdive::config::setting("workflow_recording").unwrap_or_else(|| "on".into()),
+            "fastpath": if rustdive::fastpath::enabled_with(
+                cfg.extra.get("fastpath").and_then(serde_json::Value::as_str),
+            ) { "on" } else { "off" },
+            "planner_streaming": if rustdive::config::planner_streaming_with(
+                cfg.extra.get("planner_streaming").and_then(serde_json::Value::as_str),
+            ) { "on" } else { "off" },
+            "read_ahead": match rustdive::read_ahead::mode_with(
+                cfg.extra.get("read_ahead").and_then(serde_json::Value::as_str),
+            ) {
+                rustdive::read_ahead::Mode::Off => "off",
+                rustdive::read_ahead::Mode::Local => "local",
+                rustdive::read_ahead::Mode::Remote => "remote",
+            },
             "hotkey": rustdive::config::setting("hotkey").unwrap_or_else(|| "ctrl+space".into()),
             "hotkey_hold": rustdive::config::setting("hotkey_hold").unwrap_or_else(|| "off".into()),
         },
@@ -907,6 +1060,14 @@ enum Cmd {
     ActivatePreset {
         preset: String,
     },
+    /// Test one named preset without activating it: one short round trip to
+    /// the preset's planner (or llm) endpoint, resolved server-side from the
+    /// config file. The page sends only the preset id, exactly like
+    /// ActivatePreset; the request happens only because a person clicked
+    /// "Test" — no background probe, no contact on load.
+    TestPreset {
+        preset: String,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -971,6 +1132,9 @@ fn cmd(url: &str) -> Option<Cmd> {
                     | "proactive"
                     | "keep_focus"
                     | "workflow_recording"
+                    | "fastpath"
+                    | "planner_streaming"
+                    | "read_ahead"
                     | "hotkey"
                     | "hotkey_hold"
             );
@@ -1081,14 +1245,13 @@ fn cmd(url: &str) -> Option<Cmd> {
                 .and_then(|v| v.as_str())
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty());
-            if let Some(u) = &url {
-                if u.chars().count() > rustdive::config::MAX_URL
+            if let Some(u) = &url
+                && (u.chars().count() > rustdive::config::MAX_URL
                     || u.chars().any(|c| c.is_control() || c.is_whitespace())
-                    || (!u.starts_with("http://") && !u.starts_with("https://"))
+                    || (!u.starts_with("http://") && !u.starts_with("https://")))
                 {
                     return None;
                 }
-            }
             Some(Cmd::SetModel {
                 role,
                 provider,
@@ -1127,14 +1290,13 @@ fn cmd(url: &str) -> Option<Cmd> {
                 .and_then(|v| v.as_str())
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty());
-            if let Some(u) = &url {
-                if u.chars().count() > rustdive::config::MAX_URL
+            if let Some(u) = &url
+                && (u.chars().count() > rustdive::config::MAX_URL
                     || u.chars().any(|c| c.is_control() || c.is_whitespace())
-                    || (!u.starts_with("http://") && !u.starts_with("https://"))
+                    || (!u.starts_with("http://") && !u.starts_with("https://")))
                 {
                     return None;
                 }
-            }
             // Key is optional (local Ollama needs none). Same validation as
             // set-key: non-empty, bounded, no control characters.
             let key = json
@@ -1142,11 +1304,10 @@ fn cmd(url: &str) -> Option<Cmd> {
                 .and_then(|v| v.as_str())
                 .map(|k| k.trim().to_string())
                 .filter(|k| !k.is_empty());
-            if let Some(k) = &key {
-                if k.chars().count() > 512 || k.chars().any(|c| c.is_control()) {
+            if let Some(k) = &key
+                && (k.chars().count() > 512 || k.chars().any(|c| c.is_control())) {
                     return None;
                 }
-            }
             let test = json
                 .get("test")
                 .and_then(|v| v.as_bool())
@@ -1170,6 +1331,15 @@ fn cmd(url: &str) -> Option<Cmd> {
                 return None;
             }
             Some(Cmd::ActivatePreset { preset })
+        }
+        // Same shape as activate-preset: one validated id, endpoint resolved
+        // against the config file server-side.
+        "test-preset" => {
+            let preset = json.get("preset")?.as_str()?.trim().to_string();
+            if !rustdive::config::valid_preset_id(&preset) {
+                return None;
+            }
+            Some(Cmd::TestPreset { preset })
         }
         _ => None,
     }
@@ -1235,6 +1405,16 @@ impl Workspace {
     fn resolve_pending(&mut self, nonce: &str) {
         self.pending
             .retain(|p| p.get("nonce").and_then(|v| v.as_str()) != Some(nonce));
+    }
+
+    fn busy(&self) -> bool {
+        if !self.pending.is_empty() {
+            return true;
+        }
+        let note = self.note.to_ascii_lowercase();
+        ["running", "working", "answering", "planning", "testing", "stopping"]
+            .iter()
+            .any(|prefix| note.starts_with(prefix))
     }
 
     fn json(
@@ -1323,7 +1503,12 @@ fn mark_onboarding_done() -> std::io::Result<()> {
 
 /// Everything the page shows, as one JSON object.
 #[cfg(target_os = "macos")]
-fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::Stream) -> String {
+fn zustand(
+    bericht: &std::sync::Arc<std::sync::Mutex<String>>,
+    stream: &live::Stream,
+    settings: &serde_json::Value,
+    journal: &[serde_json::Value],
+) -> String {
     use std::time::Instant;
 
     let t0 = Instant::now();
@@ -1331,9 +1516,6 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::St
     let round_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let stopped = rustdive::serve::request(&serde_json::json!({"op": "stopped"}));
     let trust = rustdive::serve::request(&serde_json::json!({"op": "trust"}));
-
-    let (embed, embed_source, _) = rustdive::config::resolve_embed();
-    let (llm, llm_source, _) = rustdive::config::resolve_llm();
 
     let bremse = stopped
         .as_ref()
@@ -1370,8 +1552,6 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::St
         .and_then(|v| v.get("screen_recording"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-
-    let journal = journal_tail();
 
     // Which app a goal would go to. From the same window list `run` uses when it
     // is given no pid, so the picker cannot offer an app the tool would not pick.
@@ -1415,14 +1595,14 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::St
         "brake_reason": bremsgrund,
         "permissions": { "accessibility": ax, "screen": screen },
         "onboarded": onboarding_done(),
-        "embed": { "label": embed.label(), "source": embed_source },
-        "llm": match llm {
-            Some(m) => serde_json::json!({
-                "label": format!("{} · {}", m.url, m.model),
-                "source": llm_source,
-            }),
-            None => serde_json::json!(null),
-        },
+        "embed": settings
+            .get("embed_status")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"label": "not configured", "source": "none"})),
+        "llm": settings
+            .get("llm_status")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
         "journal": journal,
         "apps": apps,
         "stream": stream,
@@ -1437,22 +1617,53 @@ fn zustand(bericht: &std::sync::Arc<std::sync::Mutex<String>>, stream: &live::St
 /// service hangs is the one moment the journal is worth most.
 #[cfg(target_os = "macos")]
 fn journal_tail() -> Vec<serde_json::Value> {
-    use std::io::{BufRead, BufReader};
-
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();
     };
     let path =
         std::path::PathBuf::from(home).join("Library/Application Support/rustdive/journal.jsonl");
-    let Ok(file) = std::fs::File::open(path) else {
+    journal_tail_from(&path)
+}
+
+/// Reads backwards in chunks until enough complete lines are present. A growing
+/// journal therefore costs tail-size I/O, not whole-file I/O on every poll.
+#[cfg(target_os = "macos")]
+fn journal_tail_from(path: &std::path::Path) -> Vec<serde_json::Value> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK: u64 = 8192;
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
-    let lines: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
-    lines
-        .iter()
+    let Ok(length) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let mut end = length;
+    let mut bytes = Vec::new();
+    let mut newlines = 0usize;
+    while end > 0 && newlines < 9 {
+        let start = end.saturating_sub(CHUNK);
+        let mut chunk = vec![0u8; (end - start) as usize];
+        if file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        let mut combined = Vec::with_capacity(chunk.len() + bytes.len());
+        combined.extend_from_slice(&chunk);
+        combined.extend_from_slice(&bytes);
+        bytes = combined;
+        end = start;
+    }
+
+    String::from_utf8_lossy(&bytes)
+        .lines()
         .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .take(8)
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .map(|v| {
             // The journal has no timestamp: `seq`, `kind`, `payload`, the two
             // hashes. A window that invented a time would be the only place in
@@ -1535,7 +1746,23 @@ mod tests {
                 value: Some("fast".into())
             })
         );
-        // Only the five personal preferences are editable, not model roles.
+        let fastpath = "file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22fastpath%22%2C%22value%22%3A%22on%22%7D";
+        assert_eq!(
+            cmd(fastpath),
+            Some(Cmd::Setting {
+                key: "fastpath".into(),
+                value: Some("on".into())
+            })
+        );
+        let read_ahead = "file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22read_ahead%22%2C%22value%22%3A%22local%22%7D";
+        assert_eq!(
+            cmd(read_ahead),
+            Some(Cmd::Setting {
+                key: "read_ahead".into(),
+                value: Some("local".into())
+            })
+        );
+        // Only allowlisted personal preferences are editable, not model roles.
         assert_eq!(
             cmd(
                 "file:///x#rd-cmd:%7B%22op%22%3A%22setting%22%2C%22key%22%3A%22llm%22%2C%22value%22%3A%22x%22%7D"
@@ -1857,5 +2084,168 @@ mod tests {
             }
             other => panic!("expected ActivatePreset, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_preset_parses_like_activate_and_carries_no_url() {
+        // {"op":"test-preset","preset":"macbook-local"}
+        let ok = "file:///x#rd-cmd:%7B%22op%22%3A%22test-preset%22%2C%22preset%22%3A%22macbook-local%22%7D";
+        assert_eq!(
+            cmd(ok),
+            Some(Cmd::TestPreset {
+                preset: "macbook-local".into()
+            })
+        );
+        // Malformed ids never reach the handler.
+        // {"op":"test-preset","preset":"a b"}
+        let space = "file:///x#rd-cmd:%7B%22op%22%3A%22test-preset%22%2C%22preset%22%3A%22a%20b%22%7D";
+        assert_eq!(cmd(space), None);
+        // A smuggled url is captured nowhere: the endpoint comes from the
+        // config file, so the page cannot aim the test at an arbitrary host.
+        // {"op":"test-preset","preset":"macbook-local","url":"http://evil.example"}
+        let with_url = "file:///x#rd-cmd:%7B%22op%22%3A%22test-preset%22%2C%22preset%22%3A%22macbook-local%22%2C%22url%22%3A%22http%3A%2F%2Fevil.example%22%7D";
+        match cmd(with_url) {
+            Some(Cmd::TestPreset { preset }) => {
+                assert_eq!(preset, "macbook-local");
+            }
+            other => panic!("expected TestPreset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_cache_reloads_only_when_needed() {
+        let mut cache = SettingsCache::default();
+        let loads = std::cell::Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            serde_json::json!({"ok": true})
+        };
+
+        for _ in 0..20 {
+            let _ = cache.get_with(None, load);
+        }
+        assert_eq!(loads.get(), 1);
+
+        cache.invalidate();
+        let _ = cache.get_with(None, load);
+        assert_eq!(loads.get(), 2);
+
+        let _ = cache.get_with(Some(std::time::UNIX_EPOCH), load);
+        assert_eq!(loads.get(), 3);
+
+        cache.refreshed = std::time::Instant::now() - SETTINGS_TTL;
+        let _ = cache.get_with(Some(std::time::UNIX_EPOCH), load);
+        assert_eq!(loads.get(), 4);
+    }
+
+    #[test]
+    fn journal_tail_skips_partial_lines_and_preserves_order() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustdive-ui-journal-tail-{}-{unique}.jsonl",
+            std::process::id()
+        ));
+        let mut content = String::new();
+        for seq in 0..5000 {
+            content.push_str(&format!(
+                "{{\"seq\":{seq},\"kind\":\"test\",\"payload\":\"entry {seq}\"}}\n"
+            ));
+        }
+        content.push_str("{not json}\n");
+        content.push_str("{\"seq\":5000");
+        std::fs::write(&path, content).expect("write journal fixture");
+
+        let tail = journal_tail_from(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(tail.len(), 8);
+        assert_eq!(tail[0]["seq"].as_u64(), Some(4992));
+        assert_eq!(tail[7]["seq"].as_u64(), Some(4999));
+    }
+
+    #[test]
+    fn workspace_busy_tracks_active_notes() {
+        let mut ws = Workspace::default();
+        assert!(!ws.busy());
+        ws.note = "Working…".into();
+        assert!(ws.busy());
+        ws.note = "Done".into();
+        assert!(!ws.busy());
+    }
+
+    #[test]
+    #[ignore]
+    fn poll_io_benchmark_prints() {
+        fn full_tail(path: &std::path::Path) -> Vec<serde_json::Value> {
+            use std::io::{BufRead, BufReader};
+
+            let Ok(file) = std::fs::File::open(path) else {
+                return Vec::new();
+            };
+            let lines: Vec<String> = BufReader::new(file).lines().map_while(Result::ok).collect();
+            lines
+                .iter()
+                .rev()
+                .take(8)
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .map(|v| {
+                    serde_json::json!({
+                        "kind": v.get("kind").and_then(|k| k.as_str()).unwrap_or("?"),
+                        "seq": v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0),
+                        "note": v
+                            .get("payload")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .chars()
+                            .take(96)
+                            .collect::<String>(),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        }
+
+        fn median(mut samples: Vec<f64>) -> f64 {
+            samples.sort_by(|a, b| a.total_cmp(b));
+            samples[samples.len() / 2]
+        }
+
+        let path = rustdive::serve::journal_path();
+        let mut full_samples = Vec::new();
+        let mut journal_samples = Vec::new();
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            let _ = full_tail(&path);
+            full_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            let start = std::time::Instant::now();
+            let _ = journal_tail_from(&path);
+            journal_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut settings_samples = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let _ = settings_json();
+            settings_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut cache = SettingsCache::default();
+        let _ = cache.get();
+        let mut hit_samples = Vec::new();
+        for _ in 0..1000 {
+            let start = std::time::Instant::now();
+            let _ = cache.get();
+            hit_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!(
+            "poll_io_benchmark full_tail median={:.3} ms; reverse_tail median={:.3} ms; settings_json median={:.3} ms; settings_cache_hit median={:.4} ms; journal_bytes={}",
+            median(full_samples),
+            median(journal_samples),
+            median(settings_samples),
+            median(hit_samples),
+            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        );
     }
 }

@@ -345,7 +345,10 @@
           <div class="prefs">
             <div class="full">
               <label for="preset-select">Aktives Modell-Preset</label>
-              <select id="preset-select"></select>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <select id="preset-select" style="flex:1;"></select>
+                <button type="button" id="preset-test" class="btn">Test</button>
+              </div>
               <div class="hint" id="preset-status">Lädt …</div>
               <div class="hint">Ein Klick auf eine Option schaltet die Rollen des Presets atomar um (ein Op, serverseitig gegen die Config-Allowlist geprüft). Es wird nur die Konfiguration geschrieben — kein Verbindungstest, kein Netzwerk-Kontakt. API-Keys bleiben unangetastet in der Keychain.</div>
             </div>
@@ -429,6 +432,21 @@
             <div>
               <label for="pref-mode">Model Speed</label>
               <select id="pref-mode"><option value="fast">Fast</option><option value="balanced">Balanced</option><option value="accurate">Accurate</option></select>
+            </div>
+            <div>
+              <label for="pref-fastpath">Instant Commands</label>
+              <select id="pref-fastpath"><option value="off">Off — always ask the model</option><option value="on">On — skip the model only for unambiguous commands</option></select>
+              <div class="hint">Safety checks, Stop and result verification still run for every Instant Command.</div>
+            </div>
+            <div>
+              <label for="pref-planner_streaming">Streaming Planner</label>
+              <select id="pref-planner_streaming"><option value="off">Off — one answer per model call</option><option value="on">On — bounded JSONL with fresh checks between actions</option></select>
+              <div class="hint">At most 4 buffered actions. Navigation, uncertainty, errors and unverified effects stop the stream and observe again.</div>
+            </div>
+            <div>
+              <label for="pref-read_ahead">Planner Read-ahead</label>
+              <select id="pref-read_ahead"><option value="off">Off</option><option value="local">This Mac only (default)</option><option value="remote">Trusted Tailscale / LAN — sends window text</option></select>
+              <div class="hint">When the model is cold, prefills on microphone open and the first word with at most 1 output token. Warm models skip capture and OCR. Public and cloud endpoints are always skipped.</div>
             </div>
             <div>
               <label for="pref-speak">Spoken Replies</label>
@@ -839,7 +857,7 @@ function renderPrefs(p) {
   if (!p) return;
   const box = $("pref-instructions");
   if (box && document.activeElement !== box && !prefsDirty) box.value = p.instructions || "";
-  for (const key of ["pace", "mode", "speak", "proactive", "keep_focus"]) {
+  for (const key of ["pace", "mode", "fastpath", "planner_streaming", "read_ahead", "speak", "proactive", "keep_focus"]) {
     const el = $("pref-" + key);
     if (el && document.activeElement !== el && p[key] && [...el.options].some(o => o.value === p[key])) el.value = p[key];
   }
@@ -1027,7 +1045,7 @@ $("pref-save").addEventListener("click", () => {
   $("pref-note").textContent = "Saving…";
   sendCmd({op: "setting", key: "instructions", value: $("pref-instructions").value});
 });
-for (const key of ["pace", "mode", "speak", "proactive", "keep_focus"]) {
+for (const key of ["pace", "mode", "fastpath", "planner_streaming", "read_ahead", "speak", "proactive", "keep_focus"]) {
   $("pref-" + key).addEventListener("change", (e) => {
     $("pref-note").textContent = "Saving " + key + "…";
     sendCmd({op: "setting", key: key, value: e.target.value});
@@ -1056,6 +1074,16 @@ $("preset-select").addEventListener("change", (e) => {
   const status = $("preset-status");
   if (status) { status.textContent = "Wird aktiviert …"; status.style.color = ""; }
   sendCmd({op: "activate-preset", preset: id});
+});
+// Test button: one short round trip to the selected preset's planner endpoint,
+// resolved server-side from the config file. Nothing is activated or written;
+// the request happens only because this was clicked.
+$("preset-test").addEventListener("click", () => {
+  const id = $("preset-select").value;
+  const status = $("preset-status");
+  if (!id) { if (status) status.textContent = "Bitte zuerst ein Preset auswählen."; return; }
+  if (status) { status.textContent = "Teste Verbindung …"; status.style.color = ""; }
+  sendCmd({op: "test-preset", preset: id});
 });
 $("ask-screen").addEventListener("click", () => sendCmd({op: "trust", prompt: true}));
 $("refresh-permissions").addEventListener("click", () => sendCmd({op: "trust", prompt: false}));
@@ -1203,6 +1231,14 @@ function renderSetupResult(ws) {
     : "Verbindung fehlgeschlagen — " + (tr.role || "") + (tr.detail ? ": " + tr.detail : "");
   if (setupForm) setupForm.showResult(ok, text);
   if (guideSetupForm) guideSetupForm.showResult(ok, text);
+  // A preset test also answers in the preset row itself.
+  if (tr.role && String(tr.role).startsWith("Preset ")) {
+    const ps = $("preset-status");
+    if (ps) {
+      ps.textContent = text;
+      ps.style.color = ok ? "#30d158" : "#ff453a";
+    }
+  }
 }
 </script>
 </body>

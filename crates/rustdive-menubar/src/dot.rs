@@ -244,7 +244,7 @@ mod tests {
             alpha.iter().any(|&a| a > 0 && a < 255),
             "no partially covered pixel: the edge would staircase"
         );
-        assert!(alpha.iter().any(|&a| a == 255), "no solid pixel");
+        assert!(alpha.contains(&255), "no solid pixel");
     }
 
     #[test]

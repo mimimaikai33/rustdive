@@ -35,6 +35,7 @@ pub mod postcondition;
 pub mod press;
 pub mod probe;
 pub mod rate;
+pub mod read_ahead;
 pub mod relay;
 pub mod replay;
 pub mod run;

@@ -196,7 +196,7 @@ fn gb(bytes: u64) -> String {
 }
 
 /// Returns whether everything critical is in order.
-pub fn run(fix: bool) -> bool {
+pub fn run(fix: bool, speed: bool) -> bool {
     println!(
         "rustdive {} · local · no account · no network\n",
         env!("CARGO_PKG_VERSION")
@@ -371,6 +371,84 @@ pub fn run(fix: bool) -> bool {
         }
     }
     section("Local inference", &infer);
+
+    // ---------------------------------------------------------- Model speed
+    // One planner-shaped request, asked twice with the identical prompt: the
+    // first shows what a cold prefix cache costs, the second what a warm one
+    // costs. On Ollama the server names prefill and cached tokens, so the
+    // intermittent "long thinking" becomes a number instead of a hang.
+    // Cloud endpoints are measured only on explicit request (`--speed`):
+    // the two requests cost money there, and a local model load is a
+    // side effect a plain `doctor` should not cause against a remote bill.
+    let mut rows = Vec::new();
+    let (planner_model, _, _) = crate::config::resolve_planner();
+    match planner_model {
+        None => rows.push(line(State::Info, "Planner", "no model configured")),
+        Some(m) if m.url.starts_with("https://") && !speed => rows.push(line(
+            State::Info,
+            "Model speed",
+            format!(
+                "{} · cloud endpoint · `rustdive doctor --speed` measures it (sends two small requests)",
+                m.model
+            ),
+        )),
+        Some(m) => match crate::llm::doctor(&m) {
+            Ok(report) => {
+                let describe = |wall: f64, timing: Option<crate::llm::RequestTiming>| match timing {
+                    Some(t) => format!(
+                        "{wall:.0} ms wall · prefill {:.0} ms ({}/{} prompt tokens cached) · decode {:.0} ms ({} tokens)",
+                        t.prefill_ms, t.cached_tokens, t.prompt_tokens, t.decode_ms, t.decode_tokens
+                    ),
+                    None => format!("{wall:.0} ms wall · server reports no timings"),
+                };
+                let first_slow = report.first_wall_ms > 3000.0;
+                rows.push(line(
+                    if first_slow { State::Warn } else { State::Ok },
+                    "First",
+                    describe(report.first_wall_ms, report.first),
+                ));
+                rows.push(line(
+                    State::Ok,
+                    "Second",
+                    describe(report.second_wall_ms, report.second),
+                ));
+                match (report.first, report.second) {
+                    (Some(f), Some(s)) => {
+                        let uncached = f.prompt_tokens.saturating_sub(f.cached_tokens);
+                        if uncached > 0 && f.prefill_ms > 500.0 {
+                            rows.push(line(
+                                State::Info,
+                                "Verdict",
+                                format!(
+                                    "cold prefix cache cost {:.1} s ({} uncached prompt tokens); a warm request reuses {}/{}",
+                                    f.prefill_ms / 1000.0,
+                                    uncached,
+                                    s.cached_tokens,
+                                    s.prompt_tokens
+                                ),
+                            ));
+                        } else {
+                            rows.push(line(
+                                State::Ok,
+                                "Verdict",
+                                format!(
+                                    "prefix cache warm · {}/{} prompt tokens reused",
+                                    s.cached_tokens, s.prompt_tokens
+                                ),
+                            ));
+                        }
+                    }
+                    _ => rows.push(line(
+                        State::Info,
+                        "Verdict",
+                        "wall times only · this server does not report cache timings",
+                    )),
+                }
+            }
+            Err(e) => rows.push(line(State::Warn, "Model speed", format!("not measured · {e}"))),
+        },
+    }
+    section("Model speed", &rows);
 
     // ---------------------------------------------------------- Signature
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustdive"));

@@ -436,6 +436,62 @@ enum Msg {
     /// The answer card has been visible long enough; fold back to the orb.
     Expire(u64),
     Reachable(bool),
+    /// A bounded planner prefill finished; only metrics and a skip reason are
+    /// carried, never the captured window or the model reply.
+    ReadAhead(u64, Result<rustdive::read_ahead::Outcome, String>),
+}
+
+#[derive(Default)]
+struct ReadAheadState {
+    serial: Option<u64>,
+    stage: u8,
+    busy: bool,
+    pending: Option<String>,
+}
+
+impl ReadAheadState {
+    /// Stage 1 is microphone ready, stage 2 the first partial transcript.
+    /// Each listener gets at most those two calls, with one in flight.
+    fn schedule(&mut self, serial: u64, stage: u8, goal: &str, tx: &mpsc::Sender<Msg>) {
+        if self.serial != Some(serial) {
+            *self = Self {
+                serial: Some(serial),
+                ..Self::default()
+            };
+        }
+        if stage == 0 || stage <= self.stage {
+            return;
+        }
+        self.stage = stage;
+        let goal: String = goal.chars().take(240).collect();
+        if self.busy {
+            self.pending = Some(goal);
+            return;
+        }
+        self.start(serial, goal, tx);
+    }
+
+    fn start(&mut self, serial: u64, goal: String, tx: &mpsc::Sender<Msg>) {
+        let Some(pid) = rustdive_mac::ax::frontmost_pid() else {
+            return;
+        };
+        self.busy = true;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = rustdive::read_ahead::warm_up(pid, &goal);
+            let _ = tx.send(Msg::ReadAhead(serial, result));
+        });
+    }
+
+    fn complete(&mut self, serial: u64, tx: &mpsc::Sender<Msg>) {
+        if self.serial != Some(serial) {
+            return;
+        }
+        self.busy = false;
+        if let Some(goal) = self.pending.take() {
+            self.start(serial, goal, tx);
+        }
+    }
 }
 
 fn spawn_listener(serial: u64, tx: mpsc::Sender<Msg>) -> Option<Listener> {
@@ -728,6 +784,22 @@ fn planner_summary_text(summary: &Value) -> (String, String) {
     (text, note)
 }
 
+/// One step JSON object as a trace row. The source is plain text so a person
+/// can distinguish Instant, replay and streaming lines without reading timings.
+fn planner_step_text(v: &Value) -> Option<String> {
+    let goal = v.get("goal")?.as_str()?;
+    let result = v.get("result").and_then(Value::as_str).unwrap_or("");
+    let mark = if result == "green" { "✓" } else { "✗" };
+    let source = v.get("source").and_then(Value::as_str).unwrap_or("model");
+    let badge = match source {
+        "instant" => " · [instant]",
+        "stream" => " · [stream]",
+        "replay" => " · [replay]",
+        _ => "",
+    };
+    Some(format!("{mark} {goal}{badge}"))
+}
+
 /// Reads `rustdive do --json` output: step lines and the summary line.
 #[cfg(test)]
 fn parse_planner_json(stdout: &str) -> Option<(String, String, Vec<String>)> {
@@ -739,10 +811,8 @@ fn parse_planner_json(stdout: &str) -> Option<(String, String, Vec<String>)> {
         };
         if v.get("summary").and_then(Value::as_bool) == Some(true) {
             summary = Some(v);
-        } else if let Some(goal) = v.get("goal").and_then(Value::as_str) {
-            let result = v.get("result").and_then(Value::as_str).unwrap_or("");
-            let mark = if result == "green" { "✓" } else { "✗" };
-            steps.push(format!("{mark} {goal}"));
+        } else if let Some(step) = planner_step_text(&v) {
+            steps.push(step);
         }
     }
     let summary = summary?;
@@ -757,10 +827,7 @@ fn planner_step_line(line: &str) -> Option<String> {
     if v.get("summary").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let goal = v.get("goal").and_then(Value::as_str)?;
-    let result = v.get("result").and_then(Value::as_str).unwrap_or("");
-    let mark = if result == "green" { "✓" } else { "✗" };
-    Some(format!("{mark} {goal}"))
+    planner_step_text(&v)
 }
 
 /// What one planner run produced.
@@ -1313,6 +1380,7 @@ pub fn run() -> std::process::ExitCode {
     let mut partial_at = std::time::Instant::now();
     let mut early_fired: Option<(u64, Plan, intent::Outcome)> = None;
     let mut prefetch_started: Option<u64> = None;
+    let mut read_ahead = ReadAheadState::default();
 
     // Live session state: the voice's serial (so a spoken-over sentence is not
     // reported as finished), the words it is reading (to recognise them as echo
@@ -1436,6 +1504,23 @@ pub fn run() -> std::process::ExitCode {
             let current = listener.as_ref().map(|l| l.serial);
             match msg {
                 Msg::Reachable(ok) => patch(&fenster, &state, |s| s.reachable = ok),
+                Msg::ReadAhead(g, result) if Some(g) == current => {
+                    read_ahead.complete(g, &tx);
+                    match result {
+                        Ok(rustdive::read_ahead::Outcome::Warm(report)) => debug(&format!(
+                            "read-ahead warm: {} · capture {:.0} ms · model {:.0} ms · {} chars · {} elements",
+                            report.model,
+                            report.capture_ms,
+                            report.model_ms,
+                            report.prompt_chars,
+                            report.elements,
+                        )),
+                        Ok(rustdive::read_ahead::Outcome::Skipped(reason)) => {
+                            debug(&format!("read-ahead skipped: {reason}"));
+                        }
+                        Err(error) => debug(&format!("read-ahead failed: {error}")),
+                    }
+                }
                 Msg::Progress(lines, note)
                     if mode == "working" && pending.is_empty() && approval_question.is_none() =>
                 {
@@ -1492,6 +1577,7 @@ pub fn run() -> std::process::ExitCode {
                     early_fired = None;
                     prefetch_started = None;
                     clear_seed();
+                    read_ahead.schedule(g, 1, "", &tx);
                     if mode == "starting" {
                         mode = "listening";
                         patch(&fenster, &state, |s| s.mode = "listening");
@@ -1530,9 +1616,13 @@ pub fn run() -> std::process::ExitCode {
                             patch(&fenster, &state, |s| s.mode = "listening");
                         }
                         if shown != partial_text {
+                            let first_word = partial_text.trim().is_empty();
                             partial_text = shown.clone();
                             partial_at = Instant::now();
                             debug(&format!("heard: {shown}"));
+                            if first_word && !shown.trim().is_empty() {
+                                read_ahead.schedule(g, 2, &shown, &tx);
+                            }
                         }
                         patch(&fenster, &state, |s| {
                             s.transcript = shown.clone();
@@ -2399,6 +2489,23 @@ mod tests {
         assert!(text.contains("Planned and done"), "{text}");
         assert!(note.contains("2 model call(s)"), "{note}");
         assert_eq!(trace, vec!["✓ Save".to_string()]);
+    }
+
+    #[test]
+    fn step_source_badges_are_plain_text() {
+        let step = |source: &str| {
+            let v = serde_json::json!(
+                {"step":1,"goal":"Save","result":"green","source":source}
+            );
+            planner_step_text(&v).expect("step text")
+        };
+        assert!(step("stream").contains("[stream]"));
+        assert!(step("instant").contains("[instant]"));
+        assert!(step("replay").contains("[replay]"));
+        assert_eq!(step("model"), "✓ Save");
+        let out = "{\"step\":1,\"goal\":\"Save\",\"result\":\"green\",\"source\":\"stream\"}\n{\"summary\":true,\"goal\":\"x\",\"stop\":\"done\",\"steps\":1,\"green\":1,\"ms\":5.0}\n";
+        let (_, _, trace) = parse_planner_json(out).expect("parsed");
+        assert_eq!(trace, vec!["✓ Save · [stream]".to_string()]);
     }
 
     #[test]

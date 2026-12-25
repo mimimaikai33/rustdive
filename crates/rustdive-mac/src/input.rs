@@ -56,27 +56,58 @@ pub fn parse_pace(raw: &str) -> Pace {
     }
 }
 
-/// The pace the user configured, read once per call (a setting, not a hot path).
-/// Environment first, then `"pace"` in config.json, else Normal.
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()))
+}
+
+fn config_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join("Library/Application Support/rustdive/config.json"))
+}
+
+/// A string setting from the shared config.json. The mac crate has no access to
+/// the CLI's config module, so the one file is read here directly — the same
+/// path both processes agree on.
+fn read_setting(path: &std::path::Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+static PACE_CACHE: std::sync::Mutex<
+    Option<(std::path::PathBuf, FileStamp, Pace)>,
+> = std::sync::Mutex::new(None);
+
+/// The pace the user configured. Environment first, then an mtime-cached
+/// `"pace"` in config.json, else Normal. Unchanged files are not read again.
 pub fn pace() -> Pace {
     if let Ok(env) = std::env::var("RUSTDIVE_PACE")
         && !env.trim().is_empty()
     {
         return parse_pace(&env);
     }
-    parse_pace(&config_setting("pace").unwrap_or_default())
+    let Some(path) = config_path() else {
+        return Pace::Normal;
+    };
+    pace_from(&path)
 }
 
-/// A string setting from the shared config.json. The mac crate has no access to
-/// the CLI's config module, so the one file is read here directly — the same
-/// path both processes agree on.
-fn config_setting(key: &str) -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let path =
-        std::path::PathBuf::from(home).join("Library/Application Support/rustdive/config.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+fn pace_from(path: &std::path::Path) -> Pace {
+    let stamp = file_stamp(path);
+    let mut cache = PACE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_path, cached_stamp, pace)) = &*cache
+        && cached_path == path
+        && *cached_stamp == stamp
+    {
+        return *pace;
+    }
+    let pace = parse_pace(&read_setting(path, "pace").unwrap_or_default());
+    *cache = Some((path.to_path_buf(), stamp, pace));
+    pace
 }
 
 /// How long a click holds between down and up.
@@ -2493,5 +2524,24 @@ mod tests {
         assert_eq!(parse_pace("schnell"), Pace::Fast);
         assert_eq!(parse_pace("warp"), Pace::Normal);
         assert_eq!(parse_pace(""), Pace::Normal);
+    }
+
+    #[test]
+    fn pace_cache_reloads_when_the_file_changes() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustdive-pace-{}-{unique}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, "{\"pace\":\"slow\"}").unwrap();
+        assert_eq!(pace_from(&path), Pace::Slow);
+        std::fs::write(&path, "{\"pace\":\"normal\"}").unwrap();
+        assert_eq!(pace_from(&path), Pace::Normal);
+        std::fs::write(&path, "{\"pace\":\"fast\"}").unwrap();
+        assert_eq!(pace_from(&path), Pace::Fast);
+        let _ = std::fs::remove_file(path);
     }
 }

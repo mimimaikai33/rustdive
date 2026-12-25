@@ -14,7 +14,9 @@
 //! is why it runs only where path 1 found nothing — a miss is cheap, and a
 //! needless 350 ms on every command is not.
 
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -44,6 +46,9 @@ pub struct Llm {
     /// JSON object and decode time is linear in output tokens (~40 ms/token
     /// measured on this machine at ~25 tok/s).
     max_tokens: u64,
+    /// Timings of the last native `/api/chat` round trip, when the server
+    /// reported them; `None` on other providers or before the first request.
+    pub last_timing: Option<RequestTiming>,
 }
 
 /// Default token budget when no role-specific limit is set.
@@ -95,6 +100,25 @@ pub fn reachable(model: &Model, timeout: Duration) -> bool {
     Conn::connect(&host, port, timeout).is_ok()
 }
 
+/// The auth headers for a model, as name/value pairs for the HTTPS transport.
+///
+/// The same shapes `Llm::auth_headers` has always built: Bearer for
+/// OpenAI/OpenRouter/OpenAI-compatible, `x-api-key` + `anthropic-version` for
+/// Anthropic. Free function so the streaming path (`stream_chat`) builds them
+/// without holding an `Llm`.
+fn auth_headers_for(model: &Model) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if let Some(key) = &model.api_key {
+        if model.provider == PROVIDER_ANTHROPIC {
+            headers.push(("x-api-key".to_string(), key.clone()));
+            headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+        } else {
+            headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+        }
+    }
+    headers
+}
+
 /// One short round trip to prove the configured endpoint and key work.
 ///
 /// Used by `rustdive config test-key` and the Settings page's "Test" button.
@@ -109,6 +133,54 @@ pub fn test_connection(model: &Model) -> Result<String, String> {
         return Err("the endpoint answered with an empty reply".into());
     }
     Ok(trimmed.chars().take(200).collect())
+}
+
+/// The answer to "why was that step slow?": one planner-shaped request asked
+/// **twice with the identical prompt**. The first answer shows what a cold
+/// prefix cache costs, the second what a warm one costs — on Ollama the
+/// server reports both prefill and cached tokens, so the difference is
+/// named in milliseconds instead of felt as a hang.
+pub struct DoctorReport {
+    pub model: String,
+    pub url: String,
+    /// Does the endpoint speak Ollama's native API (timings available)?
+    pub native: bool,
+    pub first_wall_ms: f64,
+    pub second_wall_ms: f64,
+    pub first: Option<RequestTiming>,
+    pub second: Option<RequestTiming>,
+}
+
+pub fn doctor(model: &Model) -> Result<DoctorReport, String> {
+    let mut llm = Llm::connect_timeout(model.clone(), Duration::from_secs(120))?
+        .with_max_tokens(planner_max_tokens());
+    let native = llm.probe_native();
+    // The real planner system prompt, so the cache behavior measured here is
+    // the cache behavior a plan will see.
+    let system = crate::planner::system();
+    let user = "Goal: press Save.\nElements: 1. Tab \"Save\" (button).\nChoose the next action.";
+    let mut walls = [0.0f64; 2];
+    let mut timings = [None, None];
+    for i in 0..2 {
+        let started = Instant::now();
+        let answer = llm
+            .chat(system, user)
+            .map_err(|e| format!("request {}: {e}", i + 1))?;
+        walls[i] = started.elapsed().as_secs_f64() * 1000.0;
+        timings[i] = llm.last_timing;
+        if answer.trim().is_empty() {
+            return Err(format!("request {} answered empty", i + 1));
+        }
+    }
+    Ok(DoctorReport {
+        model: model.model.clone(),
+        url: model.url.clone(),
+        native,
+        first_wall_ms: walls[0],
+        second_wall_ms: walls[1],
+        first: timings[0],
+        second: timings[1],
+    })
 }
 
 impl Llm {
@@ -140,6 +212,7 @@ impl Llm {
             native: None,
             timeout,
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         })
     }
 
@@ -181,16 +254,7 @@ impl Llm {
     /// `anthropic-version` — a different header name and a required version
     /// field, which is why Anthropic cannot ride the Bearer path.
     fn auth_headers(&self) -> Vec<(String, String)> {
-        let mut headers = Vec::new();
-        if let Some(key) = &self.model.api_key {
-            if self.model.provider == PROVIDER_ANTHROPIC {
-                headers.push(("x-api-key".to_string(), key.clone()));
-                headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
-            } else {
-                headers.push(("Authorization".to_string(), format!("Bearer {key}")));
-            }
-        }
-        headers
+        auth_headers_for(&self.model)
     }
 
     /// One answer, as text.
@@ -205,6 +269,7 @@ impl Llm {
     ///   and local `/v1` servers): `/v1/chat/completions` with Bearer auth,
     ///   falling back to llama.cpp's `/completion` on a 404.
     pub fn chat(&mut self, system: &str, user: &str) -> Result<String, String> {
+        self.last_timing = None;
         if self.model.provider == PROVIDER_ANTHROPIC {
             let body = anthropic_body(&self.model.model, system, user, None, self.max_tokens);
             let raw = self.post("/v1/messages", &body)?;
@@ -220,7 +285,7 @@ impl Llm {
         }
         if self.probe_native() {
             let raw = native_chat(
-                &mut self.conn.as_mut().expect("local transport has a Conn"),
+                self.conn.as_mut().expect("local transport has a Conn"),
                 &self.model.model,
                 system,
                 user,
@@ -228,6 +293,8 @@ impl Llm {
                 self.max_tokens,
                 0.2,
             )?;
+            self.last_timing = reply_timing(&raw);
+            trace_timing(self.last_timing);
             return reply_text(&raw);
         }
         let body = chat_body(&self.model.model, system, user, self.max_tokens);
@@ -266,6 +333,7 @@ impl Llm {
         user: &str,
         png: &[u8],
     ) -> Result<String, String> {
+        self.last_timing = None;
         if self.model.provider == PROVIDER_ANTHROPIC {
             let body =
                 anthropic_body(&self.model.model, system, user, Some(png), self.max_tokens);
@@ -280,7 +348,7 @@ impl Llm {
         }
         if self.probe_native() {
             let raw = native_chat(
-                &mut self.conn.as_mut().expect("local transport has a Conn"),
+                self.conn.as_mut().expect("local transport has a Conn"),
                 &self.model.model,
                 system,
                 user,
@@ -288,6 +356,8 @@ impl Llm {
                 self.max_tokens,
                 0.2,
             )?;
+            self.last_timing = reply_timing(&raw);
+            trace_timing(self.last_timing);
             return reply_text(&raw);
         }
         let body = chat_body_image(&self.model.model, system, user, png, self.max_tokens);
@@ -305,6 +375,29 @@ impl Llm {
         let native = native_endpoint(&self.model, self.timeout);
         self.native = Some(native);
         native
+    }
+
+    /// Whether Ollama currently has this exact model loaded. `None` means the
+    /// endpoint is not Ollama or the answer was unavailable; callers must not
+    /// treat that as proof of either warmth or coldness. The probe uses its own
+    /// short-lived socket and never disturbs the chat connection.
+    pub fn model_loaded(&self) -> Option<bool> {
+        if self.model.url.starts_with("https://") {
+            return None;
+        }
+        let (host, port) = self.model.host_port();
+        let mut probe = Conn::connect(&host, port, self.timeout.min(Duration::from_secs(2))).ok()?;
+        if let Some(key) = &self.model.api_key {
+            probe.authorize(key);
+        }
+        let version = probe.get("/api/version").ok()?;
+        serde_json::from_str::<Value>(&version)
+            .ok()?
+            .get("version")?
+            .as_str()?;
+        let raw = probe.get("/api/ps").ok()?;
+        let listing = serde_json::from_str::<Value>(&raw).ok()?;
+        Some(ps_has_model(&listing, &self.model.model))
     }
 
     /// Does the model behind this endpoint accept images?
@@ -468,6 +561,22 @@ fn num_ctx_from(var: Option<String>) -> Option<u64> {
     }
 }
 
+/// Exact model name in Ollama's `/api/ps` listing. Both `name` and `model`
+/// occur across Ollama versions; accepting either is only a warmth hint, never
+/// a capability or safety decision.
+fn ps_has_model(listing: &Value, model: &str) -> bool {
+    listing
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(|models| {
+            models.iter().any(|entry| {
+                ["name", "model"].iter().any(|key| {
+                    entry.get(*key).and_then(Value::as_str) == Some(model)
+                })
+            })
+        })
+}
+
 /// Does this endpoint speak Ollama's native API?
 ///
 /// Probed with `GET /api/version` on its own short-lived connection: Ollama
@@ -518,6 +627,25 @@ pub fn native_chat(
     num_predict: u64,
     temperature: f64,
 ) -> Result<String, String> {
+    let body = native_chat_body(model, system, user, png, num_predict, temperature, false);
+    conn.post_json("/api/chat", &body)
+}
+
+/// The native `/api/chat` request body, with `stream` set as asked.
+///
+/// Shared by the nonstreaming `native_chat` (stream: false) and the streaming
+/// path (stream: true); the fields are the ones that matter on this surface:
+/// `think: false`, `options.num_ctx`/`num_predict`, and `keep_alive`.
+#[allow(clippy::too_many_arguments)]
+fn native_chat_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    png: Option<&[u8]>,
+    num_predict: u64,
+    temperature: f64,
+    stream: bool,
+) -> String {
     let mut message = json!({"role": "user", "content": user});
     if let Some(png) = png {
         message["images"] = json!([crate::see::base64::encode(png)]);
@@ -533,16 +661,31 @@ pub fn native_chat(
             message,
         ],
         "think": false,
-        "stream": false,
+        "stream": stream,
         "options": options,
     });
     if let Some(ka) = keep_alive() {
         body["keep_alive"] = json!(ka);
     }
-    conn.post_json("/api/chat", &body.to_string())
+    body.to_string()
+}
+
+/// The native `/api/chat` request for a streaming answer, text only.
+fn native_chat_stream_body(model: &str, system: &str, user: &str, num_predict: u64) -> String {
+    native_chat_body(model, system, user, None, num_predict, 0.2, true)
 }
 
 fn chat_body(model: &str, system: &str, user: &str, max_tokens: u64) -> String {
+    chat_body_stream(model, system, user, max_tokens, false)
+}
+
+/// The chat-completions request for a streaming answer: the same shape as
+/// `chat_body`, with `stream: true` so the server answers in SSE events.
+fn chat_stream_body(model: &str, system: &str, user: &str, max_tokens: u64) -> String {
+    chat_body_stream(model, system, user, max_tokens, true)
+}
+
+fn chat_body_stream(model: &str, system: &str, user: &str, max_tokens: u64, stream: bool) -> String {
     let mut body = json!({
         "model": model,
         "messages": [
@@ -553,7 +696,7 @@ fn chat_body(model: &str, system: &str, user: &str, max_tokens: u64) -> String {
         "chat_template_kwargs": {"enable_thinking": false},
         "reasoning_effort": "none",
         "max_tokens": max_tokens,
-        "stream": false,
+        "stream": stream,
     });
     if let Some(ka) = keep_alive() {
         body["keep_alive"] = json!(ka);
@@ -610,6 +753,24 @@ fn anthropic_body(
     png: Option<&[u8]>,
     max_tokens: u64,
 ) -> String {
+    anthropic_body_stream(model, system, user, png, max_tokens, false)
+}
+
+/// The Anthropic `/v1/messages` request for a streaming answer: the same
+/// shape as `anthropic_body`, plus `stream: true` so the server answers in
+/// SSE events.
+fn anthropic_stream_body(model: &str, system: &str, user: &str, max_tokens: u64) -> String {
+    anthropic_body_stream(model, system, user, None, max_tokens, true)
+}
+
+fn anthropic_body_stream(
+    model: &str,
+    system: &str,
+    user: &str,
+    png: Option<&[u8]>,
+    max_tokens: u64,
+    stream: bool,
+) -> String {
     let content = match png {
         Some(png) => json!([
             {"type": "text", "text": user},
@@ -624,15 +785,18 @@ fn anthropic_body(
         ]),
         None => json!(user),
     };
-    json!({
+    let mut body = json!({
         "model": model,
         "max_tokens": max_tokens,
         "system": system,
         "messages": [
             {"role": "user", "content": content},
         ],
-    })
-    .to_string()
+    });
+    if stream {
+        body["stream"] = json!(true);
+    }
+    body.to_string()
 }
 
 /// The text of an Anthropic `/v1/messages` reply.
@@ -692,6 +856,52 @@ fn reply_text(raw: &str) -> Result<String, String> {
 
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or("").chars().take(160).collect()
+}
+
+/// Per-request timings an Ollama server reports on the native `/api/chat`
+/// envelope, in milliseconds. `cached_tokens` of `prompt_tokens` came from
+/// the server's prefix cache; the uncached rest is what a cold request pays
+/// (~2.2 ms/token measured on this machine — a 2600-token system prompt
+/// costs ~5.6 s when the cache is cold, which is the intermittent
+/// "long thinking" a person feels).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestTiming {
+    pub total_ms: f64,
+    pub prefill_ms: f64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub decode_ms: f64,
+    pub decode_tokens: u64,
+}
+
+/// Parses the timing fields out of a native `/api/chat` reply. Servers that
+/// do not report them (every non-Ollama provider) yield `None`.
+fn reply_timing(raw: &str) -> Option<RequestTiming> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let ms = |key: &str| v.get(key).and_then(Value::as_f64).map(|n| n / 1e6);
+    let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    Some(RequestTiming {
+        total_ms: ms("total_duration")?,
+        prefill_ms: ms("prompt_eval_duration").unwrap_or(0.0),
+        prompt_tokens: count("prompt_eval_count"),
+        cached_tokens: count("prompt_eval_cached_count"),
+        decode_ms: ms("eval_duration").unwrap_or(0.0),
+        decode_tokens: count("eval_count"),
+    })
+}
+
+/// Prints the timing of one request when `RUSTDIVE_LLM_TIMING` is set — the
+/// diagonal line for "why was that step slow?" without a debugger.
+fn trace_timing(timing: Option<RequestTiming>) {
+    if std::env::var_os("RUSTDIVE_LLM_TIMING").is_none() {
+        return;
+    }
+    if let Some(t) = timing {
+        eprintln!(
+            "llm timing: total {:.0} ms · prefill {:.0} ms ({}/{} prompt tokens cached) · decode {:.0} ms ({} tokens)",
+            t.total_ms, t.prefill_ms, t.cached_tokens, t.prompt_tokens, t.decode_ms, t.decode_tokens
+        );
+    }
 }
 
 /// The two prompts every expansion asks for, chat model or Apple's.
@@ -1237,9 +1447,594 @@ pub fn draft_reply(screen: &str, instruction: &str) -> Result<String, String> {
     Ok(text.trim().chars().take(1200).collect())
 }
 
+// ------------------------------------------------ streaming chat
+//
+// `stream_chat` opens one streaming request and returns an owned
+// `Arc<dyn TextStream>` that yields decoded assistant text deltas. The
+// transport is `net::HttpLines` for plain HTTP (local/tailnet) and
+// `net::CurlLines` for HTTPS (cloud); the protocol parser turns transport
+// lines into text deltas for the three provider families. Everything fails
+// closed: a malformed event, a truncated stream, or a transport error is an
+// `Err`, never a partial answer presented as complete.
+
+/// Connect and response-header timeout for one streaming request. After the
+/// headers arrive, reads block until data, EOF, or `cancel` — a model may
+/// take arbitrarily long between two tokens, so no per-read timer applies.
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An incremental stream of assistant text deltas.
+///
+/// `next_chunk` returns the next decoded text delta, `Ok(None)` at a clean
+/// end of stream, and `Err` on any transport, protocol, or cancellation
+/// failure — a failed or cancelled stream is never reported as a clean end.
+/// Once `Ok(None)` or an error has been returned, later calls return the same
+/// result. `cancel` is callable from another thread and unblocks a pending
+/// `next_chunk` promptly. The stream owns its transport and is `'static`.
+pub trait TextStream: Send + Sync {
+    /// The next text delta, `None` at a clean end, or an error.
+    fn next_chunk(&self) -> Result<Option<String>, String>;
+    /// Cancels the stream; a pending `next_chunk` unblocks with an error.
+    fn cancel(&self);
+}
+
+/// The line transport behind a stream, picked from the URL scheme.
+enum LineSource {
+    /// Plain HTTP local/tailnet endpoint.
+    Native(crate::net::HttpLines),
+    /// HTTPS cloud endpoint, through curl.
+    Curl(crate::net::CurlLines),
+}
+
+impl LineSource {
+    fn next_line(&mut self) -> Result<Option<String>, String> {
+        match self {
+            LineSource::Native(lines) => lines.next_line(),
+            LineSource::Curl(lines) => lines.next_line(),
+        }
+    }
+}
+
+/// Turns transport lines into text deltas for one provider protocol.
+///
+/// `feed_line` pushes zero or more deltas into `out`; `finish` is called when
+/// the transport reached EOF and must verify the stream ended cleanly (a
+/// stream that ends before its terminal event is truncation, and an error).
+trait StreamParser: Send {
+    fn feed_line(&mut self, line: &str, out: &mut VecDeque<String>) -> Result<(), String>;
+    fn finish(&mut self) -> Result<(), String>;
+    fn is_done(&self) -> bool;
+}
+
+/// Ollama native `/api/chat` with `stream: true`: one JSON object per line
+/// (NDJSON), text in `message.content`, the terminal event `done: true`.
+/// Thinking/reasoning fields are ignored; an `error` field fails the stream.
+struct OllamaStream {
+    done: bool,
+}
+
+impl OllamaStream {
+    fn new() -> Self {
+        OllamaStream { done: false }
+    }
+}
+
+impl StreamParser for OllamaStream {
+    fn feed_line(&mut self, line: &str, out: &mut VecDeque<String>) -> Result<(), String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!("ollama stream: malformed JSON line: {e}: {}", first_line(trimmed))
+        })?;
+        if !v.is_object() {
+            return Err(format!(
+                "ollama stream: unexpected JSON shape: {}",
+                first_line(trimmed)
+            ));
+        }
+        if let Some(err) = v.get("error").and_then(Value::as_str) {
+            return Err(format!("ollama stream: {err}"));
+        }
+        let content = v.pointer("/message/content").and_then(Value::as_str);
+        if let Some(text) = content
+            && !text.is_empty()
+        {
+            out.push_back(text.to_string());
+        }
+        if v.get("done").and_then(Value::as_bool) == Some(true) {
+            self.done = true;
+            return Ok(());
+        }
+        // A chunk that carries neither content nor a done flag nor an error
+        // is an event this client does not know: fail closed.
+        if content.is_none() && v.get("done").is_none() {
+            return Err(format!(
+                "ollama stream: unknown event: {}",
+                first_line(trimmed)
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.done {
+            Ok(())
+        } else {
+            Err("ollama stream ended before the done message".into())
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// OpenAI-compatible `/v1/chat/completions` with `stream: true`: SSE events
+/// whose `data:` payload is a chat-completions chunk, text in
+/// `choices[0].delta.content`, terminated by `data: [DONE]`. Reasoning fields
+/// (`reasoning`, `reasoning_content`, …) are ignored; an `error` payload
+/// fails the stream.
+struct OpenAiStream {
+    done: bool,
+    /// The `data:` lines of the event currently being accumulated; an event
+    /// dispatches on the blank line that follows them.
+    data_lines: Vec<String>,
+}
+
+impl OpenAiStream {
+    fn new() -> Self {
+        OpenAiStream {
+            done: false,
+            data_lines: Vec::new(),
+        }
+    }
+
+    /// Dispatches the accumulated event, if it carries data.
+    fn dispatch(&mut self, out: &mut VecDeque<String>) -> Result<(), String> {
+        if self.data_lines.is_empty() {
+            return Ok(());
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!("openai stream: malformed event data: {e}: {}", first_line(trimmed))
+        })?;
+        let obj = v.as_object().ok_or_else(|| {
+            format!(
+                "openai stream: unexpected event shape: {}",
+                first_line(trimmed)
+            )
+        })?;
+        if let Some(err) = obj.get("error") {
+            let msg = err
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    err.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| first_line(trimmed));
+            return Err(format!("openai stream: provider error: {msg}"));
+        }
+        let Some(choices) = obj.get("choices") else {
+            return Err(format!(
+                "openai stream: unknown event: {}",
+                first_line(trimmed)
+            ));
+        };
+        let choices = choices.as_array().ok_or_else(|| {
+            format!(
+                "openai stream: malformed choices: {}",
+                first_line(trimmed)
+            )
+        })?;
+        // An empty choices array (a usage-only chunk) carries no text.
+        let Some(first) = choices.first() else {
+            return Ok(());
+        };
+        let delta = first.get("delta").ok_or_else(|| {
+            format!(
+                "openai stream: event without delta: {}",
+                first_line(trimmed)
+            )
+        })?;
+        // `content` may be a string, null, or absent; reasoning fields sit
+        // next to it and are ignored.
+        if let Some(text) = delta.get("content").and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            out.push_back(text.to_string());
+        }
+        Ok(())
+    }
+}
+
+impl StreamParser for OpenAiStream {
+    fn feed_line(&mut self, line: &str, out: &mut VecDeque<String>) -> Result<(), String> {
+        if line.is_empty() {
+            return self.dispatch(out);
+        }
+        if line.starts_with(':') {
+            // SSE comment line (keep-alives, e.g. OpenRouter's).
+            return Ok(());
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            self.data_lines.push(data.to_string());
+            return Ok(());
+        }
+        // Other SSE fields (event:, id:, retry:, or any field with a colon)
+        // carry no text for this protocol and are ignored per the SSE rules.
+        if line.contains(':') {
+            return Ok(());
+        }
+        Err(format!(
+            "openai stream: malformed SSE line: {}",
+            first_line(line)
+        ))
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        if !self.data_lines.is_empty() {
+            return Err("openai stream ended in the middle of an event".into());
+        }
+        Err("openai stream ended before [DONE]".into())
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// Anthropic `/v1/messages` with `stream: true`: SSE events named by an
+/// `event:` line, text in `content_block_delta` events with a `text_delta`,
+/// terminated by `message_stop`. Thinking deltas are ignored; an `error`
+/// event fails the stream.
+struct AnthropicStream {
+    done: bool,
+    /// The `event:` line of the current event, if one was seen.
+    event: Option<String>,
+    /// The `data:` lines of the current event.
+    data_lines: Vec<String>,
+}
+
+impl AnthropicStream {
+    fn new() -> Self {
+        AnthropicStream {
+            done: false,
+            event: None,
+            data_lines: Vec::new(),
+        }
+    }
+
+    fn dispatch(&mut self, out: &mut VecDeque<String>) -> Result<(), String> {
+        let event = self.event.take();
+        if self.data_lines.is_empty() {
+            return Ok(());
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let trimmed = payload.trim();
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| {
+            format!("anthropic stream: malformed event data: {e}: {}", first_line(trimmed))
+        })?;
+        let obj = v.as_object().ok_or_else(|| {
+            format!(
+                "anthropic stream: unexpected event shape: {}",
+                first_line(trimmed)
+            )
+        })?;
+        let kind = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
+            format!(
+                "anthropic stream: event without a type: {}",
+                first_line(trimmed)
+            )
+        })?;
+        if let Some(event) = event
+            && event != kind
+        {
+            return Err(format!(
+                "anthropic stream: event/data type mismatch ({event} vs {kind})"
+            ));
+        }
+        match kind {
+            // Known events that carry no assistant text.
+            "message_start" | "content_block_stop" | "message_delta" | "ping" => Ok(()),
+            "content_block_start" => {
+                let block_type = v
+                    .pointer("/content_block/type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "anthropic stream: content_block_start without a type: {}",
+                            first_line(trimmed)
+                        )
+                    })?;
+                match block_type {
+                    // Spec-compliant servers send an empty text here; extract
+                    // it defensively so no text is lost either way.
+                    "text" => {
+                        if let Some(text) = v
+                            .pointer("/content_block/text")
+                            .and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            out.push_back(text.to_string());
+                        }
+                        Ok(())
+                    }
+                    // Reasoning blocks carry no answer text.
+                    "thinking" | "redacted_thinking" => Ok(()),
+                    other => Err(format!(
+                        "anthropic stream: unsupported content block type: {other}"
+                    )),
+                }
+            }
+            "content_block_delta" => {
+                let delta_type = v
+                    .pointer("/delta/type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!(
+                            "anthropic stream: delta without a type: {}",
+                            first_line(trimmed)
+                        )
+                    })?;
+                match delta_type {
+                    "text_delta" => {
+                        if let Some(text) = v.pointer("/delta/text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            out.push_back(text.to_string());
+                        }
+                        Ok(())
+                    }
+                    "thinking_delta" | "signature_delta" => Ok(()),
+                    other => Err(format!("anthropic stream: unknown delta type: {other}")),
+                }
+            }
+            "message_stop" => {
+                self.done = true;
+                Ok(())
+            }
+            "error" => {
+                let msg = v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                Err(format!("anthropic stream: {msg}"))
+            }
+            other => Err(format!("anthropic stream: unknown event type: {other}")),
+        }
+    }
+}
+
+impl StreamParser for AnthropicStream {
+    fn feed_line(&mut self, line: &str, out: &mut VecDeque<String>) -> Result<(), String> {
+        if line.is_empty() {
+            return self.dispatch(out);
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        if let Some(event) = line.strip_prefix("event:") {
+            self.event = Some(event.trim().to_string());
+            return Ok(());
+        }
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            self.data_lines.push(data.to_string());
+            return Ok(());
+        }
+        if line.contains(':') {
+            return Ok(());
+        }
+        Err(format!(
+            "anthropic stream: malformed SSE line: {}",
+            first_line(line)
+        ))
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        if !self.data_lines.is_empty() {
+            return Err("anthropic stream ended in the middle of an event".into());
+        }
+        Err("anthropic stream ended before message_stop".into())
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// The mutable state of one `ChatStream`, behind a mutex because
+/// `next_chunk` takes `&self`.
+struct StreamInner {
+    lines: LineSource,
+    parser: Box<dyn StreamParser>,
+    /// Deltas parsed but not yet returned.
+    pending: VecDeque<String>,
+    /// A clean end has been returned.
+    finished: bool,
+    /// Sticky error: once the stream failed, every call returns this.
+    failed: Option<String>,
+}
+
+/// The `TextStream` implementation: one transport plus one protocol parser.
+struct ChatStream {
+    inner: Mutex<StreamInner>,
+    /// Kept outside the mutex so `cancel` never waits for a pending read.
+    cancel: crate::net::CancelHandle,
+}
+
+impl TextStream for ChatStream {
+    fn next_chunk(&self) -> Result<Option<String>, String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "stream lock poisoned".to_string())?;
+        let inner = &mut *guard;
+        if let Some(e) = &inner.failed {
+            return Err(e.clone());
+        }
+        if inner.finished {
+            return Ok(None);
+        }
+        loop {
+            if let Some(chunk) = inner.pending.pop_front() {
+                return Ok(Some(chunk));
+            }
+            if inner.parser.is_done() {
+                inner.finished = true;
+                return Ok(None);
+            }
+            match inner.lines.next_line() {
+                Ok(Some(line)) => {
+                    if let Err(e) = inner.parser.feed_line(&line, &mut inner.pending) {
+                        inner.failed = Some(e.clone());
+                        return Err(e);
+                    }
+                }
+                Ok(None) => {
+                    // Transport EOF: the parser verifies the stream ended
+                    // cleanly; a stream cut short is an error, not an answer.
+                    if let Err(e) = inner.parser.finish() {
+                        inner.failed = Some(e.clone());
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    inner.failed = Some(e.clone());
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Opens the line transport for one streaming request, picked from the URL
+/// scheme, and returns it with its cancellation handle.
+///
+/// Plain HTTP keeps the existing auth shape: a bearer token on the
+/// connection. HTTPS carries the provider's header set (Bearer, or
+/// `x-api-key` + `anthropic-version` for Anthropic) in curl's header file.
+fn open_stream_transport(
+    model: &Model,
+    path: &str,
+    body: &str,
+) -> Result<(LineSource, crate::net::CancelHandle), String> {
+    if model.url.starts_with("https://") {
+        let url = format!("{}{}", model.url.trim_end_matches('/'), path);
+        let headers = auth_headers_for(model);
+        let lines = crate::net::https_post_lines(&url, body, &headers, STREAM_CONNECT_TIMEOUT)?;
+        let cancel = lines.cancel_handle();
+        Ok((LineSource::Curl(lines), cancel))
+    } else {
+        let (host, port) = model.host_port();
+        let mut conn = crate::net::Conn::connect(&host, port, STREAM_CONNECT_TIMEOUT)?;
+        if let Some(key) = &model.api_key {
+            conn.authorize(key);
+        }
+        let lines = conn.post_json_lines(path, body)?;
+        let cancel = lines.cancel_handle();
+        Ok((LineSource::Native(lines), cancel))
+    }
+}
+
+/// Opens a streaming chat request and returns the owned stream of text deltas.
+///
+/// The protocol and path follow the same routing as `Llm::chat`: Anthropic
+/// (`provider=anthropic`) posts to `/v1/messages`; an HTTPS endpoint posts to
+/// `/chat/completions` on its configured base URL; a plain-HTTP endpoint is
+/// probed for Ollama's native API (`/api/chat` NDJSON) and otherwise speaks
+/// OpenAI-compatible SSE at `/v1/chat/completions`. Every request asks for
+/// `stream: true` and carries the existing reasoning-off, `num_ctx`, and
+/// `keep_alive` fields. Text only — no images.
+///
+/// Connect failures, HTTP error statuses, and unreachable endpoints fail here
+/// as `Err`; failures mid-stream surface from `next_chunk`.
+pub fn stream_chat(
+    model: &Model,
+    system: &str,
+    user: &str,
+    max_tokens: u64,
+) -> Result<std::sync::Arc<dyn TextStream>, String> {
+    model.check()?;
+    let max_tokens = max_tokens.max(1);
+    let (path, body, parser): (&str, String, Box<dyn StreamParser>) =
+        if model.provider == PROVIDER_ANTHROPIC {
+            (
+                "/v1/messages",
+                anthropic_stream_body(&model.model, system, user, max_tokens),
+                Box::new(AnthropicStream::new()),
+            )
+        } else if model.url.starts_with("https://") {
+            (
+                "/chat/completions",
+                chat_stream_body(&model.model, system, user, max_tokens),
+                Box::new(OpenAiStream::new()),
+            )
+        } else if native_endpoint(model, STREAM_CONNECT_TIMEOUT) {
+            (
+                "/api/chat",
+                native_chat_stream_body(&model.model, system, user, max_tokens),
+                Box::new(OllamaStream::new()),
+            )
+        } else {
+            (
+                "/v1/chat/completions",
+                chat_stream_body(&model.model, system, user, max_tokens),
+                Box::new(OpenAiStream::new()),
+            )
+        };
+    let (lines, cancel) = open_stream_transport(model, path, &body)?;
+    Ok(std::sync::Arc::new(ChatStream {
+        inner: Mutex::new(StreamInner {
+            lines,
+            parser,
+            pending: VecDeque::new(),
+            finished: false,
+            failed: None,
+        }),
+        cancel,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_timing_reads_the_ollama_envelope() {
+        let raw = r#"{"model":"qwen3.5:4b","message":{"role":"assistant","content":"{}"},"done":true,"total_duration":768365792,"prompt_eval_count":2576,"prompt_eval_cached_count":0,"prompt_eval_duration":5627000000,"eval_count":16,"eval_duration":683000000}"#;
+        let t = reply_timing(raw).expect("timing");
+        assert_eq!(t.prompt_tokens, 2576);
+        assert_eq!(t.cached_tokens, 0);
+        assert!((t.prefill_ms - 5627.0).abs() < 0.01);
+        assert!((t.total_ms - 768.365792).abs() < 0.01);
+        assert_eq!(t.decode_tokens, 16);
+        assert!((t.decode_ms - 683.0).abs() < 0.01);
+        // Providers without the native envelope report no timings.
+        assert!(reply_timing(r#"{"choices":[{"message":{"content":"hi"}}]}"#).is_none());
+        assert!(reply_timing("not json").is_none());
+    }
 
     #[test]
     fn output_verdicts_are_read_without_guessing() {
@@ -1384,6 +2179,7 @@ mod tests {
             native: None,
             timeout: Duration::from_secs(1),
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         };
         assert_eq!(make().with_max_tokens(0).max_tokens, 1);
         assert_eq!(make().with_max_tokens(64).max_tokens, 64);
@@ -1678,6 +2474,23 @@ mod tests {
     }
 
     #[test]
+    fn loaded_probe_reads_ollama_ps_without_touching_the_chat_socket() {
+        let port = antwort_server(|path| match path {
+            "/api/version" => (200, r#"{"version":"0.40.25"}"#),
+            "/api/ps" => (
+                200,
+                r#"{"models":[{"name":"qwen3.5:4b","model":"qwen3.5:4b"}]}"#,
+            ),
+            _ => (404, r#"{"error":"not found"}"#),
+        });
+        let llm = Llm::connect(model_at(port, "qwen3.5:4b")).expect("connect");
+        assert_eq!(llm.model_loaded(), Some(true));
+        let other = Llm::connect(model_at(port, "other")).expect("connect");
+        assert_eq!(other.model_loaded(), Some(false));
+        assert!(!ps_has_model(&serde_json::json!({}), "qwen3.5:4b"));
+    }
+
+    #[test]
     fn a_native_reply_is_read_from_the_message_envelope() {
         assert_eq!(
             reply_text(r#"{"message":{"role":"assistant","content":"hello"},"done":true}"#)
@@ -1819,6 +2632,7 @@ mod tests {
             native: None,
             timeout: Duration::from_secs(5),
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         };
         let headers = llm.auth_headers();
         assert_eq!(headers.len(), 1);
@@ -1840,6 +2654,7 @@ mod tests {
             native: None,
             timeout: Duration::from_secs(5),
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         };
         let headers = llm.auth_headers();
         assert_eq!(headers.len(), 2);
@@ -1863,6 +2678,7 @@ mod tests {
             native: None,
             timeout: Duration::from_secs(5),
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         };
         assert!(llm.auth_headers().is_empty());
     }
@@ -1883,6 +2699,7 @@ mod tests {
             native: None,
             timeout: Duration::from_secs(5),
             max_tokens: DEFAULT_MAX_TOKENS,
+            last_timing: None,
         };
         let headers = llm.auth_headers();
         assert_eq!(headers.len(), 1);
@@ -1931,5 +2748,658 @@ mod tests {
             body["messages"].as_array().unwrap().len() == 1,
             "no system message in the messages array"
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    //! Tests for the streaming chat path: the three protocol parsers, the
+    //! request shapes, and end-to-end streams against local mock servers
+    //! (fragmented transports, split UTF-8, cancellation, HTTP errors).
+    //! No DGX, no cloud, no real credentials.
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    // ---------------------------------------------------- parser units
+
+    fn feed_all<P: StreamParser>(p: &mut P, lines: &[&str]) -> Result<Vec<String>, String> {
+        let mut out = VecDeque::new();
+        for line in lines {
+            p.feed_line(line, &mut out)?;
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    #[test]
+    fn ollama_parser_reads_deltas_and_the_done_message() {
+        let mut p = OllamaStream::new();
+        let chunks = feed_all(
+            &mut p,
+            &[
+                r#"{"model":"q","message":{"role":"assistant","content":"Hal"},"done":false}"#,
+                r#"{"model":"q","message":{"role":"assistant","content":"lo"},"done":false}"#,
+                r#"{"model":"q","message":{"role":"assistant","content":""},"done":true}"#,
+            ],
+        )
+        .expect("parse");
+        assert_eq!(chunks, vec!["Hal", "lo"]);
+        assert!(p.is_done());
+        assert!(p.finish().is_ok());
+        // Idempotent end: further calls stay clean.
+        assert!(p.finish().is_ok());
+    }
+
+    #[test]
+    fn ollama_parser_ignores_thinking_and_fails_closed() {
+        let mut p = OllamaStream::new();
+        // Thinking sits next to content and carries no answer text.
+        let chunks = feed_all(
+            &mut p,
+            &[r#"{"message":{"content":"","thinking":"hmm"},"done":false}"#],
+        )
+        .expect("thinking is ignored");
+        assert!(chunks.is_empty());
+
+        let mut p = OllamaStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"{"error":"model 'x' not found"}"#])
+                .unwrap_err()
+                .contains("not found"),
+            "an error field fails the stream"
+        );
+        let mut p = OllamaStream::new();
+        assert!(feed_all(&mut p, &["not json"]).is_err());
+        let mut p = OllamaStream::new();
+        assert!(feed_all(&mut p, &["[1,2]"]).is_err(), "non-object fails");
+        let mut p = OllamaStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"{"foo":1}"#]).is_err(),
+            "an unknown event fails closed"
+        );
+        // EOF before the done message is truncation.
+        let mut p = OllamaStream::new();
+        let _ = feed_all(&mut p, &[r#"{"message":{"content":"Hal"},"done":false}"#]);
+        assert!(p.finish().is_err());
+    }
+
+    #[test]
+    fn openai_parser_reads_sse_deltas_and_done() {
+        let mut p = OpenAiStream::new();
+        let chunks = feed_all(
+            &mut p,
+            &[
+                ": keep-alive comment",
+                r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#,
+                "",
+                r#"data: {"choices":[{"delta":{"content":"Hal"}}]}"#,
+                "",
+                // Reasoning next to content is ignored.
+                r#"data: {"choices":[{"delta":{"content":"lo","reasoning":"hmm"}}]}"#,
+                "",
+                "data: [DONE]",
+                "",
+            ],
+        )
+        .expect("parse");
+        assert_eq!(chunks, vec!["Hal", "lo"]);
+        assert!(p.is_done());
+        assert!(p.finish().is_ok());
+    }
+
+    #[test]
+    fn openai_parser_joins_multi_line_data_and_fails_closed() {
+        // One event whose data spans two `data:` lines (joined with \n).
+        let mut p = OpenAiStream::new();
+        let chunks = feed_all(
+            &mut p,
+            &[
+                r#"data: {"choices":"#,
+                r#"data: [{"delta":{"content":"ab"}}]}"#,
+                "",
+                "data: [DONE]",
+                "",
+            ],
+        )
+        .expect("multi-line data joins");
+        assert_eq!(chunks, vec!["ab"]);
+
+        let mut p = OpenAiStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"data: {"error":{"message":"bad key"}}"#, ""])
+                .unwrap_err()
+                .contains("bad key"),
+            "an error payload fails the stream"
+        );
+        let mut p = OpenAiStream::new();
+        assert!(feed_all(&mut p, &["data: not json", ""]).is_err());
+        let mut p = OpenAiStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"data: {"foo":1}"#, ""]).is_err(),
+            "an event without choices fails closed"
+        );
+        let mut p = OpenAiStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"data: {"choices":{}}"#, ""]).is_err(),
+            "malformed choices fail"
+        );
+        let mut p = OpenAiStream::new();
+        assert!(
+            feed_all(&mut p, &["garbage line without colon"]).is_err(),
+            "a malformed SSE line fails"
+        );
+        // A usage-only chunk (empty choices) carries no text and is fine.
+        let mut p = OpenAiStream::new();
+        let chunks = feed_all(&mut p, &[r#"data: {"choices":[],"usage":{}}"#, ""]).expect("ok");
+        assert!(chunks.is_empty());
+        // EOF before [DONE], and EOF mid-event, are truncation.
+        let mut p = OpenAiStream::new();
+        let _ = feed_all(&mut p, &[r#"data: {"choices":[{"delta":{"content":"x"}}]}"#, ""]);
+        assert!(p.finish().is_err());
+        let mut p = OpenAiStream::new();
+        let _ = feed_all(&mut p, &[r#"data: {"choices":"#]);
+        assert!(p.finish().is_err(), "mid-event EOF fails");
+    }
+
+    #[test]
+    fn anthropic_parser_reads_events_and_fails_closed() {
+        let mut p = AnthropicStream::new();
+        let chunks = feed_all(
+            &mut p,
+            &[
+                "event: message_start",
+                r#"data: {"type":"message_start","message":{"id":"msg_1"}}"#,
+                "",
+                "event: content_block_start",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                "",
+                "event: content_block_delta",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hal"}}"#,
+                "",
+                "event: content_block_delta",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+                "",
+                "event: content_block_delta",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
+                "",
+                "event: message_delta",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "",
+                "event: message_stop",
+                r#"data: {"type":"message_stop"}"#,
+                "",
+            ],
+        )
+        .expect("parse");
+        assert_eq!(chunks, vec!["Hal", "lo"], "thinking deltas are ignored");
+        assert!(p.is_done());
+        assert!(p.finish().is_ok());
+
+        let mut p = AnthropicStream::new();
+        assert!(
+            feed_all(
+                &mut p,
+                &[
+                    "event: error",
+                    r#"data: {"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
+                    "",
+                ],
+            )
+            .unwrap_err()
+            .contains("overloaded"),
+            "an error event fails the stream"
+        );
+        let mut p = AnthropicStream::new();
+        assert!(
+            feed_all(&mut p, &["event: message_stop", r#"data: {"type":"ping"}"#, ""]).is_err(),
+            "event/data type mismatch fails"
+        );
+        let mut p = AnthropicStream::new();
+        assert!(
+            feed_all(&mut p, &[r#"data: {"type":"unknown_event"}"#, ""]).is_err(),
+            "unknown event types fail closed"
+        );
+        let mut p = AnthropicStream::new();
+        assert!(
+            feed_all(
+                &mut p,
+                &[r#"data: {"type":"content_block_delta","delta":{"type":"input_json_delta"}}"#, ""],
+            )
+            .is_err(),
+            "unknown delta types fail closed"
+        );
+        let mut p = AnthropicStream::new();
+        assert!(
+            feed_all(
+                &mut p,
+                &[r#"data: {"type":"content_block_start","content_block":{"type":"tool_use"}}"#, ""],
+            )
+            .is_err(),
+            "tool blocks fail closed (text only)"
+        );
+        let mut p = AnthropicStream::new();
+        assert!(feed_all(&mut p, &["garbage line"]).is_err());
+        // EOF before message_stop is truncation.
+        let mut p = AnthropicStream::new();
+        let _ = feed_all(
+            &mut p,
+            &["event: content_block_delta", r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#, ""],
+        );
+        assert!(p.finish().is_err());
+    }
+
+    // ---------------------------------------------------- request shapes
+
+    #[test]
+    fn streaming_request_bodies_carry_stream_true_and_the_existing_fields() {
+        let body: Value =
+            serde_json::from_str(&chat_stream_body("m", "sys", "user", 64)).expect("json");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["options"]["num_ctx"], 32768);
+        assert_eq!(body["keep_alive"], "1h");
+
+        let body: Value =
+            serde_json::from_str(&native_chat_stream_body("m", "sys", "user", 64)).expect("json");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["think"], false);
+        assert_eq!(body["options"]["num_predict"], 64);
+        assert_eq!(body["options"]["num_ctx"], 32768);
+        assert_eq!(body["keep_alive"], "1h");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"], "user");
+
+        let body: Value =
+            serde_json::from_str(&anthropic_stream_body("m", "sys", "user", 64)).expect("json");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["messages"][0]["content"], "user");
+
+        // The nonstreaming shapes are unchanged.
+        let body: Value = serde_json::from_str(&chat_body("m", "sys", "user", 64)).expect("json");
+        assert_eq!(body["stream"], false);
+        let body: Value =
+            serde_json::from_str(&anthropic_body("m", "sys", "user", None, 64)).expect("json");
+        assert!(body.get("stream").is_none(), "no stream field when not streaming");
+    }
+
+    // ---------------------------------------------------- end to end
+
+    /// One scripted reply from the mock.
+    struct MockReply {
+        status: u16,
+        /// Header block after the status line, including the final blank line.
+        head: String,
+        fragments: Vec<Vec<u8>>,
+        /// Keep the connection open after the fragments (cancellation tests).
+        hold: bool,
+    }
+
+    impl MockReply {
+        fn json(status: u16, body: &str) -> MockReply {
+            MockReply {
+                status,
+                head: format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                ),
+                fragments: vec![body.as_bytes().to_vec()],
+                hold: false,
+            }
+        }
+
+        /// A chunked reply whose framed bytes are cut into `frag`-byte
+        /// fragments, ignoring chunk boundaries on purpose.
+        fn chunked(status: u16, content_type: &str, body: &str, frag: usize) -> MockReply {
+            let mut framed = format!("{:x}\r\n", body.len()).into_bytes();
+            framed.extend_from_slice(body.as_bytes());
+            framed.extend_from_slice(b"\r\n0\r\n\r\n");
+            MockReply {
+                status,
+                head: format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                fragments: framed.chunks(frag.max(1)).map(|c| c.to_vec()).collect(),
+                hold: false,
+            }
+        }
+
+        /// A content-length reply cut into `frag`-byte fragments.
+        fn fragmented(status: u16, content_type: &str, body: &str, frag: usize) -> MockReply {
+            MockReply {
+                status,
+                head: format!(
+                    "Content-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                ),
+                fragments: body
+                    .as_bytes()
+                    .chunks(frag.max(1))
+                    .map(|c| c.to_vec())
+                    .collect(),
+                hold: false,
+            }
+        }
+    }
+
+    /// Requests captured by the mock, as (path, body) pairs.
+    type CapturedRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A local HTTP mock for `stream_chat`: serves every connection, records
+    /// each request as (path, body), and answers per the handler with a
+    /// reply written in fragments.
+    fn stream_mock(
+        handler: impl Fn(&str, &str) -> MockReply + Send + Sync + 'static,
+    ) -> (u16, CapturedRequests) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("port");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured2 = Arc::clone(&captured);
+        let handler = Arc::new(handler);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let handler = Arc::clone(&handler);
+                let captured = Arc::clone(&captured2);
+                std::thread::spawn(move || {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        // Read one request (head + declared body).
+                        let (head_end, len) = loop {
+                            if let Some(he) = crate::net::find_headers_end(&buf) {
+                                let head = String::from_utf8_lossy(&buf[..he]).to_string();
+                                let len = head
+                                    .lines()
+                                    .skip(1)
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() >= he + 4 + len {
+                                    break (he, len);
+                                }
+                            }
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let body =
+                            String::from_utf8_lossy(&buf[head_end + 4..head_end + 4 + len])
+                                .to_string();
+                        buf.drain(..head_end + 4 + len);
+                        captured
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((path.clone(), body.clone()));
+                        let reply = handler(&path, &body);
+                        let head_bytes = format!("HTTP/1.1 {} X\r\n{}", reply.status, reply.head);
+                        if s.write_all(head_bytes.as_bytes()).is_err() {
+                            return;
+                        }
+                        for f in &reply.fragments {
+                            if s.write_all(f).is_err() {
+                                return;
+                            }
+                            let _ = s.flush();
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        if reply.hold {
+                            std::thread::sleep(Duration::from_secs(10));
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, captured)
+    }
+
+    fn model_at(port: u16, name: &str) -> Model {
+        Model {
+            url: format!("127.0.0.1:{port}"),
+            model: name.into(),
+            api_key: None,
+            enabled: true,
+            kind: String::new(),
+            provider: String::new(),
+        }
+    }
+
+    fn collect_stream(stream: &Arc<dyn TextStream>) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        loop {
+            match stream.next_chunk()? {
+                Some(chunk) => out.push(chunk),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    #[test]
+    fn stream_chat_reads_ollama_native_ndjson_end_to_end() {
+        let ndjson = concat!(
+            "{\"model\":\"q\",\"message\":{\"role\":\"assistant\",\"content\":\"Hal\"},\"done\":false}\n",
+            "{\"model\":\"q\",\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
+            "{\"model\":\"q\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+        );
+        let (port, captured) = stream_mock(move |path, _body| match path {
+            "/api/version" => MockReply::json(200, r#"{"version":"0.40.24"}"#),
+            "/api/chat" => MockReply::chunked(200, "application/x-ndjson", ndjson, 7),
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let model = model_at(port, "q");
+        let stream = stream_chat(&model, "sys", "user", 64).expect("stream opens");
+        assert_eq!(collect_stream(&stream).expect("chunks"), vec!["Hal", "lo"]);
+        // A clean end is idempotent.
+        assert_eq!(stream.next_chunk().expect("still clean"), None);
+
+        let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = reqs
+            .iter()
+            .find(|(p, _)| p == "/api/chat")
+            .expect("the chat request was captured");
+        let body: Value = serde_json::from_str(&chat.1).expect("json body");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["think"], false);
+        assert_eq!(body["options"]["num_predict"], 64);
+        assert!(body["options"]["num_ctx"].is_number());
+        assert_eq!(body["keep_alive"], "1h");
+    }
+
+    #[test]
+    fn stream_chat_reads_openai_sse_end_to_end_with_split_utf8() {
+        // Fragment size 1 puts every byte in its own write, so multi-byte
+        // characters are guaranteed to be split across reads.
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Schlie\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ßen\",\"reasoning\":\"hmm\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (port, captured) = stream_mock(move |path, _body| match path {
+            "/api/version" => MockReply::json(404, r#"{"error":"not found"}"#),
+            "/v1/chat/completions" => {
+                MockReply::fragmented(200, "text/event-stream", sse, 1)
+            }
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let model = model_at(port, "q");
+        let stream = stream_chat(&model, "sys", "user", 64).expect("stream opens");
+        assert_eq!(
+            collect_stream(&stream).expect("chunks"),
+            vec!["Schlie", "ßen"]
+        );
+
+        let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = reqs
+            .iter()
+            .find(|(p, _)| p == "/v1/chat/completions")
+            .expect("captured");
+        let body: Value = serde_json::from_str(&chat.1).expect("json body");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn stream_chat_reads_anthropic_sse_end_to_end() {
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hal\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (port, captured) = stream_mock(move |path, _body| match path {
+            "/v1/messages" => MockReply::fragmented(200, "text/event-stream", sse, 9),
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let mut model = model_at(port, "claude-test");
+        model.provider = PROVIDER_ANTHROPIC.into();
+        let stream = stream_chat(&model, "sys", "user", 64).expect("stream opens");
+        assert_eq!(collect_stream(&stream).expect("chunks"), vec!["Hal", "lo"]);
+
+        let reqs = captured.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = reqs
+            .iter()
+            .find(|(p, _)| p == "/v1/messages")
+            .expect("captured");
+        let body: Value = serde_json::from_str(&chat.1).expect("json body");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["system"], "sys");
+        assert_eq!(body["max_tokens"], 64);
+    }
+
+    #[test]
+    fn stream_chat_cancel_unblocks_a_pending_next_chunk() {
+        let ndjson = "{\"message\":{\"content\":\"Hal\"},\"done\":false}\n";
+        let (port, _captured) = stream_mock(move |path, _body| match path {
+            "/api/version" => MockReply::json(200, r#"{"version":"0.40.24"}"#),
+            "/api/chat" => {
+                // One complete event inside a body that never completes:
+                // the pending read blocks until cancelled.
+                MockReply {
+                    status: 200,
+                    head: "Content-Type: application/x-ndjson\r\nContent-Length: 1000\r\n\r\n"
+                        .to_string(),
+                    fragments: vec![ndjson.as_bytes().to_vec()],
+                    hold: true,
+                }
+            }
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let model = model_at(port, "q");
+        let stream = stream_chat(&model, "sys", "user", 64).expect("stream opens");
+        assert_eq!(
+            stream.next_chunk().expect("first chunk").as_deref(),
+            Some("Hal")
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stream2 = Arc::clone(&stream);
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(stream2.next_chunk());
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        stream.cancel();
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the pending next_chunk unblocks");
+        let err = result.expect_err("a cancelled stream errors, never ends clean");
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3), "prompt cancel");
+    }
+
+    #[test]
+    fn stream_chat_surfaces_http_errors_from_the_open() {
+        let (port, _captured) = stream_mock(move |path, _body| match path {
+            "/api/version" => MockReply::json(404, r#"{"error":"not found"}"#),
+            "/v1/chat/completions" => MockReply::json(404, "no such model"),
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let model = model_at(port, "q");
+        let err = stream_chat(&model, "sys", "user", 64)
+            .err()
+            .expect("a 404 must fail the open");
+        assert!(err.contains("404"), "{err}");
+        assert!(err.contains("no such model"), "{err}");
+    }
+
+    #[test]
+    fn stream_chat_fails_closed_on_a_truncated_stream() {
+        // The server closes before the done message: truncation, not an answer.
+        let ndjson = "{\"message\":{\"content\":\"Hal\"},\"done\":false}\n";
+        let (port, _captured) = stream_mock(move |path, _body| match path {
+            "/api/version" => MockReply::json(200, r#"{"version":"0.40.24"}"#),
+            "/api/chat" => MockReply::fragmented(200, "application/x-ndjson", ndjson, 64),
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let model = model_at(port, "q");
+        let stream = stream_chat(&model, "sys", "user", 64).expect("stream opens");
+        assert_eq!(
+            stream.next_chunk().expect("first chunk").as_deref(),
+            Some("Hal")
+        );
+        let err = stream.next_chunk().expect_err("truncation must error");
+        assert!(err.contains("done"), "{err}");
+        // The error is sticky.
+        assert!(stream.next_chunk().is_err());
+    }
+
+    #[test]
+    fn stream_chat_https_branch_fails_cleanly_without_a_server() {
+        // No cloud call: port 1 on loopback refuses at once. Skipped when a
+        // proxy is configured, which would take the request off loopback.
+        if std::env::var("https_proxy").is_ok()
+            || std::env::var("HTTPS_PROXY").is_ok()
+            || std::env::var("all_proxy").is_ok()
+            || std::env::var("ALL_PROXY").is_ok()
+        {
+            return;
+        }
+        let model = Model {
+            url: "https://127.0.0.1:1".into(),
+            model: "gpt-dummy".into(),
+            api_key: Some("sk-dummy".into()),
+            enabled: true,
+            kind: String::new(),
+            provider: "openai".into(),
+        };
+        let err = stream_chat(&model, "sys", "user", 64)
+            .err()
+            .expect("an unreachable https endpoint must fail");
+        assert!(err.contains("curl"), "{err}");
+    }
+
+    #[test]
+    fn stream_chat_rejects_an_invalid_model() {
+        let mut model = model_at(1, "q");
+        model.url = "bad url with spaces".into();
+        assert!(stream_chat(&model, "sys", "user", 64).is_err());
+    }
+
+    #[test]
+    fn text_stream_is_send_sync_and_static() {
+        // The planner holds the stream across threads; this must compile.
+        fn assert_bounds<T: Send + Sync + 'static>() {}
+        assert_bounds::<Arc<dyn TextStream>>();
     }
 }
